@@ -23,6 +23,7 @@
         version: SCHEMA_VERSION,
         ui: Object.freeze({
             theme: "dark",
+            lineup: "",
         }),
     });
     const listeners = new Set();
@@ -62,6 +63,8 @@
         const uiRaw = merged["ui"];
         const uiObj = isPlainObject(uiRaw) ? uiRaw : {};
         uiObj["theme"] = isValidTheme(uiObj["theme"]) ? uiObj["theme"] : "dark";
+        uiObj["lineup"] =
+            typeof uiObj["lineup"] === "string" ? uiObj["lineup"].trim() : "";
         merged["ui"] = uiObj;
         return merged;
     };
@@ -180,6 +183,15 @@
         return resolved;
     };
     const toggleTheme = () => setTheme(getTheme() === "light" ? "dark" : "light");
+    const getLineup = () => {
+        const raw = getValue("ui.lineup", "");
+        return typeof raw === "string" ? raw.trim() : "";
+    };
+    const setLineup = (lineupKey) => {
+        const cleaned = String(lineupKey || "").trim();
+        setValue("ui.lineup", cleaned);
+        return cleaned;
+    };
     const syncToggleButton = (btn, theme) => {
         if (!btn)
             return;
@@ -236,5 +248,7 @@
         toggleTheme,
         applyTheme,
         bindThemeToggle,
+        getLineup,
+        setLineup,
     });
 })();

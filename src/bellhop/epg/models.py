@@ -7,16 +7,18 @@ import gzip
 import hashlib
 import heapq
 import json
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from bellhop.common.api_contracts import ProgramItemDict
+from bellhop.common.dial import resolve_channel_id
 from bellhop.epg.constants import MAX_XMLTV_DECOMPRESSED_BYTES
 
 _BUMPER_OVERLAP_SEC = 300
+DEFAULT_LINEUP_KEY = "default"
 
 
 def parse_xmltv_ts(raw: str) -> int:
@@ -371,17 +373,38 @@ class GuideStoreProto(Protocol):
   def touch_epg_revision(self, *, xmltv_url: str = "") -> None: ...
 
 
+@runtime_checkable
+class MultiGuideStoreProto(GuideStoreProto, Protocol):
+  """Multi-lineup guide store extension returning all configured snapshots."""
+
+  def get_all_snapshots(
+    self, *, force_reload: bool = False
+  ) -> Mapping[str, GuideSnapshotProto]: ...
+
+
+def _collect_channel_bindings(
+  channels: Sequence[GuideChannelProto],
+  out: dict[str, tuple[str, str, str, list[str]]],
+) -> None:
+  for ch in channels:
+    cid = channel_storage_id(ch)
+    eid = ch.epg_channel_id.strip().lower()
+    gn_id = ch.gracenote_station_id.strip()
+    aliases = [a.strip().lower() for a in ch.epg_aliases if a.strip()]
+    prev = out.get(cid)
+    if prev is None:
+      out[cid] = (cid, eid, gn_id, list(dict.fromkeys(aliases)))
+    else:
+      p_cid, p_eid, p_gn, p_aliases = prev
+      merged_aliases = list(dict.fromkeys((*p_aliases, *aliases)))
+      out[cid] = (p_cid, p_eid or eid, p_gn or gn_id, merged_aliases)
+
+
 def _compute_raw_guide_fingerprint(snap: GuideSnapshotProto) -> str:
-  """Compute uncached SHA-256 fingerprint of channel-to-EPG bindings."""
-  rows = [
-    (
-      ch.chno,
-      ch.epg_channel_id.strip().lower(),
-      ch.gracenote_station_id.strip(),
-      [a.strip().lower() for a in ch.epg_aliases if a.strip()],
-    )
-    for ch in sorted(snap.channels, key=lambda c: c.chno)
-  ]
+  """Compute uncached SHA-256 fingerprint of station-keyed EPG bindings."""
+  by_cid: dict[str, tuple[str, str, str, list[str]]] = {}
+  _collect_channel_bindings(snap.channels, by_cid)
+  rows = [by_cid[k] for k in sorted(by_cid)]
   payload = json.dumps(rows, separators=(",", ":"), ensure_ascii=True)
   return hashlib.sha256(payload.encode("ascii")).hexdigest()[:24]
 
@@ -403,3 +426,27 @@ def compute_guide_fingerprint(snap: GuideSnapshotProto) -> str:
   if isinstance(cached, str) and cached:
     return cached
   return _compute_raw_guide_fingerprint(snap)
+
+
+def channel_storage_id(ch: GuideChannelProto) -> str:
+  """Return canonical `guide_airings.channel_id` for one channel."""
+  return resolve_channel_id(
+    channel_id=str(getattr(ch, "channel_id", "") or ""),
+    gracenote_station_id=ch.gracenote_station_id,
+    epg_channel_id=ch.epg_channel_id,
+    chno=ch.chno,
+  )
+
+
+def compute_multi_guide_fingerprint(
+  snapshots: Mapping[str, GuideSnapshotProto],
+) -> str:
+  """Compute deterministic fingerprint across one or more lineup snapshots."""
+  if list(snapshots.keys()) == [DEFAULT_LINEUP_KEY]:
+    return compute_guide_fingerprint(snapshots[DEFAULT_LINEUP_KEY])
+  by_cid: dict[str, tuple[str, str, str, list[str]]] = {}
+  for snap in snapshots.values():
+    _collect_channel_bindings(snap.channels, by_cid)
+  rows = [by_cid[k] for k in sorted(by_cid)]
+  payload = json.dumps(rows, separators=(",", ":"), ensure_ascii=True)
+  return hashlib.sha256(payload.encode("ascii")).hexdigest()[:24]

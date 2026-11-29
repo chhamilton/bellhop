@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from bellhop.pipeline.mapping_state import (
   CandidateRecord,
   ChannelMappingSlot,
@@ -164,3 +166,197 @@ def test_reconcile_missing_invalid_pinned_and_unmatched_transitions() -> None:
   )
   assert unmatched.change_status == "unmatched"
   assert unmatched.preferred_stream_id is None
+
+
+def test_mapping_summary_roundtrip_west_merge_probe_redaction_and_pin_cleanup(
+  tmp_path: Path,
+) -> None:
+  """Verify summary persistence, merge, probe redaction, and pin cleanup."""
+  import json
+
+  from bellhop.config import AppConfig, LineupConfig, StateConfig
+  from bellhop.pipeline.lineup_loader import CableLineup
+  from bellhop.pipeline.mapping_state import (
+    MappingDocument,
+    MappingUpdateSummary,
+    merge_lineups_unique_channels,
+    reconcile_rough_mapping,
+    save_stream_probe_cache,
+  )
+  from bellhop.pipeline.models import (
+    ProbeResult,
+    XtreamAccountInfo,
+    XtreamStream,
+  )
+  from bellhop.xtream.client import XtreamCatalog
+
+  # 1. `MappingDocument.last_summary` round-trips cleanly
+  doc = MappingDocument(
+    last_summary=MappingUpdateSummary(
+      unchanged_slots=12,
+      new_slots=3,
+      upgraded_slots=1,
+    )
+  )
+  rt = MappingDocument.from_dict(doc.to_dict())
+  assert rt.last_summary.unchanged_slots == 12
+  assert rt.last_summary.new_slots == 3
+  assert rt.last_summary.upgraded_slots == 1
+
+  # 2. `merge_lineups_unique_channels`: East+West does not poison `"west"`
+  east = CableLineup(
+    lineup_id="LU-EAST",
+    provider="Cable East",
+    market="East",
+    postal_prefix="",
+    channels=[
+      LineupChannel(
+        chno=200,
+        name="CTV Audio",
+        group="Audio",
+        language="en",
+        channel_id="10050",
+        regions=["ca"],
+      ),
+      LineupChannel(
+        chno=201,
+        name="Shared East",
+        group="General",
+        language="en",
+        channel_id="10051",
+        regions=["ca"],
+      ),
+    ],
+  )
+  west = CableLineup(
+    lineup_id="LU-WEST",
+    provider="Cable West",
+    market="West",
+    postal_prefix="",
+    channels=[
+      LineupChannel(
+        chno=1200,
+        name="CTV HD",
+        group="Broadcast",
+        language="en",
+        channel_id="10050",
+        regions=["ca", "west"],
+      ),
+      LineupChannel(
+        chno=202,
+        name="Shared West",
+        group="General",
+        language="en",
+        channel_id="10051",
+        regions=["ca", "west"],
+      ),
+    ],
+  )
+  merged = {
+    c.channel_id: c for c in merge_lineups_unique_channels([east, west])
+  }
+  # Non-audio representative wins over Audio even when listed second
+  assert merged["10050"].name == "CTV HD"
+  assert merged["10050"].regions == ["ca"]
+  # `"west"` is NOT added when at least one lineup entry is non-west
+  assert "west" not in merged["10051"].regions
+
+  # 3. `save_stream_probe_cache` redacts secrets in written URLs/errors
+  probe_path = tmp_path / "stream_probes.json"
+  save_stream_probe_cache(
+    {
+      501: ProbeResult(
+        stream_id=501,
+        url="http://up.example/live/u/super_secret_pw/501.ts",
+        ok=False,
+        error="HTTP 401 at http://up.example/live/u/super_secret_pw/501.ts",
+      )
+    },
+    probe_path,
+    redact_secret="super_secret_pw",
+  )
+  raw_probes = probe_path.read_text(encoding="utf-8")
+  assert "super_secret_pw" not in raw_probes
+  assert json.loads(raw_probes)["probes"]["501"]["ok"] is False
+
+  # 4. Per-lineup pin isolation + clearing removed zombie pins from YAML
+  ch_lu1 = LineupChannel(
+    chno=101,
+    name="AlphaNews",
+    group="News",
+    language="en",
+    channel_id="id-1",
+    aliases=["AlphaNews"],
+  )
+  ch_lu2 = LineupChannel(
+    chno=101,
+    name="BetaSports",
+    group="Sports",
+    language="en",
+    channel_id="id-2",
+    aliases=["BetaSports"],
+  )
+  catalog = XtreamCatalog(
+    account=XtreamAccountInfo(username="u"),
+    categories={"1": "News"},
+    streams=[
+      XtreamStream(stream_id=701, name="EN: AlphaNews HD", category_id="1"),
+      XtreamStream(stream_id=702, name="EN: BetaSports HD", category_id="1"),
+    ],
+  )
+  cfg = AppConfig(
+    project_root=tmp_path,
+    state=StateConfig(state_dir=tmp_path / "state"),
+    default_lineup="lu1",
+    lineups={
+      "lu1": LineupConfig(
+        lineup_id="LU-1",
+        pinned_streams={101: 701},
+      ),
+      "lu2": LineupConfig(
+        lineup_id="LU-2",
+      ),
+    },
+  )
+  lu1 = CableLineup(
+    lineup_id="LU-1",
+    provider="P1",
+    market="M1",
+    postal_prefix="",
+    channels=[ch_lu1],
+  )
+  lu2 = CableLineup(
+    lineup_id="LU-2",
+    provider="P2",
+    market="M2",
+    postal_prefix="",
+    channels=[ch_lu2],
+  )
+  mapped_first = reconcile_rough_mapping(
+    None,
+    [lu1, lu2],
+    catalog,
+    cfg,
+  )
+  assert mapped_first.channels["id-1"].pinned_stream_id == 701
+  # Lineup `lu2`'s dial 101 must NOT receive `lu1`'s pin!
+  assert mapped_first.channels["id-2"].pinned_stream_id is None
+
+  # Remove pin from config and reconcile again -> zombie pin clears cleanly
+  cfg_unpinned = AppConfig(
+    project_root=tmp_path,
+    state=StateConfig(state_dir=tmp_path / "state"),
+    default_lineup="lu1",
+    lineups={
+      "lu1": LineupConfig(lineup_id="LU-1", pinned_streams={}),
+      "lu2": LineupConfig(lineup_id="LU-2"),
+    },
+  )
+  mapped_after = reconcile_rough_mapping(
+    mapped_first,
+    [lu1, lu2],
+    catalog,
+    cfg_unpinned,
+  )
+  assert mapped_after.channels["id-1"].pinned_stream_id is None
+  assert mapped_after.channels["id-1"].preferred_source != "pinned"

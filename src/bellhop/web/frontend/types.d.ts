@@ -19,6 +19,7 @@ type SettingsTabId = "stream" | "password";
 
 interface BellhopUiSettings extends JsonObject {
   theme: ThemeMode;
+  lineup: string;
 }
 
 interface BellhopClientSettings extends JsonObject {
@@ -52,6 +53,8 @@ interface BellhopSettingsApi {
   toggleTheme(): ThemeMode;
   applyTheme(theme: string): ThemeMode;
   bindThemeToggle(btn: HTMLElement | null): () => void;
+  getLineup(): string;
+  setLineup(lineupKey: string): string;
 }
 
 interface MpegtsPlayer {

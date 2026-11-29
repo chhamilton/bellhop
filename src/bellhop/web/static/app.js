@@ -5,7 +5,7 @@
  * Timeline views, in-place 30s live progress updates, keyboard navigation,
  * the single-tuner video player (`player.ts`), and Settings (`settings.ts`).
  */
-import { DEFAULT_UPDATE_CHECK_INTERVAL_MS, buildUrlQueryString, computeCategorySummaries, createLineupUpdatePoller, groupChannelsByCategory, matchesCategory, matchesSecondaryFilters, parseUrlState, refreshScheduleWindows, resolveSelectedCategory, } from "./guide_logic.js";
+import { DEFAULT_UPDATE_CHECK_INTERVAL_MS, buildUrlQueryString, computeCategorySummaries, createLineupUpdatePoller, escapeHtml, groupChannelsByCategory, matchesCategory, matchesSecondaryFilters, parseUrlState, refreshScheduleWindows, resolveSelectedCategory, } from "./guide_logic.js";
 import { createPlayerController } from "./player.js";
 import { renderCardsSectionsHtml, renderCategoriesHtml, renderTimelineViewDom, trapFocusInContainer, updateLiveProgressInPlace, } from "./render.js";
 import { createSettingsController } from "./settings.js";
@@ -20,7 +20,11 @@ const resolveDefaultTimezone = () => {
 };
 const DEFAULT_TIMEZONE = resolveDefaultTimezone();
 export const initGuideApp = () => {
+    const urlLineupParam = new URLSearchParams(window.location.search).get("lineup")?.trim() || "";
+    const savedLineupPref = window.BellhopSettings?.getLineup?.() || "";
     const state = {
+        activeLineup: urlLineupParam || savedLineupPref,
+        availableLineups: [],
         lineupMeta: null,
         categories: [],
         channels: [],
@@ -51,6 +55,8 @@ export const initGuideApp = () => {
     const elGuideMain = requireEl("guide-main");
     const elLineupTitle = requireEl("lineup-title");
     const elLineupBadge = requireEl("lineup-id-badge");
+    const elLineupSwitcherWrap = document.getElementById("lineup-switcher-wrap");
+    const elLineupSelect = document.getElementById("lineup-select");
     const elChannelCounter = requireEl("channel-counter");
     const elClock = requireEl("live-clock");
     const elSearchInput = requireEl("search-input");
@@ -114,14 +120,22 @@ export const initGuideApp = () => {
         syncModeButtons();
     };
     const syncUrlFromState = ({ replace = false, } = {}) => {
+        const urlHasLineup = new URLSearchParams(window.location.search).has("lineup");
+        const activeOpt = state.availableLineups.find((opt) => opt.key === state.activeLineup);
+        const includeLineup = Boolean(state.activeLineup) &&
+            state.activeLineup !== "default" &&
+            (state.availableLineups.length > 1
+                ? urlHasLineup || !activeOpt || !activeOpt.is_default
+                : state.availableLineups.length === 0 && urlHasLineup);
         const qs = buildUrlQueryString({
+            lineup: includeLineup ? state.activeLineup : "",
             selectedCategory: state.selectedCategory,
             hideEmptyGuide: state.hideEmptyGuide,
             searchRaw: state.searchRaw,
             viewMode: state.viewMode,
             timelineOffsetSec: state.timelineOffsetSec,
             streamMode: state.streamMode,
-            activeChno: state.activeChannel ? state.activeChannel.chno : null,
+            activeChannel: state.activeChannel,
         });
         const targetUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}`;
         const currentUrl = `${window.location.pathname}${window.location.search}`;
@@ -207,6 +221,13 @@ export const initGuideApp = () => {
             }
         }
     };
+    const withLineupQuery = (basePath) => {
+        if (!state.activeLineup || state.activeLineup === "default") {
+            return basePath;
+        }
+        const sep = basePath.includes("?") ? "&" : "?";
+        return `${basePath}${sep}lineup=${encodeURIComponent(state.activeLineup)}`;
+    };
     // Instantiate Player & Settings controllers
     const player = createPlayerController({
         pageClientId: PAGE_CLIENT_ID,
@@ -238,6 +259,7 @@ export const initGuideApp = () => {
         requireEl,
         syncUrlFromState,
         syncModeButtons,
+        withLineupQuery,
     });
     const elSettingsEmailBadge = document.getElementById("settings-email-badge");
     const settings = createSettingsController({
@@ -253,12 +275,25 @@ export const initGuideApp = () => {
         elSettingsReloadBtn: document.getElementById("settings-reload-btn"),
         redirectToLogin,
     });
+    const syncLineupSwitcher = () => {
+        if (!elLineupSwitcherWrap || !elLineupSelect)
+            return;
+        if (state.availableLineups.length <= 1) {
+            elLineupSwitcherWrap.hidden = true;
+            return;
+        }
+        elLineupSelect.innerHTML = state.availableLineups
+            .map((opt) => `<option value="${escapeHtml(opt.key)}">${escapeHtml(opt.label)} (${opt.channel_count})</option>`)
+            .join("");
+        elLineupSelect.value = state.activeLineup;
+        elLineupSwitcherWrap.hidden = false;
+    };
     const scheduleEpgCompletionPoll = () => {
         if (state.epgPollTimer !== null)
             return;
         state.epgPollTimer = window.setInterval(async () => {
             try {
-                const resp = await fetch("/api/health");
+                const resp = await fetch(withLineupQuery("/api/health"));
                 if (!resp.ok)
                     return;
                 const health = (await resp.json());
@@ -299,7 +334,7 @@ export const initGuideApp = () => {
     const loadLineup = async () => {
         elRefreshBtn.disabled = true;
         try {
-            const resp = await fetch("/api/lineup");
+            const resp = await fetch(withLineupQuery("/api/lineup"));
             if (resp.status === 401) {
                 redirectToLogin();
                 return;
@@ -307,6 +342,13 @@ export const initGuideApp = () => {
             if (!resp.ok)
                 throw new Error(`HTTP ${resp.status}`);
             const data = (await resp.json());
+            state.availableLineups = Array.isArray(data.available_lineups)
+                ? data.available_lineups
+                : [];
+            if (data.active_lineup) {
+                state.activeLineup = data.active_lineup;
+            }
+            syncLineupSwitcher();
             state.lineupMeta = data.lineup || {};
             state.lineupUpdatedAt =
                 typeof state.lineupMeta.lineup_updated_at === "number"
@@ -322,8 +364,12 @@ export const initGuideApp = () => {
                 syncUrlFromState({ replace: true });
             }
             if (state.activeChannel) {
+                const prevId = state.activeChannel.channel_id;
                 const activeChno = state.activeChannel.chno;
-                const refreshedCh = state.channels.find((c) => c.chno === activeChno);
+                const refreshedCh = state.channels.find((c) => prevId && c.channel_id === prevId && c.chno === activeChno) ||
+                    state.channels.find((c) => prevId && c.channel_id
+                        ? c.channel_id === prevId
+                        : c.chno === activeChno);
                 if (refreshedCh)
                     state.activeChannel = refreshedCh;
             }
@@ -442,6 +488,25 @@ export const initGuideApp = () => {
     elRefreshBtn.addEventListener("click", () => {
         void triggerEpgRefresh();
     });
+    if (elLineupSelect) {
+        elLineupSelect.addEventListener("change", () => {
+            const nextKey = elLineupSelect.value.trim();
+            if (!nextKey || nextKey === state.activeLineup)
+                return;
+            if (!elOverlay.hidden) {
+                state.activeChannel = null;
+                void player.closeOverlay({ updateUrl: false });
+            }
+            state.activeLineup = nextKey;
+            window.BellhopSettings?.setLineup?.(nextKey);
+            state.selectedCategory = "all";
+            state.timelineOffsetSec = 0;
+            state.pendingChannel = null;
+            elTimelineView.scrollLeft = 0;
+            syncUrlFromState({ replace: true });
+            void loadLineup();
+        });
+    }
     if (elLogoutBtn) {
         elLogoutBtn.addEventListener("click", async () => {
             player.destroyActivePlayers(true);
@@ -528,6 +593,30 @@ export const initGuideApp = () => {
         renderTimeline();
     });
     const onPopState = () => {
+        const rawParsed = parseUrlState(window.location.search, window.location.hash, []);
+        if (state.availableLineups.length > 1) {
+            const nextLineup = rawParsed.lineup ||
+                state.availableLineups.find((l) => l.is_default)?.key ||
+                state.activeLineup;
+            if (nextLineup && nextLineup !== state.activeLineup) {
+                if (!elOverlay.hidden) {
+                    state.activeChannel = null;
+                    void player.closeOverlay({ updateUrl: false });
+                }
+                state.activeLineup = nextLineup;
+                window.BellhopSettings?.setLineup?.(nextLineup);
+                state.selectedCategory = rawParsed.selectedCategory;
+                state.hideEmptyGuide = rawParsed.hideEmptyGuide;
+                state.searchRaw = rawParsed.searchRaw;
+                state.searchQuery = rawParsed.searchQuery;
+                state.viewMode = rawParsed.viewMode;
+                state.timelineOffsetSec = rawParsed.timelineOffsetSec;
+                state.streamMode = rawParsed.streamMode;
+                state.pendingChannel = rawParsed.pendingChannel;
+                void loadLineup();
+                return;
+            }
+        }
         const targetChno = readStateFromUrl();
         syncControlsFromState();
         applyFiltersAndRender();
@@ -613,6 +702,7 @@ export const initGuideApp = () => {
         const boundaryCrossed = refreshScheduleWindows(state.channels, nowSec);
         if (boundaryCrossed) {
             applyFiltersAndRender();
+            player.refreshActiveOverlayEpg();
         }
         else {
             updateLiveProgressInPlace({
@@ -630,7 +720,7 @@ export const initGuideApp = () => {
         intervalMs: window.BellhopUpdateCheckIntervalMs ?? DEFAULT_UPDATE_CHECK_INTERVAL_MS,
         getKnownUpdatedAt: () => state.lineupUpdatedAt,
         fetchHealth: async () => {
-            const resp = await fetch("/api/health");
+            const resp = await fetch(withLineupQuery("/api/health"));
             if (resp.status === 401) {
                 redirectToLogin();
                 return null;

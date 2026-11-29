@@ -272,12 +272,12 @@ def test_repository_and_private_permissions_hygiene(tmp_path: Path) -> None:
 
 
 def test_no_personal_setup_identifiers_in_tracked_files() -> None:
-  """Verify tracked files remain free of personal hosts, IDs, and metrics."""
+  """Verify repo files remain free of personal hosts, IDs, and metrics."""
   if not (REPO_ROOT / ".git").exists():
     pytest.skip("requires git checkout")
 
   ls = subprocess.run(
-    ["git", "ls-files", "-z"],
+    ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
     cwd=REPO_ROOT,
     capture_output=True,
     check=False,
@@ -306,9 +306,17 @@ def test_no_personal_setup_identifiers_in_tracked_files() -> None:
     ),
     (
       "personal gracenote ids",
-      re.compile(r"\b(?:000" + r"4980|000" + r"5993|QC" + r"67412)\b"),
+      re.compile(
+        r"\b(?:000"
+        + r"4980|000"
+        + r"5993|000"
+        + r"4590|QC"
+        + r"67412|DITV"
+        + r"523)\b"
+      ),
     ),
-    ("personal postal fsa", re.compile(r"\bH" + r"2Y")),
+    ("personal postal fsa", re.compile(r"\b(?:H" + r"2Y|05" + r"401\b)")),
+    ("personal lineup key", re.compile("videotron_" + "helix", re.IGNORECASE)),
     (
       "personal timezone",
       re.compile(re.escape("America/" + "Mont" + "real")),

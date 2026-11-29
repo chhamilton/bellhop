@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,7 +12,6 @@ from typing import Any
 import aiohttp
 
 from bellhop.common.accounts import UserAccount
-from bellhop.common.file_utils import ensure_private_dir, write_private_text
 from bellhop.common.http_utils import redact_url_secrets
 from bellhop.config import AppConfig, XtreamConfig
 
@@ -166,70 +163,6 @@ def _candidate_base_urls(raw_url: str) -> list[str]:
   return [f"http://{cleaned}", f"https://{cleaned}"]
 
 
-def _cache_file_for(cache_dir: Path, server_url: str, username: str) -> Path:
-  normalized = server_url.strip().rstrip("/").lower()
-  for prefix in ("https://", "http://"):
-    if normalized.startswith(prefix):
-      normalized = normalized[len(prefix) :]
-      break
-  key = hashlib.sha256(f"{normalized}|{username}".encode()).hexdigest()[:16]
-  return cache_dir / f"xtream_catalog_{key}.json"
-
-
-def _load_cached_catalog(
-  cache_file: Path, ttl_hours: float
-) -> XtreamCatalog | None:
-  if not cache_file.is_file() or ttl_hours <= 0:
-    return None
-  try:
-    age_seconds = time.time() - cache_file.stat().st_mtime
-    if age_seconds > ttl_hours * 3600.0:
-      return None
-    with cache_file.open("r", encoding="utf-8") as fh:
-      payload = json.load(fh)
-    account_raw = payload.get("account_payload") or {}
-    account = XtreamAccountInfo.from_api_payload(account_raw)
-    categories = {
-      str(k): str(v) for k, v in (payload.get("categories") or {}).items()
-    }
-    streams = [
-      XtreamStream.from_dict(item, categories_by_id=categories)
-      for item in (payload.get("streams") or [])
-    ]
-    return XtreamCatalog(
-      account=account,
-      categories=categories,
-      streams=streams,
-      from_cache=True,
-    )
-  except (OSError, ValueError, KeyError, TypeError):
-    return None
-
-
-def _save_cached_catalog(
-  cache_file: Path,
-  account_payload: Mapping[str, Any],
-  categories: dict[str, str],
-  streams_raw: list[dict[str, Any]],
-) -> None:
-  ensure_private_dir(cache_file.parent)
-  # Strip password if present in raw user_info before persisting to disk.
-  sanitized_account: dict[str, Any] = dict(account_payload)
-  user_raw = sanitized_account.get("user_info")
-  if isinstance(user_raw, Mapping):
-    user_copy = dict(user_raw)
-    user_copy.pop("password", None)
-    sanitized_account["user_info"] = user_copy
-
-  data = {
-    "cached_at": time.time(),
-    "account_payload": sanitized_account,
-    "categories": categories,
-    "streams": streams_raw,
-  }
-  write_private_text(cache_file, json.dumps(data, ensure_ascii=False))
-
-
 async def _negotiate_xtream_handshake(
   client: aiohttp.ClientSession,
   candidates: Sequence[str],
@@ -323,10 +256,10 @@ async def fetch_xtream_catalog(
   *,
   account: UserAccount | None = None,
   force_refresh: bool = False,
-  persist_cache: bool = True,
   client: aiohttp.ClientSession | None = None,
 ) -> XtreamCatalog:
   """Fetch live categories and streams from upstream Xtream Codes API."""
+  _ = force_refresh
   xt = config.xtream
   acct = account or config.pipeline_account
   if (
@@ -339,17 +272,6 @@ async def fetch_xtream_catalog(
       "Missing upstream Xtream credentials. Configure `upstream_xtream.server_url` "
       "in config.yaml and an account in credentials.yaml (or set paths.seed_json)."
     )
-
-  cache_dir = config.resolve_path(xt.cache_dir)
-  cache_file = _cache_file_for(cache_dir, xt.server_url, acct.upstream_username)
-
-  if persist_cache and not force_refresh:
-    cached = _load_cached_catalog(cache_file, xt.cache_ttl_hours)
-    if cached is not None:
-      if not xt.server_url.startswith(("http://", "https://")):
-        proto = cached.account.server_protocol or "http"
-        xt.server_url = f"{proto}://{xt.server_url.rstrip('/')}"
-      return cached
 
   candidates = _candidate_base_urls(xt.server_url)
   base_url = candidates[0]
@@ -411,24 +333,18 @@ async def fetch_xtream_catalog(
       )
 
     streams: list[XtreamStream] = []
-    valid_raw_items: list[dict[str, Any]] = []
     for item in streams_raw:
       if not isinstance(item, dict):
         continue
       stream = XtreamStream.from_dict(item, categories_by_id=categories)
       if stream.stream_id and stream.name:
         streams.append(stream)
-        valid_raw_items.append(item)
 
     if account_inactive and not streams:
       raise XtreamError(
         f"Xtream account is not active (status={account_info.status!r}) and returned 0 streams."
       )
 
-    if persist_cache and streams:
-      _save_cached_catalog(
-        cache_file, account_payload, categories, valid_raw_items
-      )
     return XtreamCatalog(
       account=account_info,
       categories=categories,

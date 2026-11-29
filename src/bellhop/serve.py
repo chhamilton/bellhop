@@ -15,7 +15,7 @@ from typing import Any
 from aiohttp import web
 
 from bellhop.common.accounts import UserAccount
-from bellhop.common.export_bundle import ExportBundleReader
+from bellhop.common.export_bundle import MultiExportBundleReader
 from bellhop.common.http_utils import (
   ClientSessionFactory,
   create_web_app,
@@ -34,7 +34,7 @@ from bellhop.config import (
   AppConfig,
   ConfigManager,
 )
-from bellhop.epg.models import GuideSnapshotProto
+from bellhop.epg.models import DEFAULT_LINEUP_KEY, GuideSnapshotProto
 from bellhop.epg.refresh import EpgRefreshService, EpgRefreshStatus
 from bellhop.epg.sync import (
   ExportBundleGuideStore,
@@ -149,18 +149,19 @@ class UnifiedServeServer:
     def _public_base_urls_provider() -> tuple[str, ...]:
       return tuple(mgr.get().serve.web.public_base_urls)
 
-    shared_reader = ExportBundleReader(
-      xtream_dir,
+    shared_reader = MultiExportBundleReader(
+      specs_provider=lambda: mgr.get().lineup_bundle_specs(),
       fallback_xmltv_url=fallback_xmltv_url,
       fallback_xmltv_url_provider=_fallback_xmltv_url_provider,
       extra_watched_files=(
         mgr.target_path,
         config.resolve_path(config.credentials_file),
       ),
+      default_xtream_dir=xtream_dir,
     )
     xtream_store = XtreamExportStore(
       xtream_dir,
-      bundle_reader=shared_reader,
+      multi_reader=shared_reader,
     )
 
     web_store: LineupGuideStore | None = None
@@ -173,7 +174,7 @@ class UnifiedServeServer:
         )
       web_store = LineupGuideStore(
         xtream_dir,
-        bundle_reader=shared_reader,
+        multi_reader=shared_reader,
       )
       epg_refresher = build_epg_refresher_from_config(
         config,
@@ -186,7 +187,7 @@ class UnifiedServeServer:
     else:
       headless_store = ExportBundleGuideStore(
         xtream_dir,
-        bundle_reader=shared_reader,
+        multi_reader=shared_reader,
       )
       epg_refresher = build_epg_refresher_from_config(
         config,
@@ -197,13 +198,16 @@ class UnifiedServeServer:
         xmltv_url_provider=_fallback_xmltv_url_provider,
       )
 
-    async def _provide_xmltv_chunks() -> Iterator[bytes] | None:
+    async def _provide_xmltv_chunks(
+      lineup_key: str = DEFAULT_LINEUP_KEY,
+    ) -> Iterator[bytes] | None:
       epg_refresher.trigger_background_if_needed(reason_prefix="xmltv")
       snap: GuideSnapshotProto
       if web_store is not None:
-        snap = await web_store.async_get_snapshot()
+        snap = await web_store.async_get_snapshot(lineup_key=lineup_key)
       elif headless_store is not None:
-        snap = await headless_store.async_get_snapshot()
+        all_snaps = await asyncio.to_thread(headless_store.get_all_snapshots)
+        snap = all_snaps.get(lineup_key) or next(iter(all_snaps.values()))
       else:
         snap = await asyncio.to_thread(epg_refresher.store.get_snapshot)
       now_epoch = epg_refresher.current_epoch()
@@ -218,7 +222,11 @@ class UnifiedServeServer:
       return None
 
     async def _provide_short_epg(
-      chno: int, epg_channel_id: str, language: str, limit: int
+      chno: int,
+      epg_channel_id: str,
+      language: str,
+      limit: int,
+      channel_id: str = "",
     ) -> list[dict[str, Any]]:
       epg_refresher.trigger_background_if_needed(reason_prefix="short_epg")
       now_epoch = epg_refresher.current_epoch()
@@ -226,6 +234,7 @@ class UnifiedServeServer:
       def _load_short() -> list[dict[str, Any]]:
         epg_refresher.sync_external_if_needed(now_epoch)
         return epg_refresher.db.query_xtream_epg_listings(
+          channel_id=channel_id,
           chno=chno,
           epg_channel_id=epg_channel_id,
           language=language,
@@ -281,6 +290,7 @@ class UnifiedServeServer:
         password_changer=mgr.change_account_web_password,
         password_resetter=mgr.set_account_web_password,
         stream_creds_regenerator=mgr.regenerate_account_stream_credentials,
+        account_lineup_setter=mgr.set_account_xtream_lineup,
         email_sender=email_sender,
         email_sender_provider=None
         if email_sender is not None

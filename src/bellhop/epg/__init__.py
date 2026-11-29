@@ -45,7 +45,7 @@ from bellhop.epg.sd_epg import (
   SchedulesDirectEpgClient,
   SchedulesDirectEpgConfig,
   SchedulesDirectEpgError,
-  SdFetchSummary,
+  SdMultiFetchSummary,
 )
 from bellhop.epg.sync import (
   ExportBundleGuideStore,
@@ -90,7 +90,7 @@ __all__ = [
   "SchedulesDirectEpgConfig",
   "SchedulesDirectEpgError",
   "SchedulesDirectSession",
-  "SdFetchSummary",
+  "SdMultiFetchSummary",
   "build_epg_refresher_from_config",
   "build_passthrough_xmltv_url",
   "clean_sd_lineup_id",

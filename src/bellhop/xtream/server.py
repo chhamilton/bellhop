@@ -33,6 +33,7 @@ import asyncio
 import json
 import logging
 import re
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -49,7 +50,13 @@ from bellhop.common.accounts import (
   build_upstream_stream_url,
   build_upstream_xmltv_url,
 )
-from bellhop.common.export_bundle import ExportBundleReader
+from bellhop.common.dial import default_channel_number, m3u_tvg_chno
+from bellhop.common.export_bundle import (
+  CachedBundleStore,
+  ExportBundleData,
+  ExportBundleReader,
+  MultiExportBundleReader,
+)
 from bellhop.common.http_utils import (
   DEFAULT_TRUSTED_PROXY_IPS,
   IpNetwork,
@@ -68,8 +75,8 @@ from bellhop.common.http_utils import (
   resolve_request_client_ip,
   start_site,
 )
-from bellhop.config import AppConfig
-from bellhop.epg.xmltv import build_passthrough_xmltv_url
+from bellhop.common.text_utils import sanitize_single_line_text
+from bellhop.epg.models import DEFAULT_LINEUP_KEY
 
 __all__ = [
   "PassthroughCategory",
@@ -132,7 +139,39 @@ def _rewrite_stream_extension(upstream_url: str, requested_ext: str) -> str:
 
 
 def _escape_m3u_attr(value: str) -> str:
-  return value.replace('"', "'").replace("\n", " ").replace("\r", " ").strip()
+  return sanitize_single_line_text(value).replace('"', "'")
+
+
+def _build_extinf_plus(
+  *,
+  num: int,
+  channel_number: str,
+  epg_channel_id: str,
+  name: str,
+  gracenote_station_id: str,
+  stream_icon: str,
+  category_name: str,
+  language: str,
+) -> str:
+  tvg_chno = m3u_tvg_chno(num, channel_number)
+  display_label = default_channel_number(num, channel_number)
+  attrs = [
+    f'tvg-chno="{_escape_m3u_attr(tvg_chno)}"',
+    f'channel-id="{_escape_m3u_attr(display_label)}"',
+    f'tvg-id="{_escape_m3u_attr(epg_channel_id)}"',
+    f'tvg-name="{_escape_m3u_attr(name)}"',
+  ]
+  if gracenote_station_id:
+    attrs.append(
+      f'tvc-guide-stationid="{_escape_m3u_attr(gracenote_station_id)}"'
+    )
+  if stream_icon:
+    attrs.append(f'tvg-logo="{_escape_m3u_attr(stream_icon)}"')
+  attrs.append(f'group-title="{_escape_m3u_attr(category_name)}"')
+  if language:
+    attrs.append(f'tvg-language="{_escape_m3u_attr(language)}"')
+  safe_name = sanitize_single_line_text(name)
+  return f"#EXTINF:-1 {' '.join(attrs)},{safe_name}"
 
 
 @dataclass(slots=True)
@@ -172,6 +211,8 @@ class PassthroughStream:
   tv_archive_duration: int = 0
   language: str = ""
   gracenote_station_id: str = ""
+  channel_number: str = ""
+  channel_id: str = ""
   m3u_plus_extinf: str = ""
 
   def to_player_api_dict(self) -> PlayerApiStreamDict:
@@ -196,7 +237,7 @@ class PassthroughStream:
 
 @dataclass(slots=True)
 class XtreamExportSnapshot:
-  """Hot-reloadable snapshot of Phase (6) exported lineup artifacts.
+  """Hot-reloadable snapshot of Phase (5) exported lineup artifacts.
 
   Holds categories, live streams, and passthrough upstream URLs.
   """
@@ -217,23 +258,41 @@ class XtreamExportSnapshot:
   stream_by_id: dict[int, PassthroughStream] = field(default_factory=dict)
   stream_by_num: dict[int, PassthroughStream] = field(default_factory=dict)
   loaded_at: float = 0.0
+  valid_category_ids: frozenset[str] = field(init=False, repr=False)
+  _live_streams_bytes_lock: threading.Lock = field(
+    default_factory=threading.Lock, init=False, repr=False
+  )
   _live_streams_bytes_cache: dict[str, bytes] = field(
     default_factory=dict, init=False, repr=False
   )
 
+  def __post_init__(self) -> None:
+    self.valid_category_ids = frozenset(
+      cat_id
+      for cat_id in (
+        *(c.category_id.strip() for c in self.categories),
+        *(s.category_id.strip() for s in self.streams),
+      )
+      if cat_id
+    )
+
   def get_live_streams_json_bytes(self, category_id: str = "") -> bytes:
     """Return pre-serialized UTF-8 JSON bytes for `get_live_streams`."""
     key = category_id.strip()
-    cached = self._live_streams_bytes_cache.get(key)
-    if cached is None:
-      payload = [
-        s.to_player_api_dict()
-        for s in self.streams
-        if not key or s.category_id == key
-      ]
-      cached = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-      self._live_streams_bytes_cache[key] = cached
-    return cached
+    if key and key not in self.valid_category_ids:
+      return b"[]"
+    with self._live_streams_bytes_lock:
+      cached = self._live_streams_bytes_cache.get(key)
+      if cached is not None:
+        return cached
+    payload = [
+      s.to_player_api_dict()
+      for s in self.streams
+      if not key or s.category_id == key
+    ]
+    encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    with self._live_streams_bytes_lock:
+      return self._live_streams_bytes_cache.setdefault(key, encoded)
 
 
 class XtreamExportStore:
@@ -241,64 +300,83 @@ class XtreamExportStore:
 
   def __init__(
     self,
-    xtream_dir: Path,
+    xtream_dir: Path | None = None,
     *,
     fallback_xmltv_url: str = "",
     bundle_reader: ExportBundleReader | None = None,
+    multi_reader: MultiExportBundleReader | None = None,
   ) -> None:
-    self.xtream_dir = xtream_dir.resolve()
-    self.fallback_xmltv_url = fallback_xmltv_url
-    self._bundle_reader = bundle_reader or ExportBundleReader(
-      self.xtream_dir,
-      fallback_xmltv_url=fallback_xmltv_url,
+    resolved_dir = (
+      xtream_dir.resolve()
+      if xtream_dir is not None
+      else Path("output/xtream").resolve()
     )
-    self._last_sig: tuple[float, ...] = ()
-    self._snapshot: XtreamExportSnapshot | None = None
+    self.xtream_dir = resolved_dir
+    self._cache = CachedBundleStore[XtreamExportSnapshot](
+      build_snapshot=self._build_snapshot,
+      xtream_dir=resolved_dir,
+      fallback_xmltv_url=fallback_xmltv_url,
+      bundle_reader=bundle_reader,
+      multi_reader=multi_reader,
+      default_key=DEFAULT_LINEUP_KEY,
+      on_reload=self._log_reload,
+    )
 
-  def _watched_files(self) -> list[Path]:
-    return self._bundle_reader.watched_files()
+  @property
+  def fallback_xmltv_url(self) -> str:
+    return self._cache.fallback_xmltv_url
 
-  def _signature(self) -> tuple[float, ...]:
-    return self._bundle_reader.compute_signature()
+  @fallback_xmltv_url.setter
+  def fallback_xmltv_url(self, value: str) -> None:
+    self._cache.fallback_xmltv_url = value
 
-  def get_snapshot(self, *, force_reload: bool = False) -> XtreamExportSnapshot:
-    sig = self._signature()
-    prev_snap = self._snapshot
-    if not force_reload and prev_snap is not None and sig == self._last_sig:
-      return prev_snap
-    snap = self._load_from_disk(force_reload=force_reload)
-    self._snapshot = snap
-    self._last_sig = sig
-    if prev_snap is not None:
-      delta = len(snap.streams) - len(prev_snap.streams)
-      delta_str = f" ({delta:+d})" if delta else ""
-      logger.info(
-        "Reloaded Xtream API playlist from %s: %d streams%s across %d categories [%s].",
-        self.xtream_dir,
-        len(snap.streams),
-        delta_str,
-        len(snap.categories),
-        snap.lineup_id,
-      )
-    return snap
+  @staticmethod
+  def _log_reload(
+    key: str,
+    reader: ExportBundleReader,
+    prev_snap: XtreamExportSnapshot,
+    snap: XtreamExportSnapshot,
+  ) -> None:
+    delta = len(snap.streams) - len(prev_snap.streams)
+    delta_str = f" ({delta:+d})" if delta else ""
+    logger.info(
+      "Reloaded Xtream API playlist [%s] from %s: %d streams%s across %d categories [%s].",
+      key,
+      reader.xtream_dir,
+      len(snap.streams),
+      delta_str,
+      len(snap.categories),
+      snap.lineup_id,
+    )
+
+  def resolve_lineup_key(self, requested: str | None = None) -> str:
+    """Resolve account or explicit lineup identifier to a configured key."""
+    return self._cache.resolve_lineup_key(requested)
+
+  def get_snapshot(
+    self,
+    *,
+    lineup_key: str | None = None,
+    force_reload: bool = False,
+  ) -> XtreamExportSnapshot:
+    return self._cache.get_snapshot(
+      lineup_key=lineup_key, force_reload=force_reload
+    )
 
   async def async_get_snapshot(
-    self, *, force_reload: bool = False
+    self,
+    *,
+    lineup_key: str | None = None,
+    force_reload: bool = False,
   ) -> XtreamExportSnapshot:
     """Async-safe snapshot retrieval offloading disk reloads."""
-    sig = self._signature()
-    prev_snap = self._snapshot
-    if not force_reload and prev_snap is not None and sig == self._last_sig:
-      return prev_snap
-    return await asyncio.to_thread(self.get_snapshot, force_reload=force_reload)
-
-  def _load_from_disk(
-    self, *, force_reload: bool = False
-  ) -> XtreamExportSnapshot:
-    _, bundle_data = self._bundle_reader.read_cached(
-      force_reload=force_reload,
-      fallback_xmltv_url=self.fallback_xmltv_url,
+    return await self._cache.async_get_snapshot(
+      lineup_key=lineup_key, force_reload=force_reload
     )
+
+  def _build_snapshot(
+    self, bundle_data: ExportBundleData
+  ) -> XtreamExportSnapshot:
     if not bundle_data.initialized:
       return XtreamExportSnapshot(
         lineup_id=bundle_data.lineup_id,
@@ -324,22 +402,7 @@ class XtreamExportStore:
 
     for rec in bundle_data.streams:
       stream_id = rec.stream_id or rec.num
-      attrs = [
-        f'tvg-chno="{rec.num}"',
-        f'channel-id="{rec.num}"',
-        f'tvg-id="{_escape_m3u_attr(rec.epg_channel_id)}"',
-        f'tvg-name="{_escape_m3u_attr(rec.name)}"',
-      ]
-      if rec.gracenote_station_id:
-        attrs.append(
-          f'tvc-guide-stationid="{_escape_m3u_attr(rec.gracenote_station_id)}"'
-        )
-      if rec.stream_icon:
-        attrs.append(f'tvg-logo="{_escape_m3u_attr(rec.stream_icon)}"')
-      attrs.append(f'group-title="{_escape_m3u_attr(rec.category_name)}"')
-      if rec.language:
-        attrs.append(f'tvg-language="{_escape_m3u_attr(rec.language)}"')
-      safe_name = rec.name.replace("\n", " ").strip()
+      display_label = default_channel_number(rec.num, rec.channel_number)
       normalized = PassthroughStream(
         num=rec.num,
         name=rec.name,
@@ -352,13 +415,24 @@ class XtreamExportStore:
         category_id=rec.category_id,
         category_ids=list(rec.category_ids),
         category_name=rec.category_name,
-        custom_sid=rec.custom_sid,
+        custom_sid=rec.custom_sid or display_label,
         tv_archive=rec.tv_archive,
         tv_archive_duration=rec.tv_archive_duration,
         language=rec.language,
         gracenote_station_id=rec.gracenote_station_id,
+        channel_number=rec.channel_number,
+        channel_id=rec.channel_id,
         upstream_url=rec.direct_source,
-        m3u_plus_extinf=f"#EXTINF:-1 {' '.join(attrs)},{safe_name}",
+        m3u_plus_extinf=_build_extinf_plus(
+          num=rec.num,
+          channel_number=rec.channel_number,
+          epg_channel_id=rec.epg_channel_id,
+          name=rec.name,
+          gracenote_station_id=rec.gracenote_station_id,
+          stream_icon=rec.stream_icon,
+          category_name=rec.category_name,
+          language=rec.language,
+        ),
       )
       streams.append(normalized)
       stream_by_id.setdefault(stream_id, normalized)
@@ -408,12 +482,13 @@ class XtreamPassthroughServer:
     login_limiter: LoginRateLimiter | None = None,
     trust_proxy_headers: bool = False,
     trusted_proxy_ips: Sequence[str] = DEFAULT_TRUSTED_PROXY_IPS,
-    epg_xmltv_chunks_provider: Callable[[], Awaitable[Iterator[bytes] | None]]
-    | None = None,
-    epg_short_provider: Callable[
-      [int, str, str, int], Awaitable[list[dict[str, Any]]]
-    ]
-    | None = None,
+    epg_xmltv_chunks_provider: (
+      Callable[[str], Awaitable[Iterator[bytes] | None]] | None
+    ) = None,
+    epg_short_provider: (
+      Callable[[int, str, str, int, str], Awaitable[list[dict[str, Any]]]]
+      | None
+    ) = None,
   ) -> None:
     self.store = store
     self._accounts: tuple[UserAccount, ...] = tuple(accounts)
@@ -435,25 +510,6 @@ class XtreamPassthroughServer:
     self.epg_short_provider = epg_short_provider
     self._runner: web.AppRunner | None = None
     self._created_at = int(time.time())
-
-  @classmethod
-  def from_config(cls, config: AppConfig) -> XtreamPassthroughServer:
-    xtream_dir = config.resolve_path(config.output.xtream_dir)
-    fallback_xmltv = build_passthrough_xmltv_url(config, redact_secret=False)
-    store = XtreamExportStore(xtream_dir, fallback_xmltv_url=fallback_xmltv)
-    return cls(
-      store,
-      accounts=config.accounts,
-      upstream_server_url=config.xtream.server_url,
-      upstream_stream_format=config.xtream.stream_format,
-      host=config.serve.xtream_host,
-      port=config.serve.xtream_port,
-      public_host=config.serve.public_host,
-      public_port=config.serve.public_port,
-      server_protocol=config.serve.server_protocol,
-      trust_proxy_headers=config.serve.trust_proxy_headers,
-      trusted_proxy_ips=config.serve.trusted_proxy_ips,
-    )
 
   def current_accounts(self) -> tuple[UserAccount, ...]:
     """Return active configured user accounts."""
@@ -492,13 +548,6 @@ class XtreamPassthroughServer:
     if self._runner is not None:
       await self._runner.cleanup()
       self._runner = None
-
-  async def serve_forever(self) -> None:
-    await self.start()
-    try:
-      await asyncio.Event().wait()
-    finally:
-      await self.stop()
 
   def add_routes(
     self, app: web.Application, *, include_health: bool = False
@@ -596,6 +645,7 @@ class XtreamPassthroughServer:
       if json_fail:
         return None, json_response({"user_info": {"auth": 0}})
       return None, self._unauthorized()
+    self.login_limiter.record_success(client_ip)
     return acct, None
 
   def _resolve_advertised_host_port(
@@ -799,7 +849,8 @@ class XtreamPassthroughServer:
       return denied
     assert acct is not None
 
-    snap = await self.store.async_get_snapshot()
+    lkey = self.store.resolve_lineup_key(acct.lineup_id)
+    snap = await self.store.async_get_snapshot(lineup_key=lkey)
     action = params.get("action", "").strip().lower()
 
     if action == "get_live_categories":
@@ -840,6 +891,7 @@ class XtreamPassthroughServer:
             item.epg_channel_id,
             item.language,
             limit,
+            item.channel_id,
           )
           return json_response({"epg_listings": listings})
       return json_response({"epg_listings": []})
@@ -861,7 +913,8 @@ class XtreamPassthroughServer:
       return denied
     assert acct is not None
 
-    snap = await self.store.async_get_snapshot()
+    lkey = self.store.resolve_lineup_key(acct.lineup_id)
+    snap = await self.store.async_get_snapshot(lineup_key=lkey)
     user_info, server_info = self._build_user_and_server_info(
       snap, request.headers, account=acct
     )
@@ -887,8 +940,9 @@ class XtreamPassthroughServer:
       return denied
     assert acct is not None
 
+    lkey = self.store.resolve_lineup_key(acct.lineup_id)
     if self.epg_xmltv_chunks_provider is not None:
-      chunk_iter = await self.epg_xmltv_chunks_provider()
+      chunk_iter = await self.epg_xmltv_chunks_provider(lkey)
       if chunk_iter is not None:
         close_iter = getattr(chunk_iter, "close", None)
         try:
@@ -914,7 +968,7 @@ class XtreamPassthroughServer:
           if callable(close_iter):
             await asyncio.to_thread(close_iter)
 
-    snap = await self.store.async_get_snapshot()
+    snap = await self.store.async_get_snapshot(lineup_key=lkey)
     fallback_url = self._resolve_upstream_xmltv_fallback(
       request, snap, account=acct
     )
@@ -948,7 +1002,8 @@ class XtreamPassthroughServer:
     assert acct is not None
 
     stream_key = int(info["sid"])
-    snap = await self.store.async_get_snapshot()
+    lkey = self.store.resolve_lineup_key(acct.lineup_id)
+    snap = await self.store.async_get_snapshot(lineup_key=lkey)
     item = snap.stream_by_id.get(stream_key) or snap.stream_by_num.get(
       stream_key
     )
@@ -977,23 +1032,16 @@ class XtreamPassthroughServer:
   def _render_extinf_plus(stream: PassthroughStream) -> str:
     if stream.m3u_plus_extinf:
       return stream.m3u_plus_extinf
-    attrs = [
-      f'tvg-chno="{stream.num}"',
-      f'channel-id="{stream.num}"',
-      f'tvg-id="{_escape_m3u_attr(stream.epg_channel_id)}"',
-      f'tvg-name="{_escape_m3u_attr(stream.name)}"',
-    ]
-    if stream.gracenote_station_id:
-      attrs.append(
-        f'tvc-guide-stationid="{_escape_m3u_attr(stream.gracenote_station_id)}"'
-      )
-    if stream.stream_icon:
-      attrs.append(f'tvg-logo="{_escape_m3u_attr(stream.stream_icon)}"')
-    attrs.append(f'group-title="{_escape_m3u_attr(stream.category_name)}"')
-    if stream.language:
-      attrs.append(f'tvg-language="{_escape_m3u_attr(stream.language)}"')
-    safe_name = stream.name.replace("\n", " ").strip()
-    return f"#EXTINF:-1 {' '.join(attrs)},{safe_name}"
+    return _build_extinf_plus(
+      num=stream.num,
+      channel_number=stream.channel_number,
+      epg_channel_id=stream.epg_channel_id,
+      name=stream.name,
+      gracenote_station_id=stream.gracenote_station_id,
+      stream_icon=stream.stream_icon,
+      category_name=stream.category_name,
+      language=stream.language,
+    )
 
   async def _handle_get_m3u(
     self, request: web.Request, *, default_type: str
@@ -1006,7 +1054,8 @@ class XtreamPassthroughServer:
       return denied
     assert acct is not None
 
-    snap = await self.store.async_get_snapshot()
+    lkey = self.store.resolve_lineup_key(acct.lineup_id)
+    snap = await self.store.async_get_snapshot(lineup_key=lkey)
     raw_type = params.get("type", default_type).strip().lower()
     is_plus = raw_type in {
       "m3u_plus",
@@ -1039,9 +1088,12 @@ class XtreamPassthroughServer:
     passwd_q = quote(acct.xtream_password, safe="")
 
     if is_plus:
+      playlist_title = sanitize_single_line_text(
+        f"{snap.provider} ({snap.market}) [{snap.lineup_id}]"
+      )
       lines = [
         f'#EXTM3U url-tvg="{_escape_m3u_attr(epg_url)}" x-tvg-url="{_escape_m3u_attr(epg_url)}"',
-        f"#PLAYLIST:{snap.provider} ({snap.market}) [{snap.lineup_id}]",
+        f"#PLAYLIST:{playlist_title}",
       ]
     else:
       lines = ["#EXTM3U"]
@@ -1053,7 +1105,7 @@ class XtreamPassthroughServer:
       if is_plus:
         lines.append(self._render_extinf_plus(s))
       else:
-        safe_name = s.name.replace("\n", " ").strip()
+        safe_name = sanitize_single_line_text(s.name)
         lines.append(f"#EXTINF:-1,{safe_name}")
       lines.append(stream_url)
 

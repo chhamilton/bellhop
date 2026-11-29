@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 from bellhop.pipeline.providers.base import (
   LineupBackendError,
   LineupProvider,
-  ProviderHeadend,
 )
 
 
@@ -47,31 +46,6 @@ class YamlLineupProvider(LineupProvider):
     if cleaned.startswith("YAML:"):
       return True
     return cleaned in self.SUPPORTED_DEFAULT_IDS
-
-  async def discover_lineups(
-    self,
-    *,
-    country: str = "CAN",
-    postal_code: str = "",
-    query: str = "",
-  ) -> list[ProviderHeadend]:
-    if not self.yaml_path.is_file():
-      return []
-    lu = load_lineup(self.yaml_path)
-    headend = ProviderHeadend(
-      backend=self.backend_name,
-      lineup_id=lu.lineup_id,
-      name=f"{lu.provider} — {lu.market} (Curated YAML)",
-      provider_type="iptv/cable",
-      location=lu.market,
-      country=country.upper() or "CAN",
-    )
-    if (
-      query
-      and query.lower() not in f"{headend.name} {headend.lineup_id}".lower()
-    ):
-      return []
-    return [headend]
 
   async def retrieve_lineup(
     self,

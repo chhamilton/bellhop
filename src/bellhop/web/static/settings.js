@@ -13,6 +13,7 @@ export const createSettingsController = (deps) => {
     let lastFocusedBeforeSettings = null;
     let revealPassword = false;
     let activeTab = "stream";
+    let lastAccountInfo = null;
     const setSettingsStatus = (msg, kind = "") => {
         if (!elSettingsStatus)
             return;
@@ -67,11 +68,32 @@ export const createSettingsController = (deps) => {
     </div>
   `;
     const renderAccountView = (info) => {
+        lastAccountInfo = info;
         if (!elSettingsBody)
             return;
         if (elSettingsEmailBadge) {
             elSettingsEmailBadge.textContent = info.email;
         }
+        const lineups = Array.isArray(info.available_lineups)
+            ? info.available_lineups
+            : [];
+        const defaultOpt = lineups.find((lu) => lu.is_default) || lineups[0];
+        const defaultOptLabel = defaultOpt
+            ? `${defaultOpt.label} [${defaultOpt.lineup_id || defaultOpt.key}]`
+            : info.effective_xtream_lineup || "Default";
+        const lineupOptionsHtml = [
+            `<option value="">Server Default (${escapeHtml(defaultOptLabel)})</option>`,
+            ...lineups.map((lu) => `<option value="${escapeHtml(lu.key)}">${escapeHtml(lu.label)}${lu.lineup_id ? ` [${escapeHtml(lu.lineup_id)}]` : ""} (${lu.channel_count} ch)</option>`),
+        ].join("");
+        const xtreamLineupField = lineups.length > 0
+            ? `
+          <div class="settings-field span-2" id="acct-xtream-lineup-field">
+            <label for="acct-xtream-lineup-select">Xtream API &amp; M3U Lineup</label>
+            <select id="acct-xtream-lineup-select" aria-label="Xtream API & M3U Lineup">${lineupOptionsHtml}</select>
+            <span class="field-hint">Lineup delivered to external IPTV apps via /player_api.php, /get.php, and /xmltv.php for this account.</span>
+          </div>
+        `
+            : "";
         const urls = info.player_urls;
         const xtreamEnabled = Boolean(urls.xtream_server_url);
         const urlsSection = xtreamEnabled
@@ -93,6 +115,7 @@ export const createSettingsController = (deps) => {
         <div class="settings-group">
           <h3>Bellhop Xtream Stream Credentials</h3>
           <div class="settings-grid">
+            ${xtreamLineupField}
             ${renderCopyField("acct-xt-user", "Xtream Username", info.xtream_username)}
             ${renderCopyField("acct-xt-pass", "Xtream Password", info.xtream_password, {
             inputType: revealPassword ? "text" : "password",
@@ -147,6 +170,10 @@ export const createSettingsController = (deps) => {
       </section>
     `;
         syncTabDom();
+        const lineupSelect = elSettingsBody.querySelector("#acct-xtream-lineup-select");
+        if (lineupSelect) {
+            lineupSelect.value = info.xtream_lineup || "";
+        }
     };
     const loadAccountIntoDrawer = async () => {
         setSettingsStatus("Loading account details…");
@@ -254,6 +281,42 @@ export const createSettingsController = (deps) => {
         }
         finally {
             btn.disabled = false;
+        }
+    };
+    const handleXtreamLineupChange = async (selectEl) => {
+        const prevValue = lastAccountInfo?.xtream_lineup || "";
+        const nextValue = selectEl.value.trim();
+        selectEl.disabled = true;
+        setSettingsStatus("Updating Xtream API lineup…");
+        try {
+            const resp = await fetch("/api/account/lineup", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ lineup: nextValue || null }),
+            });
+            if (resp.status === 401) {
+                redirectToLogin();
+                return;
+            }
+            const data = (await resp.json().catch(() => ({})));
+            if (!resp.ok || !data.xtream_username) {
+                selectEl.value = prevValue;
+                setSettingsStatus(data.error || `Failed to update Xtream lineup (HTTP ${resp.status})`, "error");
+                return;
+            }
+            renderAccountView(data);
+            const chosen = (data.available_lineups || []).find((lu) => lu.key === (data.effective_xtream_lineup || nextValue));
+            const label = data.xtream_lineup
+                ? chosen?.label || data.xtream_lineup
+                : `Server Default (${chosen?.label || data.effective_xtream_lineup || "Default"})`;
+            setSettingsStatus(`Xtream API lineup set to ${label}.`, "ok");
+        }
+        catch (err) {
+            selectEl.value = prevValue;
+            setSettingsStatus(`Network error updating lineup: ${errorMessage(err)}`, "error");
+        }
+        finally {
+            selectEl.disabled = false;
         }
     };
     const handlePasswordSubmit = async (form) => {
@@ -391,6 +454,12 @@ export const createSettingsController = (deps) => {
             const copyTarget = btn.dataset["copyTarget"];
             if (copyTarget) {
                 void handleCopyTarget(copyTarget, btn);
+            }
+        });
+        elSettingsBody.addEventListener("change", (e) => {
+            const target = e.target;
+            if (target && target.id === "acct-xtream-lineup-select") {
+                void handleXtreamLineupChange(target);
             }
         });
         elSettingsBody.addEventListener("submit", (e) => {

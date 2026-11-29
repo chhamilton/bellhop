@@ -6,11 +6,11 @@ import difflib
 import math
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
-from bellhop.pipeline.iptv_org import fold_latin_accents, normalize_lookup_key
+from bellhop.common.text_utils import compact_alnum, strip_accents
 from bellhop.pipeline.matcher_vocab import (
   BENIGN_QUALIFIER_TOKENS,
   BROADCAST_WRAPPER_TOKENS,
@@ -63,6 +63,10 @@ _PLUS_WORD_RE = re.compile(r"\bplus\b")
 _YEAR_2000S_RE = re.compile(r"\b2000s\b")
 _DECADE_19XX_RE = re.compile(r"\b19([6789]0s)\b")
 _RAW_TOKEN_RE = re.compile(r"[a-z0-9]+|[+&]")
+_BARKER_ORIGINATION_RE = re.compile(
+  r"\b(?:epg\s+local\s+origination|local\s+origination|ppv\s+barker)\b",
+  re.IGNORECASE,
+)
 
 _QUAL_4K_RE = re.compile(r"\b(?:4K|UHD|2160P)\b")
 _QUAL_FHD_RE = re.compile(r"\b(?:FHD|1080P|1080I)\b")
@@ -119,11 +123,6 @@ _NATIVE_EPG_STOPWORDS: frozenset[str] = frozenset(
     "english",
   }
 )
-
-
-def strip_accents(text: str) -> str:
-  """Convert accented Latin characters and ligatures to ASCII."""
-  return fold_latin_accents(text)
 
 
 def _normalize_symbols(text: str) -> str:
@@ -522,7 +521,7 @@ def _station_group_key(ch: LineupChannel) -> str:
   if ch.gracenote_station_id and ch.gracenote_station_id.strip():
     return f"gn:{ch.language}:{ch.gracenote_station_id.strip()}"
   cs = (ch.callsign or "").strip().upper()
-  nm = normalize_lookup_key(ch.name)
+  nm = compact_alnum(ch.name)
   if cs:
     return f"cs:{ch.language}:{cs}:{nm}"
   return f"nm:{ch.language}:{nm}"
@@ -575,10 +574,10 @@ class ChannelMatcher:
     self,
     streams: Iterable[XtreamStream],
     *,
-    pinned_streams: dict[int, int] | None = None,
+    pinned_streams: Mapping[str | int, int] | None = None,
     min_score: float = 45.0,
   ) -> None:
-    self.pinned_streams = pinned_streams or {}
+    self.pinned_streams: dict[str | int, int] = dict(pinned_streams or {})
     self.min_score = min_score
     self._streams_by_id: dict[int, XtreamStream] = {}
     self._prepared: list[_PreparedStream] = []
@@ -617,41 +616,60 @@ class ChannelMatcher:
           (vocab_tok, idxs)
         )
 
+  def with_pins(
+    self, pinned_streams: Mapping[str | int, int] | None = None
+  ) -> ChannelMatcher:
+    """Return a matcher sharing prebuilt indices with new `pinned_streams`."""
+    clone = ChannelMatcher.__new__(ChannelMatcher)
+    clone.pinned_streams = dict(pinned_streams or {})
+    clone.min_score = self.min_score
+    clone._streams_by_id = self._streams_by_id
+    clone._prepared = self._prepared
+    clone._token_index = self._token_index
+    clone._compound_index = self._compound_index
+    clone._epg_index = self._epg_index
+    clone._typo_buckets = self._typo_buckets
+    clone._default_idf = self._default_idf
+    clone._token_idf = self._token_idf
+    return clone
+
   def match_lineup(
     self,
     channels: Iterable[LineupChannel],
     *,
     max_candidates: int = 10,
-    invalid_stream_ids_by_chno: dict[int, set[int]] | None = None,
+    invalid_stream_ids_by_channel: Mapping[str | int, set[int]] | None = None,
   ) -> list[MappedChannel]:
     """Multipass matcher: strong brands claim streams before fuzzy pass."""
     channel_list = list(channels)
     pool_limit = max(max_candidates * 2, 20)
-    raw_by_chno: dict[int, list[MatchCandidate]] = {
-      ch.chno: self.find_candidates(ch, limit=pool_limit) for ch in channel_list
+    raw_by_cid: dict[str, list[MatchCandidate]] = {
+      ch.channel_id: self.find_candidates(ch, limit=pool_limit)
+      for ch in channel_list
     }
 
     # Pass 1: Aggregate best high-confidence claim scores per (stream_id,
     # station_group)
-    group_by_chno: dict[int, str] = {
-      ch.chno: _station_group_key(ch) for ch in channel_list
+    group_by_cid: dict[str, str] = {
+      ch.channel_id: _station_group_key(ch) for ch in channel_list
     }
     city_by_group: dict[str, str] = {}
     for ch in channel_list:
-      gk = group_by_chno[ch.chno]
+      gk = group_by_cid[ch.channel_id]
       if gk not in city_by_group:
         parens = PAREN_CITY_RE.findall(ch.name)
-        city_by_group[gk] = normalize_lookup_key(parens[-1]) if parens else ""
+        city_by_group[gk] = compact_alnum(parens[-1]) if parens else ""
 
-    stream_claims: dict[int, list[tuple[float, int, str]]] = defaultdict(list)
+    stream_claims: dict[int, list[tuple[float, int, str, str]]] = defaultdict(
+      list
+    )
     for ch in channel_list:
-      gk = group_by_chno[ch.chno]
-      bad_ids = (
-        invalid_stream_ids_by_chno.get(ch.chno, set())
-        if invalid_stream_ids_by_chno
-        else set()
-      )
-      cands = raw_by_chno[ch.chno]
+      gk = group_by_cid[ch.channel_id]
+      bad_ids: set[int] = set()
+      if invalid_stream_ids_by_channel:
+        bad_ids |= invalid_stream_ids_by_channel.get(ch.channel_id) or set()
+        bad_ids |= invalid_stream_ids_by_channel.get(ch.chno) or set()
+      cands = raw_by_cid[ch.channel_id]
       if not cands:
         continue
       viable_cands = [c for c in cands if c.stream.stream_id not in bad_ids]
@@ -659,27 +677,30 @@ class ChannelMatcher:
         continue
       top_cands = [c for c in viable_cands if _is_high_confidence_claim(c, ch)]
       for c in top_cands:
-        stream_claims[c.stream.stream_id].append((c.score, -ch.chno, gk))
+        stream_claims[c.stream.stream_id].append(
+          (c.score, -ch.chno, ch.channel_id, gk)
+        )
 
     exclusive_owner: dict[int, str] = {}
     best_claim_score: dict[int, float] = {}
     for sid, claims in stream_claims.items():
-      best_by_group: dict[str, tuple[float, int]] = {}
-      for sc, neg_chno, gk in claims:
+      best_by_group: dict[str, tuple[float, int, str]] = {}
+      for sc, neg_chno, cid, gk in claims:
         prev = best_by_group.get(gk)
-        if prev is None or (sc, neg_chno) > prev:
-          best_by_group[gk] = (sc, neg_chno)
+        cand_key = (sc, neg_chno, cid)
+        if prev is None or cand_key > prev:
+          best_by_group[gk] = cand_key
       ranked_groups = sorted(
         best_by_group.items(),
-        key=lambda kv: (kv[1][0], kv[1][1]),
+        key=lambda kv: kv[1],
         reverse=True,
       )
-      win_gk, (win_score, _) = ranked_groups[0]
+      win_gk, (win_score, _, _) = ranked_groups[0]
       best_claim_score[sid] = win_score
       if len(ranked_groups) == 1:
         exclusive_owner[sid] = win_gk
         continue
-      runner_gk, (runner_score, _) = ranked_groups[1]
+      runner_gk, (runner_score, _, _) = ranked_groups[1]
       win_city = city_by_group.get(win_gk, "")
       run_city = city_by_group.get(runner_gk, "")
       distinct_cities = bool(win_city and run_city and win_city != run_city)
@@ -690,10 +711,10 @@ class ChannelMatcher:
     # stronger stations
     out: list[MappedChannel] = []
     for ch in channel_list:
-      gk = group_by_chno[ch.chno]
+      gk = group_by_cid[ch.channel_id]
       filtered = [
         c
-        for c in raw_by_chno[ch.chno]
+        for c in raw_by_cid[ch.channel_id]
         if exclusive_owner.get(c.stream.stream_id) in (None, gk)
         and (
           c.stream.stream_id not in best_claim_score
@@ -708,12 +729,14 @@ class ChannelMatcher:
   def find_candidates(
     self, channel: LineupChannel, *, limit: int = 10
   ) -> list[MatchCandidate]:
-    """Score and rank Xtream streams for a single Bell Fibe LineupChannel."""
+    """Score and rank Xtream streams for a single `LineupChannel`."""
     results: list[MatchCandidate] = []
     seen_stream_ids: set[int] = set()
 
-    # 1. Explicit pinned stream override (by HD chno or SD chno)
-    pinned_id = self.pinned_streams.get(channel.chno)
+    # 1. Explicit pinned stream override (by canonical channel_id or dial chno)
+    pinned_id = self.pinned_streams.get(channel.channel_id)
+    if pinned_id is None:
+      pinned_id = self.pinned_streams.get(channel.chno)
     if pinned_id is None and channel.sd_chno is not None:
       pinned_id = self.pinned_streams.get(channel.sd_chno)
     if pinned_id is not None and pinned_id in self._streams_by_id:
@@ -729,6 +752,8 @@ class ChannelMatcher:
         )
       )
       seen_stream_ids.add(pinned_id)
+    elif _BARKER_ORIGINATION_RE.search(channel.name):
+      return []
 
     # Precompute normalized aliases, callsign, and exclusions
     alias_specs: list[tuple[int, str, tuple[str, ...]]] = []

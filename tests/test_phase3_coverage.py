@@ -19,6 +19,7 @@ from rich.console import Console
 from bellhop import cli
 from bellhop.common.accounts import hash_web_password
 from bellhop.common.api_contracts import EpgStatusDict
+from bellhop.common.dial import DialNumber, parse_sd_map_channel
 from bellhop.common.file_utils import (
   chmod_private_file,
   ensure_private_dir,
@@ -41,9 +42,6 @@ from bellhop.config import (
   StateConfig,
   ValidationConfig,
   XtreamConfig,
-  clear_config_cache,
-  get_cached_config,
-  get_config_manager,
   load_config,
 )
 from bellhop.config.load import _load_yaml_dict, _opt_str, find_project_root
@@ -77,10 +75,6 @@ from bellhop.pipeline.models import (
 from bellhop.pipeline.providers.base import LineupBackendError
 from bellhop.pipeline.providers.schedules_direct import (
   SchedulesDirectLineupProvider,
-)
-from bellhop.pipeline.providers.tvguide import (
-  TvGuideLineupProvider,
-  _parse_channel_number,
 )
 from bellhop.pipeline.providers.yaml_provider import YamlLineupProvider
 from bellhop.pipeline.validator import (
@@ -354,18 +348,13 @@ accounts:
     _load_yaml_dict(list_yaml)
   assert find_project_root(nested_cfg) == nested
 
-  clear_config_cache()
   init_cfg = AppConfig(project_root=nested, config_file=nested_cfg)
   mgr_init = ConfigManager(initial_config=init_cfg)
   assert mgr_init.target_path == nested_cfg.resolve()
   assert mgr_init.get() is init_cfg
   mgr_no_cfg = ConfigManager(nested_cfg)
   assert mgr_no_cfg.target_path == nested_cfg
-  monkeypatch.setenv("BELLHOP_CONFIG", str(nested_cfg))
-  assert get_config_manager() is get_config_manager()
-  cached = get_cached_config(force_reload=True)
-  assert cached.config_file == nested_cfg.resolve()
-  clear_config_cache()
+  assert mgr_no_cfg.get().config_file == nested_cfg.resolve()
 
 
 @pytest.mark.asyncio
@@ -524,11 +513,12 @@ async def test_auth_revocations_grace_window_and_xtream_host_hardening(
           bad_payload = await r_bad.json()
           assert bad_payload["user_info"]["auth"] == 0
       assert xt_srv.login_limiter.check("127.0.0.1") == 0
+      assert len(xt_srv.login_limiter._failures.get("127.0.0.1", [])) == 2
       async with xs.get(
         "/player_api.php", params={"username": "xt", "password": "xp"}
       ) as r_ok:
         assert r_ok.status == 200
-      assert len(xt_srv.login_limiter._failures.get("127.0.0.1", [])) == 2
+      assert len(xt_srv.login_limiter._failures.get("127.0.0.1", [])) == 0
   finally:
     await xt_srv.stop()
 
@@ -567,99 +557,32 @@ async def test_lineup_providers_and_pipeline_models_edge_cases(
   assert yp.supports("CAN-BELLFIBE-MTL-X", backend_hint="yaml") is True
   assert yp.supports("YAML:custom", backend_hint="auto") is True
   assert yp.supports("ANY", backend_hint="tvguide") is False
-  found = await yp.discover_lineups(country="CAN", query="bell")
-  assert len(found) == 1
   retrieved_lu = await yp.retrieve_lineup(
     "CAN-BELLFIBE-MTL-X", excluded_channels={2}
   )
   assert retrieved_lu.channels
-  assert await yp.discover_lineups(country="CAN", query="nonexistent") == []
   yp_missing = YamlLineupProvider(tmp_path / "missing.yaml")
-  assert await yp_missing.discover_lineups() == []
   with pytest.raises(LineupBackendError):
     await yp_missing.retrieve_lineup("X")
 
-  assert _parse_channel_number(None, 5) == 5
-  assert _parse_channel_number("  ", 6) == 6
-  assert _parse_channel_number("2.1", 1) == 2
-  assert _parse_channel_number("17-2", 1) == 1702
-  assert _parse_channel_number("ch99", 1) == 99
-  assert _parse_channel_number("abc", 7) == 7
-
-  def _tvg_err(req: web.Request) -> web.Response:
-    if req.path == "/404":
-      return web.Response(status=404)
-    if req.path == "/list":
-      return web.json_response(["not", "a", "dict"])
-    if req.path == "/serviceproviders/zipcode/10001/web":
-      return web.json_response(
-        {
-          "data": {
-            "items": [
-              {
-                "id": 9100000001,
-                "name": "Spectrum NYC",
-                "city": "New York",
-                "state": "NY",
-                "type": "cable",
-              }
-            ]
-          }
-        }
-      )
-    if req.path == "/serviceprovider/9100000001/web":
-      return web.json_response(
-        {
-          "data": {
-            "item": {
-              "id": 9100000001,
-              "name": "Spectrum NYC",
-              "city": "New York",
-              "state": "NY",
-            }
-          }
-        }
-      )
-    if req.path == "/serviceprovider/9100000001/sources/web":
-      return web.json_response(
-        {
-          "data": {
-            "items": [
-              {
-                "number": "2",
-                "name": "CBS 2",
-                "fullName": "WCBS-DT HD",
-                "networkName": "CBS",
-                "logo": "/2/wcbs.png",
-              }
-            ]
-          }
-        }
-      )
-    return web.Response(text="not json")
-
-  async with MockHttpServer(_tvg_err) as mock, mock.new_session() as client:
-    tvg = TvGuideLineupProvider(base_url=mock.base_url, client=client)
-    assert tvg.supports("TVG-9100000001", backend_hint="tvg") is True
-    assert (
-      tvg.supports("TVG-9100000001", backend_hint="schedules_direct") is False
-    )
-    assert tvg.supports("TVG-9100000001", backend_hint="auto") is True
-    for bad_path in ("/404", "/list", "/bad"):
-      with pytest.raises(LineupBackendError):
-        await tvg._get_json(bad_path)
-    us_heads = await tvg.discover_lineups(country="US", postal_code="10001")
-    assert len(us_heads) == 1
-    tvg_lu = await tvg.retrieve_lineup(
-      "TVG-9100000001", excluded_channels=set()
-    )
-    assert len(tvg_lu.channels) == 1
+  assert parse_sd_map_channel({}, fallback_seq=5) == DialNumber(
+    chno=5, major=5, minor=0, display="5"
+  )
+  assert parse_sd_map_channel({"channel": "2.1"}, fallback_seq=1) == DialNumber(
+    chno=1_000_201, major=2, minor=1, display="2.1"
+  )
+  assert parse_sd_map_channel(
+    {"channel": "17-2"}, fallback_seq=1
+  ) == DialNumber(chno=1_001_702, major=17, minor=2, display="17-2")
+  assert parse_sd_map_channel(
+    {"atscMajor": 5, "atscMinor": 3}, fallback_seq=1
+  ) == DialNumber(chno=1_000_503, major=5, minor=3, display="5.3")
 
   sd_unconf = SchedulesDirectLineupProvider(
     token_cache_path=tmp_path / "t.json"
   )
   with pytest.raises(LineupBackendError, match="credentials"):
-    await sd_unconf.discover_lineups(postal_code="H3B")
+    await sd_unconf.retrieve_lineup("CAN-0001-X")
 
   subscribed = {"added": False}
 
@@ -710,10 +633,6 @@ async def test_lineup_providers_and_pipeline_models_edge_cases(
       auto_add_lineup=True,
       client=client,
     )
-    with pytest.raises(
-      LineupBackendError, match="pipeline.lineup.postal_code in config.yaml"
-    ):
-      await sd.discover_lineups(postal_code="")
     with pytest.raises(LineupBackendError, match="Invalid Schedules Direct"):
       await sd.retrieve_lineup("bad_id")
     sd_lu = await sd.retrieve_lineup("CAN-0001-X")
@@ -770,7 +689,7 @@ async def test_xtream_client_catalog_fetcher_and_validator_whitelist(
       ),
       state=StateConfig(state_dir=state_dir),
     )
-    cat = await fetch_xtream_catalog(cfg, persist_cache=False)
+    cat = await fetch_xtream_catalog(cfg)
     assert len(cat.streams) == 1
     assert not cache_dir.exists()
 
@@ -1136,18 +1055,14 @@ async def test_remaining_validator_client_auth_and_postal_branches(
     MockHttpServer(_sd_disc_handler) as mock,
     mock.new_session() as sess,
   ):
-    sd_p = SchedulesDirectLineupProvider(
+    sd = SchedulesDirectLineupProvider(
       username="u",
       password="p",
       base_url=mock.base_url,
       token_cache_path=tmp_path / "sd_p.json",
       client=sess,
     )
-    heads = await sd_p.discover_lineups(
-      country="CAN", postal_code="H3B", query="bell"
-    )
-    assert len(heads) == 1 and heads[0].lineup_id == "CAN-0001-X"
-    lu = await sd_p.retrieve_lineup("CAN-0001-X")
+    lu = await sd.retrieve_lineup("CAN-0001-X")
     assert any(ch.chno == 2 for ch in lu.channels)
 
     # `allow_error_codes` allows non-zero code without raising
@@ -1242,10 +1157,13 @@ async def test_remaining_validator_client_auth_and_postal_branches(
         cache_ttl_hours=24.0,
       ),
     )
-    c1 = await fetch_xtream_catalog(cache_cfg, persist_cache=True)
-    c2 = await fetch_xtream_catalog(cache_cfg, persist_cache=True)
-    assert len(c1.streams) == 1 and len(c2.streams) == 1
+    r1 = await fetch_daily_iptv_catalog(cache_cfg)
+    r2 = await fetch_daily_iptv_catalog(cache_cfg)
+    assert len(r1.catalog.streams) == 1 and len(r2.catalog.streams) == 1
+    assert r2.from_cache is True
     assert api_calls["n"] == 1
+    c_direct = await fetch_xtream_catalog(cache_cfg)
+    assert len(c_direct.streams) == 1
     acct = await fetch_xtream_account_info(cache_cfg)
     assert acct.status == "Active"
 
@@ -1291,14 +1209,10 @@ async def test_remaining_validator_client_auth_and_postal_branches(
     for m_name in ("expired_dict", "expired_empty", "active_dict"):
       mode[0] = m_name
       with pytest.raises(XtreamError):
-        await fetch_xtream_catalog(
-          err_cfg, persist_cache=False, force_refresh=True
-        )
+        await fetch_xtream_catalog(err_cfg)
     mode[0] = "http500"
     with pytest.raises(XtreamError):
-      await fetch_xtream_catalog(
-        err_cfg, persist_cache=False, force_refresh=True
-      )
+      await fetch_xtream_catalog(err_cfg)
 
   mixed_cat = load_catalog_from_data(
     {
@@ -1452,7 +1366,7 @@ upstream_xtream:
   server_url: "http://127.0.0.1:9"
 pipeline:
   lineup:
-    backend: "tvguide"
+    backend: "yaml"
     lineup_id: "CAN-BELLFIBE-MTL-X"
     postal_code: "H3B"
 """,
@@ -1629,29 +1543,33 @@ pipeline:
           clock=lambda: sd_now[0],
         )
         snap = store.get_snapshot()
-        summary = await sd_cli.fetch_for_snapshot(snap, now_ts=int(sd_now[0]))
+        summary = await sd_cli.fetch_for_snapshots(
+          {"default": snap}, now_ts=int(sd_now[0])
+        )
         assert summary.matched_channels >= 1
         assert summary.fetched_programs == 2
         assert any(
           p.title == "Live: Téléjournal" and p.sub_title == "S03E04 · soir"
-          for progs in summary.programs_by_chno.values()
+          for progs in summary.programs_by_channel_id.values()
           for p in progs
         )
         assert any(
           p.title == "Hockey Night" and p.sub_title == "MTL vs. TOR"
-          for progs in summary.programs_by_chno.values()
+          for progs in summary.programs_by_channel_id.values()
           for p in progs
         )
         # Advance clock within the same UTC day with unchanged schedule MD5s
         sd_now[0] += 3600.0
-        summary2 = await sd_cli.fetch_for_snapshot(snap, now_ts=int(sd_now[0]))
+        summary2 = await sd_cli.fetch_for_snapshots(
+          {"default": snap}, now_ts=int(sd_now[0])
+        )
         assert summary2.fetched_schedule_days == 0
         assert summary2.fetched_programs == 0
 
         empty_sum = await SchedulesDirectEpgClient(
           SchedulesDirectEpgConfig(username="", password=""),
           db=db,
-        ).fetch_for_snapshot(snap)
+        ).fetch_for_snapshots({"default": snap})
         assert empty_sum.matched_channels == 0
 
         sd_pref = SchedulesDirectEpgClient(
@@ -1669,9 +1587,13 @@ pipeline:
           clock=lambda: sd_now[0],
         )
         sd_now[0] += 90_000.0
-        await sd_pref.fetch_for_snapshot(snap, now_ts=int(sd_now[0]))
+        await sd_pref.fetch_for_snapshots(
+          {"default": snap}, now_ts=int(sd_now[0])
+        )
         sd_now[0] += 90_000.0
-        summary3 = await sd_pref.fetch_for_snapshot(snap, now_ts=int(sd_now[0]))
+        summary3 = await sd_pref.fetch_for_snapshots(
+          {"default": snap}, now_ts=int(sd_now[0])
+        )
         assert summary3.matched_channels == 2
 
       # Exercise EpgRefreshService with XMLTV file + concurrent refresh_now()
@@ -1901,26 +1823,35 @@ pipeline:
         async with hclient.get("/api/hls/1101/index.m3u8") as r_m3u:
           assert r_m3u.status == 200
           m3u_txt = await r_m3u.text()
-          assert "/api/hls/1101/asset?u=" in m3u_txt
+          assert "/api/hls/id-icirdi.ca/asset?u=" in m3u_txt
         sub_tok = m3u_txt.split("asset?u=", 1)[1].splitlines()[0].strip()
-        async with hclient.get(f"/api/hls/1101/asset?u={sub_tok}") as r_sub:
+        async with hclient.get(
+          f"/api/hls/id-icirdi.ca/asset?u={sub_tok}"
+        ) as r_sub:
           assert r_sub.status == 200
           sub_txt = await r_sub.text()
-          assert "/api/hls/1101/asset?u=" in sub_txt
+          assert "/api/hls/id-icirdi.ca/asset?u=" in sub_txt
         seg_tok = sub_txt.split("asset?u=", 1)[1].splitlines()[0].strip()
-        async with hclient.get(f"/api/hls/1101/asset?u={seg_tok}") as r_seg:
+        async with hclient.get(
+          f"/api/hls/id-icirdi.ca/asset?u={seg_tok}"
+        ) as r_seg:
           assert r_seg.status == 200
           assert len(await r_seg.read()) >= 188
+        hls_ch = hls_web.store.get_snapshot().channels_by_chno[1101]
         bad_tok = hls_web._register_hls_asset(
-          hls_acct, 1101, f"{hls_mock.base_url}/bad.m3u8"
+          hls_ch, hls_acct, f"{hls_mock.base_url}/bad.m3u8"
         )
-        async with hclient.get(f"/api/hls/1101/asset?u={bad_tok}") as r_bad:
+        async with hclient.get(
+          f"/api/hls/id-icirdi.ca/asset?u={bad_tok}"
+        ) as r_bad:
           assert r_bad.status == 200
           assert await r_bad.text() == "NOT_M3U"
         miss_tok = hls_web._register_hls_asset(
-          hls_acct, 1101, f"{hls_mock.base_url}/missing.ts"
+          hls_ch, hls_acct, f"{hls_mock.base_url}/missing.ts"
         )
-        async with hclient.get(f"/api/hls/1101/asset?u={miss_tok}") as r_miss:
+        async with hclient.get(
+          f"/api/hls/id-icirdi.ca/asset?u={miss_tok}"
+        ) as r_miss:
           assert r_miss.status == 502
     finally:
       await hls_runner.cleanup()

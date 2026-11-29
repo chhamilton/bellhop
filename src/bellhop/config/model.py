@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -11,13 +12,15 @@ from bellhop.common.accounts import (
   select_pipeline_accounts,
   validate_accounts_collection,
 )
+from bellhop.common.export_bundle import LineupBundleSpec
 from bellhop.common.http_utils import DEFAULT_TRUSTED_PROXY_IPS
 from bellhop.common.mailer import SmtpConfig
 
 DEFAULT_BELL_FIBE_MTL_LINEUP_ID = "CAN-BELLFIBE-MTL-X"
 DEFAULT_SD_BASE_URL = "https://json.schedulesdirect.org/20141201"
-DEFAULT_TVGUIDE_BASE_URL = "https://backend.tvguide.com/tvschedules/tvguide"
 DEFAULT_IPTV_ORG_API_URL = "https://iptv-org.github.io/api"
+LINEUP_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+VALID_LINEUP_BACKENDS = frozenset({"auto", "schedules_direct", "sd", "yaml"})
 
 
 def _mask(secret: str, redact: bool) -> str:
@@ -85,11 +88,14 @@ class LineupConfig:
   collapse_sd_dupes: bool = False
   exclude_audio: bool = False
   pinned_streams: dict[int, int] = field(default_factory=dict)
+  pinned_channel_streams: dict[str, int] = field(default_factory=dict)
   excluded_channels: set[int] = field(default_factory=set)
   schedules_direct: SchedulesDirectConfig = field(
     default_factory=SchedulesDirectConfig
   )
   iptv_org: IptvOrgConfig = field(default_factory=IptvOrgConfig)
+  key: str = "default"
+  label: str = ""
 
 
 @dataclass(slots=True)
@@ -99,6 +105,7 @@ class StateConfig:
   state_dir: Path = Path("state")
   mapping_path: Path = Path("state/channel_mapping.json")
   upgrade_hysteresis_score: float = 5.0
+  pinned_channel_streams: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -116,7 +123,6 @@ class OutputConfig:
 
   report_path: Path = Path("output/lineup_report.json")
   xtream_dir: Path = Path("output/xtream")
-  include_unmatched_comment: bool = False
 
 
 @dataclass(slots=True)
@@ -172,30 +178,6 @@ class ServeConfig:
   def xtream_port(self) -> int:
     return self.port if self.xtream.port is None else self.xtream.port
 
-  @property
-  def settle_ms(self) -> int:
-    return self.web.settle_ms
-
-  @property
-  def public_host(self) -> str | None:
-    return self.xtream.public_host
-
-  @property
-  def public_port(self) -> int | None:
-    return self.xtream.public_port
-
-  @property
-  def server_protocol(self) -> str:
-    return self.xtream.server_protocol
-
-  @property
-  def trust_proxy_headers(self) -> bool:
-    return self.web.trust_proxy_headers
-
-  @property
-  def trusted_proxy_ips(self) -> list[str]:
-    return self.web.trusted_proxy_ips
-
 
 EmailConfig = SmtpConfig
 
@@ -212,6 +194,8 @@ class AppConfig:
   xtream: XtreamConfig = field(default_factory=XtreamConfig)
   validation: ValidationConfig = field(default_factory=ValidationConfig)
   lineup: LineupConfig = field(default_factory=LineupConfig)
+  default_lineup: str = "default"
+  lineups: dict[str, LineupConfig] = field(default_factory=dict)
   state: StateConfig = field(default_factory=StateConfig)
   epg: EpgConfig = field(default_factory=EpgConfig)
   output: OutputConfig = field(default_factory=OutputConfig)
@@ -225,8 +209,112 @@ class AppConfig:
       self.cache_dir = self.xtream.cache_dir
     else:
       self.xtream.cache_dir = self.cache_dir
+    if not self.lineups:
+      clean_k = self.lineup.key.strip().lower() or "default"
+      if not LINEUP_KEY_RE.match(clean_k):
+        raise ValueError(f"Invalid lineup key {self.lineup.key!r}.")
+      if self.lineup.key != clean_k:
+        self.lineup = replace(self.lineup, key=clean_k)
+      self.lineups = {clean_k: self.lineup}
+      self.default_lineup = clean_k
+    else:
+      normalized_lus: dict[str, LineupConfig] = {}
+      for raw_k, lu in self.lineups.items():
+        clean_k = str(raw_k).strip().lower()
+        if not LINEUP_KEY_RE.match(clean_k):
+          raise ValueError(f"Invalid lineup key {raw_k!r}.")
+        normalized_lus[clean_k] = (
+          replace(lu, key=clean_k) if lu.key != clean_k else lu
+        )
+      self.lineups = normalized_lus
+      clean_def = self.default_lineup.strip().lower()
+      if clean_def == "default" and "default" not in self.lineups:
+        clean_def = next(iter(self.lineups))
+      elif clean_def not in self.lineups:
+        raise ValueError(
+          f"pipeline.default_lineup {self.default_lineup!r} not found in "
+          f"configured lineups ({', '.join(self.lineups)})."
+        )
+      self.default_lineup = clean_def
+      self.lineup = self.lineups[clean_def]
     if self.accounts:
       self.accounts = validate_accounts_collection(self.accounts)
+
+  @property
+  def is_multi_lineup_layout(self) -> bool:
+    """Return `True` when named or multiple lineup profiles are active."""
+    return len(self.lineups) > 1 or (
+      bool(self.lineups) and next(iter(self.lineups)) != "default"
+    )
+
+  def resolve_lineup_key(self, requested: str | None = None) -> str:
+    """Resolve `requested` lineup key or Gracenote ID, else default key."""
+    cleaned = (requested or "").strip().lower()
+    if cleaned:
+      if cleaned in self.lineups:
+        return cleaned
+      for key, lu in self.lineups.items():
+        if lu.lineup_id.strip().lower() == cleaned:
+          return key
+    return self.default_lineup
+
+  def mapping_path_for(self, key: str | None = None) -> Path:
+    """Return global channel mapping path (`state/channel_mapping.json`)."""
+    _ = key
+    return self.resolve_path(self.state.mapping_path)
+
+  def legacy_mappings_dir(self) -> Path:
+    """Return legacy per-lineup `state/mappings/` directory for migration."""
+    return self.resolve_path(self.state.state_dir) / "mappings"
+
+  def stream_probes_path(self) -> Path:
+    """Return shared intrinsic probe cache path (`state/stream_probes.json`)."""
+    return self.resolve_path(self.state.state_dir) / "stream_probes.json"
+
+  def report_path_for(self, key: str | None = None) -> Path:
+    """Return diagnostics JSON report path for `key`."""
+    target = self.resolve_lineup_key(key)
+    base_report = self.resolve_path(self.output.report_path)
+    if not self.is_multi_lineup_layout and target == "default":
+      return base_report
+    return base_report.parent / "reports" / f"{target}.json"
+
+  def xtream_dir_for(self, key: str | None = None) -> Path:
+    """Return Xtream JSON export directory for `key`."""
+    target = self.resolve_lineup_key(key)
+    base_dir = self.resolve_path(self.output.xtream_dir)
+    if not self.is_multi_lineup_layout and target == "default":
+      return base_dir
+    return base_dir / target
+
+  def for_lineup(self, key: str) -> AppConfig:
+    """Return an `AppConfig` view scoped to configured lineup `key`."""
+    target = self.resolve_lineup_key(key)
+    lu = self.lineups[target]
+    return replace(
+      self,
+      default_lineup=target,
+      lineup=lu,
+      state=replace(self.state, mapping_path=self.mapping_path_for(target)),
+      output=replace(
+        self.output,
+        report_path=self.report_path_for(target),
+        xtream_dir=self.xtream_dir_for(target),
+      ),
+    )
+
+  def lineup_bundle_specs(self) -> tuple[LineupBundleSpec, ...]:
+    """Return ordered `LineupBundleSpec` entries for export readers."""
+    return tuple(
+      LineupBundleSpec(
+        key=key,
+        label=lu.label,
+        lineup_id=lu.lineup_id,
+        xtream_dir=self.resolve_path(self.xtream_dir_for(key)),
+        is_default=(key == self.default_lineup),
+      )
+      for key, lu in self.lineups.items()
+    )
 
   @property
   def pipeline_accounts(self) -> tuple[UserAccount, ...]:
@@ -251,6 +339,34 @@ class AppConfig:
     """Resolve `path` relative to `project_root` when not already absolute."""
     p = Path(path)
     return p if p.is_absolute() else (self.project_root / p).resolve()
+
+  def _serialize_lineup_dict(
+    self, lu: LineupConfig, *, redact_secrets: bool
+  ) -> dict[str, Any]:
+    return {
+      "key": lu.key,
+      "label": lu.label,
+      "backend": lu.backend,
+      "lineup_id": lu.lineup_id,
+      "postal_code": lu.postal_code,
+      "refresh_days": lu.refresh_days,
+      "file": str(lu.file),
+      "numbering_mode": lu.numbering_mode,
+      "collapse_sd_dupes": lu.collapse_sd_dupes,
+      "exclude_audio": lu.exclude_audio,
+      "pinned_streams": lu.pinned_streams,
+      "pinned_channel_streams": lu.pinned_channel_streams,
+      "excluded_channels": sorted(lu.excluded_channels),
+      "schedules_direct": {
+        "username": lu.schedules_direct.username,
+        "password": _mask(lu.schedules_direct.password, redact_secrets),
+        "auto_add_lineup": lu.schedules_direct.auto_add_lineup,
+      },
+      "iptv_org": {
+        "enabled": lu.iptv_org.enabled,
+        "recheck_hours": lu.iptv_org.recheck_hours,
+      },
+    }
 
   def to_dict(self, *, redact_secrets: bool = True) -> dict[str, Any]:
     """Serialize full config for diagnostics, redacting secrets by default."""
@@ -279,33 +395,19 @@ class AppConfig:
         if self.xtream.seed_json
         else None,
       },
-      "lineup": {
-        "backend": self.lineup.backend,
-        "lineup_id": self.lineup.lineup_id,
-        "postal_code": self.lineup.postal_code,
-        "refresh_days": self.lineup.refresh_days,
-        "file": str(self.lineup.file),
-        "numbering_mode": self.lineup.numbering_mode,
-        "collapse_sd_dupes": self.lineup.collapse_sd_dupes,
-        "exclude_audio": self.lineup.exclude_audio,
-        "pinned_streams": self.lineup.pinned_streams,
-        "excluded_channels": sorted(self.lineup.excluded_channels),
-        "schedules_direct": {
-          "username": self.lineup.schedules_direct.username,
-          "password": _mask(
-            self.lineup.schedules_direct.password, redact_secrets
-          ),
-          "auto_add_lineup": self.lineup.schedules_direct.auto_add_lineup,
-        },
-        "iptv_org": {
-          "enabled": self.lineup.iptv_org.enabled,
-          "recheck_hours": self.lineup.iptv_org.recheck_hours,
-        },
+      "default_lineup": self.default_lineup,
+      "lineups": {
+        k: self._serialize_lineup_dict(lu, redact_secrets=redact_secrets)
+        for k, lu in self.lineups.items()
       },
+      "lineup": self._serialize_lineup_dict(
+        self.lineup, redact_secrets=redact_secrets
+      ),
       "state": {
         "state_dir": str(self.state.state_dir),
         "mapping_path": str(self.state.mapping_path),
         "upgrade_hysteresis_score": self.state.upgrade_hysteresis_score,
+        "pinned_channel_streams": self.state.pinned_channel_streams,
       },
       "validation": {
         "enabled": self.validation.enabled,
@@ -330,7 +432,6 @@ class AppConfig:
       "output": {
         "report_path": str(self.output.report_path),
         "xtream_dir": str(self.output.xtream_dir),
-        "include_unmatched_comment": self.output.include_unmatched_comment,
       },
       "serve": {
         "host": self.serve.host,

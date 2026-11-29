@@ -668,7 +668,7 @@ upstream_xtream:
     login_limiter=limiter,
     upstream_server_url="http://upstream.example",
     player_base_url_provider=lambda _hdrs: (
-      f"http://{cfg.serve.public_host or 'bellhop.lan'}:{cfg.serve.web_port}"
+      f"http://{cfg.serve.xtream.public_host or 'bellhop.lan'}:{cfg.serve.web_port}"
     ),
     password_changer=mgr.change_account_web_password,
     stream_creds_regenerator=mgr.regenerate_account_stream_credentials,

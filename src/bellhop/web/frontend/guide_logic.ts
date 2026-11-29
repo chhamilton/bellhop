@@ -10,6 +10,7 @@ export const TIMELINE_SLOT_COUNT = 8;
 export const TIMELINE_SLOT_WIDTH_PX = 240;
 export const TIMELINE_SLOT_SEC = 1800;
 export const DEFAULT_UPDATE_CHECK_INTERVAL_MS = 60000;
+export const SUBCHANNEL_CHNO_BASE = 1_000_000;
 
 export interface HealthUpdateSnapshot {
   lineup_updated_at?: number;
@@ -50,6 +51,7 @@ export interface CategorySummaryItem {
 }
 
 export interface ParsedUrlGuideState {
+  lineup: string;
   selectedCategory: string;
   hideEmptyGuide: boolean;
   searchRaw: string;
@@ -192,6 +194,52 @@ export const hasGuideData = (ch: PublicChannel): boolean =>
       (Array.isArray(ch.schedule) && ch.schedule.length > 0),
   );
 
+export const formatChannelNumber = (
+  ch: Pick<PublicChannel, "chno" | "channel_number">,
+): string => ch.channel_number || String(ch.chno);
+
+export const parseChannelParam = (
+  raw: string | null | undefined,
+): number | null => {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return null;
+  const subMatch = /^(\d+)\.(\d{1,2})$/.exec(trimmed);
+  if (subMatch) {
+    const major = Number(subMatch[1]);
+    const minor = Number(subMatch[2]);
+    if (major >= 1 && major <= 9999 && minor >= 1 && minor <= 99) {
+      return SUBCHANNEL_CHNO_BASE + major * 100 + minor;
+    }
+    return null;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+};
+
+export const formatChannelParam = (
+  ch: Pick<PublicChannel, "chno" | "channel_number"> | number | null | undefined,
+): string => {
+  if (ch === null || ch === undefined) return "";
+  if (typeof ch === "number") {
+    if (!Number.isSafeInteger(ch) || ch <= 0) return "";
+    if (ch >= SUBCHANNEL_CHNO_BASE) {
+      const rem = ch - SUBCHANNEL_CHNO_BASE;
+      const major = Math.floor(rem / 100);
+      const minor = rem % 100;
+      return minor > 0 ? `${major}.${minor}` : String(ch);
+    }
+    return String(ch);
+  }
+  const rawLabel = (ch.channel_number || "").trim();
+  if (/^\d+\.\d+$/.test(rawLabel)) {
+    return rawLabel;
+  }
+  return formatChannelParam(ch.chno);
+};
+
 export const matchesCategory = (
   ch: PublicChannel,
   catFilter: string,
@@ -207,7 +255,8 @@ export const matchesSecondaryFilters = (
   }
   if (searchQuery) {
     const nowTitle = ch.now_playing ? ch.now_playing.title.toLowerCase() : "";
-    const hay = `${ch.chno} ${ch.sd_chno ?? ""} ${ch.name.toLowerCase()} ${(ch.callsign || "").toLowerCase()} ${ch.category_name.toLowerCase()} ${nowTitle}`;
+    const chLabel = formatChannelNumber(ch).toLowerCase();
+    const hay = `${chLabel} ${ch.chno} ${ch.sd_chno ?? ""} ${ch.name.toLowerCase()} ${(ch.callsign || "").toLowerCase()} ${ch.category_name.toLowerCase()} ${nowTitle}`;
     if (!hay.includes(searchQuery)) return false;
   }
   return true;
@@ -334,6 +383,8 @@ export const parseUrlState = (
     searchStr || (hashStr.includes("=") ? hashStr : ""),
   );
 
+  const lineup = (params.get("lineup") || "").trim();
+
   const rawCat = (params.get("cat") || "").trim();
   const selectedCategory = rawCat
     ? resolveSelectedCategory(rawCat, categories)
@@ -367,12 +418,10 @@ export const parseUrlState = (
   const rawMode = (params.get("mode") || "").trim().toLowerCase();
   const streamMode: StreamMode = rawMode === "hls" ? "hls" : "mpegts";
 
-  const rawCh = (params.get("ch") || "").trim();
-  const parsedCh = rawCh ? Number(rawCh) : NaN;
-  const pendingChannel =
-    Number.isInteger(parsedCh) && parsedCh > 0 ? parsedCh : null;
+  const pendingChannel = parseChannelParam(params.get("ch"));
 
   return {
+    lineup,
     selectedCategory,
     hideEmptyGuide,
     searchRaw,
@@ -385,15 +434,21 @@ export const parseUrlState = (
 };
 
 export const buildUrlQueryString = (opts: {
+  lineup?: string;
   selectedCategory: string;
   hideEmptyGuide: boolean;
   searchRaw: string;
   viewMode: ViewMode;
   timelineOffsetSec: number;
   streamMode: StreamMode;
-  activeChno: number | null;
+  activeChannel?: Pick<PublicChannel, "chno" | "channel_number"> | null;
+  activeChno?: number | null;
 }): string => {
   const params = new URLSearchParams();
+  const lineup = (opts.lineup || "").trim();
+  if (lineup && lineup !== "default") {
+    params.set("lineup", lineup);
+  }
   if (opts.selectedCategory && opts.selectedCategory !== "all") {
     params.set("cat", opts.selectedCategory);
   }
@@ -412,8 +467,11 @@ export const buildUrlQueryString = (opts: {
   if (opts.streamMode === "hls") {
     params.set("mode", "hls");
   }
-  if (opts.activeChno !== null) {
-    params.set("ch", String(opts.activeChno));
+  const chParam = formatChannelParam(
+    opts.activeChannel ?? opts.activeChno ?? null,
+  );
+  if (chParam) {
+    params.set("ch", chParam);
   }
   return params.toString();
 };

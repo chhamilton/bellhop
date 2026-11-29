@@ -310,13 +310,13 @@ async def test_web_guide_api_filtering_search_and_stream_proxy(
         async with client.get("/api/hls/1101/index.m3u8") as hls_resp:
           assert hls_resp.status == 200
           hls_text = await hls_resp.text()
-        assert "/api/hls/1101/asset?u=" in hls_text
+        assert "/api/hls/id-icitelemontreal.ca/asset?u=" in hls_text
         assert "secret_p" not in hls_text
         assert "upstream.example" not in hls_text
         seg_line = next(
           ln
           for ln in hls_text.splitlines()
-          if ln.startswith("/api/hls/1101/asset")
+          if ln.startswith("/api/hls/id-icitelemontreal.ca/asset")
         )
         async with client.get(seg_line) as seg_resp:
           assert seg_resp.status == 200
@@ -566,12 +566,11 @@ async def test_web_app_dynamic_passthrough_epg_and_persistent_cache(
       raw_conn.execute(
         """
         INSERT INTO guide_airings (
-          chno, epg_channel_id, start_ts, stop_ts, program_uid, title, sub_title, description, category, source
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          channel_id, start_ts, stop_ts, program_uid, title, sub_title, description, category, source
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
-          1101,
-          "ICITeleMontreal.ca",
+          "id-icitelemontreal.ca",
           now_ts - 20000,
           now_ts - 15000,
           "old-1",
@@ -595,7 +594,7 @@ async def test_web_app_dynamic_passthrough_epg_and_persistent_cache(
     assert all(
       p.title != "Yesterday's News"
       for p in refresher_pruned.db.query_channel_schedule(
-        1101, "ICITeleMontreal.ca"
+        "id-icitelemontreal.ca", "ICITeleMontreal.ca"
       )
     )
 
@@ -1403,7 +1402,7 @@ async def test_hls_ssrf_defense_cross_tab_preemption_and_write_timeout(
         ) as r_hls:
           assert r_hls.status == 200
           rewritten = await r_hls.text()
-        assert "/api/hls/1101/asset?u=" in rewritten
+        assert "/api/hls/id-icitelemontreal.ca/asset?u=" in rewritten
         assert "?u=\n" not in rewritten and not rewritten.endswith("?u=")
         assert "127.0.0.1" not in rewritten
         assert "169.254.169.254" not in rewritten
@@ -1689,5 +1688,127 @@ async def test_multi_account_concurrent_tuner_and_hls_asset_isolation(
           assert bob_seg.status == 403
     finally:
       release_alice.set()
+      await runner.cleanup()
+      await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_expired_hls_lease_and_active_lineup_chno_precedence(
+  tmp_path: Path,
+) -> None:
+  """Verify expired HLS leases return 503 and active lineup `chno` wins."""
+  from bellhop.common.export_bundle import (
+    LineupBundleSpec,
+    MultiExportBundleReader,
+  )
+
+  now_box = [1_764_000_000.0]
+  xt_alpha = tmp_path / "xtream" / "alpha"
+  xt_beta = tmp_path / "xtream" / "beta"
+  xt_alpha.mkdir(parents=True)
+  xt_beta.mkdir(parents=True)
+
+  def _write_lu(path: Path, chno: int, cid: str, name: str, sid: int) -> None:
+    (path / "bellhop_xtream_playlist.json").write_text(
+      json.dumps(
+        {
+          "lineup_info": {"lineup_id": cid, "provider": name},
+          "live_categories": [{"category_id": "1", "category_name": "Gen"}],
+          "live_streams": [
+            {
+              "num": chno,
+              "name": name,
+              "stream_id": sid,
+              "epg_channel_id": cid,
+              "category_id": "1",
+              "direct_source": f"http://127.0.0.1/live/u/p/{sid}.ts",
+              "guide": {"channel_id": cid},
+            }
+          ],
+        }
+      ),
+      encoding="utf-8",
+    )
+
+  _write_lu(xt_alpha, 105, "id-alpha-105", "Alpha 105", 5001)
+  _write_lu(xt_beta, 105, "id-beta-105", "Beta 105", 5002)
+
+  multi_reader = MultiExportBundleReader(
+    specs_provider=lambda: (
+      LineupBundleSpec(
+        key="alpha",
+        label="Alpha",
+        lineup_id="LU-A",
+        xtream_dir=xt_alpha,
+        is_default=True,
+      ),
+      LineupBundleSpec(
+        key="beta",
+        label="Beta",
+        lineup_id="LU-B",
+        xtream_dir=xt_beta,
+        is_default=False,
+      ),
+    ),
+    default_xtream_dir=xt_alpha,
+  )
+  store = LineupGuideStore(xt_alpha, multi_reader=multi_reader)
+
+  # Active lineup `chno` resolution beats any other lineup's channel, while
+  # canonical `channel_id` still resolves across lineups.
+  ch_a = await store.async_resolve_channel("105", lineup_key="alpha")
+  ch_b = await store.async_resolve_channel("105", lineup_key="beta")
+  ch_cross = await store.async_resolve_channel(
+    "id-beta-105", lineup_key="alpha"
+  )
+  assert ch_a is not None and ch_a.name == "Alpha 105"
+  assert ch_b is not None and ch_b.name == "Beta 105"
+  assert ch_cross is not None and ch_cross.name == "Beta 105"
+
+  # Expired HLS lease fails `touch_hls_lease` and returns 503 on `/asset`.
+  async def _hls_handler(_req: web.Request) -> web.Response:
+    return web.Response(
+      text="#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n",
+      content_type="application/vnd.apple.mpegurl",
+    )
+
+  async with MockHttpServer(_hls_handler) as mock:
+    _write_lu(xt_alpha, 105, "id-alpha-105", "Alpha 105", 5001)
+    # Rewrite direct_source to mock server for index.m3u8 acquisition
+    data = json.loads((xt_alpha / "bellhop_xtream_playlist.json").read_text())
+    data["live_streams"][0]["direct_source"] = f"{mock.base_url}/5001.ts"
+    (xt_alpha / "bellhop_xtream_playlist.json").write_text(
+      json.dumps(data), encoding="utf-8"
+    )
+    store.get_snapshot(lineup_key="alpha", force_reload=True)
+    app = WebGuideApp(
+      store,
+      auth=_make_auth(tmp_path),
+      settle_sec=0.0,
+      session_factory=mock.session_factory,
+      clock=lambda: now_box[0],
+    )
+    await app.startup()
+    runner, port = await start_site(app.build_app(), "127.0.0.1", 0)
+    try:
+      async with new_test_session(f"http://127.0.0.1:{port}") as client:
+        async with client.post(
+          "/api/auth/login",
+          json={"email": "admin@example.com", "password": "secret"},
+        ) as r_login:
+          assert r_login.status == 200
+        async with client.get("/api/hls/105/index.m3u8") as r_m3u:
+          assert r_m3u.status == 200
+          m3u_txt = await r_m3u.text()
+        asset_path = next(
+          ln for ln in m3u_txt.splitlines() if ln.startswith("/api/hls/")
+        )
+        # Advance mock clock beyond HLS_SESSION_LEASE_SEC (20s) while keeping
+        # asset token (<300s) valid -> `touch_hls_lease` fails with 503!
+        now_box[0] += 30.0
+        assert app.tuner_for("admin").touch_hls_lease("id-alpha-105") is False
+        async with client.get(asset_path) as r_expired:
+          assert r_expired.status == 503
+    finally:
       await runner.cleanup()
       await app.shutdown()

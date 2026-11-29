@@ -104,9 +104,13 @@ test("initializes defaults and applies dark theme before first paint", () => {
   assert.equal(settings.STORAGE_KEY, "bellhop.settings");
   assert.equal(settings.SCHEMA_VERSION, 1);
   assert.equal(settings.getTheme(), "dark");
+  assert.equal(settings.getLineup(), "");
   assert.equal(documentElement.dataset.theme, "dark");
   assert.equal(documentElement.style.colorScheme, "dark");
-  assert.deepEqual(structuredClone(settings.read()), { version: 1, ui: { theme: "dark" } });
+  assert.deepEqual(structuredClone(settings.read()), {
+    version: 1,
+    ui: { theme: "dark", lineup: "" },
+  });
 });
 
 test("supports nested dicts, arrays, strings, numbers, booleans, and defensive clones", () => {
@@ -121,11 +125,14 @@ test("supports nested dicts, arrays, strings, numbers, booleans, and defensive c
   const persisted = JSON.parse(store.get("bellhop.settings"));
   assert.deepEqual(persisted, {
     version: 1,
-    ui: { theme: "dark" },
+    ui: { theme: "dark", lineup: "" },
     guide: { favorites: [1101, 1108], filters: { withGuide: true } },
     player: { volume: 0.75 },
     profile: { name: "Living Room", tags: ["hd", "sports"], pin: null },
   });
+
+  assert.equal(settings.setLineup("cable_east"), "cable_east");
+  assert.equal(settings.getLineup(), "cable_east");
 
   // Returned values are defensively cloned so external mutation cannot corrupt state.
   const favs = settings.get("guide.favorites", []);
@@ -134,7 +141,10 @@ test("supports nested dicts, arrays, strings, numbers, booleans, and defensive c
   assert.equal(settings.get("missing.path", "fallback"), "fallback");
 
   settings.reset();
-  assert.deepEqual(structuredClone(settings.read()), { version: 1, ui: { theme: "dark" } });
+  assert.deepEqual(structuredClone(settings.read()), {
+    version: 1,
+    ui: { theme: "dark", lineup: "" },
+  });
 });
 
 test("hydrates existing theme, binds sun/moon toggle, and syncs across tabs", () => {

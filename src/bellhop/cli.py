@@ -163,17 +163,18 @@ def _print_validation_panel(
   only_changed: bool,
   skipped_reason: str | None = None,
 ) -> None:
-  valid_slots = sum(
+  valid_channels = sum(
     1
-    for sl in doc.slots.values()
+    for sl in doc.channels.values()
     if sl.preferred_source in {"validated", "pinned"}
   )
+  total_channels = len(doc.channels)
   if skipped_reason:
     console.print(
       Panel.fit(
         f"[bold yellow]Auto-Skipped:[/bold yellow]       {skipped_reason} (implicit `--skip validate`)\n"
-        f"[bold]Slots Deferred:[/bold]     {would_probe_slots} slots preserved unprobed (only_changed={only_changed})\n"
-        f"[bold]Currently Verified:[/bold] {valid_slots} / {len(doc.slots)} slots",
+        f"[bold]Channels Deferred:[/bold]  {would_probe_slots} channels preserved unprobed (only_changed={only_changed})\n"
+        f"[bold]Currently Verified:[/bold] {valid_channels} / {total_channels} channels",
         title="Phase (4) — Candidate Stream Validation (`validate`)",
         border_style="yellow",
       )
@@ -182,8 +183,8 @@ def _print_validation_panel(
     console.print(
       Panel.fit(
         f"[bold yellow]Dry-Run Mode:[/bold yellow]       No live stream connections opened\n"
-        f"[bold]Slots Queued:[/bold]       {would_probe_slots} slots eligible for probing (only_changed={only_changed})\n"
-        f"[bold]Currently Verified:[/bold] {valid_slots} / {len(doc.slots)} slots",
+        f"[bold]Channels Queued:[/bold]    {would_probe_slots} channels eligible for probing (only_changed={only_changed})\n"
+        f"[bold]Currently Verified:[/bold] {valid_channels} / {total_channels} channels",
         title="Phase (4) — Candidate Stream Validation (`validate`)",
         border_style="yellow",
       )
@@ -191,9 +192,9 @@ def _print_validation_panel(
   else:
     console.print(
       Panel.fit(
-        f"[bold]Slots Checked:[/bold]                   {would_probe_slots} (only_changed={only_changed})\n"
+        f"[bold]Channels Checked:[/bold]                {would_probe_slots} (only_changed={only_changed})\n"
         f"[bold]Unique Candidate Streams Probed:[/bold] {probed_unique}\n"
-        f"[bold green]Validated Active Lineup Slots:[/bold green]   {valid_slots} / {len(doc.slots)}",
+        f"[bold green]Validated Active Channels:[/bold green]       {valid_channels} / {total_channels}",
         title="Phase (4) — Candidate Stream Validation (`validate`)",
         border_style="green",
       )
@@ -633,11 +634,21 @@ async def _execute_cli_serve(args: argparse.Namespace) -> int:
     else:
       email_label = "[yellow]Disabled[/yellow] (`email.enabled: false`)"
 
+    lineup_summary_line = (
+      f"{xt_snap.provider} — {xt_snap.market} [{xt_snap.lineup_id}]"
+    )
+    if len(cfg.lineups) > 1:
+      names = ", ".join(
+        f"{k} ({lu.lineup_id}{' *' if k == cfg.default_lineup else ''})"
+        for k, lu in cfg.lineups.items()
+      )
+      lineup_summary_line = f"{len(cfg.lineups)} lineups configured: {names}"
+
     console.print(
       Panel.fit(
         f"{url_lines}"
         f"[bold]Config File:[/bold]        {cfg_label}\n"
-        f"[bold]Lineup:[/bold]             {xt_snap.provider} — {xt_snap.market} [{xt_snap.lineup_id}]\n"
+        f"[bold]Lineup:[/bold]             {lineup_summary_line}\n"
         f"[bold]Channels Loaded:[/bold]    [cyan]{len(xt_snap.streams)}[/cyan] channels across "
         f"[cyan]{len(xt_snap.categories)}[/cyan] lineup categories\n"
         f"[bold]Web Guide UI:[/bold]       {web_label}\n"
@@ -750,6 +761,60 @@ async def _execute_cli_run(args: argparse.Namespace) -> int:
     result = await runner.run(opts)
 
   if args.quiet:
+    return 0
+
+  if len(result.lineup_runs) > 1:
+    run_items = list(result.lineup_runs.values())
+    if (
+      result.catalog_result is not None and "catalog" in result.executed_phases
+    ):
+      _print_catalog_panel(result.catalog_result, cfg, dry_run=result.dry_run)
+    if (
+      result.mapping_doc is not None
+      and result.mapping_path is not None
+      and "match" in result.executed_phases
+    ):
+      _print_mapping_panel(
+        result.mapping_doc, result.mapping_path, saved=result.mapping_saved
+      )
+    if result.mapping_doc is not None and (
+      "validate" in result.executed_phases
+      or result.validation_skipped_reason is not None
+    ):
+      only_changed = False if opts.reprobe_all else cfg.validation.only_changed
+      _print_validation_panel(
+        result.mapping_doc,
+        result.validation_probed_streams,
+        result.validation_would_probe_slots,
+        dry_run=result.dry_run,
+        only_changed=only_changed,
+        skipped_reason=result.validation_skipped_reason,
+      )
+
+    for idx, item in enumerate(run_items):
+      lu_cfg = cfg.for_lineup(item.key)
+      console.rule(
+        f"[bold cyan]Lineup: {item.label or item.key} [{item.key}][/bold cyan]"
+      )
+      if item.lineup_result is not None and "lineup" in result.executed_phases:
+        _print_lineup_panel(item.lineup_result, lu_cfg, dry_run=result.dry_run)
+      if item.lineup is not None and (
+        "export" in result.executed_phases
+        or (result.dry_run and "match" in result.executed_phases)
+      ):
+        _print_coverage_summary(
+          item.lineup,
+          item.mappings,
+          item.report_path,
+          lu_cfg,
+          dry_run=result.dry_run,
+        )
+      if item.xtream_result is not None and "export" in result.executed_phases:
+        is_last = idx == len(run_items) - 1
+        _print_xtream_panel(
+          item.xtream_result,
+          epg_sync_status=result.epg_sync_status if is_last else None,
+        )
     return 0
 
   if result.lineup_result is not None and "lineup" in result.executed_phases:

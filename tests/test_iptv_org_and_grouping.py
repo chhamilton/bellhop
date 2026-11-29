@@ -27,7 +27,7 @@ from bellhop.pipeline.matcher import ChannelMatcher
 from bellhop.pipeline.models import LineupChannel, XtreamStream
 from bellhop.pipeline.providers import (
   RawProviderSlot,
-  TvGuideLineupProvider,
+  SchedulesDirectLineupProvider,
   normalize_provider_slots,
 )
 from tests.conftest import FakeClock
@@ -208,41 +208,68 @@ async def test_iptv_org_etag_conditional_cache_304_revalidation_and_lineup_regro
         headers={"ETag": etag, "Last-Modified": last_mod},
       )
 
-    if path.endswith("/serviceprovider/9100000001/web"):
+    if path == "/sd/token":
+      return web.json_response({"code": 0, "token": "sd-tok"})
+    if path == "/sd/lineups":
       return web.json_response(
         {
-          "data": {
-            "item": {
-              "id": 9100000001,
+          "code": 0,
+          "lineups": [
+            {
+              "lineup": "CAN-0000001-X",
               "name": "Bell Fibe TV - Montreal (Digital)",
-              "city": "Montreal",
-              "state": "QC",
-              "type": "cable",
+              "location": "Montreal",
             }
-          }
+          ],
         }
       )
-
-    if path.endswith("/serviceprovider/9100000001/sources/web"):
+    if path == "/sd/lineups/CAN-0000001-X":
       return web.json_response(
         {
-          "data": {
-            "items": [
-              {
-                "fullName": "CBFT Montreal, Quebec (Radio-Canada)",
-                "name": "CBFT",
-                "number": "1101",
-              },
-              {"fullName": "RDS HD", "name": "RDSHD", "number": "1108"},
-              {"fullName": "Crave1 HD", "name": "CRAVE1", "number": "1300"},
-              {
-                "fullName": "Mystery Box HD",
-                "name": "MYSBOX",
-                "number": "1301",
-              },
-              {"fullName": "CNN HD", "name": "CNNHD", "number": "1500"},
-            ]
-          }
+          "metadata": {
+            "lineup": "CAN-0000001-X",
+            "location": "Montreal",
+            "transport": "Cable",
+          },
+          "map": [
+            {"stationID": "101", "channel": "1101"},
+            {"stationID": "108", "channel": "1108"},
+            {"stationID": "300", "channel": "1300"},
+            {"stationID": "301", "channel": "1301"},
+            {"stationID": "500", "channel": "1500"},
+          ],
+          "stations": [
+            {
+              "stationID": "101",
+              "name": "CBFT Montreal, Quebec (Radio-Canada)",
+              "callsign": "CBFT",
+              "broadcastLanguage": ["fr"],
+            },
+            {
+              "stationID": "108",
+              "name": "RDS HD",
+              "callsign": "RDSHD",
+              "broadcastLanguage": ["fr"],
+            },
+            {
+              "stationID": "300",
+              "name": "Crave1 HD",
+              "callsign": "CRAVE1",
+              "broadcastLanguage": ["en"],
+            },
+            {
+              "stationID": "301",
+              "name": "Mystery Box HD",
+              "callsign": "MYSBOX",
+              "broadcastLanguage": ["en"],
+            },
+            {
+              "stationID": "500",
+              "name": "CNN HD",
+              "callsign": "CNNHD",
+              "broadcastLanguage": ["en"],
+            },
+          ],
         }
       )
 
@@ -300,16 +327,19 @@ async def test_iptv_org_etag_conditional_cache_304_revalidation_and_lineup_regro
 
     # 5. Wire into Phase (1) `retrieve_cable_lineup`: initial snapshot saved,
     #    then upstream ETag rotates!
-    tvg = TvGuideLineupProvider(
-      base_url=f"{mock.base_url}/tvschedules/tvguide",
+    sd_provider = SchedulesDirectLineupProvider(
+      username="u",
+      password="p",
+      base_url=f"{mock.base_url}/sd",
+      token_cache_path=tmp_path / "sd_tok.json",
       client=session,
     )
     cfg = AppConfig(
       project_root=tmp_path,
       xtream=XtreamConfig(cache_dir=Path("cache")),
       lineup=LineupConfig(
-        backend="tvguide",
-        lineup_id="TVG-9100000001",
+        backend="schedules_direct",
+        lineup_id="CAN-0000001-X",
         postal_code="H3B",
         refresh_days=30.0,
         iptv_org=IptvOrgConfig(
@@ -321,14 +351,14 @@ async def test_iptv_org_etag_conditional_cache_304_revalidation_and_lineup_regro
     )
 
     lu_res1 = await retrieve_cable_lineup(
-      cfg, providers=[tvg], iptv_org_client=iptv_client
+      cfg, providers=[sd_provider], iptv_org_client=iptv_client
     )
     assert lu_res1.from_cache is False
     assert lu_res1.lineup.metadata.get("iptv_org_enriched") is True
 
     # Cached call with unchanged ETag returns `from_cache=True`
     lu_cached = await retrieve_cable_lineup(
-      cfg, providers=[tvg], iptv_org_client=iptv_client
+      cfg, providers=[sd_provider], iptv_org_client=iptv_client
     )
     assert lu_cached.from_cache is True
 
@@ -337,7 +367,7 @@ async def test_iptv_org_etag_conditional_cache_304_revalidation_and_lineup_regro
     state["version"] = 2
     fake_clock.advance(25.0 * 3600.0)
     lu_res2 = await retrieve_cable_lineup(
-      cfg, providers=[tvg], iptv_org_client=iptv_client
+      cfg, providers=[sd_provider], iptv_org_client=iptv_client
     )
     assert lu_res2.from_cache is False
     assert 1301 in lu_res2.diff.modified_chnos

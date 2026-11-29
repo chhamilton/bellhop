@@ -1,10 +1,10 @@
 """Phase (3)–(5) Stateful Channel Mapping Store and Incremental Reconciliation.
 
-Persistent Mapping Schema (`state/channel_mapping.json`, `schema_version = 1`)
+Persistent Mapping Schema (`state/channel_mapping.json`, `schema_version = 2`)
 ------------------------------------------------------------------------------
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "lineup_id": "CAN-BELLFIBE-MTL-X",
   "provider": "Sample Fiber TV",
   "market": "Sample Market",
@@ -20,13 +20,16 @@ Persistent Mapping Schema (`state/channel_mapping.json`, `schema_version = 1`)
     "raw_catalog_streams": 420,
     "candidate_reduction_percent": 42.86
   },
-  "slots": {
-    "1108": {
+  "channels": {
+    "58592": {
+      "channel_id": "58592",
       "chno": 1108,
+      "channel_number": "1108",
       "sd_chno": 108,
       "name": "RDS",
       "group": "Sports",
       "language": "fr",
+      "gracenote_station_id": "58592",
       "preferred_stream_id": 410108,
       "preferred_source": "validated",
       "change_status": "unchanged",
@@ -34,7 +37,6 @@ Persistent Mapping Schema (`state/channel_mapping.json`, `schema_version = 1`)
         {
           "stream_id": 410108,
           "name": "CA FR: RDS FHD",
-          "direct_source": "http://provider/live/user/pass/410108.ts",
           "has_native_epg": true,
           "quality_tier": "fhd",
           "score": 136.5,
@@ -51,11 +53,17 @@ Persistent Mapping Schema (`state/channel_mapping.json`, `schema_version = 1`)
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from bellhop.common.dial import (
+  default_channel_number,
+  dial_sort_key,
+  resolve_channel_id,
+)
 from bellhop.common.file_utils import write_private_text
 from bellhop.config import AppConfig
 from bellhop.pipeline.lineup_loader import (
@@ -85,7 +93,7 @@ from bellhop.xtream.client import XtreamCatalog
 VERIFIED_AUDIO_LANG_BONUS = 6.0
 AUDIO_LANG_MISMATCH_PENALTY = 25.0
 
-MAPPING_SCHEMA_VERSION = 1
+MAPPING_SCHEMA_VERSION = 2
 
 
 def _is_audio_lang_mismatch(cand: CandidateRecord) -> bool:
@@ -172,12 +180,13 @@ class CandidateRecord:
 
 @dataclass(slots=True)
 class ChannelMappingSlot:
-  """Stateful mapping record for a single lineup slot."""
+  """Stateful mapping record for a single canonical channel identity."""
 
-  chno: int
-  name: str
-  group: str
+  chno: int = 0
+  name: str = ""
+  group: str = "General"
   language: str = "en"
+  channel_number: str = ""
   sd_chno: int | None = None
   callsign: str | None = None
   tvg_id: str | None = None
@@ -191,6 +200,16 @@ class ChannelMappingSlot:
   change_status: str = "new"
   change_detail: str = ""
   candidates: list[CandidateRecord] = field(default_factory=list)
+  channel_id: str = ""
+
+  def __post_init__(self) -> None:
+    self.channel_number = default_channel_number(self.chno, self.channel_number)
+    self.channel_id = resolve_channel_id(
+      channel_id=self.channel_id,
+      gracenote_station_id=self.gracenote_station_id,
+      tvg_id=self.tvg_id,
+      chno=self.chno,
+    )
 
   def selected_candidate(self) -> CandidateRecord | None:
     if self.preferred_stream_id is not None:
@@ -205,7 +224,9 @@ class ChannelMappingSlot:
 
   def to_dict(self, *, redact_secret: str = "") -> dict[str, Any]:
     return {
+      "channel_id": self.channel_id,
       "chno": self.chno,
+      "channel_number": self.channel_number,
       "sd_chno": self.sd_chno,
       "name": self.name,
       "group": self.group,
@@ -225,8 +246,14 @@ class ChannelMappingSlot:
 
   @classmethod
   def from_dict(cls, data: dict[str, Any]) -> ChannelMappingSlot:
+    chno = int(data.get("chno") or 0)
+    raw_label = data.get("channel_number")
     return cls(
-      chno=int(data["chno"]),
+      chno=chno,
+      channel_number=default_channel_number(
+        chno, str(raw_label) if raw_label is not None else None
+      ),
+      channel_id=str(data.get("channel_id") or ""),
       sd_chno=int(data["sd_chno"]) if data.get("sd_chno") is not None else None,
       name=str(data.get("name", "")),
       group=str(data.get("group", "General")),
@@ -269,6 +296,7 @@ class MappingUpdateSummary:
   replaced_invalid_slots: int = 0
   candidates_updated_slots: int = 0
   removed_lineup_chnos: list[int] = field(default_factory=list)
+  removed_channel_ids: list[str] = field(default_factory=list)
   unique_candidate_streams: int = 0
   raw_catalog_streams: int = 0
 
@@ -295,25 +323,86 @@ class MappingUpdateSummary:
       "replaced_invalid_slots": self.replaced_invalid_slots,
       "candidates_updated_slots": self.candidates_updated_slots,
       "removed_lineup_chnos": self.removed_lineup_chnos,
+      "removed_channel_ids": self.removed_channel_ids,
       "unique_candidate_streams": self.unique_candidate_streams,
       "raw_catalog_streams": self.raw_catalog_streams,
       "candidate_reduction_percent": reduction_pct,
     }
 
+  @classmethod
+  def from_dict(cls, data: object) -> MappingUpdateSummary:
+    if not isinstance(data, Mapping):
+      return cls()
+    raw_chnos = data.get("removed_lineup_chnos") or []
+    raw_cids = data.get("removed_channel_ids") or []
+    return cls(
+      was_empty_initial_run=bool(data.get("was_empty_initial_run", False)),
+      total_lineup_slots=int(data.get("total_lineup_slots") or 0),
+      matched_slots=int(data.get("matched_slots") or 0),
+      unmatched_slots=int(data.get("unmatched_slots") or 0),
+      slots_with_native_epg=int(data.get("slots_with_native_epg") or 0),
+      new_slots=int(data.get("new_slots") or 0),
+      unchanged_slots=int(data.get("unchanged_slots") or 0),
+      upgraded_slots=int(data.get("upgraded_slots") or 0),
+      replaced_missing_slots=int(data.get("replaced_missing_slots") or 0),
+      replaced_invalid_slots=int(data.get("replaced_invalid_slots") or 0),
+      candidates_updated_slots=int(data.get("candidates_updated_slots") or 0),
+      removed_lineup_chnos=[
+        int(x) for x in raw_chnos if isinstance(x, int) or str(x).isdigit()
+      ],
+      removed_channel_ids=[str(x) for x in raw_cids if str(x).strip()],
+      unique_candidate_streams=int(data.get("unique_candidate_streams") or 0),
+      raw_catalog_streams=int(data.get("raw_catalog_streams") or 0),
+    )
+
+
+_SOURCE_RANK: dict[str, int] = {
+  "pinned": 3,
+  "validated": 2,
+  "rough_match": 1,
+  "none": 0,
+}
+
+
+def _slot_strength(sl: ChannelMappingSlot) -> tuple[int, float, int]:
+  top_score = sl.candidates[0].score if sl.candidates else 0.0
+  return (
+    _SOURCE_RANK.get(sl.preferred_source, 0),
+    top_score,
+    -sl.chno,
+  )
+
+
+def _prefer_stronger_slot(
+  a: ChannelMappingSlot, b: ChannelMappingSlot
+) -> ChannelMappingSlot:
+  winner = b if _slot_strength(b) > _slot_strength(a) else a
+  if winner is b and a.pinned_stream_id and not b.pinned_stream_id:
+    return replace(b, pinned_stream_id=a.pinned_stream_id)
+  if winner is a and b.pinned_stream_id and not a.pinned_stream_id:
+    return replace(a, pinned_stream_id=b.pinned_stream_id)
+  return winner
+
 
 @dataclass(slots=True)
 class MappingDocument:
-  """Persistent channel mapping updated across lineup and catalog runs."""
+  """Persistent channel mapping keyed by canonical `channel_id`."""
 
   lineup_id: str = DEFAULT_BELL_FIBE_MTL_LINEUP_ID
   provider: str = ""
   market: str = ""
   created_at: str = ""
   updated_at: str = ""
-  slots: dict[int, ChannelMappingSlot] = field(default_factory=dict)
+  channels: dict[str, ChannelMappingSlot] = field(default_factory=dict)
   last_summary: MappingUpdateSummary = field(
     default_factory=MappingUpdateSummary
   )
+  schema_version: int = MAPPING_SCHEMA_VERSION
+
+  @property
+  def slots(self) -> dict[int, ChannelMappingSlot]:
+    """Compatibility index of channels keyed by representative `chno`."""
+    return {sl.chno: sl for sl in self.channels.values() if sl.chno > 0}
 
   @classmethod
   def empty(
@@ -324,15 +413,24 @@ class MappingDocument:
 
   def unique_candidate_stream_ids(self) -> set[int]:
     ids: set[int] = set()
-    for slot in self.slots.values():
+    for slot in self.channels.values():
       for cand in slot.candidates:
         ids.add(cand.stream_id)
     return ids
 
   def to_dict(self, *, redact_secret: str = "") -> dict[str, Any]:
-    ordered_slots = {
-      str(chno): self.slots[chno].to_dict(redact_secret=redact_secret)
-      for chno in sorted(self.slots)
+    ordered_cids = sorted(
+      self.channels,
+      key=lambda cid: (
+        dial_sort_key(
+          self.channels[cid].chno, self.channels[cid].channel_number
+        ),
+        cid,
+      ),
+    )
+    ordered_channels = {
+      cid: self.channels[cid].to_dict(redact_secret=redact_secret)
+      for cid in ordered_cids
     }
     return {
       "schema_version": MAPPING_SCHEMA_VERSION,
@@ -342,16 +440,37 @@ class MappingDocument:
       "created_at": self.created_at,
       "updated_at": self.updated_at,
       "last_summary": self.last_summary.to_dict(),
-      "slots": ordered_slots,
+      "channels": ordered_channels,
     }
 
   @classmethod
   def from_dict(cls, data: dict[str, Any]) -> MappingDocument:
-    slots_raw = data.get("slots") or {}
-    slots: dict[int, ChannelMappingSlot] = {}
-    for k, v in slots_raw.items():
-      slot = ChannelMappingSlot.from_dict(v)
-      slots[int(k)] = slot
+    channels_raw = data.get("channels")
+    channels: dict[str, ChannelMappingSlot] = {}
+    raw_ver = int(data.get("schema_version") or 1)
+    if isinstance(channels_raw, Mapping):
+      for raw_cid, raw_val in channels_raw.items():
+        if not isinstance(raw_val, dict):
+          continue
+        slot = ChannelMappingSlot.from_dict(raw_val)
+        cid = str(raw_cid).strip() or slot.channel_id
+        slot.channel_id = cid
+        if cid in channels:
+          channels[cid] = _prefer_stronger_slot(channels[cid], slot)
+        else:
+          channels[cid] = slot
+    else:
+      slots_raw = data.get("slots") or {}
+      if isinstance(slots_raw, Mapping):
+        for raw_val in slots_raw.values():
+          if not isinstance(raw_val, dict):
+            continue
+          slot = ChannelMappingSlot.from_dict(raw_val)
+          cid = slot.channel_id
+          if cid in channels:
+            channels[cid] = _prefer_stronger_slot(channels[cid], slot)
+          else:
+            channels[cid] = slot
 
     return cls(
       lineup_id=str(data.get("lineup_id") or DEFAULT_BELL_FIBE_MTL_LINEUP_ID),
@@ -359,7 +478,9 @@ class MappingDocument:
       market=str(data.get("market", "")),
       created_at=str(data.get("created_at", "")),
       updated_at=str(data.get("updated_at", "")),
-      slots=slots,
+      channels=channels,
+      last_summary=MappingUpdateSummary.from_dict(data.get("last_summary")),
+      schema_version=raw_ver,
     )
 
 
@@ -392,67 +513,277 @@ def save_mapping_document(
   return path
 
 
+def load_stream_probe_cache(path: Path) -> dict[int, ProbeResult]:
+  """Load shared intrinsic stream probes from `state/stream_probes.json`."""
+  if not path.is_file():
+    return {}
+  try:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    return {}
+  if not isinstance(raw, Mapping):
+    return {}
+  probes_raw = raw.get("probes")
+  if not isinstance(probes_raw, Mapping):
+    return {}
+  out: dict[int, ProbeResult] = {}
+  for sid_raw, pr_raw in probes_raw.items():
+    if not isinstance(pr_raw, Mapping):
+      continue
+    try:
+      sid = int(sid_raw)
+      out[sid] = strip_slot_language_mismatch(ProbeResult.from_dict(pr_raw))
+    except (KeyError, TypeError, ValueError):
+      continue
+  return out
+
+
+def save_stream_probe_cache(
+  probes: Mapping[int, ProbeResult],
+  path: Path,
+  *,
+  redact_secret: str = "",
+) -> Path:
+  """Persist shared intrinsic stream probes atomically to disk (`0o600`)."""
+  serialized_probes = {
+    str(sid): strip_slot_language_mismatch(probes[sid]).to_dict(
+      redact_secret=redact_secret
+    )
+    for sid in sorted(probes)
+  }
+  payload = {
+    "schema_version": 1,
+    "updated_at": datetime.now(timezone.utc).isoformat(),
+    "probes": serialized_probes,
+  }
+  write_private_text(path, json.dumps(payload, indent=2, ensure_ascii=False))
+  return path
+
+
+def collect_slot_validation_history(
+  slots: Mapping[Any, ChannelMappingSlot],
+) -> dict[int, tuple[str, ProbeResult | None]]:
+  """Extract intrinsic per-`stream_id` outcomes from mapping records."""
+  history: dict[int, tuple[str, ProbeResult | None]] = {}
+  for slot in slots.values():
+    for cand in slot.candidates:
+      if cand.validation_status == "unvalidated":
+        continue
+      if cand.probe is not None:
+        intrinsic_probe = strip_slot_language_mismatch(cand.probe)
+        intrinsic_status = "valid" if intrinsic_probe.ok else "invalid"
+        history[cand.stream_id] = (intrinsic_status, intrinsic_probe)
+      elif cand.stream_id not in history:
+        history[cand.stream_id] = (cand.validation_status, None)
+  return history
+
+
+def extract_probes_from_mapping(
+  doc: MappingDocument,
+) -> dict[int, ProbeResult]:
+  """Return intrinsic `ProbeResult` objects recorded in `doc.channels`."""
+  probes: dict[int, ProbeResult] = {}
+  for _sid, (status, pr) in (
+    (sid, val)
+    for sid, val in collect_slot_validation_history(doc.channels).items()
+  ):
+    if pr is not None and status in {"valid", "invalid"}:
+      probes[pr.stream_id] = pr
+  return probes
+
+
+def _dedupe_preserve_order(items: Sequence[str]) -> list[str]:
+  out: list[str] = []
+  seen: set[str] = set()
+  for raw in items:
+    val = raw.strip()
+    if val and val not in seen:
+      seen.add(val)
+      out.append(val)
+  return out
+
+
+def merge_lineups_unique_channels(
+  lineups: Sequence[CableLineup],
+) -> list[LineupChannel]:
+  """Collapse channels across one or more lineups onto unique `channel_id`s."""
+  buckets: dict[str, list[LineupChannel]] = {}
+  for lu in lineups:
+    for ch in lu.channels:
+      buckets.setdefault(ch.channel_id, []).append(ch)
+
+  def _rep_rank(c: LineupChannel) -> tuple[int, int, int, int, int]:
+    non_audio = (
+      0 if ("audio" in c.group.lower() or "music" in c.group.lower()) else 1
+    )
+    official_logo = 1 if (c.logo and "tv-logos" in c.logo) else 0
+    is_hd = 1 if (c.sd_chno is not None or (1000 <= c.chno < 1_000_000)) else 0
+    has_cs = 1 if c.callsign else 0
+    return (non_audio, official_logo, is_hd, has_cs, -c.chno)
+
+  merged: list[LineupChannel] = []
+  for cid, group in buckets.items():
+    rep = max(group, key=_rep_rank)
+    raw_regions = _dedupe_preserve_order([r for c in group for r in c.regions])
+    if "west" in raw_regions and not all("west" in c.regions for c in group):
+      regions = [r for r in raw_regions if r != "west"]
+    else:
+      regions = raw_regions
+    aliases = _dedupe_preserve_order(
+      [
+        *(rep.aliases or [rep.name]),
+        *(a for c in group for a in (c.aliases or [c.name])),
+      ]
+    )
+    exclude = _dedupe_preserve_order([x for c in group for x in c.exclude])
+    logo = rep.logo
+    if not (logo and "tv-logos" in logo):
+      for c in group:
+        if c.logo and "tv-logos" in c.logo:
+          logo = c.logo
+          break
+        if not logo and c.logo:
+          logo = c.logo
+    callsign = rep.callsign or next(
+      (c.callsign for c in group if c.callsign), None
+    )
+    tvg_id = rep.tvg_id or next((c.tvg_id for c in group if c.tvg_id), None)
+    gn_sid = rep.gracenote_station_id or next(
+      (c.gracenote_station_id for c in group if c.gracenote_station_id), None
+    )
+    merged.append(
+      LineupChannel(
+        chno=rep.chno,
+        name=rep.name,
+        group=rep.group,
+        language=rep.language,
+        sd_chno=rep.sd_chno,
+        channel_number=rep.channel_number,
+        channel_id=cid,
+        callsign=callsign,
+        tvg_id=tvg_id,
+        gracenote_station_id=gn_sid,
+        logo=logo,
+        regions=regions or list(rep.regions),
+        aliases=aliases or list(rep.aliases),
+        exclude=exclude,
+      )
+    )
+
+  merged.sort(
+    key=lambda c: (dial_sort_key(c.chno, c.channel_number), c.channel_id)
+  )
+  return merged
+
+
 def reconcile_rough_mapping(
   existing: MappingDocument | None,
-  lineup: CableLineup,
+  lineup: CableLineup | Sequence[CableLineup],
   catalog: XtreamCatalog,
   config: AppConfig,
+  *,
+  matcher: ChannelMatcher | None = None,
+  shared_validation: Mapping[int, tuple[str, ProbeResult | None]] | None = None,
+  extra_pins: Mapping[str | int, int] | None = None,
+  reprobe_all: bool = False,
 ) -> MappingDocument:
-  """Phase (3): Reconcile channel mapping against lineup and catalog.
+  """Phase (3): Reconcile global channel mapping against unique stations.
 
   Preserves pinned overrides, healthy incumbents, and failure history.
   """
+  lineups_seq = [lineup] if isinstance(lineup, CableLineup) else list(lineup)
+  default_id_norm = config.lineup.lineup_id.strip().lower()
+  primary_lu = (
+    next(
+      (
+        lu
+        for lu in lineups_seq
+        if lu.lineup_id.strip().lower() == default_id_norm
+      ),
+      None,
+    )
+    or (lineups_seq[0] if lineups_seq else None)
+    or CableLineup(provider="", market="", postal_prefix="", channels=[])
+  )
+  unique_channels = merge_lineups_unique_channels(lineups_seq)
+
   now = datetime.now(timezone.utc).isoformat()
-  is_initial = existing is None or len(existing.slots) == 0
+  is_initial = existing is None or len(existing.channels) == 0
   base_created = (
     existing.created_at if existing and existing.created_at else now
   )
-  prev_slots = existing.slots if existing else {}
+  prev_channels = existing.channels if existing else {}
 
-  # Collect intrinsic stream validation history across all previous slots
-  prior_validation: dict[int, tuple[str, ProbeResult | None]] = {}
-  for old_slot in prev_slots.values():
-    for old_cand in old_slot.candidates:
-      if old_cand.validation_status == "unvalidated":
-        continue
-      if old_cand.probe is not None:
-        intrinsic_probe = strip_slot_language_mismatch(old_cand.probe)
-        intrinsic_status = "valid" if intrinsic_probe.ok else "invalid"
-        prior_validation[old_cand.stream_id] = (
-          intrinsic_status,
-          intrinsic_probe,
-        )
-      elif old_cand.stream_id not in prior_validation:
-        prior_validation[old_cand.stream_id] = (
-          old_cand.validation_status,
-          None,
-        )
+  # Collect intrinsic stream validation history across shared & channel records
+  prior_validation: dict[int, tuple[str, ProbeResult | None]] = (
+    dict(shared_validation) if shared_validation else {}
+  )
+  for sid, val in collect_slot_validation_history(prev_channels).items():
+    prior_validation.setdefault(sid, val)
+  if reprobe_all:
+    prior_validation = {
+      sid: val for sid, val in prior_validation.items() if val[0] == "valid"
+    }
 
-  # Merge config-level pinned streams with any slot-level pins stored in
-  # existing mapping
-  effective_pins: dict[int, int] = dict(config.lineup.pinned_streams)
-  for chno, old_slot in prev_slots.items():
-    if old_slot.pinned_stream_id is not None and chno not in effective_pins:
-      effective_pins[chno] = old_slot.pinned_stream_id
+  # Build combined pin map keyed cleanly by canonical `channel_id`
+  # (keeping dial `int` keys only in single-lineup mode to avoid collisions).
+  effective_pins: dict[str | int, int] = {}
+  for cid, sid in config.state.pinned_channel_streams.items():
+    effective_pins[cid] = sid
+  if extra_pins:
+    for pk, sid in extra_pins.items():
+      effective_pins[pk] = sid
 
-  matcher = ChannelMatcher(catalog.streams, pinned_streams=effective_pins)
+  by_lu_id = {lu.lineup_id.strip().lower(): lu for lu in lineups_seq}
+  single_lu_mode = len(lineups_seq) == 1
+  for lu_cfg in config.lineups.values():
+    for cid, sid in lu_cfg.pinned_channel_streams.items():
+      effective_pins.setdefault(cid, sid)
+    matching_lu = (
+      lineups_seq[0]
+      if (single_lu_mode and len(config.lineups) == 1)
+      else by_lu_id.get(lu_cfg.lineup_id.strip().lower())
+    )
+    if matching_lu is not None and lu_cfg.pinned_streams:
+      for ch in matching_lu.channels:
+        if ch.chno in lu_cfg.pinned_streams:
+          effective_pins.setdefault(
+            ch.channel_id, lu_cfg.pinned_streams[ch.chno]
+          )
+        elif ch.sd_chno is not None and ch.sd_chno in lu_cfg.pinned_streams:
+          effective_pins.setdefault(
+            ch.channel_id, lu_cfg.pinned_streams[ch.sd_chno]
+          )
+    if single_lu_mode and matching_lu is not None:
+      for chno_key, sid in lu_cfg.pinned_streams.items():
+        effective_pins.setdefault(chno_key, sid)
+
+  active_matcher = (
+    matcher.with_pins(effective_pins)
+    if matcher is not None
+    else ChannelMatcher(catalog.streams, pinned_streams=effective_pins)
+  )
   max_cands = max(5, config.validation.max_candidates_per_channel)
   hysteresis = config.state.upgrade_hysteresis_score
   catalog_ids = {s.stream_id for s in catalog.streams}
 
-  new_slots: dict[int, ChannelMappingSlot] = {}
+  new_channels: dict[str, ChannelMappingSlot] = {}
   summary = MappingUpdateSummary(
     was_empty_initial_run=is_initial,
-    total_lineup_slots=len(lineup.channels),
+    total_lineup_slots=len(unique_channels),
     raw_catalog_streams=len(catalog.streams),
   )
 
-  lineup_chnos = {ch.chno for ch in lineup.channels}
-  summary.removed_lineup_chnos = sorted(set(prev_slots) - lineup_chnos)
+  current_cids = {ch.channel_id for ch in unique_channels}
+  removed_cids = sorted(set(prev_channels) - current_cids)
+  summary.removed_channel_ids = removed_cids
+  summary.removed_lineup_chnos = sorted(
+    prev_channels[cid].chno
+    for cid in removed_cids
+    if prev_channels[cid].chno > 0
+  )
 
-  # Build per-slot set of known-dead or audio-language-mismatched stream IDs so
-  # Pass 1
-  # does not hoard streams that failed or had cross-wired audio on that slot
+  # Build per-channel set of known-dead or audio-language-mismatched streams
   globally_invalid_ids = {
     sid for sid, (st, _pr) in prior_validation.items() if st == "invalid"
   }
@@ -462,8 +793,8 @@ def reconcile_rough_mapping(
     if st == "valid" and pr is not None and pr.audio_languages
   ]
   audio_bad_by_lang: dict[str, set[int]] = {}
-  invalid_by_chno: dict[int, set[int]] = {}
-  for ch in lineup.channels:
+  invalid_by_cid: dict[str | int, set[int]] = {}
+  for ch in unique_channels:
     allow_ao = "audio" in ch.group.lower() or "music" in ch.group.lower()
     if (
       config.validation.check_audio_language
@@ -481,31 +812,33 @@ def reconcile_rough_mapping(
           if not compat:
             slot_bad.add(sid)
         audio_bad_by_lang[lang_key] = slot_bad
-      invalid_by_chno[ch.chno] = set(slot_bad)
+      invalid_by_cid[ch.channel_id] = set(slot_bad)
     else:
-      invalid_by_chno[ch.chno] = set(globally_invalid_ids)
+      invalid_by_cid[ch.channel_id] = set(globally_invalid_ids)
 
-  multipass_by_chno = {
-    mc_row.channel.chno: mc_row.candidates
-    for mc_row in matcher.match_lineup(
-      lineup.channels,
+  multipass_by_cid = {
+    mc_row.channel.channel_id: mc_row.candidates
+    for mc_row in active_matcher.match_lineup(
+      unique_channels,
       max_candidates=max_cands,
-      invalid_stream_ids_by_chno=invalid_by_chno,
+      invalid_stream_ids_by_channel=invalid_by_cid,
     )
   }
 
   pipe_acct = config.pipeline_account
   pipe_secret = pipe_acct.upstream_password if pipe_acct is not None else ""
 
-  for ch in lineup.channels:
-    pinned_id = effective_pins.get(ch.chno)
-    if pinned_id is None and ch.sd_chno is not None:
+  for ch in unique_channels:
+    pinned_id = effective_pins.get(ch.channel_id)
+    if pinned_id is None and single_lu_mode:
+      pinned_id = effective_pins.get(ch.chno)
+    if pinned_id is None and single_lu_mode and ch.sd_chno is not None:
       pinned_id = effective_pins.get(ch.sd_chno)
     allow_audio_only = (
       "audio" in ch.group.lower() or "music" in ch.group.lower()
     )
 
-    matched = multipass_by_chno.get(ch.chno, [])
+    matched = multipass_by_cid.get(ch.channel_id, [])
     cand_records: list[CandidateRecord] = []
     for mc in matched:
       val_status, prev_probe = prior_validation.get(
@@ -588,7 +921,7 @@ def reconcile_rough_mapping(
       )
     )
 
-    prior_slot = prev_slots.get(ch.chno)
+    prior_slot = prev_channels.get(ch.channel_id)
     slot = _reconcile_single_slot(
       ch=ch,
       candidates=cand_records,
@@ -597,7 +930,7 @@ def reconcile_rough_mapping(
       catalog_ids=catalog_ids,
       hysteresis=hysteresis,
     )
-    new_slots[ch.chno] = slot
+    new_channels[ch.channel_id] = slot
 
     # Update summary counters
     sel = slot.selected_candidate()
@@ -622,12 +955,12 @@ def reconcile_rough_mapping(
       summary.candidates_updated_slots += 1
 
   doc = MappingDocument(
-    lineup_id=lineup.lineup_id,
-    provider=lineup.provider,
-    market=lineup.market,
+    lineup_id=primary_lu.lineup_id,
+    provider=primary_lu.provider,
+    market=primary_lu.market,
     created_at=base_created,
     updated_at=now,
-    slots=new_slots,
+    channels=new_channels,
     last_summary=summary,
   )
   summary.unique_candidate_streams = len(doc.unique_candidate_stream_ids())
@@ -653,6 +986,8 @@ def _reconcile_single_slot(
   ) -> ChannelMappingSlot:
     return ChannelMappingSlot(
       chno=ch.chno,
+      channel_number=ch.channel_number,
+      channel_id=ch.channel_id,
       sd_chno=ch.sd_chno,
       name=ch.name,
       group=ch.group,
@@ -744,7 +1079,9 @@ def _reconcile_single_slot(
     if prev_in_cands.validation_status == "valid"
     else old_slot.preferred_source
   )
-  kept_source = kept_source if kept_source != "none" else "rough_match"
+  kept_source = (
+    kept_source if kept_source not in {"none", "pinned"} else "rough_match"
+  )
 
   if top.stream_id == prev_id:
     return _slot(
@@ -859,7 +1196,7 @@ def _sync_slot_validation(
 
 async def validate_mapping_candidates(
   doc: MappingDocument,
-  lineup: CableLineup,
+  lineup: CableLineup | Sequence[CableLineup],
   config: AppConfig,
   account: XtreamAccountInfo | None = None,
   *,
@@ -875,13 +1212,33 @@ async def validate_mapping_candidates(
   Never probes the full raw catalog on disk.
   """
   active_validator = validator or StreamValidator(config, account)
-  lineup_by_no = {ch.chno: ch for ch in lineup.channels}
+  lineups_seq = [lineup] if isinstance(lineup, CableLineup) else list(lineup)
+  sync_pins_fn = getattr(active_validator, "sync_lineup_pins", None)
+  if callable(sync_pins_fn):
+    sync_pins_fn(
+      lineups_seq,
+      {
+        cid: slot.pinned_stream_id
+        for cid, slot in doc.channels.items()
+        if slot.pinned_stream_id is not None
+      },
+    )
+  chan_by_id = {
+    ch.channel_id: ch for ch in merge_lineups_unique_channels(lineups_seq)
+  }
 
   mappings_to_probe: list[MappedChannel] = []
-  slot_by_chno: dict[int, ChannelMappingSlot] = {}
+  slot_by_cid: dict[str, ChannelMappingSlot] = {}
 
-  for chno in sorted(doc.slots):
-    slot = doc.slots[chno]
+  ordered_cids = sorted(
+    doc.channels,
+    key=lambda cid: (
+      dial_sort_key(doc.channels[cid].chno, doc.channels[cid].channel_number),
+      cid,
+    ),
+  )
+  for cid in ordered_cids:
+    slot = doc.channels[cid]
     if not slot.candidates:
       continue
     if (
@@ -891,14 +1248,17 @@ async def validate_mapping_candidates(
     ):
       continue
 
-    ch = lineup_by_no.get(chno) or LineupChannel(
+    ch = chan_by_id.get(cid) or LineupChannel(
       chno=slot.chno,
+      channel_number=slot.channel_number,
+      channel_id=cid,
       sd_chno=slot.sd_chno,
       name=slot.name,
       group=slot.group,
       language=slot.language,
       callsign=slot.callsign,
       tvg_id=slot.tvg_id,
+      gracenote_station_id=slot.gracenote_station_id,
     )
     mappings_to_probe.append(
       MappedChannel(
@@ -906,7 +1266,7 @@ async def validate_mapping_candidates(
         candidates=[c.to_match_candidate() for c in slot.candidates],
       )
     )
-    slot_by_chno[chno] = slot
+    slot_by_cid[cid] = slot
 
   if not mappings_to_probe:
     return 0
@@ -916,7 +1276,7 @@ async def validate_mapping_candidates(
   def _wrapped_done(
     mapped: MappedChannel, done_count: int, total_count: int
   ) -> None:
-    sl = slot_by_chno.get(mapped.channel.chno)
+    sl = slot_by_cid.get(mapped.channel.channel_id)
     if sl is not None:
       _sync_slot_validation(
         sl,
@@ -938,9 +1298,9 @@ async def validate_mapping_candidates(
     mappings_to_probe, on_channel_done=_wrapped_done
   )
 
-  # Final sync pass across all probed slots
+  # Final sync pass across all probed channels
   for mapped in mappings_to_probe:
-    sl = slot_by_chno.get(mapped.channel.chno)
+    sl = slot_by_cid.get(mapped.channel.channel_id)
     if sl is not None:
       _sync_slot_validation(
         sl,
@@ -959,13 +1319,18 @@ def mapping_document_to_mapped_channels(
   doc: MappingDocument,
   lineup: CableLineup,
 ) -> list[MappedChannel]:
-  """Phase (5) bridge: convert MappingDocument slots to MappedChannel items.
-
-  Prepares surviving channels for Extended M3U8 export.
-  """
+  """Phase (5) bridge: project global `MappingDocument` onto lineup slots."""
   out: list[MappedChannel] = []
+  allow_chno_fallback = doc.schema_version < 2 and (
+    not doc.lineup_id or doc.lineup_id == lineup.lineup_id
+  )
+  by_chno_fallback: dict[int, ChannelMappingSlot] | None = None
   for ch in lineup.channels:
-    slot = doc.slots.get(ch.chno)
+    slot = doc.channels.get(ch.channel_id)
+    if slot is None and allow_chno_fallback:
+      if by_chno_fallback is None:
+        by_chno_fallback = doc.slots
+      slot = by_chno_fallback.get(ch.chno)
     if slot is None:
       out.append(MappedChannel(channel=ch))
       continue

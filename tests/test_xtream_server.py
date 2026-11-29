@@ -1433,8 +1433,9 @@ async def test_short_epg_limit_clamping_and_unknown_stream_ids(
   observed_limits: list[int] = []
 
   async def _fake_short_provider(
-    chno: int, epg_id: str, lang: str, limit: int
+    chno: int, epg_id: str, lang: str, limit: int, channel_id: str = ""
   ) -> list[dict[str, object]]:
+    _ = channel_id
     observed_limits.append(limit)
     return [{"chno": chno, "epg_id": epg_id, "lang": lang, "limit": limit}]
 
@@ -1541,7 +1542,10 @@ async def test_xmltv_head_and_small_chunk_streaming_and_xtream_only_health(
         close_fn()
       closed_box["count"] += 1
 
-  async def _tiny_chunks_provider() -> Iterator[bytes] | None:
+  async def _tiny_chunks_provider(
+    lineup_key: str = "",
+  ) -> Iterator[bytes] | None:
+    _ = lineup_key
     return _ClosableXmltvChunks(
       db.iter_xmltv_chunks(snap, chunk_target_bytes=64, page_rows=2)
     )
@@ -1855,3 +1859,62 @@ async def test_multi_credential_xtream_passthrough_routing_and_concurrency(
       assert ("up_b", 410108) in upstream.stream_requests_by_user
     finally:
       await srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_m3u_export_strips_crlf_injection_from_channel_metadata(
+  tmp_path: Path,
+) -> None:
+  """Strip CR/LF from name, callsign, and category inside dynamic M3U8."""
+  xt_dir = tmp_path / "output" / "xtream"
+  xt_dir.mkdir(parents=True, exist_ok=True)
+  (xt_dir / "bellhop_xtream_playlist.json").write_text(
+    json.dumps(
+      {
+        "lineup_info": {"lineup_id": "CAN-1", "provider": "Cable"},
+        "live_categories": [
+          {"category_id": "1", "category_name": "News\r\n#EXTINF:0,Injected"}
+        ],
+        "live_streams": [
+          {
+            "num": 101,
+            "name": "Channel One\r\n#EXTVLCOPT:http-user-agent=evil",
+            "stream_id": 9101,
+            "stream_icon": "",
+            "epg_channel_id": "CH1.ca",
+            "category_id": "1",
+            "guide": {"callsign": "CH1\nEVIL"},
+          }
+        ],
+      }
+    ),
+    encoding="utf-8",
+  )
+  srv = XtreamPassthroughServer(
+    XtreamExportStore(xt_dir),
+    accounts=(make_test_account(xtream_username="u1", xtream_password="p1"),),
+    host="127.0.0.1",
+    port=0,
+  )
+  await srv.start()
+  try:
+    async with TestHttpClient(
+      base_url=f"http://127.0.0.1:{srv.bound_port}"
+    ) as client:
+      resp = await client.get(
+        "/get.php",
+        params={"username": "u1", "password": "p1", "type": "m3u_plus"},
+      )
+      assert resp.status_code == 200
+      lines = [ln for ln in resp.text.splitlines() if ln.strip()]
+      assert len(lines) == 4
+      assert lines[0].startswith("#EXTM3U")
+      assert lines[1].startswith("#PLAYLIST:")
+      assert lines[2].startswith("#EXTINF:")
+      assert "#EXTVLCOPT:" in lines[2]
+      assert not any(
+        ln.startswith("#EXTVLCOPT:") or ln.startswith("#EXTINF:0,Injected")
+        for ln in lines
+      )
+  finally:
+    await srv.stop()

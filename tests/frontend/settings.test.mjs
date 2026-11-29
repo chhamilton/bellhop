@@ -381,6 +381,132 @@ test("createSettingsController manages tabs, stream creds, and 3-box password ch
   }
 });
 
+test("createSettingsController renders and updates Xtream API lineup selector", async () => {
+  const doc = new FakeDocument();
+  const elPlayerOverlay = doc.createElement("div");
+  elPlayerOverlay.hidden = true;
+  const elSettingsOverlay = doc.createElement("div");
+  elSettingsOverlay.hidden = true;
+  const elSettingsBody = doc.createElement("div");
+  const elSettingsStatus = doc.createElement("div");
+  elSettingsOverlay.appendChild(elSettingsBody);
+  elSettingsOverlay.appendChild(elSettingsStatus);
+  doc.body.appendChild(elPlayerOverlay);
+  doc.body.appendChild(elSettingsOverlay);
+
+  const postedLineups = [];
+  let currentXtreamLineup = "bell_fibe";
+
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origFetch = globalThis.fetch;
+  globalThis.document = doc;
+  globalThis.window = {
+    setTimeout(fn) {
+      fn();
+      return 1;
+    },
+    confirm: () => true,
+  };
+  globalThis.fetch = async (url, init = {}) => {
+    if (url === "/api/account/lineup" && init.method === "POST") {
+      const parsed = JSON.parse(init.body);
+      postedLineups.push(parsed.lineup);
+      if (parsed.lineup === "bad_key") {
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({ error: "Unknown lineup 'bad_key'." }),
+        };
+      }
+      currentXtreamLineup = parsed.lineup;
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        account_id: "alice",
+        email: "alice@example.com",
+        xtream_username: "ab12cd34",
+        xtream_password: "ef56gh78",
+        xtream_lineup: currentXtreamLineup,
+        effective_xtream_lineup: currentXtreamLineup || "bell_fibe",
+        available_lineups: [
+          {
+            key: "bell_fibe",
+            label: "Bell Fibe MTL",
+            lineup_id: "CAN-0000001-X",
+            provider: "Bell Fibe",
+            market: "Montreal",
+            channel_count: 10,
+            is_default: true,
+          },
+          {
+            key: "directv_vt",
+            label: "DirecTV Metro",
+            lineup_id: "USA-DITV500-X",
+            provider: "DIRECTV",
+            market: "Metro",
+            channel_count: 12,
+            is_default: false,
+          },
+        ],
+        player_urls: {
+          xtream_server_url: "http://127.0.0.1:8080",
+          m3u_url: "http://127.0.0.1:8080/get.php?username=ab12cd34&password=ef56gh78&type=m3u_plus&output=ts",
+          m3u_hls_url: "http://127.0.0.1:8080/get.php?username=ab12cd34&password=ef56gh78&type=m3u_plus&output=hls",
+          xmltv_url: "http://127.0.0.1:8080/xmltv.php?username=ab12cd34&password=ef56gh78",
+        },
+      }),
+    };
+  };
+
+  try {
+    const ctrl = createSettingsController({
+      elPlayerOverlay,
+      elSettingsBtn: doc.createElement("button"),
+      elSettingsOverlay,
+      elSettingsBackdrop: null,
+      elSettingsCloseBtn: null,
+      elSettingsEmailBadge: null,
+      elSettingsBody,
+      elSettingsStatus,
+      elSettingsReloadBtn: null,
+      redirectToLogin: () => {},
+    });
+    await ctrl.openSettingsDrawer();
+    const sel = doc.getElementById("acct-xtream-lineup-select");
+    assert.ok(sel !== null);
+    assert.equal(sel.value, "bell_fibe");
+
+    sel.value = "directv_vt";
+    await elSettingsBody.dispatch("change", { target: sel });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(postedLineups, ["directv_vt"]);
+    assert.equal(doc.getElementById("acct-xtream-lineup-select").value, "directv_vt");
+    assert.equal(elSettingsStatus.className, "settings-status is-ok");
+
+    // Resetting to empty sends `null` (server default)
+    const sel2 = doc.getElementById("acct-xtream-lineup-select");
+    sel2.value = "";
+    await elSettingsBody.dispatch("change", { target: sel2 });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(postedLineups, ["directv_vt", null]);
+
+    // Error response reverts selection cleanly
+    const sel3 = doc.getElementById("acct-xtream-lineup-select");
+    sel3.value = "bad_key";
+    await elSettingsBody.dispatch("change", { target: sel3 });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(sel3.value, "");
+    assert.equal(elSettingsStatus.className, "settings-status is-error");
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.fetch = origFetch;
+  }
+});
+
 test("createSettingsController renders disabled notice when xtream_server_url is empty", async () => {
   const doc = new FakeDocument();
   const elPlayerOverlay = doc.createElement("div");

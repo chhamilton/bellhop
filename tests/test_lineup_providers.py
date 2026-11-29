@@ -1,6 +1,6 @@
 """Tests for the pluggable `LineupProvider` interface and backends.
 
-Covers `TvGuideLineupProvider` and `SchedulesDirectLineupProvider`.
+Covers `SchedulesDirectLineupProvider` and `YamlLineupProvider`.
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ from bellhop.config import (
 )
 from bellhop.pipeline.iptv_org import IptvOrgIndex
 from bellhop.pipeline.lineup_retriever import (
+  LineupRetrieverError,
   build_default_providers,
-  discover_provider_lineups,
   retrieve_cable_lineup,
   select_lineup_provider,
 )
@@ -29,7 +29,6 @@ from bellhop.pipeline.matcher import ChannelMatcher
 from bellhop.pipeline.models import XtreamStream
 from bellhop.pipeline.providers import (
   SchedulesDirectLineupProvider,
-  TvGuideLineupProvider,
   YamlLineupProvider,
   hash_sd_password,
 )
@@ -37,159 +36,134 @@ from tests.http_mock import MockHttpServer
 
 
 @pytest.mark.asyncio
-async def test_tvguide_provider_discovery_retrieval_pairing_and_matching(
+async def test_schedules_direct_provider_discovery_pairing_and_matching(
   tmp_path: Path,
 ) -> None:
-  def tvguide_handler(req: web.Request) -> web.Response:
+  def sd_handler(req: web.Request) -> web.Response:
     path = req.path
-    if path.endswith("/serviceproviders/country/CAN/web"):
-      return web.json_response(
-        {
-          "data": {
-            "country": "CAN",
-            "items": [
-              {
-                "id": 9100000001,
-                "name": "Bell Fibe TV - Montreal (Digital)",
-                "city": "Montreal",
-                "state": "QC",
-                "type": "cable",
-              },
-              {
-                "id": 9100000002,
-                "name": "Videotron - Montreal (Digital)",
-                "city": "Montreal",
-                "state": "QC",
-                "type": "cable",
-              },
-              {
-                "id": 9100009999,
-                "name": "Rogers - Toronto (Digital)",
-                "city": "Toronto",
-                "state": "ON",
-                "type": "cable",
-              },
-            ],
-          }
-        }
-      )
-    if path.endswith("/serviceproviders/zipcode/10001/web"):
-      return web.json_response(
-        {
-          "data": {
-            "zipcode": "10001",
-            "items": [
-              {
-                "id": 9133001919,
-                "name": "Astound - Manhattan (Digital)",
-                "city": "New York",
-                "state": "NY",
-                "type": "cable",
-              }
-            ],
-          }
-        }
-      )
-    if path.endswith("/serviceprovider/9100000001/web"):
-      return web.json_response(
-        {
-          "data": {
-            "item": {
-              "id": 9100000001,
-              "name": "Bell Fibe TV - Montreal (Digital)",
-              "city": "Montreal",
-              "state": "QC",
-              "type": "cable",
+    if path == "/token":
+      return web.json_response({"code": 0, "token": "sd-tok-main"})
+    if path == "/headends":
+      country = req.query.get("country", "")
+      postal = req.query.get("postalcode", "")
+      if country == "CAN" and postal.startswith("H3B"):
+        return web.json_response(
+          [
+            {
+              "location": "Montreal, QC",
+              "lineups": [
+                {
+                  "lineup": "CAN-0000001-X",
+                  "name": "Bell Fibe TV - Montreal (Digital)",
+                },
+                {
+                  "lineup": "CAN-0000002-X",
+                  "name": "Videotron Helix - Montreal (Digital)",
+                },
+              ],
             }
-          }
-        }
-      )
-    if path.endswith("/serviceprovider/9100000001/sources/web"):
+          ]
+        )
+      if country == "USA" and postal == "10001":
+        return web.json_response(
+          [
+            {
+              "location": "New York, NY",
+              "lineups": [
+                {
+                  "lineup": "USA-NY10001-X",
+                  "name": "Astound - Manhattan (Digital)",
+                }
+              ],
+            }
+          ]
+        )
+      return web.json_response([])
+    if path == "/lineups":
       return web.json_response(
         {
-          "data": {
-            "items": [
-              {
-                "fullName": "CBFT Montreal, Quebec (Radio-Canada)",
-                "name": "CBFT",
-                "number": "101",
-                "sourceId": 9200011674,
-                "networkName": None,
-                "logo": "/provider/8/4/8-cbft.png",
-              },
-              {
-                "fullName": "CBFT Montreal, Quebec (Radio-Canada)",
-                "name": "CBFT",
-                "number": "1101",
-                "sourceId": 9200011674,
-                "networkName": None,
-                "logo": "/provider/8/4/8-cbft.png",
-              },
-              {
-                "fullName": "Reseau Des Sports Channel 11 (Canada)",
-                "name": "RDS",
-                "number": "108",
-                "sourceId": 9233000418,
-                "networkName": None,
-                "logo": "/provider/8/4/8-rds.png",
-              },
-              {
-                "fullName": "Reseau Des Sports Channel 11 HD (Canada)",
-                "name": "RDSHD",
-                "number": "1108",
-                "sourceId": 9266072913,
-                "networkName": None,
-                "logo": "/provider/8/4/8-rds.png",
-              },
-              {
-                "fullName": "RDS2 HD (Canada)",
-                "name": "RDS2HD",
-                "number": "1109",
-                "sourceId": 9233011769,
-                "networkName": None,
-                "logo": "/provider/8/4/8-rds2.png",
-              },
-            ]
-          }
+          "code": 0,
+          "lineups": [
+            {
+              "lineup": "CAN-0000001-X",
+              "name": "Bell Fibe TV - Montreal (Digital)",
+              "location": "Montreal, QC",
+            }
+          ],
+        }
+      )
+    if path == "/lineups/CAN-0000001-X":
+      return web.json_response(
+        {
+          "metadata": {
+            "lineup": "CAN-0000001-X",
+            "location": "Montreal, QC",
+            "transport": "Cable",
+          },
+          "map": [
+            {"stationID": "11674", "channel": "101"},
+            {"stationID": "11674", "channel": "1101"},
+            {"stationID": "14873", "channel": "108"},
+            {"stationID": "67291", "channel": "1108"},
+            {"stationID": "11769", "channel": "1109"},
+          ],
+          "stations": [
+            {
+              "stationID": "11674",
+              "name": "CBFT Montreal, Quebec (Radio-Canada)",
+              "callsign": "CBFT",
+              "broadcastLanguage": ["fr"],
+            },
+            {
+              "stationID": "14873",
+              "name": "Reseau Des Sports Channel 11 (Canada)",
+              "callsign": "RDS",
+              "broadcastLanguage": ["fr"],
+            },
+            {
+              "stationID": "67291",
+              "name": "Reseau Des Sports Channel 11 HD (Canada)",
+              "callsign": "RDSHD",
+              "broadcastLanguage": ["fr"],
+              "isHD": True,
+            },
+            {
+              "stationID": "11769",
+              "name": "RDS2 HD (Canada)",
+              "callsign": "RDS2HD",
+              "broadcastLanguage": ["fr"],
+              "isHD": True,
+            },
+          ],
         }
       )
     return web.Response(status=404)
 
   async with (
-    MockHttpServer(tvguide_handler) as mock,
+    MockHttpServer(sd_handler) as mock,
     mock.new_session() as client,
   ):
-    tvg = TvGuideLineupProvider(
-      base_url=f"{mock.base_url}/tvschedules/tvguide",
+    sd = SchedulesDirectLineupProvider(
+      username="u",
+      password="p",
+      base_url=mock.base_url,
+      token_cache_path=tmp_path / "sd_tok.json",
       client=client,
     )
 
-    # 1. Discover Canadian providers narrowed automatically by H3B Montreal FSA
-    ca_headends = await tvg.discover_lineups(
-      country="CAN", postal_code="H3B 1A1"
-    )
-    assert [h.lineup_id for h in ca_headends] == [
-      "TVG-9100000001",
-      "TVG-9100000002",
-    ]
-
-    # 2. Discover US providers by 5-digit ZIP code
-    us_headends = await tvg.discover_lineups(postal_code="10001")
-    assert [h.lineup_id for h in us_headends] == ["TVG-9133001919"]
-
-    # 3. Retrieve lineup via Phase (1) `retrieve_cable_lineup` + verify SD/HD
-    #    pairing & monthly cache
+    # Retrieve lineup via Phase (1) `retrieve_cable_lineup` + verify SD/HD
+    # pairing & monthly cache
     cfg = AppConfig(
       project_root=tmp_path,
       lineup=LineupConfig(
-        backend="tvguide",
-        lineup_id="TVG-9100000001",
+        backend="schedules_direct",
+        lineup_id="CAN-0000001-X",
         postal_code="H3B",
       ),
       state=StateConfig(state_dir=Path("state")),
     )
-    res1 = await retrieve_cable_lineup(cfg, providers=[tvg])
-    assert res1.backend == "tvguide"
+    res1 = await retrieve_cable_lineup(cfg, providers=[sd])
+    assert res1.backend == "schedules_direct"
     assert not res1.from_cache
     assert res1.lineup.provider == "Bell Fibe TV - Montreal (Digital)"
     # 5 raw slots (101, 1101, 108, 1108, 1109) paired into 3 unique networks
@@ -211,11 +185,11 @@ async def test_tvguide_provider_discovery_retrieval_pairing_and_matching(
     )
 
     # Second call reuses monthly snapshot
-    res2 = await retrieve_cable_lineup(cfg, providers=[tvg])
+    res2 = await retrieve_cable_lineup(cfg, providers=[sd])
     assert res2.from_cache
 
     # 4. Verify Phase (3) ChannelMatcher matches raw IPTV streams against
-    #    dynamic TVGuide channels
+    #    dynamic Gracenote channels
     matcher = ChannelMatcher(
       [
         XtreamStream(
@@ -380,22 +354,10 @@ async def test_schedules_direct_provider_auth_reauth_auto_add_and_retrieval(
       state=StateConfig(state_dir=Path("state")),
     )
 
-    # 1. Headend discovery strips space from H3B 1A1 and re-authenticates
-    #    expired token
-    discovered = await discover_provider_lineups(
-      cfg,
-      backend="schedules_direct",
-      country="CAN",
-      postal_code="H3B 1A1",
-      providers=[sd],
-    )
-    assert len(discovered) == 1
-    assert discovered[0].lineup_id == "CAN-0000002-X"
-    assert state["token_calls"] == 1
-
-    # 2. Lineup retrieval auto-subscribes (`PUT /lineups/CAN-0000002-X`) and
-    #    pairs 108 + 1108
+    # 1. Lineup retrieval re-authenticates expired token, auto-subscribes
+    #    (`PUT /lineups/CAN-0000002-X`), and pairs 108 + 1108
     res = await retrieve_cable_lineup(cfg, providers=[sd])
+    assert state["token_calls"] == 1
     assert res.backend == "schedules_direct"
     assert state["added_lineup"] is True
     assert len(res.lineup.channels) == 2
@@ -422,11 +384,15 @@ def test_provider_selection_registry_routing(tmp_path: Path) -> None:
   )
   providers = build_default_providers(cfg)
 
-  assert isinstance(
+  with pytest.raises(LineupRetrieverError):
     select_lineup_provider(
       "TVG-9100000001", backend_hint="auto", providers=providers
+    )
+  assert isinstance(
+    select_lineup_provider(
+      "CAN-0000001-X", backend_hint="auto", providers=providers
     ),
-    TvGuideLineupProvider,
+    SchedulesDirectLineupProvider,
   )
   assert isinstance(
     select_lineup_provider(
@@ -591,3 +557,85 @@ async def test_schedules_direct_real_world_pairing_and_ota_feed_enrichment(
     assert by_no[1101].tvg_id == "IciRadioCanadaTele.ca"
     assert by_no[1111].sd_chno == 111
     assert by_no[1554].sd_chno == 554
+
+
+@pytest.mark.asyncio
+async def test_retrieve_cable_lineup_filters_excluded_channels_post_pairing_without_cache_poisoning(
+  tmp_path: Path,
+) -> None:
+  """Verify cached lineups store unfiltered slots & apply cfg exclusions."""
+  yam_path = tmp_path / "sample.yaml"
+  yam_path.write_text(
+    """\
+lineup_id: "CAN-0000099-X"
+provider: "Pair Provider"
+market: "Test"
+channels:
+  - chno: 101
+    name: "News SD"
+    callsign: "NEWS"
+    group: "News"
+    language: "en"
+  - chno: 1101
+    sd_chno: 101
+    name: "News HD"
+    callsign: "NEWSHD"
+    group: "News"
+    language: "en"
+  - chno: 901
+    name: "Music Lounge"
+    callsign: "MUS"
+    group: "Music & Audio"
+    language: "en"
+""",
+    encoding="utf-8",
+  )
+
+  # Run 1 caches unfiltered snapshot while returning filtered channels for cfg1.
+  cfg_excl_music = AppConfig(
+    project_root=tmp_path,
+    state=StateConfig(state_dir=tmp_path / "state"),
+    lineup=LineupConfig(
+      backend="yaml",
+      lineup_id="CAN-0000099-X",
+      file=yam_path,
+      numbering_mode="hd",
+      exclude_audio=True,
+      excluded_channels={101},
+    ),
+  )
+  res1 = await retrieve_cable_lineup(cfg_excl_music)
+  assert [c.chno for c in res1.lineup.channels] == []
+
+  # Run 2 reads the SAME unfiltered cache -> returns all 3 unfiltered slots.
+  cfg_unfiltered = AppConfig(
+    project_root=tmp_path,
+    state=StateConfig(state_dir=tmp_path / "state"),
+    lineup=LineupConfig(
+      backend="yaml",
+      lineup_id="CAN-0000099-X",
+      file=yam_path,
+      numbering_mode="hd",
+      exclude_audio=False,
+      excluded_channels=set(),
+    ),
+  )
+  res2 = await retrieve_cable_lineup(cfg_unfiltered)
+  assert res2.from_cache is True
+  assert sorted(c.chno for c in res2.lineup.channels) == [101, 901, 1101]
+
+  # Post-pairing `excluded_channels={101}` in `normalize_provider_slots` also
+  # excludes paired HD channel `1101` (`sd_chno=101`).
+  from bellhop.pipeline.providers import (
+    RawProviderSlot,
+    normalize_provider_slots,
+  )
+
+  paired_excluded = normalize_provider_slots(
+    [
+      RawProviderSlot(chno=101, raw_name="News SD", callsign="NEWS"),
+      RawProviderSlot(chno=1101, raw_name="News HD", callsign="NEWSHD"),
+    ],
+    excluded_channels={101},
+  )
+  assert paired_excluded == []

@@ -8,12 +8,20 @@ category synthesis, and mtime caching live in one place.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Generic, TypeVar
+
+from bellhop.common.dial import (
+  default_channel_number,
+  dial_sort_key,
+  resolve_channel_id,
+)
 
 BUNDLE_FILENAMES: tuple[str, str] = (
   "bellhop_xtream_playlist.json",
@@ -157,8 +165,32 @@ class ExportStreamRecord:
   quality_tier: str
   gracenote_station_id: str
   direct_source: str
+  channel_number: str = ""
+  channel_id: str = ""
   fallback_sources: tuple[str, ...] = ()
   fallback_stream_ids: tuple[int, ...] = ()
+
+  def __post_init__(self) -> None:
+    if not self.channel_number:
+      self.channel_number = default_channel_number(self.num)
+    if not self.channel_id:
+      self.channel_id = resolve_channel_id(
+        channel_id=self.channel_id,
+        gracenote_station_id=self.gracenote_station_id,
+        epg_channel_id=self.epg_channel_id,
+        chno=self.num,
+      )
+
+
+@dataclass(frozen=True, slots=True)
+class LineupBundleSpec:
+  """Descriptor binding a configured lineup key to its export directory."""
+
+  key: str
+  label: str
+  lineup_id: str
+  xtream_dir: Path
+  is_default: bool = False
 
 
 @dataclass(slots=True)
@@ -193,12 +225,23 @@ class ExportBundleReader:
     extra_watched_files: Sequence[Path] = (),
   ) -> None:
     self.xtream_dir = xtream_dir.resolve()
-    self.fallback_xmltv_url = fallback_xmltv_url.strip()
+    self._fallback_xmltv_url = fallback_xmltv_url.strip()
     self._fallback_xmltv_url_provider = fallback_xmltv_url_provider
     self._extra_watched_files = tuple(p.resolve() for p in extra_watched_files)
+    self._lock = threading.RLock()
     self._cached_sig: tuple[float, ...] = ()
     self._cached_bundle: ExportBundleData | None = None
     self._cached_fallback: str = ""
+
+  @property
+  def fallback_xmltv_url(self) -> str:
+    with self._lock:
+      return self._fallback_xmltv_url
+
+  @fallback_xmltv_url.setter
+  def fallback_xmltv_url(self, value: str) -> None:
+    with self._lock:
+      self._fallback_xmltv_url = value.strip()
 
   def _resolve_fallback_xmltv_url(self, explicit: str = "") -> str:
     direct = explicit.strip()
@@ -206,7 +249,7 @@ class ExportBundleReader:
       return direct
     if self._fallback_xmltv_url_provider is not None:
       return self._fallback_xmltv_url_provider().strip()
-    return self.fallback_xmltv_url
+    return self._fallback_xmltv_url
 
   def read_cached(
     self,
@@ -215,21 +258,22 @@ class ExportBundleReader:
     fallback_xmltv_url: str = "",
   ) -> tuple[tuple[float, ...], ExportBundleData]:
     """Return `(signature, bundle_data)`, reloading on mtime changes."""
-    sig = self.compute_signature()
-    eff_fallback = self._resolve_fallback_xmltv_url(fallback_xmltv_url)
-    if (
-      not force_reload
-      and self._cached_bundle is not None
-      and sig == self._cached_sig
-      and self._cached_fallback == eff_fallback
-      and (not eff_fallback or bool(self._cached_bundle.xmltv_url))
-    ):
-      return sig, self._cached_bundle
-    bundle = self.read(fallback_xmltv_url=eff_fallback)
-    self._cached_sig = sig
-    self._cached_bundle = bundle
-    self._cached_fallback = eff_fallback
-    return sig, bundle
+    with self._lock:
+      sig = self.compute_signature()
+      eff_fallback = self._resolve_fallback_xmltv_url(fallback_xmltv_url)
+      if (
+        not force_reload
+        and self._cached_bundle is not None
+        and sig == self._cached_sig
+        and self._cached_fallback == eff_fallback
+        and (not eff_fallback or bool(self._cached_bundle.xmltv_url))
+      ):
+        return sig, self._cached_bundle
+      bundle = self.read(fallback_xmltv_url=eff_fallback)
+      self._cached_sig = sig
+      self._cached_bundle = bundle
+      self._cached_fallback = eff_fallback
+      return sig, bundle
 
   def watched_files(self) -> list[Path]:
     """Return ordered list of files whose mtimes control hot-reload caching."""
@@ -443,6 +487,14 @@ class ExportBundleReader:
       else:
         category_ids = (1,)
 
+      raw_chno_label = guide.get("channel_number") or entry.get(
+        "channel_number"
+      )
+      channel_number = default_channel_number(
+        num,
+        str(raw_chno_label) if raw_chno_label is not None else None,
+      )
+
       streams.append(
         ExportStreamRecord(
           num=num,
@@ -462,7 +514,7 @@ class ExportBundleReader:
           category_id=cat_id,
           category_ids=category_ids,
           category_name=cat_name,
-          custom_sid=str(entry.get("custom_sid") or num),
+          custom_sid=str(entry.get("custom_sid") or channel_number),
           tv_archive=int(entry.get("tv_archive") or 0),
           tv_archive_duration=int(entry.get("tv_archive_duration") or 0),
           language=str(
@@ -471,11 +523,21 @@ class ExportBundleReader:
           quality_tier=str(guide.get("quality_tier") or "unknown"),
           gracenote_station_id=gn_sid,
           direct_source=str(entry.get("direct_source") or "").strip(),
+          channel_number=channel_number,
+          channel_id=resolve_channel_id(
+            channel_id=str(
+              entry.get("channel_id") or guide.get("channel_id") or ""
+            ),
+            gracenote_station_id=gn_sid,
+            epg_channel_id=epg_id,
+            chno=num,
+          ),
           fallback_sources=fallbacks,
           fallback_stream_ids=fallback_ids,
         )
       )
 
+    streams.sort(key=lambda s: dial_sort_key(s.num, s.channel_number))
     raw_fmts = user_info.get("allowed_output_formats")
     allowed_formats = (
       tuple(str(f) for f in raw_fmts if f)
@@ -500,3 +562,361 @@ class ExportBundleReader:
       streams=streams,
       loaded_at=now,
     )
+
+
+class MultiExportBundleReader:
+  """Cache manager spanning one or more configured lineup export directories."""
+
+  def __init__(
+    self,
+    specs: Sequence[LineupBundleSpec] = (),
+    *,
+    specs_provider: Callable[[], Sequence[LineupBundleSpec]] | None = None,
+    fallback_xmltv_url: str = "",
+    fallback_xmltv_url_provider: Callable[[], str] | None = None,
+    extra_watched_files: Sequence[Path] = (),
+    default_xtream_dir: Path | None = None,
+  ) -> None:
+    self._static_specs = tuple(specs)
+    self._specs_provider = specs_provider
+    self._fallback_xmltv_url = fallback_xmltv_url.strip()
+    self._fallback_xmltv_url_provider = fallback_xmltv_url_provider
+    self._extra_watched_files = tuple(extra_watched_files)
+    self._default_xtream_dir = (
+      default_xtream_dir.resolve()
+      if default_xtream_dir is not None
+      else Path("output/xtream").resolve()
+    )
+    self._lock = threading.RLock()
+    self._readers: dict[tuple[str, Path], ExportBundleReader] = {}
+
+  @property
+  def fallback_xmltv_url(self) -> str:
+    with self._lock:
+      return self._fallback_xmltv_url
+
+  @fallback_xmltv_url.setter
+  def fallback_xmltv_url(self, value: str) -> None:
+    cleaned = value.strip()
+    with self._lock:
+      self._fallback_xmltv_url = cleaned
+      for reader in self._readers.values():
+        reader.fallback_xmltv_url = cleaned
+
+  def specs(self) -> tuple[LineupBundleSpec, ...]:
+    """Return active lineup bundle specifications in configured order."""
+    raw = (
+      tuple(self._specs_provider())
+      if self._specs_provider is not None
+      else self._static_specs
+    )
+    if raw:
+      return raw
+    return (
+      LineupBundleSpec(
+        key="default",
+        label="",
+        lineup_id="",
+        xtream_dir=self._default_xtream_dir,
+        is_default=True,
+      ),
+    )
+
+  @staticmethod
+  def _default_key_from(active: tuple[LineupBundleSpec, ...]) -> str:
+    for spec in active:
+      if spec.is_default:
+        return spec.key
+    return active[0].key
+
+  @classmethod
+  def _resolve_key_from(
+    cls, active: tuple[LineupBundleSpec, ...], requested: str | None = None
+  ) -> str:
+    cleaned = (requested or "").strip().lower()
+    if cleaned:
+      for spec in active:
+        if spec.key.lower() == cleaned:
+          return spec.key
+      for spec in active:
+        if spec.lineup_id and spec.lineup_id.strip().lower() == cleaned:
+          return spec.key
+    return cls._default_key_from(active)
+
+  @classmethod
+  def _spec_for_from(
+    cls, active: tuple[LineupBundleSpec, ...], requested: str | None = None
+  ) -> LineupBundleSpec:
+    resolved = cls._resolve_key_from(active, requested)
+    for spec in active:
+      if spec.key == resolved:
+        return spec
+    return active[0]
+
+  def default_key(self) -> str:
+    """Return the default lineup key."""
+    return self._default_key_from(self.specs())
+
+  def resolve_key(self, requested: str | None = None) -> str:
+    """Resolve `requested` lineup key or Gracenote ID, else default key."""
+    return self._resolve_key_from(self.specs(), requested)
+
+  def spec_for(self, requested: str | None = None) -> LineupBundleSpec:
+    """Return the resolved `LineupBundleSpec` for `requested`."""
+    return self._spec_for_from(self.specs(), requested)
+
+  def _reader_for_spec_locked(
+    self,
+    spec: LineupBundleSpec,
+    active: tuple[LineupBundleSpec, ...],
+  ) -> ExportBundleReader:
+    active_cache_keys = {(s.key, s.xtream_dir.resolve()) for s in active}
+    for dead_key in list(self._readers):
+      if dead_key not in active_cache_keys:
+        self._readers.pop(dead_key, None)
+
+    cache_key = (spec.key, spec.xtream_dir.resolve())
+    reader = self._readers.get(cache_key)
+    if reader is None:
+      reader = ExportBundleReader(
+        spec.xtream_dir,
+        fallback_xmltv_url=self._fallback_xmltv_url,
+        fallback_xmltv_url_provider=self._fallback_xmltv_url_provider,
+        extra_watched_files=self._extra_watched_files,
+      )
+      self._readers[cache_key] = reader
+    return reader
+
+  def reader_for(self, requested: str | None = None) -> ExportBundleReader:
+    """Return the cached `ExportBundleReader` for `requested` lineup."""
+    with self._lock:
+      active = self.specs()
+      spec = self._spec_for_from(active, requested)
+      return self._reader_for_spec_locked(spec, active)
+
+  def read_all_cached(
+    self, *, force_reload: bool = False
+  ) -> dict[str, tuple[LineupBundleSpec, tuple[float, ...], ExportBundleData]]:
+    """Read and cache all active lineup bundles keyed by lineup key."""
+    with self._lock:
+      active = self.specs()
+      spec_readers = [
+        (spec, self._reader_for_spec_locked(spec, active)) for spec in active
+      ]
+    out: dict[
+      str, tuple[LineupBundleSpec, tuple[float, ...], ExportBundleData]
+    ] = {}
+    for spec, reader in spec_readers:
+      sig, bundle = reader.read_cached(force_reload=force_reload)
+      out[spec.key] = (spec, sig, bundle)
+    return out
+
+
+TSnap = TypeVar("TSnap")
+
+
+class CachedBundleStore(Generic[TSnap]):
+  """Thread-safe mtime-cached snapshot manager over `ExportBundleReader`s."""
+
+  def __init__(
+    self,
+    *,
+    build_snapshot: Callable[[ExportBundleData], TSnap],
+    xtream_dir: Path | None = None,
+    fallback_xmltv_url: str = "",
+    bundle_reader: ExportBundleReader | None = None,
+    multi_reader: MultiExportBundleReader | None = None,
+    default_key: str = "default",
+    on_reload: Callable[[str, ExportBundleReader, TSnap, TSnap], None]
+    | None = None,
+  ) -> None:
+    resolved_dir = (
+      xtream_dir.resolve()
+      if xtream_dir is not None
+      else Path("output/xtream").resolve()
+    )
+    self.xtream_dir = resolved_dir
+    self.default_key_name = default_key
+    self._fallback_xmltv_url = fallback_xmltv_url.strip()
+    self._multi_reader = multi_reader
+    self._bundle_reader: ExportBundleReader | None = (
+      None
+      if multi_reader is not None
+      else (
+        bundle_reader
+        or ExportBundleReader(
+          resolved_dir,
+          fallback_xmltv_url=self._fallback_xmltv_url,
+        )
+      )
+    )
+    self._build_snapshot = build_snapshot
+    self._on_reload = on_reload
+    self._cache_lock = threading.RLock()
+    self._reload_lock = threading.RLock()
+    self._snapshots: dict[str, tuple[tuple[float, ...], TSnap]] = {}
+
+  @property
+  def multi_reader(self) -> MultiExportBundleReader | None:
+    return self._multi_reader
+
+  @property
+  def bundle_reader(self) -> ExportBundleReader | None:
+    return self._bundle_reader
+
+  @property
+  def fallback_xmltv_url(self) -> str:
+    with self._cache_lock:
+      if self._multi_reader is not None:
+        return self._multi_reader.fallback_xmltv_url
+      if self._bundle_reader is not None:
+        return self._bundle_reader.fallback_xmltv_url
+      return self._fallback_xmltv_url
+
+  @fallback_xmltv_url.setter
+  def fallback_xmltv_url(self, value: str) -> None:
+    cleaned = value.strip()
+    with self._cache_lock:
+      self._fallback_xmltv_url = cleaned
+      if self._multi_reader is not None:
+        self._multi_reader.fallback_xmltv_url = cleaned
+      elif self._bundle_reader is not None:
+        self._bundle_reader.fallback_xmltv_url = cleaned
+
+  def default_lineup_key(self) -> str:
+    """Return configured default lineup key."""
+    if self._multi_reader is not None:
+      return self._multi_reader.default_key()
+    return self.default_key_name
+
+  def resolve_lineup_key(self, requested: str | None = None) -> str:
+    """Resolve `requested` key or Gracenote ID to an active lineup key."""
+    if self._multi_reader is not None:
+      return self._multi_reader.resolve_key(requested)
+    return self.default_key_name
+
+  def reader_for(
+    self, lineup_key: str | None = None
+  ) -> tuple[str, ExportBundleReader]:
+    """Return `(resolved_key, ExportBundleReader)` for `lineup_key`."""
+    if self._multi_reader is not None:
+      active = self._multi_reader.specs()
+      key = self._multi_reader._resolve_key_from(active, lineup_key)
+      return key, self._multi_reader.reader_for(key)
+    assert self._bundle_reader is not None
+    return self.default_key_name, self._bundle_reader
+
+  def watched_files(self) -> list[Path]:
+    """Return watched paths of the primary reader."""
+    _key, reader = self.reader_for(None)
+    return reader.watched_files()
+
+  def cached_snapshots(self) -> dict[str, TSnap] | None:
+    """Return an instant copy of in-memory snapshots if populated."""
+    with self._cache_lock:
+      if not self._snapshots:
+        return None
+      return {k: entry[1] for k, entry in self._snapshots.items()}
+
+  def transform_cached_snapshots(
+    self, updater: Callable[[TSnap], TSnap]
+  ) -> bool:
+    """Apply an atomic copy-on-write update across cached snapshots."""
+    with self._cache_lock:
+      if not self._snapshots:
+        return False
+      for key in list(self._snapshots):
+        sig, snap = self._snapshots[key]
+        self._snapshots[key] = (sig, updater(snap))
+      return True
+
+  def snapshot_pairs(self) -> list[tuple[LineupBundleSpec, TSnap]]:
+    """Return ordered `(LineupBundleSpec, TSnap)` across active lineups."""
+    if self._multi_reader is None:
+      spec = LineupBundleSpec(
+        key=self.default_key_name,
+        label="",
+        lineup_id="",
+        xtream_dir=self.xtream_dir,
+        is_default=True,
+      )
+      return [(spec, self.get_snapshot())]
+    out: list[tuple[LineupBundleSpec, TSnap]] = []
+    for spec in self._multi_reader.specs():
+      out.append((spec, self.get_snapshot(lineup_key=spec.key)))
+    return out
+
+  def get_snapshot(
+    self,
+    *,
+    lineup_key: str | None = None,
+    force_reload: bool = False,
+  ) -> TSnap:
+    """Return snapshot for `lineup_key`, reloading safely on disk change."""
+    key, reader = self.reader_for(lineup_key)
+    sig = reader.compute_signature()
+    if not force_reload:
+      with self._cache_lock:
+        cached = self._snapshots.get(key)
+        if cached is not None and cached[0] == sig:
+          return cached[1]
+
+    with self._reload_lock:
+      key, reader = self.reader_for(lineup_key)
+      sig = reader.compute_signature()
+      with self._cache_lock:
+        prev_entry = self._snapshots.get(key)
+        if not force_reload and prev_entry is not None and prev_entry[0] == sig:
+          return prev_entry[1]
+        fb_url = self._fallback_xmltv_url or reader.fallback_xmltv_url
+
+      _, bundle_data = reader.read_cached(
+        force_reload=force_reload,
+        fallback_xmltv_url=fb_url,
+      )
+      snap = self._build_snapshot(bundle_data)
+      with self._cache_lock:
+        prev_after = self._snapshots.get(key)
+        self._snapshots[key] = (sig, snap)
+      if prev_after is not None and self._on_reload is not None:
+        self._on_reload(key, reader, prev_after[1], snap)
+      return snap
+
+  async def async_get_snapshot(
+    self,
+    *,
+    lineup_key: str | None = None,
+    force_reload: bool = False,
+  ) -> TSnap:
+    """Async-safe snapshot retrieval offloading disk reloads."""
+    key, reader = self.reader_for(lineup_key)
+    sig = reader.compute_signature()
+    if not force_reload:
+      with self._cache_lock:
+        cached = self._snapshots.get(key)
+        if cached is not None and cached[0] == sig:
+          return cached[1]
+    return await asyncio.to_thread(
+      self.get_snapshot, lineup_key=key, force_reload=force_reload
+    )
+
+  def get_all_snapshots(
+    self, *, force_reload: bool = False
+  ) -> dict[str, TSnap]:
+    """Return snapshots for all configured lineups, pruning dead keys."""
+    if self._multi_reader is None:
+      return {
+        self.default_key_name: self.get_snapshot(force_reload=force_reload)
+      }
+    specs = self._multi_reader.specs()
+    active_keys = {spec.key for spec in specs}
+    out: dict[str, TSnap] = {}
+    for spec in specs:
+      out[spec.key] = self.get_snapshot(
+        lineup_key=spec.key, force_reload=force_reload
+      )
+    with self._cache_lock:
+      for dead_key in list(self._snapshots):
+        if dead_key not in active_keys:
+          self._snapshots.pop(dead_key, None)
+    return out

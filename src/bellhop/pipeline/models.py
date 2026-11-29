@@ -51,6 +51,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypedDict
 
+from bellhop.common.dial import default_channel_number, resolve_channel_id
 from bellhop.common.http_utils import redact_url_secrets
 from bellhop.xtream.client import (
   XtreamAccountInfo as XtreamAccountInfo,
@@ -67,7 +68,9 @@ PreferredSource = Literal["pinned", "validated", "rough_match", "none"]
 class LineupChannelDict(TypedDict):
   """Serialized dictionary representation of a `LineupChannel`."""
 
+  channel_id: str
   chno: int
+  channel_number: str
   sd_chno: int | None
   name: str
   group: str
@@ -137,6 +140,8 @@ class LineupChannel:
   group: str
   language: str = "en"
   sd_chno: int | None = None
+  channel_number: str = ""
+  channel_id: str = ""
   callsign: str | None = None
   tvg_id: str | None = None
   gracenote_station_id: str | None = None
@@ -145,9 +150,20 @@ class LineupChannel:
   aliases: list[str] = field(default_factory=list)
   exclude: list[str] = field(default_factory=list)
 
+  def __post_init__(self) -> None:
+    self.channel_number = default_channel_number(self.chno, self.channel_number)
+    self.channel_id = resolve_channel_id(
+      channel_id=self.channel_id,
+      gracenote_station_id=self.gracenote_station_id,
+      tvg_id=self.tvg_id,
+      chno=self.chno,
+    )
+
   def to_dict(self) -> LineupChannelDict:
     return {
+      "channel_id": self.channel_id,
       "chno": self.chno,
+      "channel_number": self.channel_number,
       "sd_chno": self.sd_chno,
       "name": self.name,
       "group": self.group,
@@ -163,8 +179,14 @@ class LineupChannel:
 
   @classmethod
   def from_dict(cls, entry: Mapping[str, Any]) -> LineupChannel:
+    chno = int(entry["chno"])
+    raw_label = entry.get("channel_number")
     return cls(
-      chno=int(entry["chno"]),
+      chno=chno,
+      channel_number=default_channel_number(
+        chno, str(raw_label) if raw_label is not None else None
+      ),
+      channel_id=str(entry.get("channel_id") or ""),
       sd_chno=int(entry["sd_chno"])
       if entry.get("sd_chno") is not None
       else None,

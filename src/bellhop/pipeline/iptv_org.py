@@ -20,7 +20,6 @@ import json
 import math
 import re
 import time
-import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -30,6 +29,10 @@ from typing import Any
 import aiohttp
 
 from bellhop.common.file_utils import write_private_bytes, write_private_text
+from bellhop.common.text_utils import (
+  compact_alnum,
+  strip_accents,
+)
 from bellhop.config.model import (
   DEFAULT_IPTV_ORG_API_URL as DEFAULT_IPTV_ORG_API_URL,
 )
@@ -88,29 +91,6 @@ COUNTRY_FALLBACK_ISO3_LANG: dict[str, str] = {
 
 PAREN_STRIP_RE = re.compile(r"\([^()]*\)")
 LETTER_DIGIT_SPLIT_RE = re.compile(r"^([a-z]{2,})(\d+)$")
-
-LATIN_LIGATURE_TABLE = str.maketrans(
-  {
-    "œ": "oe",
-    "Œ": "Oe",
-    "æ": "ae",
-    "Æ": "Ae",
-    "ß": "ss",
-    "ẞ": "SS",
-    "ø": "o",
-    "Ø": "O",
-    "ł": "l",
-    "Ł": "L",
-    "đ": "d",
-    "Đ": "D",
-    "ð": "d",
-    "Ð": "D",
-    "þ": "th",
-    "Þ": "Th",
-    "’": "'",
-    "‘": "'",
-  }
-)
 
 US_NETWORK_CANONICAL_IDS: dict[str, str] = {
   "ABC": "ABC.us",
@@ -189,16 +169,13 @@ class IptvOrgError(RuntimeError):
   """Raised when fetching or parsing `iptv-org` metadata fails."""
 
 
-def fold_latin_accents(text: str) -> str:
-  """Collapse accented Latin characters and ligatures to ASCII."""
-  translated = text.translate(LATIN_LIGATURE_TABLE)
-  nfkd = unicodedata.normalize("NFKD", translated)
-  return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+fold_latin_accents = strip_accents
+normalize_lookup_key = compact_alnum
 
 
 def tokenize_station_name(text: str) -> tuple[str, ...]:
   """Tokenize `text` into accent-folded lowercase words and numbers."""
-  folded = fold_latin_accents(text).lower()
+  folded = strip_accents(text).lower()
   folded = folded.replace("&", " and ").replace("+", " plus ")
   out: list[str] = []
   for tok in re.findall(r"[a-z0-9]+", folded):
@@ -209,11 +186,6 @@ def tokenize_station_name(text: str) -> tuple[str, ...]:
     else:
       out.append(tok)
   return tuple(out)
-
-
-def normalize_lookup_key(text: str) -> str:
-  """Return lowercase accent-folded ASCII alphanumeric lookup key."""
-  return re.sub(r"[^a-z0-9]+", "", fold_latin_accents(text).lower())
 
 
 def normalize_country_iso2(country: str) -> str:
@@ -297,12 +269,6 @@ class IptvOrgIndex:
 
   def __init__(self) -> None:
     self._by_id: dict[str, tuple[IptvOrgChannelInfo, bool, str | None]] = {}
-    self._by_country_key: dict[
-      tuple[str, str], list[tuple[IptvOrgChannelInfo, bool, str | None]]
-    ] = defaultdict(list)
-    self._by_global_key: dict[
-      str, list[tuple[IptvOrgChannelInfo, bool, str | None]]
-    ] = defaultdict(list)
     self._entries: list[
       tuple[
         IptvOrgChannelInfo,
@@ -496,16 +462,12 @@ class IptvOrgIndex:
       forms: list[tuple[str, tuple[str, ...]]],
       index_country: str,
     ) -> None:
-      rec = (info, was_replaced, closed_id)
       entry_idx = len(idx._entries)
       idx._entries.append((info, was_replaced, closed_id, tuple(forms)))
       entry_tokens: set[str] = set()
       for compact, toks in forms:
         if not was_replaced:
           idx._active_country_keys.add((index_country, compact))
-        idx._by_country_key[(index_country, compact)].append(rec)
-        if not was_replaced and len(compact) >= 8:
-          idx._by_global_key[compact].append(rec)
         entry_tokens.update(toks)
       for tok in entry_tokens:
         if len(tok) >= 2:

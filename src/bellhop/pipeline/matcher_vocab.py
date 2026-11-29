@@ -283,6 +283,21 @@ CA_METRO_MARKERS: dict[str, frozenset[str]] = {
 }
 
 US_METRO_MARKERS: dict[str, frozenset[str]] = {
+  "burlington": frozenset(
+    {
+      "burlington",
+      "plattsburgh",
+      "vermont",
+      "vt",
+      "wvny",
+      "wcax",
+      "wptz",
+      "wfff",
+      "wetk",
+      "wyci",
+      "wcfe",
+    }
+  ),
   "newyork": frozenset(
     {"newyork", "nyc", "manhattan", "wnbc", "wcbs", "wabc", "wnyw", "wpix"}
   ),
@@ -303,6 +318,7 @@ CA_PROVINCE_MARKERS: dict[str, frozenset[str]] = {
 }
 
 US_STATE_MARKERS: dict[str, frozenset[str]] = {
+  "vt": frozenset({"vt", "vermont", "burlington", "plattsburgh"}),
   "ny": frozenset({"ny", "newyork"}),
   "us_ca": frozenset({"california", "socal", "norcal"}),
   "il": frozenset({"illinois"}),
@@ -310,6 +326,8 @@ US_STATE_MARKERS: dict[str, frozenset[str]] = {
 
 # Target-region keys mapped to benign qualifier tokens allowed in stream names
 TARGET_REGION_QUALIFIER_TOKENS: dict[str, frozenset[str]] = {
+  "burlington": frozenset({"burlington", "plattsburgh", "vermont", "vt"}),
+  "vt": frozenset({"vt", "vermont", "burlington", "plattsburgh"}),
   "montreal": frozenset({"montreal", "mtl"}),
   "qc": frozenset({"qc", "quebec"}),
   "toronto": frozenset({"toronto", "gta", "ontario", "on"}),

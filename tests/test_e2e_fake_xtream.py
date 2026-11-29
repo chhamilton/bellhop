@@ -481,7 +481,7 @@ async def test_e2e_reload_channel_deep_link_race_placeholder_failover_and_hls(
         seg_url = next(
           ln
           for ln in hls1_text.splitlines()
-          if ln.startswith("/api/hls/1108/asset?u=")
+          if ln.startswith("/api/hls/") and "/asset?u=" in ln
         )
         async with client.get(seg_url) as seg_resp:
           assert seg_resp.status == 200

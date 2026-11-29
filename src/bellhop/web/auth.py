@@ -16,6 +16,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -140,6 +141,7 @@ class WebAuthManager:
   ) -> None:
     self.config = config
     self._clock = clock
+    self._lock = threading.RLock()
     self._key: bytes | None = None
     self._secret_sig: tuple[int, int, int] | None = None
     self._revoked_tokens: dict[str, tuple[int, int]] = {}
@@ -168,63 +170,65 @@ class WebAuthManager:
       self._revoked_tokens.pop(oldest, None)
 
   def _sync_revoked_from_disk(self, now: int) -> None:
-    path = self.revocation_path
-    if path is None:
-      return
-    try:
-      st = path.stat()
-    except OSError:
-      return
-    sig = (int(st.st_mtime_ns), int(st.st_size))
-    if self._revoked_sig == sig:
-      return
-    try:
-      chmod_private_file(path)
-      raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    with self._lock:
+      path = self.revocation_path
+      if path is None:
+        return
+      try:
+        st = path.stat()
+      except OSError:
+        return
+      sig = (int(st.st_mtime_ns), int(st.st_size))
+      if self._revoked_sig == sig:
+        return
+      try:
+        chmod_private_file(path)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+      except (OSError, ValueError):
+        self._revoked_sig = sig
+        return
+      entries = raw.get("revoked") if isinstance(raw, dict) else None
+      if isinstance(entries, dict):
+        for rev_key, vals in entries.items():
+          if not isinstance(rev_key, str) or not rev_key:
+            continue
+          if isinstance(vals, (list, tuple)) and len(vals) == 2:
+            rev_after = int(vals[0])
+            exp = int(vals[1])
+          elif isinstance(vals, (int, float)):
+            rev_after = 0
+            exp = int(vals)
+          else:
+            continue
+          if exp <= now:
+            continue
+          prev = self._revoked_tokens.get(rev_key)
+          if prev is None or rev_after < prev[0] or exp > prev[1]:
+            self._revoked_tokens[rev_key] = (
+              min(prev[0], rev_after) if prev else rev_after,
+              max(prev[1], exp) if prev else exp,
+            )
+      self._prune_revoked(now)
       self._revoked_sig = sig
-      return
-    entries = raw.get("revoked") if isinstance(raw, dict) else None
-    if isinstance(entries, dict):
-      for rev_key, vals in entries.items():
-        if not isinstance(rev_key, str) or not rev_key:
-          continue
-        if isinstance(vals, (list, tuple)) and len(vals) == 2:
-          rev_after = int(vals[0])
-          exp = int(vals[1])
-        elif isinstance(vals, (int, float)):
-          rev_after = 0
-          exp = int(vals)
-        else:
-          continue
-        if exp <= now:
-          continue
-        prev = self._revoked_tokens.get(rev_key)
-        if prev is None or rev_after < prev[0] or exp > prev[1]:
-          self._revoked_tokens[rev_key] = (
-            min(prev[0], rev_after) if prev else rev_after,
-            max(prev[1], exp) if prev else exp,
-          )
-    self._prune_revoked(now)
-    self._revoked_sig = sig
 
   def _save_revocations(self) -> None:
-    path = self.revocation_path
-    if path is None:
-      return
-    payload = {
-      "v": 1,
-      "revoked": {
-        k: [rev_after, exp]
-        for k, (rev_after, exp) in self._revoked_tokens.items()
-      },
-    }
-    with contextlib.suppress(OSError):
-      write_private_text(
-        path, json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
-      )
-      st = path.stat()
-      self._revoked_sig = (int(st.st_mtime_ns), int(st.st_size))
+    with self._lock:
+      path = self.revocation_path
+      if path is None:
+        return
+      payload = {
+        "v": 1,
+        "revoked": {
+          k: [rev_after, exp]
+          for k, (rev_after, exp) in self._revoked_tokens.items()
+        },
+      }
+      with contextlib.suppress(OSError):
+        write_private_text(
+          path, json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+        )
+        st = path.stat()
+        self._revoked_sig = (int(st.st_mtime_ns), int(st.st_size))
 
   def accounts(self) -> tuple[UserAccount, ...]:
     """Return current configured user accounts."""
@@ -266,49 +270,50 @@ class WebAuthManager:
     return max(60, int(round(self.config.session_ttl_hours * 3600.0)))
 
   def _get_signing_key(self) -> bytes:
-    secret_file = self.config.secret_file
-    if secret_file is not None:
-      try:
-        st = secret_file.stat()
-      except OSError:
-        st = None
-
-      if st is not None:
-        sig = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
-        if self._key is not None and self._secret_sig == sig:
-          return self._key
+    with self._lock:
+      secret_file = self.config.secret_file
+      if secret_file is not None:
         try:
-          chmod_private_file(secret_file)
-          stored = secret_file.read_text(encoding="utf-8").strip()
-          if len(stored) >= 32:
-            self._key = hashlib.sha256(stored.encode("utf-8")).digest()
-            st_after = secret_file.stat()
-            self._secret_sig = (
-              int(st_after.st_ino),
-              int(st_after.st_mtime_ns),
-              int(st_after.st_size),
-            )
-            return self._key
+          st = secret_file.stat()
         except OSError:
-          pass
+          st = None
 
-      try:
-        generated = secrets.token_hex(32)
-        write_private_text(secret_file, generated + "\n")
-        st_new = secret_file.stat()
-        self._secret_sig = (
-          int(st_new.st_ino),
-          int(st_new.st_mtime_ns),
-          int(st_new.st_size),
-        )
-        self._key = hashlib.sha256(generated.encode("utf-8")).digest()
-        return self._key
-      except OSError:
-        self._secret_sig = None
+        if st is not None:
+          sig = (int(st.st_ino), int(st.st_mtime_ns), int(st.st_size))
+          if self._key is not None and self._secret_sig == sig:
+            return self._key
+          try:
+            chmod_private_file(secret_file)
+            stored = secret_file.read_text(encoding="utf-8").strip()
+            if len(stored) >= 32:
+              self._key = hashlib.sha256(stored.encode("utf-8")).digest()
+              st_after = secret_file.stat()
+              self._secret_sig = (
+                int(st_after.st_ino),
+                int(st_after.st_mtime_ns),
+                int(st_after.st_size),
+              )
+              return self._key
+          except OSError:
+            pass
 
-    if self._key is None:
-      self._key = secrets.token_bytes(32)
-    return self._key
+        try:
+          generated = secrets.token_hex(32)
+          write_private_text(secret_file, generated + "\n")
+          st_new = secret_file.stat()
+          self._secret_sig = (
+            int(st_new.st_ino),
+            int(st_new.st_mtime_ns),
+            int(st_new.st_size),
+          )
+          self._key = hashlib.sha256(generated.encode("utf-8")).digest()
+          return self._key
+        except OSError:
+          self._secret_sig = None
+
+      if self._key is None:
+        self._key = secrets.token_bytes(32)
+      return self._key
 
   def authenticate(self, email: str, password: str) -> UserAccount | None:
     """Authenticate an email + password against configured accounts."""
@@ -389,14 +394,15 @@ class WebAuthManager:
     now = int(self._clock()) if now_ts is None else now_ts
     if exp <= now:
       return None
-    self._sync_revoked_from_disk(now)
-    if self._revoked_tokens:
-      self._prune_revoked(now)
-      for key in (jti, self._token_digest(token)):
-        if key:
-          rec = self._revoked_tokens.get(key)
-          if rec is not None and now >= rec[0]:
-            return None
+    with self._lock:
+      self._sync_revoked_from_disk(now)
+      if self._revoked_tokens:
+        self._prune_revoked(now)
+        for key in (jti, self._token_digest(token)):
+          if key:
+            rec = self._revoked_tokens.get(key)
+            if rec is not None and now >= rec[0]:
+              return None
 
     acct = self.account_by_id(aid)
     if acct is None:
@@ -410,13 +416,14 @@ class WebAuthManager:
   def _record_revocation(
     self, rev_key: str, *, now: int, rev_after: int, expires_at: int
   ) -> None:
-    self._prune_revoked(now)
-    prev = self._revoked_tokens.get(rev_key)
-    self._revoked_tokens[rev_key] = (
-      min(prev[0], rev_after) if prev is not None else rev_after,
-      max(prev[1], expires_at) if prev is not None else expires_at,
-    )
-    self._save_revocations()
+    with self._lock:
+      self._prune_revoked(now)
+      prev = self._revoked_tokens.get(rev_key)
+      self._revoked_tokens[rev_key] = (
+        min(prev[0], rev_after) if prev is not None else rev_after,
+        max(prev[1], expires_at) if prev is not None else expires_at,
+      )
+      self._save_revocations()
 
   def create_session_token(
     self, account: UserAccount, *, now_ts: int | None = None

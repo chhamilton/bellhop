@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
+from urllib.parse import quote
 
 from bellhop.common.api_contracts import (
   GuideCategoryDict as GuideCategoryDict,
+)
+from bellhop.common.api_contracts import (
+  LineupOptionDict as LineupOptionDict,
 )
 from bellhop.common.api_contracts import (
   ProgramItemDict as ProgramItemDict,
@@ -17,17 +22,26 @@ from bellhop.common.api_contracts import (
 from bellhop.common.api_contracts import (
   PublicChannelDict as PublicChannelDict,
 )
+from bellhop.common.dial import (
+  default_channel_number,
+  dial_sort_key,
+  resolve_channel_id,
+)
 from bellhop.common.export_bundle import (
+  CachedBundleStore,
+  ExportBundleData,
   ExportBundleReader,
+  MultiExportBundleReader,
   build_epg_chains_from_pairs,
   build_epg_lookup_from_pairs,
 )
 from bellhop.epg.constants import EPG_RECENT_FLOOR_SEC
 from bellhop.epg.models import (
-  ProgramItem as ProgramItem,
+  DEFAULT_LINEUP_KEY,
+  _compute_raw_guide_fingerprint,
 )
 from bellhop.epg.models import (
-  _compute_raw_guide_fingerprint,
+  ProgramItem as ProgramItem,
 )
 from bellhop.epg.models import (
   open_xml_stream as open_xml_stream,
@@ -79,6 +93,17 @@ class WebChannel:
   fallback_stream_ids: tuple[int, ...] = ()
   epg_aliases: tuple[str, ...] = ()
   gracenote_station_id: str = ""
+  channel_number: str = ""
+  channel_id: str = ""
+
+  def __post_init__(self) -> None:
+    if not self.channel_id:
+      self.channel_id = resolve_channel_id(
+        channel_id=self.channel_id,
+        gracenote_station_id=self.gracenote_station_id,
+        epg_channel_id=self.epg_channel_id,
+        chno=self.chno,
+      )
 
   def to_public_dict(
     self,
@@ -112,8 +137,11 @@ class WebChannel:
       if len(upcoming) < upcoming_limit:
         upcoming.append(p_dict)
 
+    cid_q = quote(self.channel_id, safe="")
     return {
+      "channel_id": self.channel_id,
       "chno": self.chno,
+      "channel_number": default_channel_number(self.chno, self.channel_number),
       "sd_chno": self.sd_chno,
       "name": self.name,
       "callsign": self.callsign,
@@ -125,8 +153,8 @@ class WebChannel:
       "epg_channel_id": self.epg_channel_id,
       "has_native_epg": self.has_native_epg,
       "stream_id": self.stream_id,
-      "stream_url": f"/api/stream/{self.chno}.ts",
-      "hls_url": f"/api/hls/{self.chno}/index.m3u8",
+      "stream_url": f"/api/stream/{cid_q}.ts",
+      "hls_url": f"/api/hls/{cid_q}/index.m3u8",
       "now_playing": now_prog,
       "up_next": next_prog,
       "schedule": upcoming,
@@ -147,6 +175,7 @@ class LineupSnapshot:
   categories: list[GuideCategory] = field(default_factory=list)
   channels: list[WebChannel] = field(default_factory=list)
   channels_by_chno: dict[int, WebChannel] = field(default_factory=dict)
+  channels_by_id: dict[str, WebChannel] = field(default_factory=dict)
   _epg_lookup: dict[str, str] | None = field(
     default=None, init=False, repr=False
   )
@@ -180,92 +209,83 @@ class LineupSnapshot:
 
 
 class LineupGuideStore:
-  """Loads Phase (5) Xtream JSON bundle outputs with mtime hot-reload."""
+  """Loads Phase (5) Xtream JSON bundle outputs with thread-safe hot-reload."""
 
   def __init__(
     self,
-    xtream_dir: Path,
+    xtream_dir: Path | None = None,
     *,
     fallback_xmltv_url: str = "",
     bundle_reader: ExportBundleReader | None = None,
+    multi_reader: MultiExportBundleReader | None = None,
   ) -> None:
-    self.xtream_dir = xtream_dir.resolve()
-    self.fallback_xmltv_url = fallback_xmltv_url
-    self._bundle_reader = bundle_reader or ExportBundleReader(
-      self.xtream_dir,
-      fallback_xmltv_url=fallback_xmltv_url,
+    resolved_dir = (
+      xtream_dir.resolve()
+      if xtream_dir is not None
+      else Path("output/xtream").resolve()
     )
-    self._last_signature: tuple[float, ...] = ()
+    self.xtream_dir = resolved_dir
+    self._stamp_lock = threading.Lock()
     self._last_updated_at: float = 0.0
-    self._snapshot: LineupSnapshot | None = None
     self._epg_overlay_url: str = ""
+    self._cache: CachedBundleStore[LineupSnapshot] = CachedBundleStore(
+      build_snapshot=self._bundle_to_snapshot,
+      xtream_dir=resolved_dir,
+      fallback_xmltv_url=fallback_xmltv_url,
+      bundle_reader=bundle_reader,
+      multi_reader=multi_reader,
+      default_key=DEFAULT_LINEUP_KEY,
+      on_reload=self._log_reload,
+    )
+
+  @property
+  def fallback_xmltv_url(self) -> str:
+    return self._cache.fallback_xmltv_url
+
+  @fallback_xmltv_url.setter
+  def fallback_xmltv_url(self, value: str) -> None:
+    self._cache.fallback_xmltv_url = value
 
   def _next_updated_at(self) -> float:
-    candidate = round(time.time(), 3)
-    if candidate <= self._last_updated_at:
-      candidate = round(self._last_updated_at + 0.001, 3)
-    self._last_updated_at = candidate
-    return candidate
+    with self._stamp_lock:
+      candidate = round(time.time(), 3)
+      if candidate <= self._last_updated_at:
+        candidate = round(self._last_updated_at + 0.001, 3)
+      self._last_updated_at = candidate
+      return candidate
 
-  def _watched_files(self) -> list[Path]:
-    return self._bundle_reader.watched_files()
-
-  def _compute_signature(self) -> tuple[float, ...]:
-    return self._bundle_reader.compute_signature()
-
-  def get_snapshot(self, *, force_reload: bool = False) -> LineupSnapshot:
-    """Return current `LineupSnapshot`, reloading on disk change."""
-    sig = self._compute_signature()
-    prev_snap = self._snapshot
-    if (
-      not force_reload and prev_snap is not None and sig == self._last_signature
-    ):
-      return prev_snap
-
-    snap = self._load_from_disk(force_reload=force_reload)
-    if self._epg_overlay_url and not snap.xmltv_url:
-      snap.xmltv_url = self._epg_overlay_url
-    snap.loaded_at = self._next_updated_at()
-    self._snapshot = snap
-    self._last_signature = sig
-    if prev_snap is not None:
-      delta = len(snap.channels) - len(prev_snap.channels)
-      delta_str = f" ({delta:+d})" if delta else ""
-      logger.info(
-        "Reloaded Web Guide lineup from %s: %d channels%s across %d categories [%s].",
-        self.xtream_dir,
-        len(snap.channels),
-        delta_str,
-        len(snap.categories),
-        snap.lineup_id,
-      )
-    return snap
-
-  async def async_get_snapshot(
-    self, *, force_reload: bool = False
-  ) -> LineupSnapshot:
-    """Async-safe snapshot retrieval offloading disk reloads."""
-    sig = self._compute_signature()
-    prev_snap = self._snapshot
-    if (
-      not force_reload and prev_snap is not None and sig == self._last_signature
-    ):
-      return prev_snap
-    return await asyncio.to_thread(self.get_snapshot, force_reload=force_reload)
-
-  def touch_epg_revision(self, *, xmltv_url: str = "") -> None:
-    """Bump snapshot revision timestamp after a SQLite EPG commit."""
-    snap = self.get_snapshot()
-    if xmltv_url:
-      self._epg_overlay_url = xmltv_url
-      snap.xmltv_url = xmltv_url
-    snap.loaded_at = self._next_updated_at()
-
-  def _load_from_disk(self, *, force_reload: bool = False) -> LineupSnapshot:
-    _, bundle_data = self._bundle_reader.read_cached(
-      force_reload=force_reload,
-      fallback_xmltv_url=self.fallback_xmltv_url,
+  def _log_reload(
+    self,
+    key: str,
+    reader: ExportBundleReader,
+    prev_snap: LineupSnapshot,
+    snap: LineupSnapshot,
+  ) -> None:
+    delta = len(snap.channels) - len(prev_snap.channels)
+    delta_str = f" ({delta:+d})" if delta else ""
+    logger.info(
+      "Reloaded Web Guide lineup [%s] from %s: %d channels%s across %d categories [%s].",
+      key,
+      reader.xtream_dir,
+      len(snap.channels),
+      delta_str,
+      len(snap.categories),
+      snap.lineup_id,
     )
+
+  def default_lineup_key(self) -> str:
+    """Return configured default lineup key (`"default"` in single-lineup)."""
+    return self._cache.default_lineup_key()
+
+  def resolve_lineup_key(self, requested: str | None = None) -> str:
+    """Resolve `requested` key/Gracenote ID to an active lineup key."""
+    return self._cache.resolve_lineup_key(requested)
+
+  def _bundle_to_snapshot(
+    self, bundle_data: ExportBundleData
+  ) -> LineupSnapshot:
+    with self._stamp_lock:
+      overlay_url = self._epg_overlay_url
     if not bundle_data.initialized:
       return LineupSnapshot(
         lineup_id=bundle_data.lineup_id,
@@ -273,8 +293,8 @@ class LineupGuideStore:
         market=bundle_data.market,
         postal_prefix=bundle_data.postal_prefix,
         timezone=bundle_data.timezone,
-        loaded_at=bundle_data.loaded_at,
-        xmltv_url=bundle_data.xmltv_url or self._epg_overlay_url,
+        loaded_at=self._next_updated_at(),
+        xmltv_url=bundle_data.xmltv_url or overlay_url,
       )
 
     normalized_cats = [
@@ -288,6 +308,7 @@ class LineupGuideStore:
 
     channels: list[WebChannel] = []
     channels_by_chno: dict[int, WebChannel] = {}
+    channels_by_id: dict[str, WebChannel] = {}
 
     for rec in bundle_data.streams:
       web_ch = WebChannel(
@@ -308,11 +329,22 @@ class LineupGuideStore:
         fallback_stream_ids=rec.fallback_stream_ids,
         epg_aliases=rec.epg_aliases,
         gracenote_station_id=rec.gracenote_station_id,
+        channel_number=rec.channel_number,
+        channel_id=rec.channel_id,
       )
       channels.append(web_ch)
       channels_by_chno[rec.num] = web_ch
+      existing = channels_by_id.get(web_ch.channel_id)
+      is_hd = rec.sd_chno is not None and rec.num != rec.sd_chno
+      existing_is_hd = (
+        existing is not None
+        and existing.sd_chno is not None
+        and existing.chno != existing.sd_chno
+      )
+      if existing is None or (is_hd and not existing_is_hd):
+        channels_by_id[web_ch.channel_id] = web_ch
 
-    channels.sort(key=lambda c: c.chno)
+    channels.sort(key=lambda c: dial_sort_key(c.chno, c.channel_number))
 
     snap = LineupSnapshot(
       lineup_id=bundle_data.lineup_id,
@@ -320,13 +352,117 @@ class LineupGuideStore:
       market=bundle_data.market,
       postal_prefix=bundle_data.postal_prefix,
       timezone=bundle_data.timezone,
-      loaded_at=bundle_data.loaded_at,
-      xmltv_url=bundle_data.xmltv_url,
+      loaded_at=self._next_updated_at(),
+      xmltv_url=bundle_data.xmltv_url or overlay_url,
       categories=normalized_cats,
       channels=channels,
       channels_by_chno=channels_by_chno,
+      channels_by_id=channels_by_id,
     )
     snap.build_epg_channel_lookup()
     snap.build_epg_candidate_chains()
     _ = snap.guide_fingerprint
     return snap
+
+  def cached_snapshots(self) -> dict[str, LineupSnapshot] | None:
+    """Return an instant copy of in-memory snapshots if populated."""
+    return self._cache.cached_snapshots()
+
+  def get_snapshot(
+    self,
+    *,
+    lineup_key: str | None = None,
+    force_reload: bool = False,
+  ) -> LineupSnapshot:
+    """Return `LineupSnapshot` for `lineup_key`, reloading on disk change."""
+    return self._cache.get_snapshot(
+      lineup_key=lineup_key, force_reload=force_reload
+    )
+
+  async def async_get_snapshot(
+    self,
+    *,
+    lineup_key: str | None = None,
+    force_reload: bool = False,
+  ) -> LineupSnapshot:
+    """Async-safe snapshot retrieval offloading disk reloads."""
+    return await self._cache.async_get_snapshot(
+      lineup_key=lineup_key, force_reload=force_reload
+    )
+
+  def get_all_snapshots(
+    self, *, force_reload: bool = False
+  ) -> dict[str, LineupSnapshot]:
+    """Return snapshots for all active lineups keyed by lineup identifier."""
+    return self._cache.get_all_snapshots(force_reload=force_reload)
+
+  async def async_resolve_channel(
+    self,
+    raw_ref: str,
+    *,
+    lineup_key: str | None = None,
+  ) -> WebChannel | None:
+    """Resolve `raw_ref` in active lineup (ID then dial) before cross-lineup."""
+    clean = raw_ref.strip()
+    if not clean:
+      return None
+    active_snap = await self._cache.async_get_snapshot(lineup_key=lineup_key)
+    hit = active_snap.channels_by_id.get(clean)
+    if hit is not None:
+      return hit
+    if clean.isdigit():
+      hit = active_snap.channels_by_chno.get(int(clean))
+      if hit is not None:
+        return hit
+    if self._cache.multi_reader is not None:
+      all_snaps = await asyncio.to_thread(self._cache.get_all_snapshots)
+      for snap in all_snaps.values():
+        hit = snap.channels_by_id.get(clean)
+        if hit is not None:
+          return hit
+    return None
+
+  def list_lineup_options(self) -> list[LineupOptionDict]:
+    """Return serialized `LineupOptionDict` choices for UI & Account drawers."""
+    out: list[LineupOptionDict] = []
+    for spec, snap in self._cache.snapshot_pairs():
+      label = spec.label.strip()
+      if not label:
+        label = (
+          f"{snap.provider} — {snap.market}"
+          if snap.market
+          else (snap.provider or spec.key)
+        )
+      out.append(
+        {
+          "key": spec.key,
+          "label": label,
+          "lineup_id": snap.lineup_id or spec.lineup_id,
+          "provider": snap.provider,
+          "market": snap.market,
+          "channel_count": len(snap.channels),
+          "is_default": spec.is_default,
+        }
+      )
+    return out
+
+  async def async_list_lineup_options(self) -> list[LineupOptionDict]:
+    """Async-safe wrapper around `list_lineup_options`."""
+    return await asyncio.to_thread(self.list_lineup_options)
+
+  def touch_epg_revision(self, *, xmltv_url: str = "") -> None:
+    """Bump snapshot revision timestamps after a SQLite EPG commit."""
+    cleaned_url = xmltv_url.strip()
+    if cleaned_url:
+      with self._stamp_lock:
+        self._epg_overlay_url = cleaned_url
+    next_ts = self._next_updated_at()
+
+    def _bump(snap: LineupSnapshot) -> LineupSnapshot:
+      if cleaned_url:
+        return replace(snap, xmltv_url=cleaned_url, loaded_at=next_ts)
+      return replace(snap, loaded_at=next_ts)
+
+    if not self._cache.transform_cached_snapshots(_bump):
+      self._cache.get_snapshot()
+      self._cache.transform_cached_snapshots(_bump)

@@ -42,7 +42,9 @@ class GuideCategoryDict(TypedDict):
 class PublicChannelDict(TypedDict):
   """Browser-safe channel payload returned in `/api/lineup`."""
 
+  channel_id: str
   chno: int
+  channel_number: str
   sd_chno: int | None
   name: str
   callsign: str | None
@@ -59,6 +61,18 @@ class PublicChannelDict(TypedDict):
   now_playing: ProgramItemDict | None
   up_next: ProgramItemDict | None
   schedule: list[ProgramItemDict]
+
+
+class LineupOptionDict(TypedDict):
+  """Summary metadata for one configured TV lineup option."""
+
+  key: str
+  label: str
+  lineup_id: str
+  provider: str
+  market: str
+  channel_count: int
+  is_default: bool
 
 
 class EpgStatusDict(TypedDict):
@@ -97,6 +111,8 @@ class LineupApiResponseDict(TypedDict):
   """Top-level response payload for `GET /api/lineup`."""
 
   server_timestamp: int
+  active_lineup: str
+  available_lineups: list[LineupOptionDict]
   lineup: LineupMetaDict
   epg_status: EpgStatusDict
   categories: list[GuideCategoryDict]
@@ -107,6 +123,7 @@ class TunerActiveInfoDict(TypedDict):
   """Active single-tuner relay session telemetry exposed on `/api/health`."""
 
   session_id: int
+  channel_id: str
   chno: int
   channel_name: str
   mode: str
@@ -117,6 +134,7 @@ class HealthApiResponseDict(TypedDict):
   """Response payload for `GET /api/health`."""
 
   status: str
+  active_lineup: str
   lineup_id: str
   provider: str
   market: str
@@ -141,9 +159,11 @@ class AuthStatusResponseDict(TypedDict):
 
 
 class ChannelEpgResponseDict(TypedDict):
-  """Response payload for `GET /api/epg/<chno>`."""
+  """Response payload for `GET /api/epg/<channel_id>`."""
 
+  channel_id: str
   chno: int
+  channel_number: str
   name: str
   epg_channel_id: str
   programs: list[ProgramItemDict]
@@ -165,6 +185,9 @@ class AccountInfoResponseDict(TypedDict):
   email: str
   xtream_username: str
   xtream_password: str
+  xtream_lineup: str | None
+  effective_xtream_lineup: str
+  available_lineups: list[LineupOptionDict]
   player_urls: PlayerUrlsDict
 
 
@@ -194,6 +217,7 @@ class ResetPasswordResponseDict(TypedDict):
 
 # Ordered mapping from Python TypedDict class -> TypeScript interface name.
 API_CONTRACT_TYPES: tuple[tuple[type[Any], str], ...] = (
+  (LineupOptionDict, "LineupOption"),
   (LineupMetaDict, "LineupMeta"),
   (GuideCategoryDict, "GuideCategory"),
   (ProgramItemDict, "ProgramItem"),

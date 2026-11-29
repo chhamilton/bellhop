@@ -18,14 +18,11 @@ from bellhop.common.accounts import (
 from bellhop.config import (
   DEFAULT_IPTV_ORG_API_URL,
   DEFAULT_SD_BASE_URL,
-  DEFAULT_TVGUIDE_BASE_URL,
   AppConfig,
   ConfigManager,
   IptvOrgConfig,
-  LineupConfig,
   SchedulesDirectConfig,
   XtreamConfig,
-  clear_config_cache,
   load_config,
 )
 from bellhop.epg.xmltv import build_passthrough_xmltv_url, verify_epg_endpoint
@@ -98,8 +95,8 @@ xtream_server:
 
 pipeline:
   lineup:
-    backend: "tvguide"
-    lineup_id: "TVG-9100000001"
+    backend: "schedules_direct"
+    lineup_id: "CAN-0000001-X"
     postal_code: "H3B1A1"
     collapse_sd_dupes: true
     exclude_audio: true
@@ -126,8 +123,8 @@ pipeline:
   assert cfg.xtream.cache_ttl_hours == 12.0
   assert cfg.xtream.cache_dir == tmp_path / "custom_cache"
 
-  assert cfg.lineup.backend == "tvguide"
-  assert cfg.lineup.lineup_id == "TVG-9100000001"
+  assert cfg.lineup.backend == "schedules_direct"
+  assert cfg.lineup.lineup_id == "CAN-0000001-X"
   assert cfg.lineup.numbering_mode == "hd"
   assert cfg.lineup.pinned_streams == {1108: 410108}
   assert cfg.lineup.excluded_channels == {1107}
@@ -402,11 +399,9 @@ def test_config_manager_caching_and_self_service_account_mutations(
   from bellhop.config.load import _load_yaml_dict
 
   assert DEFAULT_SD_BASE_URL.startswith("https://")
-  assert DEFAULT_TVGUIDE_BASE_URL.startswith("https://")
   assert DEFAULT_IPTV_ORG_API_URL.startswith("https://")
   assert not hasattr(SchedulesDirectConfig(), "base_url")
   assert not hasattr(IptvOrgConfig(), "base_url")
-  assert not hasattr(LineupConfig(), "tvguide")
 
   creds_path = tmp_path / "credentials.yaml"
   creds_path.write_text(
@@ -455,7 +450,6 @@ pipeline:
   monkeypatch.setattr(
     "bellhop.config.manager._load_yaml_dict", _counting_loader
   )
-  clear_config_cache()
   mgr = ConfigManager(cfg_path)
 
   first_cfg = mgr.get()
@@ -555,3 +549,76 @@ pipeline:
   parsed = load_config(cfg_path)
   assert parsed.lineup.collapse_sd_dupes is True
   assert parsed.lineup.numbering_mode == "both"
+
+
+def test_pinned_streams_rejects_booleans_and_top_level_fractional_dials(
+  tmp_path: Path,
+) -> None:
+  """Top-level pins require station-IDs (no dials) & booleans fail fast."""
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  admin:
+    email: "admin@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "up_admin"
+    upstream_password: "up_password"
+""",
+    encoding="utf-8",
+  )
+
+  # Top-level integer station ID normalizes into `pinned_channel_streams`.
+  ok_cfg = tmp_path / "ok.yaml"
+  ok_cfg.write_text(
+    """\
+credentials_file: "credentials.yaml"
+pipeline:
+  pinned_streams:
+    58646: 7001
+  default_lineup: "a"
+  lineups:
+    a:
+      backend: "yaml"
+      lineup_id: "CAN-0000001-X"
+""",
+    encoding="utf-8",
+  )
+  loaded = load_config(ok_cfg, persist_credential_updates=False)
+  assert loaded.state.pinned_channel_streams == {"58646": 7001}
+
+  for bad_yaml in (
+    # Boolean key or value under top-level pinned_streams
+    """\
+credentials_file: "credentials.yaml"
+pipeline:
+  pinned_streams:
+    "58646": true
+  lineup:
+    backend: "yaml"
+""",
+    # Fractional dial key under top-level pinned_streams
+    """\
+credentials_file: "credentials.yaml"
+pipeline:
+  pinned_streams:
+    "206.1": 7001
+  default_lineup: "a"
+  lineups:
+    a:
+      backend: "yaml"
+""",
+    # Boolean key under per-lineup pinned_streams
+    """\
+credentials_file: "credentials.yaml"
+pipeline:
+  lineup:
+    backend: "yaml"
+    pinned_streams:
+      true: 7001
+""",
+  ):
+    bad_path = tmp_path / "bad.yaml"
+    bad_path.write_text(bad_yaml, encoding="utf-8")
+    with pytest.raises(ValueError):
+      load_config(bad_path, persist_credential_updates=False)

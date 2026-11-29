@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping, MutableMapping
 from io import StringIO
 from pathlib import Path
@@ -20,6 +21,7 @@ from bellhop.common.accounts import (
   validate_accounts_collection,
   validate_email,
 )
+from bellhop.common.dial import parse_dial_spec, resolve_channel_id
 from bellhop.common.file_utils import write_private_text
 from bellhop.common.http_utils import (
   DEFAULT_TRUSTED_PROXY_IPS,
@@ -36,6 +38,8 @@ from bellhop.common.mailer import (
 )
 from bellhop.config.model import (
   DEFAULT_BELL_FIBE_MTL_LINEUP_ID,
+  LINEUP_KEY_RE,
+  VALID_LINEUP_BACKENDS,
   AppConfig,
   EpgConfig,
   IptvOrgConfig,
@@ -351,61 +355,155 @@ def _build_xtream_and_validation_cfg(
   return cache_dir_path, xtream, validation
 
 
+def _resolve_lineup_file(
+  file_path: Path,
+  *,
+  effective_root: Path,
+  root: Path,
+  pkg_root: Path,
+) -> Path:
+  if file_path.is_absolute() or (effective_root / file_path).is_file():
+    return file_path
+  for fallback_root in (root, Path.cwd().resolve(), pkg_root):
+    if (fallback_root / file_path).is_file():
+      return (fallback_root / file_path).resolve()
+  return file_path
+
+
+_FRACTIONAL_DIAL_RE = re.compile(r"^\d+[.-]\d+$")
+
+
+def _parse_pin_stream_id(raw_val: object, *, label: str) -> int:
+  if isinstance(raw_val, bool):
+    raise ValueError(f"{label}: stream_id must be an integer, got {raw_val!r}.")
+  return int(raw_val) if isinstance(raw_val, (int, str)) else int(str(raw_val))
+
+
 def _build_lineup_cfg(
   paths_raw: Mapping[str, Any],
   lu_raw: Mapping[str, Any],
   sd_creds: Mapping[str, Any],
+  *,
+  key: str = "default",
+  shared_sd_raw: Mapping[str, Any] = {},
+  shared_iptv_org_raw: Mapping[str, Any] = {},
+  shared_refresh_days: float | None = None,
 ) -> LineupConfig:
+  clean_key = key.strip().lower()
+  if not LINEUP_KEY_RE.match(clean_key):
+    raise ValueError(
+      f"Invalid lineup key {key!r}: use 1-64 chars of [a-z0-9_-]."
+    )
   sd_cfg_raw = _subdict(lu_raw, "schedules_direct")
   iptv_org_raw = _subdict(lu_raw, "iptv_org")
+  backend_norm = (
+    str(lu_raw.get("backend", "auto")).strip().lower().replace("-", "_")
+  )
+  if backend_norm not in VALID_LINEUP_BACKENDS:
+    valid = ", ".join(sorted(VALID_LINEUP_BACKENDS))
+    raise ValueError(
+      f"Invalid backend {backend_norm!r} for lineup {clean_key!r}. "
+      f"Expected one of: {valid}."
+    )
+  if backend_norm == "sd":
+    backend_norm = "schedules_direct"
+
   collapse_sd = bool(lu_raw.get("collapse_sd_dupes", False))
   raw_num_mode = str(
     lu_raw.get("numbering_mode") or ("hd" if collapse_sd else "both")
   ).lower()
+  default_refresh = (
+    shared_refresh_days if shared_refresh_days is not None else 30.0
+  )
+  file_val = _first_str(
+    lu_raw.get("file"),
+    paths_raw.get("lineup_file"),
+    default="data/lineups/bell_fibe_montreal.yaml",
+  )
+
+  raw_pins = lu_raw.get("pinned_streams") or {}
+  if not isinstance(raw_pins, Mapping):
+    raise ValueError(
+      f"`pinned_streams` for lineup {clean_key!r} must be a YAML mapping."
+    )
+  pinned_streams: dict[int, int] = {}
+  pinned_channel_streams: dict[str, int] = {}
+  for k, v in raw_pins.items():
+    if isinstance(k, bool):
+      raise ValueError(
+        f"`pinned_streams` key for lineup {clean_key!r} cannot be boolean: {k!r}."
+      )
+    sid = _parse_pin_stream_id(v, label=f"lineup {clean_key!r} pin {k!r}")
+    if isinstance(k, int):
+      pinned_streams[parse_dial_spec(k).chno] = sid
+    else:
+      key_str = str(k).strip()
+      if key_str.lower().startswith(("gn:", "sd:", "sd.", "id-", "ch-")):
+        pinned_channel_streams[resolve_channel_id(channel_id=key_str)] = sid
+      else:
+        pinned_streams[parse_dial_spec(key_str).chno] = sid
+
+  raw_excl = lu_raw.get("excluded_channels") or []
+  if not isinstance(raw_excl, list):
+    raise ValueError(
+      f"`excluded_channels` for lineup {clean_key!r} must be a YAML list."
+    )
+  excluded_channels: set[int] = set()
+  for ch in raw_excl:
+    if isinstance(ch, bool):
+      raise ValueError(
+        f"`excluded_channels` entry for lineup {clean_key!r} cannot be boolean."
+      )
+    excluded_channels.add(
+      parse_dial_spec(ch if isinstance(ch, int) else str(ch)).chno
+    )
+
+  auto_add = sd_cfg_raw.get(
+    "auto_add_lineup",
+    shared_sd_raw.get(
+      "auto_add_lineup",
+      sd_creds.get("auto_add_lineup", False),
+    ),
+  )
+  iptv_enabled = iptv_org_raw.get(
+    "enabled", shared_iptv_org_raw.get("enabled", True)
+  )
+  iptv_recheck = iptv_org_raw.get(
+    "recheck_hours", shared_iptv_org_raw.get("recheck_hours", 24.0)
+  )
+
   return LineupConfig(
-    backend=str(lu_raw.get("backend", "auto"))
-    .strip()
-    .lower()
-    .replace("-", "_"),
+    key=clean_key,
+    label=str(lu_raw.get("label", "")).strip(),
+    backend=backend_norm,
     lineup_id=str(
       lu_raw.get("lineup_id", DEFAULT_BELL_FIBE_MTL_LINEUP_ID)
     ).strip(),
     postal_code=str(lu_raw.get("postal_code", "")).strip(),
-    refresh_days=float(lu_raw.get("refresh_days", 30.0)),
-    file=Path(
-      _first_str(
-        paths_raw.get("lineup_file"),
-        default="data/lineups/bell_fibe_montreal.yaml",
-      )
-    ),
+    refresh_days=float(lu_raw.get("refresh_days", default_refresh)),
+    file=Path(file_val),
     numbering_mode=raw_num_mode,
     collapse_sd_dupes=collapse_sd,
     exclude_audio=bool(lu_raw.get("exclude_audio", False)),
-    pinned_streams={
-      int(k): int(v) for k, v in (lu_raw.get("pinned_streams") or {}).items()
-    },
-    excluded_channels={
-      int(ch) for ch in (lu_raw.get("excluded_channels") or [])
-    },
+    pinned_streams=pinned_streams,
+    pinned_channel_streams=pinned_channel_streams,
+    excluded_channels=excluded_channels,
     schedules_direct=SchedulesDirectConfig(
       username=_first_str(
         sd_creds.get("username"),
         sd_cfg_raw.get("username"),
+        shared_sd_raw.get("username"),
       ),
       password=_first_str(
         sd_creds.get("password"),
         sd_cfg_raw.get("password"),
+        shared_sd_raw.get("password"),
       ),
-      auto_add_lineup=bool(
-        sd_cfg_raw.get(
-          "auto_add_lineup",
-          sd_creds.get("auto_add_lineup", False),
-        )
-      ),
+      auto_add_lineup=bool(auto_add),
     ),
     iptv_org=IptvOrgConfig(
-      enabled=bool(iptv_org_raw.get("enabled", True)),
-      recheck_hours=max(0.0, float(iptv_org_raw.get("recheck_hours", 24.0))),
+      enabled=bool(iptv_enabled),
+      recheck_hours=max(0.0, float(iptv_recheck)),
     ),
   )
 
@@ -555,17 +653,130 @@ def build_config_from_raw_dict(
   email_raw = _subdict(raw, "email")
   pipe_raw = _subdict(raw, "pipeline")
   lu_raw = _subdict(pipe_raw, "lineup")
+  shared_sd_raw = _subdict(pipe_raw, "schedules_direct")
+  shared_iptv_org_raw = _subdict(pipe_raw, "iptv_org")
+  shared_refresh_raw = pipe_raw.get("lineup_refresh_days")
+  shared_refresh_days = (
+    float(shared_refresh_raw) if shared_refresh_raw is not None else None
+  )
   match_raw = _subdict(pipe_raw, "matching")
   val_raw = _subdict(pipe_raw, "validation")
   epg_raw = _subdict(pipe_raw, "epg")
-  out_raw = _subdict(pipe_raw, "output")
 
   cache_dir_path, xtream, validation = _build_xtream_and_validation_cfg(
     paths_raw, xt_raw, val_raw
   )
-  lineup = _build_lineup_cfg(paths_raw, lu_raw, sd_creds)
+
+  pkg_root = Path(__file__).resolve().parents[3]
+  effective_root = (
+    base_dir if (is_explicit and not (base_dir / "src").is_dir()) else root
+  )
+
+  lineups_map: dict[str, LineupConfig] = {}
+  if "lineups" in pipe_raw:
+    if lu_raw:
+      raise ValueError(
+        "Use either `pipeline.lineups` or legacy `pipeline.lineup`, not both."
+      )
+    raw_lus = pipe_raw.get("lineups")
+    if not isinstance(raw_lus, Mapping) or not raw_lus:
+      raise ValueError("`pipeline.lineups` must be a non-empty YAML mapping.")
+    for raw_key, raw_entry in raw_lus.items():
+      if not isinstance(raw_entry, Mapping):
+        raise ValueError(
+          f"`pipeline.lineups.{raw_key}` must be a YAML mapping."
+        )
+      lu_obj = _build_lineup_cfg(
+        paths_raw,
+        raw_entry,
+        sd_creds,
+        key=str(raw_key),
+        shared_sd_raw=shared_sd_raw,
+        shared_iptv_org_raw=shared_iptv_org_raw,
+        shared_refresh_days=shared_refresh_days,
+      )
+      lu_obj.file = _resolve_lineup_file(
+        lu_obj.file,
+        effective_root=effective_root,
+        root=root,
+        pkg_root=pkg_root,
+      )
+      if lu_obj.key in lineups_map:
+        raise ValueError(
+          f"Duplicate lineup key {lu_obj.key!r} in `pipeline.lineups`."
+        )
+      lineups_map[lu_obj.key] = lu_obj
+
+    explicit_default = _opt_str(pipe_raw.get("default_lineup"))
+    if explicit_default is not None:
+      default_key = explicit_default.lower()
+      if default_key not in lineups_map:
+        valid_lus = ", ".join(lineups_map)
+        raise ValueError(
+          f"pipeline.default_lineup {explicit_default!r} not found in "
+          f"`pipeline.lineups` ({valid_lus})."
+        )
+    else:
+      default_key = next(iter(lineups_map))
+    lineup = lineups_map[default_key]
+  else:
+    lineup = _build_lineup_cfg(
+      paths_raw,
+      lu_raw,
+      sd_creds,
+      key="default",
+      shared_sd_raw=shared_sd_raw,
+      shared_iptv_org_raw=shared_iptv_org_raw,
+      shared_refresh_days=shared_refresh_days,
+    )
+    lineup.file = _resolve_lineup_file(
+      lineup.file,
+      effective_root=effective_root,
+      root=root,
+      pkg_root=pkg_root,
+    )
+    default_key = "default"
+    lineups_map = {"default": lineup}
+
   serve = _build_serve_cfg(web_srv_raw, xt_srv_raw)
   email = _build_email_cfg(email_raw, email_creds)
+
+  raw_global_pins = pipe_raw.get("pinned_streams") or {}
+  if not isinstance(raw_global_pins, Mapping):
+    raise ValueError("`pipeline.pinned_streams` must be a YAML mapping.")
+  global_pinned_channels: dict[str, int] = {}
+  for raw_k, raw_v in raw_global_pins.items():
+    if isinstance(raw_k, bool):
+      raise ValueError(
+        f"`pipeline.pinned_streams` key cannot be boolean: {raw_k!r}."
+      )
+    sid = _parse_pin_stream_id(raw_v, label=f"pipeline pin {raw_k!r}")
+    if isinstance(raw_k, int):
+      if raw_k <= 0:
+        raise ValueError(
+          f"`pipeline.pinned_streams` station ID must be positive: {raw_k!r}."
+        )
+      cid = str(raw_k)
+    else:
+      k_str = str(raw_k).strip()
+      low_k = k_str.lower()
+      if low_k.startswith(("id-", "ch-", "gn:", "sd:", "sd.")):
+        cid = resolve_channel_id(channel_id=k_str)
+      elif k_str.isdigit():
+        if int(k_str) <= 0:
+          raise ValueError(
+            f"`pipeline.pinned_streams` station ID must be positive: {raw_k!r}."
+          )
+        cid = str(int(k_str))
+      elif _FRACTIONAL_DIAL_RE.match(k_str):
+        raise ValueError(
+          f"Fractional dial number {k_str!r} in `pipeline.pinned_streams` "
+          f"belongs under `pipeline.lineups.<key>.pinned_streams` (or use a "
+          f"canonical Gracenote stationID)."
+        )
+      else:
+        cid = resolve_channel_id(epg_channel_id=k_str)
+    global_pinned_channels[cid] = sid
 
   state_dir_path = Path(_first_str(paths_raw.get("state_dir"), default="state"))
   state = StateConfig(
@@ -579,6 +790,7 @@ def build_config_from_raw_dict(
     upgrade_hysteresis_score=float(
       match_raw.get("upgrade_hysteresis_score", 5.0)
     ),
+    pinned_channel_streams=global_pinned_channels,
   )
 
   epg_xml_raw = paths_raw.get("xmltv_file")
@@ -601,23 +813,7 @@ def build_config_from_raw_dict(
         default="output/xtream",
       )
     ),
-    include_unmatched_comment=bool(
-      out_raw.get("include_unmatched_comment", False)
-    ),
   )
-
-  pkg_root = Path(__file__).resolve().parents[3]
-  effective_root = (
-    base_dir if (is_explicit and not (base_dir / "src").is_dir()) else root
-  )
-  if (
-    not lineup.file.is_absolute()
-    and not (effective_root / lineup.file).is_file()
-  ):
-    for fallback_root in (root, Path.cwd().resolve(), pkg_root):
-      if (fallback_root / lineup.file).is_file():
-        lineup.file = (fallback_root / lineup.file).resolve()
-        break
 
   return AppConfig(
     project_root=effective_root,
@@ -628,6 +824,8 @@ def build_config_from_raw_dict(
     xtream=xtream,
     validation=validation,
     lineup=lineup,
+    default_lineup=default_key,
+    lineups=lineups_map,
     state=state,
     epg=epg,
     output=output,

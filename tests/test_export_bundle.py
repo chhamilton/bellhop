@@ -198,3 +198,23 @@ def test_bellhop_domain_layer_boundaries() -> None:
   assert violations == [], (
     f"Domain layer boundary violated in src/bellhop/: {violations}"
   )
+
+
+def test_resolve_channel_id_strips_legacy_sd_suffixes() -> None:
+  """Canonical channel ID resolution strips `sd.` prefix & `.dial` suffix."""
+  from bellhop.common.dial import resolve_channel_id
+
+  assert (
+    resolve_channel_id(
+      channel_id="sd.58646.108",
+      epg_channel_id="sd.58646.108",
+      chno=108,
+    )
+    == "58646"
+  )
+  assert (
+    resolve_channel_id(gracenote_station_id="gn:58646", chno=202) == "58646"
+  )
+  assert resolve_channel_id(tvg_id="sd.58646.202", chno=202) == "58646"
+  assert resolve_channel_id(epg_channel_id="RDS.ca", chno=1108) == "id-rds.ca"
+  assert resolve_channel_id(chno=1108) == "ch-1108"

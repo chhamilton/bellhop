@@ -2,7 +2,7 @@
  * DOM rendering, focus-trap utilities, and in-place 30s live progress updates
  * for the Bellhop Web Guide (Cards & 2D Timeline).
  */
-import { TIMELINE_SLOT_COUNT, TIMELINE_SLOT_SEC, TIMELINE_STICKY_COL_DEFAULT_PX, computeTimelineGeometry, escapeHtml, formatTime, makeInitials, qualityBadgeClass, } from "./guide_logic.js";
+import { TIMELINE_SLOT_COUNT, TIMELINE_SLOT_SEC, TIMELINE_STICKY_COL_DEFAULT_PX, computeTimelineGeometry, escapeHtml, formatChannelNumber, formatTime, makeInitials, qualityBadgeClass, } from "./guide_logic.js";
 const FOCUSABLE_SELECTOR = [
     "button:not([disabled]):not([tabindex='-1'])",
     "[href]",
@@ -116,7 +116,7 @@ export const renderCardHtml = (ch, timezone) => {
         <div class="logo-tile">${renderLogoHtml(ch)}</div>
         <div class="card-ident">
           <div class="card-title-row">
-            <span class="chno-pill">${ch.chno}</span>
+            <span class="chno-pill">${escapeHtml(formatChannelNumber(ch))}</span>
             <span class="ch-name" title="${escapeHtml(ch.name)}">${escapeHtml(ch.name)}</span>
             ${qBadge}
           </div>
@@ -219,10 +219,11 @@ export const renderTimelineViewDom = (opts) => {
                 : escapeHtml(ch.quality_tier && ch.quality_tier !== "unknown"
                     ? ch.quality_tier.toUpperCase()
                     : "LIVE");
+            const chLabel = formatChannelNumber(ch);
             rowsHtml += `
         <div class="tl-row">
-          <div class="tl-ch-cell" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="Watch ${escapeHtml(ch.name)} (channel ${ch.chno})" title="${escapeHtml(`${ch.chno} ${ch.name}`)}">
-            <span class="tl-ch-num">${ch.chno}</span>
+          <div class="tl-ch-cell" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="Watch ${escapeHtml(ch.name)} (channel ${escapeHtml(chLabel)})" title="${escapeHtml(`${chLabel} ${ch.name}`)}">
+            <span class="tl-ch-num">${escapeHtml(chLabel)}</span>
             <div class="tl-logo">${renderLogoHtml(ch)}</div>
             <div class="tl-ch-meta">
               <div class="tl-ch-name">${escapeHtml(ch.name)}</div>

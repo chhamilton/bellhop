@@ -46,6 +46,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from bellhop.common.dial import (
+  default_channel_number,
+  dial_major,
+  dial_sort_key,
+)
 from bellhop.common.file_utils import write_private_text
 from bellhop.config import AppConfig, UserAccount
 from bellhop.pipeline.lineup_loader import CableLineup
@@ -71,8 +76,9 @@ def format_group_with_dial_range(raw_group: str, chnos: Sequence[int]) -> str:
   base = strip_dial_range_suffix(raw_group) or raw_group.strip() or "General"
   if not chnos:
     return raw_group.strip() or base
-  lo = min(chnos)
-  hi = max(chnos)
+  majors = [dial_major(c) for c in chnos]
+  lo = min(majors)
+  hi = max(majors)
   return f"{base} ({lo}–{hi})" if lo != hi else f"{base} ({lo})"
 
 
@@ -129,6 +135,38 @@ def resolve_playback_url(
   return _resolve_stream_url(stream, config, account=acct)
 
 
+def _expand_entries_with_labels(
+  mappings: list[MappedChannel],
+  numbering_mode: str,
+  *,
+  collapse_sd_dupes: bool = False,
+) -> list[tuple[int, str, str, MappedChannel]]:
+  """Expand mapped channels into `(chno, ch_num, name, mapped)` tuples."""
+  mode = "hd" if collapse_sd_dupes else numbering_mode.lower().strip()
+  entries: list[tuple[int, str, str, MappedChannel]] = []
+
+  for mapped in mappings:
+    ch = mapped.channel
+    ch_label = ch.channel_number or default_channel_number(ch.chno)
+    if mode == "sd":
+      target_no = ch.sd_chno if ch.sd_chno is not None else ch.chno
+      target_label = (
+        str(ch.sd_chno)
+        if ch.sd_chno is not None and ch.sd_chno != ch.chno
+        else ch_label
+      )
+      entries.append((target_no, target_label, ch.name, mapped))
+    elif mode == "both":
+      if ch.sd_chno is not None and ch.sd_chno != ch.chno:
+        entries.append((ch.sd_chno, str(ch.sd_chno), ch.name, mapped))
+      entries.append((ch.chno, ch_label, ch.name, mapped))
+    else:
+      entries.append((ch.chno, ch_label, ch.name, mapped))
+
+  entries.sort(key=lambda item: dial_sort_key(item[0], item[1]))
+  return entries
+
+
 def _expand_entries_by_numbering(
   mappings: list[MappedChannel],
   numbering_mode: str,
@@ -136,23 +174,14 @@ def _expand_entries_by_numbering(
   collapse_sd_dupes: bool = False,
 ) -> list[tuple[int, str, MappedChannel]]:
   """Expand mapped channels into `(chno, display_name, mapped)` tuples."""
-  mode = "hd" if collapse_sd_dupes else numbering_mode.lower().strip()
-  entries: list[tuple[int, str, MappedChannel]] = []
-
-  for mapped in mappings:
-    ch = mapped.channel
-    if mode == "sd":
-      target_no = ch.sd_chno if ch.sd_chno is not None else ch.chno
-      entries.append((target_no, ch.name, mapped))
-    elif mode == "both":
-      if ch.sd_chno is not None and ch.sd_chno != ch.chno:
-        entries.append((ch.sd_chno, ch.name, mapped))
-      entries.append((ch.chno, ch.name, mapped))
-    else:
-      entries.append((ch.chno, ch.name, mapped))
-
-  entries.sort(key=lambda item: item[0])
-  return entries
+  return [
+    (chno, name, mapped)
+    for chno, _label, name, mapped in _expand_entries_with_labels(
+      mappings,
+      numbering_mode,
+      collapse_sd_dupes=collapse_sd_dupes,
+    )
+  ]
 
 
 def resolve_group_display_map(
@@ -261,6 +290,7 @@ class ReportChannelRecord:
   """Per-slot diagnostics record inside `lineup_report.json`."""
 
   chno: int
+  channel_number: str
   sd_chno: int | None
   name: str
   callsign: str | None
@@ -277,6 +307,7 @@ class ReportChannelRecord:
   def to_dict(self) -> dict[str, Any]:
     return {
       "chno": self.chno,
+      "channel_number": self.channel_number,
       "sd_chno": self.sd_chno,
       "name": self.name,
       "callsign": self.callsign,
@@ -412,6 +443,7 @@ def build_diagnostics_report(
     channels_report.append(
       ReportChannelRecord(
         chno=ch.chno,
+        channel_number=ch.channel_number,
         sd_chno=ch.sd_chno,
         name=ch.name,
         callsign=ch.callsign,

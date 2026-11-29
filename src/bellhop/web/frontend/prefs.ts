@@ -24,6 +24,7 @@
     version: SCHEMA_VERSION,
     ui: Object.freeze({
       theme: "dark" as ThemeMode,
+      lineup: "",
     }),
   });
 
@@ -73,6 +74,8 @@
     const uiRaw = merged["ui"];
     const uiObj: JsonObject = isPlainObject(uiRaw) ? uiRaw : {};
     uiObj["theme"] = isValidTheme(uiObj["theme"]) ? uiObj["theme"] : "dark";
+    uiObj["lineup"] =
+      typeof uiObj["lineup"] === "string" ? uiObj["lineup"].trim() : "";
     merged["ui"] = uiObj;
     return merged as BellhopClientSettings;
   };
@@ -214,6 +217,17 @@
   const toggleTheme = (): ThemeMode =>
     setTheme(getTheme() === "light" ? "dark" : "light");
 
+  const getLineup = (): string => {
+    const raw = getValue("ui.lineup", "");
+    return typeof raw === "string" ? raw.trim() : "";
+  };
+
+  const setLineup = (lineupKey: string): string => {
+    const cleaned = String(lineupKey || "").trim();
+    setValue("ui.lineup", cleaned);
+    return cleaned;
+  };
+
   const syncToggleButton = (btn: HTMLElement | null, theme: ThemeMode): void => {
     if (!btn) return;
     const isLight = theme === "light";
@@ -271,5 +285,7 @@
     toggleTheme,
     applyTheme,
     bindThemeToggle,
+    getLineup,
+    setLineup,
   });
 })();

@@ -6,20 +6,22 @@ Used by both `bellhop.pipeline.runner` (`bellhop run`) and `bellhop.serve`
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from bellhop.common.dial import dial_sort_key, resolve_channel_id
 from bellhop.common.export_bundle import (
+  CachedBundleStore,
+  ExportBundleData,
   ExportBundleReader,
+  MultiExportBundleReader,
   build_epg_chains_from_pairs,
   build_epg_lookup_from_pairs,
 )
 from bellhop.common.http_utils import ClientSessionFactory
 from bellhop.config import DEFAULT_SD_BASE_URL, AppConfig
 from bellhop.epg.models import (
-  GuideSnapshotProto,
   GuideStoreProto,
   _compute_raw_guide_fingerprint,
 )
@@ -41,6 +43,17 @@ class BundleGuideChannel:
   epg_channel_id: str
   epg_aliases: tuple[str, ...] = ()
   gracenote_station_id: str = ""
+  channel_number: str = ""
+  channel_id: str = ""
+
+  def __post_init__(self) -> None:
+    if not self.channel_id:
+      self.channel_id = resolve_channel_id(
+        channel_id=self.channel_id,
+        gracenote_station_id=self.gracenote_station_id,
+        epg_channel_id=self.epg_channel_id,
+        chno=self.chno,
+      )
 
 
 @dataclass(slots=True)
@@ -84,37 +97,36 @@ class BundleGuideSnapshot:
 
 
 class ExportBundleGuideStore:
-  """Headless `GuideStoreProto` adapter over `ExportBundleReader`."""
+  """Headless multi-lineup `GuideStoreProto` adapter over bundle readers."""
 
   def __init__(
     self,
-    xtream_dir: Path,
+    xtream_dir: Path | None = None,
     *,
     fallback_xmltv_url: str = "",
     bundle_reader: ExportBundleReader | None = None,
+    multi_reader: MultiExportBundleReader | None = None,
   ) -> None:
-    self._reader = bundle_reader or ExportBundleReader(
-      xtream_dir,
-      fallback_xmltv_url=fallback_xmltv_url,
-    )
     self._overlay_url = ""
-    self._last_sig: tuple[float, ...] = ()
-    self._snapshot: BundleGuideSnapshot | None = None
+    self._cache = CachedBundleStore[BundleGuideSnapshot](
+      build_snapshot=self._bundle_to_snapshot,
+      xtream_dir=xtream_dir,
+      fallback_xmltv_url=fallback_xmltv_url,
+      bundle_reader=bundle_reader,
+      multi_reader=multi_reader,
+    )
 
   @property
   def fallback_xmltv_url(self) -> str:
-    return self._reader.fallback_xmltv_url
+    return self._cache.fallback_xmltv_url
 
   @fallback_xmltv_url.setter
   def fallback_xmltv_url(self, value: str) -> None:
-    self._reader.fallback_xmltv_url = value.strip()
+    self._cache.fallback_xmltv_url = value
 
-  def get_snapshot(self, *, force_reload: bool = False) -> GuideSnapshotProto:
-    sig, bundle = self._reader.read_cached(force_reload=force_reload)
-    if (
-      not force_reload and self._snapshot is not None and sig == self._last_sig
-    ):
-      return self._snapshot
+  def _bundle_to_snapshot(
+    self, bundle: ExportBundleData
+  ) -> BundleGuideSnapshot:
     channels = [
       BundleGuideChannel(
         chno=rec.num,
@@ -126,10 +138,12 @@ class ExportBundleGuideStore:
         epg_channel_id=rec.epg_channel_id,
         epg_aliases=rec.epg_aliases,
         gracenote_station_id=rec.gracenote_station_id,
+        channel_number=rec.channel_number,
+        channel_id=rec.channel_id,
       )
       for rec in bundle.streams
     ]
-    channels.sort(key=lambda c: c.chno)
+    channels.sort(key=lambda c: dial_sort_key(c.chno, c.channel_number))
     snap = BundleGuideSnapshot(
       lineup_id=bundle.lineup_id,
       provider=bundle.provider,
@@ -141,26 +155,29 @@ class ExportBundleGuideStore:
     snap.build_epg_channel_lookup()
     snap.build_epg_candidate_chains()
     _ = snap.guide_fingerprint
-    self._snapshot = snap
-    self._last_sig = sig
     return snap
 
-  async def async_get_snapshot(
+  def cached_snapshots(self) -> dict[str, BundleGuideSnapshot] | None:
+    """Return in-memory snapshots without triggering disk I/O."""
+    return self._cache.cached_snapshots()
+
+  def get_all_snapshots(
     self, *, force_reload: bool = False
-  ) -> GuideSnapshotProto:
-    """Async-safe snapshot retrieval offloading disk reloads."""
-    sig = self._reader.compute_signature()
-    if (
-      not force_reload and self._snapshot is not None and sig == self._last_sig
-    ):
-      return self._snapshot
-    return await asyncio.to_thread(self.get_snapshot, force_reload=force_reload)
+  ) -> dict[str, BundleGuideSnapshot]:
+    """Return all configured lineup snapshots keyed by lineup identifier."""
+    return self._cache.get_all_snapshots(force_reload=force_reload)
+
+  def get_snapshot(self, *, force_reload: bool = False) -> BundleGuideSnapshot:
+    return self._cache.get_snapshot(force_reload=force_reload)
 
   def touch_epg_revision(self, *, xmltv_url: str = "") -> None:
     if xmltv_url:
       self._overlay_url = xmltv_url
-      if self._snapshot is not None and not self._snapshot.xmltv_url:
-        self._snapshot.xmltv_url = xmltv_url
+      self._cache.transform_cached_snapshots(
+        lambda snap: (
+          snap if snap.xmltv_url else replace(snap, xmltv_url=xmltv_url)
+        )
+      )
 
 
 def build_epg_refresher_from_config(
@@ -194,19 +211,63 @@ def build_epg_refresher_from_config(
   epg_db_file = cache_dir / "epg.sqlite3"
   fallback_xmltv_url = build_passthrough_xmltv_url(config, redact_secret=False)
   if store is None:
-    store = ExportBundleGuideStore(
-      config.resolve_path(config.output.xtream_dir),
-      fallback_xmltv_url=fallback_xmltv_url,
-    )
+    specs = config.lineup_bundle_specs()
+    if len(specs) > 1 or config.is_multi_lineup_layout:
+      multi_reader = MultiExportBundleReader(
+        specs,
+        fallback_xmltv_url=fallback_xmltv_url,
+        default_xtream_dir=config.resolve_path(config.output.xtream_dir),
+      )
+      store = ExportBundleGuideStore(
+        fallback_xmltv_url=fallback_xmltv_url,
+        multi_reader=multi_reader,
+      )
+    else:
+      store = ExportBundleGuideStore(
+        config.resolve_path(config.output.xtream_dir),
+        fallback_xmltv_url=fallback_xmltv_url,
+      )
 
-  sd_raw = config.lineup.schedules_direct
+  preferred_ids = tuple(
+    dict.fromkeys(
+      lid.strip()
+      for lid in (
+        *(lu.lineup_id for lu in config.lineups.values()),
+        config.lineup.lineup_id,
+      )
+      if lid.strip()
+    )
+  )
+  postal_codes = tuple(
+    dict.fromkeys(
+      pc.strip()
+      for pc in (
+        *(lu.postal_code for lu in config.lineups.values()),
+        config.lineup.postal_code,
+      )
+      if pc.strip()
+    )
+  )
+  sd_raw = next(
+    (
+      lu.schedules_direct
+      for lu in (config.lineup, *config.lineups.values())
+      if lu.schedules_direct.username.strip()
+    ),
+    config.lineup.schedules_direct,
+  )
+  sd_auto_add = any(
+    lu.schedules_direct.auto_add_lineup for lu in config.lineups.values()
+  )
   sd_epg_cfg = SchedulesDirectEpgConfig(
     username=sd_raw.username,
     password=sd_raw.password,
     base_url=sd_base_url,
-    auto_add_lineup=sd_raw.auto_add_lineup,
+    auto_add_lineup=sd_auto_add,
     preferred_lineup_id=config.lineup.lineup_id,
+    preferred_lineup_ids=preferred_ids,
     postal_code=config.lineup.postal_code,
+    postal_codes=postal_codes,
     timeout_sec=config.xtream.request_timeout_sec,
     token_cache_file=cache_dir / "sd_token.json",
   )

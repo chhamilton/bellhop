@@ -70,8 +70,10 @@ def test_missing_database_queries_return_empty_without_creating_file(
   assert db.coverage_stats(now_ts=1_700_000_000).total_programs == 0
   assert db.cached_coverage_stats(now_ts=1_700_000_000).active_programs == 0
   assert db.prune_stale_airings(stale_cutoff_ts=1_700_000_000) == (0, 0)
-  assert db.query_channel_schedule(1101, "RDS.ca") == []
-  assert db.query_lineup_window(min_stop_ts=0, max_start_ts=100) == ({}, {})
+  assert db.query_channel_schedule("10001", "RDS.ca") == []
+  assert (
+    db.query_channels_window(["10001"], min_stop_ts=0, max_start_ts=100) == {}
+  )
   assert db.load_sd_lineups() == {}
   assert db.get_sd_schedule_md5s(["10001"], ["2026-11-25"]) == {}
   assert db.load_sd_airings(["10001"], ["2026-11-25"]) == {}
@@ -223,7 +225,7 @@ def test_synthetic_chno_ids_and_orphans_never_leak_into_chunked_xmltv(
       "ch.9999": orphan_items[:1],
       "UndeclaredChannel.tv": orphan_items[1:],
     },
-    programs_by_chno={1200: local_items},
+    programs_by_channel_id={"ch-1200": local_items},
     fetched_at=float(now_ts),
     guide_fingerprint="fp-test-1",
     xmltv_url_redacted="http://panel.example/xmltv.php?username=alice&password=***",
@@ -231,9 +233,8 @@ def test_synthetic_chno_ids_and_orphans_never_leak_into_chunked_xmltv(
   assert inserted > 5
   assert db.get_meta()["guide_fingerprint"] == "fp-test-1"
 
-  # Web Guide `/api/epg/1200` still serves the `epg_channel_id=""` channel by
-  # `chno`
-  ch1200_sched = db.query_channel_schedule(1200, "")
+  # Web Guide `/api/epg/ch-1200` still serves the `epg_channel_id=""` channel
+  ch1200_sched = db.query_channel_schedule("ch-1200", "")
   assert len(ch1200_sched) == 1
   assert ch1200_sched[0].title == "City Council Live"
 
@@ -434,11 +435,11 @@ def test_epg_db_keyset_query_plan_pooling_and_xmltv_bomb_guards(
   with contextlib.closing(sqlite3.connect(db_path)) as raw_conn:
     plan = raw_conn.execute(
       "EXPLAIN QUERY PLAN "
-      "SELECT chno, epg_channel_id, start_ts "
+      "SELECT channel_id, start_ts "
       "FROM guide_airings "
-      "WHERE (chno, epg_channel_id, start_ts) > (?, ?, ?) "
-      "ORDER BY chno ASC, epg_channel_id ASC, start_ts ASC LIMIT ?",
-      (-1, "", -1, 100),
+      "WHERE (channel_id, start_ts) > (?, ?) "
+      "ORDER BY channel_id ASC, start_ts ASC LIMIT ?",
+      ("", -1, 100),
     ).fetchall()
   plan_text = " ".join(str(row[-1]) for row in plan).upper()
   assert "SEARCH GUIDE_AIRINGS" in plan_text
@@ -463,9 +464,11 @@ def test_epg_db_keyset_query_plan_pooling_and_xmltv_bomb_guards(
     lambda p: chmod_calls.append(p),
   )
   assert db.get_meta()["fetched_at"]
-  assert len(db.query_channel_schedule(1101, "ICIRDI.ca")) == 1
-  by_chno, _ = db.query_lineup_window(min_stop_ts=0, max_start_ts=now_ts + 7200)
-  assert len(by_chno[1101]) == 1
+  assert len(db.query_channel_schedule("id-icirdi.ca", "ICIRDI.ca")) == 1
+  win = db.query_channels_window(
+    ["id-icirdi.ca"], min_stop_ts=0, max_start_ts=now_ts + 7200
+  )
+  assert len(win["id-icirdi.ca"]) == 1
   assert b"".join(db.iter_xmltv_chunks(snap)).count(b"<programme") == 1
   assert connect_count == 0
   assert chmod_calls == []
@@ -607,23 +610,31 @@ def test_unique_slot_epg_ids_and_xmltv_rich_tag_roundtrip(
   assert "<new/>" in xml_out
   assert "<live/>" in xml_out
 
-  # Verify composite index `idx_guide_chno_start` handles both channel-schedule
-  # and timeline-window scans without any `TEMP B-TREE`.
+  # Verify SQLite v4 removes `lineup_channels` and `idx_guide_cid_start`
+  # handles single-channel and window scans without `SCAN` or `TEMP B-TREE`.
+  assert EPG_DB_SCHEMA_VERSION == 4
   with sqlite3.connect(db.db_path) as raw_conn:
+    tables = {
+      str(r[0])
+      for r in raw_conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
+      ).fetchall()
+    }
+    assert "lineup_channels" not in tables
     chan_plan = " ".join(
       str(r[3])
       for r in raw_conn.execute(
         """
         EXPLAIN QUERY PLAN
-        SELECT program_uid, epg_channel_id, title, sub_title, description,
+        SELECT program_uid, title, sub_title, description,
                category, start_ts, stop_ts, episode_num, air_date, rating,
                is_new, is_live
         FROM guide_airings
-        WHERE chno = ? AND (stop_ts = 0 OR stop_ts > ?)
+        WHERE channel_id = ? AND (stop_ts = 0 OR stop_ts > ?)
         ORDER BY start_ts ASC
         LIMIT ?
         """,
-        (1108, 0, 120),
+        ("58592", 0, 120),
       ).fetchall()
     )
     win_plan = " ".join(
@@ -631,17 +642,138 @@ def test_unique_slot_epg_ids_and_xmltv_rich_tag_roundtrip(
       for r in raw_conn.execute(
         """
         EXPLAIN QUERY PLAN
-        SELECT chno, epg_channel_id, program_uid, title, sub_title,
-               description, category, start_ts, stop_ts, episode_num,
-               air_date, rating, is_new, is_live
+        SELECT channel_id, program_uid, title, sub_title, description,
+               category, start_ts, stop_ts, episode_num, air_date, rating,
+               is_new, is_live
         FROM guide_airings
-        WHERE (stop_ts = 0 OR stop_ts > ?) AND start_ts <= ?
-        ORDER BY chno ASC, start_ts ASC
+        WHERE channel_id IN (?, ?)
+          AND (stop_ts = 0 OR stop_ts > ?)
+          AND start_ts <= ?
+        ORDER BY channel_id ASC, start_ts ASC
         """,
-        (0, now_ts + 7200),
+        ("58592", "58646", 0, now_ts + 7200),
       ).fetchall()
     )
-  assert "idx_guide_chno_start" in chan_plan
+  assert "idx_guide_cid_start" in chan_plan
+  assert "SCAN " not in chan_plan
   assert "TEMP B-TREE" not in chan_plan
-  assert "idx_guide_chno_start" in win_plan
+  assert (
+    "idx_guide_cid_start" in win_plan
+    or "sqlite_autoindex_guide_airings_1" in win_plan
+  )
+  assert "SCAN " not in win_plan
   assert "TEMP B-TREE" not in win_plan
+
+
+def test_epg_db_migrates_v3_to_v4_preserving_sd_cache(tmp_path: Path) -> None:
+  """Upgrade v3->v4 drops `lineup_channels` while preserving `sd_*` caches."""
+  db_path = tmp_path / "cache" / "epg.sqlite3"
+  db_path.parent.mkdir(parents=True, exist_ok=True)
+  with contextlib.closing(sqlite3.connect(db_path)) as raw:
+    raw.execute("CREATE TABLE sd_lineups (lineup_id TEXT PRIMARY KEY)")
+    raw.execute(
+      "CREATE TABLE sd_schedule_days ("
+      "station_id TEXT, schedule_date TEXT, md5 TEXT, airings_json TEXT, "
+      "PRIMARY KEY (station_id, schedule_date))"
+    )
+    raw.execute(
+      "CREATE TABLE sd_programs ("
+      "program_id TEXT PRIMARY KEY, md5 TEXT, title TEXT, sub_title TEXT, "
+      "description TEXT, category TEXT, episode_num TEXT DEFAULT '', "
+      "air_date TEXT DEFAULT '', rating TEXT DEFAULT '', updated_at REAL)"
+    )
+    raw.execute(
+      "INSERT INTO sd_schedule_days VALUES ('58592', '2026-11-28', 'm1', '[]')"
+    )
+    raw.execute(
+      "INSERT INTO sd_programs (program_id, md5, title, sub_title, "
+      "description, category, updated_at) "
+      "VALUES ('EP1', 'pm1', 'Keep Me', '', '', 'News', 100.0)"
+    )
+    raw.execute(
+      "CREATE TABLE guide_airings (channel_key TEXT, start_ts INT, PRIMARY KEY (channel_key, start_ts))"
+    )
+    raw.execute(
+      "CREATE TABLE lineup_channels (lineup_key TEXT, chno INT, PRIMARY KEY (lineup_key, chno))"
+    )
+    raw.execute("PRAGMA user_version = 3")
+    raw.commit()
+
+  db = EpgDatabase(db_path)
+  db.ensure_initialized()
+  assert db.get_sd_schedule_md5s(["58592"], ["2026-11-28"]) == {
+    ("58592", "2026-11-28"): "m1"
+  }
+  assert db.load_sd_programs(["EP1"])["EP1"]["title"] == "Keep Me"
+  with contextlib.closing(sqlite3.connect(db_path)) as raw:
+    tables = {
+      str(r[0])
+      for r in raw.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
+      ).fetchall()
+    }
+    cols = {str(r[1]) for r in raw.execute("PRAGMA table_info(guide_airings)")}
+    ver = int(raw.execute("PRAGMA user_version").fetchone()[0])
+  assert ver == 4
+  assert "lineup_channels" not in tables
+  assert "channel_id" in cols
+  assert "channel_key" not in cols
+
+
+def test_xmltv_export_scopes_sql_to_snapshot_and_strips_c0_controls(
+  tmp_path: Path,
+) -> None:
+  """Verify `iter_xmltv_chunks` SQL scoping & C0 control stripping."""
+  db = EpgDatabase(tmp_path / "cache" / "epg.sqlite3")
+  now_ts = 1_764_000_000
+  snap_full = _StubSnapshot(
+    channels=(
+      _StubChannel(
+        chno=1101, name="RDI", callsign="RDI", epg_channel_id="RDI.ca"
+      ),
+      _StubChannel(
+        chno=1108, name="RDS", callsign="RDS", epg_channel_id="RDS.ca"
+      ),
+    )
+  )
+  db.replace_guide_schedules(
+    snap=snap_full,
+    programs_by_id={
+      "RDI.ca": [
+        ProgramItem(
+          id="p-rdi",
+          channel_id="RDI.ca",
+          title="Clean\x00 Title\x08",
+          sub_title="Sub\x0b",
+          description="Desc\x1f body",
+          start_timestamp=now_ts - 60,
+          stop_timestamp=now_ts + 1800,
+        )
+      ],
+      "RDS.ca": [
+        ProgramItem(
+          id="p-rds",
+          channel_id="RDS.ca",
+          title="Other Lineup Sports",
+          start_timestamp=now_ts - 60,
+          stop_timestamp=now_ts + 1800,
+        )
+      ],
+    },
+    fetched_at=float(now_ts),
+  )
+
+  # Export scoped ONLY to RDI must omit RDS programs and remain valid XML 1.0.
+  snap_only_rdi = _StubSnapshot(channels=(snap_full.channels[0],))
+  xml_bytes = b"".join(db.iter_xmltv_chunks(snap_only_rdi))
+  xml_str = xml_bytes.decode("utf-8")
+  assert "Other Lineup Sports" not in xml_str
+  assert (
+    "\x00" not in xml_str and "\x08" not in xml_str and "\x1f" not in xml_str
+  )
+  root = ElementTree.fromstring(xml_str)
+  progs = root.findall("programme")
+  assert len(progs) == 1
+  assert progs[0].findtext("title") == "Clean Title"
+  assert progs[0].findtext("desc") == "Desc body"
+  db.close()

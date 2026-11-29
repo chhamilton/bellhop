@@ -15,13 +15,19 @@ DEFAULT_CREDENTIALS="${BELLHOP_DEFAULT_CREDENTIALS:-/app/docker/credentials.dock
 
 export BELLHOP_CONFIG="${CONFIG_FILE}"
 
-# Ensure internal mount directories exist.
+# Ensure internal mount directories exist with owner-only permissions.
 mkdir -p \
   "${CONFIG_DIR}" \
   "${STATE_DIR}" \
   "${CACHE_DIR}" \
   "${OUTPUT_DIR}" \
   "${OUTPUT_DIR}/xtream"
+if [ "${STATE_DIR}" = "/data/state" ] && [ -d /data ]; then
+  chmod 700 /data 2>/dev/null || true
+fi
+for dir in "${CONFIG_DIR}" "${STATE_DIR}" "${CACHE_DIR}" "${OUTPUT_DIR}" "${OUTPUT_DIR}/xtream"; do
+  chmod 700 "${dir}" 2>/dev/null || true
+done
 
 # Seed container-ready config.yaml & credentials.yaml on first boot if missing.
 if [ ! -f "${CONFIG_FILE}" ] && [ -f "${DEFAULT_CONFIG}" ]; then

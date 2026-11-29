@@ -16,9 +16,11 @@ import {
   computeTimelineGeometry,
   createLineupUpdatePoller,
   escapeHtml,
+  formatChannelParam,
   groupChannelsByCategory,
   hasLineupUpdated,
   makeInitials,
+  parseChannelParam,
   parseUrlState,
   qualityBadgeClass,
   refreshScheduleWindows,
@@ -179,6 +181,7 @@ test("parseUrlState, buildUrlQueryString, and computeTimelineGeometry round-trip
     categories,
   );
   assert.deepEqual(parsed, {
+    lineup: "",
     selectedCategory: "2",
     hideEmptyGuide: true,
     searchRaw: " RDS ",
@@ -199,6 +202,47 @@ test("parseUrlState, buildUrlQueryString, and computeTimelineGeometry round-trip
     activeChno: parsed.pendingChannel,
   });
   assert.equal(qs, "cat=2&epg=1&q=RDS&view=timeline&offset=-60&mode=hls&ch=1108");
+
+  // Multi-lineup & fractional broadcast subchannel deep-link round-trip
+  assert.equal(parseChannelParam("206.1"), 1020601);
+  assert.equal(parseChannelParam("206.0"), null);
+  assert.equal(
+    formatChannelParam({ chno: 1020601, channel_number: "206.1" }),
+    "206.1",
+  );
+  assert.equal(
+    formatChannelParam({ chno: 1020601, channel_number: "206-1" }),
+    "206.1",
+  );
+  const subParsed = parseUrlState("?lineup=ota_east&ch=206.1", "", categories);
+  assert.equal(subParsed.lineup, "ota_east");
+  assert.equal(subParsed.pendingChannel, 1020601);
+  assert.equal(
+    buildUrlQueryString({
+      lineup: "ota_east",
+      selectedCategory: "all",
+      hideEmptyGuide: false,
+      searchRaw: "",
+      viewMode: "cards",
+      timelineOffsetSec: 0,
+      streamMode: "mpegts",
+      activeChannel: { chno: 1020601, channel_number: "206.1" },
+    }),
+    "lineup=ota_east&ch=206.1",
+  );
+  assert.equal(
+    buildUrlQueryString({
+      lineup: "default",
+      selectedCategory: "all",
+      hideEmptyGuide: false,
+      searchRaw: "",
+      viewMode: "cards",
+      timelineOffsetSec: 0,
+      streamMode: "mpegts",
+      activeChno: null,
+    }),
+    "",
+  );
 
   // Legacy hash fallback (#cat=1&epg=only) still parses when search string is empty.
   const fromHash = parseUrlState("", "#cat=1&epg=only", categories);

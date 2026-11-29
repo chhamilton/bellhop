@@ -48,6 +48,7 @@ from bellhop.common.api_contracts import (
   ResetPasswordResponseDict,
   TunerActiveInfoDict,
 )
+from bellhop.common.dial import default_channel_number, resolve_channel_id
 from bellhop.common.http_utils import (
   DEFAULT_TRUSTED_PROXY_IPS,
   UPSTREAM_ERRORS,
@@ -80,6 +81,7 @@ from bellhop.common.http_utils import (
   resolve_bind_host as _resolve_bind_host,
 )
 from bellhop.common.mailer import EmailSenderProtocol
+from bellhop.common.text_utils import is_offline_placeholder_url
 from bellhop.epg.constants import EPG_RECENT_FLOOR_SEC
 from bellhop.epg.refresh import (
   EpgRefreshService,
@@ -160,19 +162,20 @@ def _to_hls_url(direct_source: str) -> str:
 def rewrite_hls_manifest(
   manifest_text: str,
   base_url: str,
-  chno: int,
+  channel_ref: str | int,
   *,
-  register_asset: Callable[[int, str], str],
+  register_asset: Callable[[str], str],
 ) -> str:
   """Rewrite relative and absolute URIs in an M3U8 manifest to tokens."""
   out_lines: list[str] = []
+  ref_q = quote(str(channel_ref), safe="")
 
   def _proxy_uri(raw_uri: str) -> str | None:
     resolved = urljoin(base_url, raw_uri.strip())
-    tok = register_asset(chno, resolved)
+    tok = register_asset(resolved)
     if not tok:
       return None
-    return f"/api/hls/{chno}/asset?u={tok}"
+    return f"/api/hls/{ref_q}/asset?u={tok}"
 
   for raw_line in manifest_text.splitlines():
     stripped = raw_line.strip()
@@ -215,12 +218,17 @@ class ActiveTunerSession:
   channel_name: str
   mode: str
   started_at: float
+  channel_id: str = ""
   client_id: str = ""
   tune_token: str = ""
   lease_expires_at: float | None = None
   cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
   closed_event: asyncio.Event = field(default_factory=asyncio.Event)
   task: asyncio.Task[Any] | None = None
+
+  def __post_init__(self) -> None:
+    if not self.channel_id:
+      self.channel_id = f"ch-{self.chno}"
 
   def is_expired(self, now: float) -> bool:
     return self.closed_event.is_set() or (
@@ -244,7 +252,7 @@ class TunerSessionManager:
     self._wait_ticket = 0
     self._pending_settle = False
     self._active: ActiveTunerSession | None = None
-    self._preempted_hls_tunes: dict[tuple[str, int, str], float] = {}
+    self._preempted_hls_tunes: dict[tuple[str, str, str], float] = {}
 
   def _prune_preempted_locked(self, now: float) -> None:
     for key, exp in list(self._preempted_hls_tunes.items()):
@@ -253,11 +261,18 @@ class TunerSessionManager:
 
   @staticmethod
   def _cancelled_dummy(
-    *, chno: int, channel_name: str, mode: str, client_id: str, now: float
+    *,
+    chno: int,
+    channel_id: str = "",
+    channel_name: str,
+    mode: str,
+    client_id: str,
+    now: float,
   ) -> ActiveTunerSession:
     dummy = ActiveTunerSession(
       session_id=0,
       chno=chno,
+      channel_id=channel_id,
       channel_name=channel_name,
       mode=mode,
       started_at=now,
@@ -274,6 +289,7 @@ class TunerSessionManager:
       return None
     return {
       "session_id": s.session_id,
+      "channel_id": s.channel_id,
       "chno": s.chno,
       "channel_name": s.channel_name,
       "mode": s.mode,
@@ -288,11 +304,13 @@ class TunerSessionManager:
     task: asyncio.Task[Any] | None = None,
     client_id: str = "",
     *,
+    channel_id: str = "",
     tune_token: str = "",
     lease_ttl_sec: float | None = None,
     is_disconnected: Callable[[], bool] | None = None,
     on_preempt: Callable[[], None] | None = None,
   ) -> ActiveTunerSession:
+    eff_cid = channel_id or f"ch-{chno}"
     self._wait_ticket += 1
     my_ticket = self._wait_ticket
     async with self._lock:
@@ -304,6 +322,7 @@ class TunerSessionManager:
       ):
         return self._cancelled_dummy(
           chno=chno,
+          channel_id=eff_cid,
           channel_name=channel_name,
           mode=mode,
           client_id=client_id,
@@ -317,6 +336,7 @@ class TunerSessionManager:
         ):
           return self._cancelled_dummy(
             chno=chno,
+            channel_id=eff_cid,
             channel_name=channel_name,
             mode=mode,
             client_id=client_id,
@@ -328,6 +348,7 @@ class TunerSessionManager:
       session = ActiveTunerSession(
         session_id=self._seq,
         chno=chno,
+        channel_id=eff_cid,
         channel_name=channel_name,
         mode=mode,
         started_at=now,
@@ -346,14 +367,16 @@ class TunerSessionManager:
     *,
     chno: int,
     channel_name: str,
+    channel_id: str = "",
     client_id: str = "",
     tune_token: str = "",
     lease_ttl_sec: float = HLS_SESSION_LEASE_SEC,
     task: asyncio.Task[Any] | None = None,
     is_disconnected: Callable[[], bool] | None = None,
-    on_preempt: Callable[[int], None] | None = None,
+    on_preempt: Callable[[str], None] | None = None,
   ) -> tuple[ActiveTunerSession | None, bool]:
     """Acquire or renew an HLS lease without preempting a newer viewer."""
+    eff_cid = channel_id or f"ch-{chno}"
     self._wait_ticket += 1
     my_ticket = self._wait_ticket
     async with self._lock:
@@ -361,7 +384,7 @@ class TunerSessionManager:
       self._prune_preempted_locked(now)
       if (
         tune_token
-        and (client_id, chno, tune_token) in self._preempted_hls_tunes
+        and (client_id, eff_cid, tune_token) in self._preempted_hls_tunes
       ):
         return None, False
       cur = self._active
@@ -369,7 +392,7 @@ class TunerSessionManager:
         cur is not None
         and not cur.is_expired(now)
         and cur.mode == "hls"
-        and cur.chno == chno
+        and cur.channel_id == eff_cid
         and cur.client_id == client_id
         and cur.tune_token == tune_token
       ):
@@ -379,7 +402,7 @@ class TunerSessionManager:
 
       await self._close_active_locked()
       if on_preempt is not None:
-        on_preempt(chno)
+        on_preempt(eff_cid)
       if my_ticket != self._wait_ticket or (
         is_disconnected is not None and is_disconnected()
       ):
@@ -397,6 +420,7 @@ class TunerSessionManager:
       session = ActiveTunerSession(
         session_id=self._seq,
         chno=chno,
+        channel_id=eff_cid,
         channel_name=channel_name,
         mode="hls",
         started_at=now,
@@ -409,14 +433,18 @@ class TunerSessionManager:
       return session, True
 
   def touch_hls_lease(
-    self, chno: int, *, lease_ttl_sec: float = HLS_SESSION_LEASE_SEC
+    self,
+    channel_id: str | int,
+    *,
+    lease_ttl_sec: float = HLS_SESSION_LEASE_SEC,
   ) -> bool:
-    """Extend the active HLS lease for `chno`; return `False` if preempted."""
+    """Extend active HLS lease; return `False` if expired or preempted."""
     s = self._active
     now = self._clock()
     if s is None or s.is_expired(now):
-      return True
-    if s.mode != "hls" or s.chno != chno:
+      return False
+    eff_cid = f"ch-{channel_id}" if isinstance(channel_id, int) else channel_id
+    if s.mode != "hls" or s.channel_id != eff_cid:
       return False
     s.lease_expires_at = now + lease_ttl_sec
     return True
@@ -453,7 +481,7 @@ class TunerSessionManager:
 
     if prev.mode == "hls" and prev.tune_token:
       self._preempted_hls_tunes[
-        (prev.client_id, prev.chno, prev.tune_token)
+        (prev.client_id, prev.channel_id, prev.tune_token)
       ] = now + _PREEMPTED_HLS_TTL_SEC
     prev.cancel_event.set()
     if prev.task is not None and not prev.task.done():
@@ -498,6 +526,8 @@ class WebGuideApp:
     password_changer: Callable[[str, str, str], UserAccount] | None = None,
     password_resetter: Callable[[str, str], UserAccount] | None = None,
     stream_creds_regenerator: Callable[[str], UserAccount] | None = None,
+    account_lineup_setter: Callable[[str, str | None], UserAccount]
+    | None = None,
     email_sender: EmailSenderProtocol | None = None,
     email_sender_provider: Callable[[], EmailSenderProtocol | None]
     | None = None,
@@ -545,6 +575,7 @@ class WebGuideApp:
     self._password_changer = password_changer
     self._password_resetter = password_resetter
     self._stream_creds_regenerator = stream_creds_regenerator
+    self._account_lineup_setter = account_lineup_setter
     self._email_sender = email_sender
     self._email_sender_provider = email_sender_provider
     self._public_base_urls: tuple[str, ...] = normalize_public_base_urls(
@@ -562,13 +593,13 @@ class WebGuideApp:
       session_factory or default_session_factory
     )
     self._client: aiohttp.ClientSession | None = None
-    # Per-account HLS edge playlist URL cache: (account_id, chno) -> (url, ts)
-    self._hls_edge_urls: dict[tuple[str, int], tuple[str, float]] = {}
+    # Per-account HLS edge cache: (account_id, channel_id) -> (url, ts)
+    self._hls_edge_urls: dict[tuple[str, str], tuple[str, float]] = {}
     self._hls_owner_clients: dict[str, str] = {}
     self._hls_secret: bytes = secrets.token_bytes(32)
     # Opaque server-side HLS asset table:
-    # token -> (account_id, chno, resolved_url, expires_at)
-    self._hls_assets: dict[str, tuple[str, int, str, float]] = {}
+    # token -> (account_id, channel_id, resolved_url, expires_at)
+    self._hls_assets: dict[str, tuple[str, str, str, float]] = {}
 
   def tuner_for(self, account_id: str) -> TunerSessionManager:
     """Return the dedicated single-tuner coordinator for `account_id`."""
@@ -675,19 +706,27 @@ class WebGuideApp:
       "/api/account/stream-credentials/regenerate",
       protect(self._handle_account_regenerate_creds),
     )
+    r.add_post("/api/account/lineup", protect(self._handle_account_lineup))
     r.add_get("/api/health", protect(self._handle_health))
     r.add_post("/api/epg/refresh", protect(self._handle_epg_refresh))
     r.add_post("/api/tuner/release", protect(self._handle_tuner_release))
     r.add_get("/api/lineup", protect(self._handle_lineup))
-    r.add_get(r"/api/epg/{chno:\d+}", protect(self._handle_channel_epg))
     r.add_get(
-      r"/api/stream/{chno:\d+}{ext:(\.ts)?}",
+      r"/api/epg/{channel_ref:[A-Za-z0-9._-]+}",
+      protect(self._handle_channel_epg),
+    )
+    r.add_get(
+      r"/api/stream/{channel_ref:[A-Za-z0-9._-]+}",
       protect(self._handle_mpegts_stream),
     )
     r.add_get(
-      r"/api/hls/{chno:\d+}/index.m3u8", protect(self._handle_hls_index)
+      r"/api/hls/{channel_ref:[A-Za-z0-9._-]+}/index.m3u8",
+      protect(self._handle_hls_index),
     )
-    r.add_get(r"/api/hls/{chno:\d+}/asset", protect(self._handle_hls_asset))
+    r.add_get(
+      r"/api/hls/{channel_ref:[A-Za-z0-9._-]+}/asset",
+      protect(self._handle_hls_asset),
+    )
     # Unknown `/api/*` paths: authenticate first, then JSON 404.
     r.add_route("*", "/api/{tail:.*}", protect(self._handle_api_not_found))
 
@@ -696,12 +735,16 @@ class WebGuideApp:
   # ---------------------------------------------------------------------------
   @staticmethod
   def _is_cross_site_mutation(
-    request: web.Request, *, allowed_origins: Sequence[str] = ()
+    request: web.Request,
+    *,
+    allowed_origins: Sequence[str] = (),
+    req_scheme: str | None = None,
   ) -> bool:
     """Reject cross-site state-changing requests via fetch/origin headers.
 
-    Validates `Sec-Fetch-Site`, `Origin`, and `Referer` against same-origin
-    or the configured `public_base_urls` allowlist.
+    Validates `Sec-Fetch-Site`, form-encoded `Content-Type`, `Origin`, and
+    `Referer` against same-origin or the configured `public_base_urls`
+    allowlist.
     """
     sec_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
     if sec_site and sec_site not in {"same-origin", "none"}:
@@ -711,20 +754,40 @@ class WebGuideApp:
       for ident in (parse_origin_identity(u) for u in allowed_origins)
       if ident is not None
     }
+    raw_url = getattr(request, "url", None)
+    eff_scheme = (
+      req_scheme
+      or (urlsplit(str(raw_url)).scheme if raw_url is not None else "")
+      or "http"
+    ).lower()
     req_host = (request.headers.get("Host") or "").strip().lower()
     origin = (request.headers.get("Origin") or "").strip()
     if origin:
       if origin.lower() == "null":
         return True
-      origin_host = urlsplit(origin).netloc.strip().lower()
-      if origin_host and req_host and origin_host == req_host:
+      parsed_origin = urlsplit(origin)
+      origin_scheme = parsed_origin.scheme.strip().lower()
+      origin_host = parsed_origin.netloc.strip().lower()
+      if (
+        origin_host
+        and req_host
+        and origin_host == req_host
+        and (not origin_scheme or origin_scheme == eff_scheme)
+      ):
         return False
       origin_id = parse_origin_identity(origin)
       return not (origin_id is not None and origin_id in allowed_ids)
     referer = (request.headers.get("Referer") or "").strip()
     if referer:
-      ref_host = urlsplit(referer).netloc.strip().lower()
-      if ref_host and req_host and ref_host == req_host:
+      parsed_ref = urlsplit(referer)
+      ref_scheme = parsed_ref.scheme.strip().lower()
+      ref_host = parsed_ref.netloc.strip().lower()
+      if (
+        ref_host
+        and req_host
+        and ref_host == req_host
+        and (not ref_scheme or ref_scheme == eff_scheme)
+      ):
         return False
       ref_id = parse_origin_identity(referer)
       return not (ref_id is not None and ref_id in allowed_ids)
@@ -732,7 +795,9 @@ class WebGuideApp:
 
   def _reject_cross_site(self, request: web.Request) -> bool:
     return self._is_cross_site_mutation(
-      request, allowed_origins=self._configured_public_base_urls()
+      request,
+      allowed_origins=self._configured_public_base_urls(),
+      req_scheme="https" if self._is_https_request(request) else "http",
     )
 
   def _is_https_request(self, request: web.Request) -> bool:
@@ -1120,7 +1185,7 @@ class WebGuideApp:
         headers=retry_hdr,
       )
 
-    acct = self.auth.authenticate(email, password)
+    acct = await asyncio.to_thread(self.auth.authenticate, email, password)
     if acct is None:
       self.login_limiter.record_failure(client_ip)
       if is_json:
@@ -1397,14 +1462,24 @@ class WebGuideApp:
       "xmltv_url": f"{base}/xmltv.php?username={user_q}&password={pass_q}",
     }
 
-  def _account_info_payload(
+  def _requested_lineup_key(self, request: web.Request) -> str:
+    requested = request.query.get("lineup", "").strip()
+    return self.store.resolve_lineup_key(requested or None)
+
+  async def _account_info_payload(
     self, request: web.Request, account: UserAccount
   ) -> AccountInfoResponseDict:
+    options = await self.store.async_list_lineup_options()
     return {
       "account_id": account.account_id,
       "email": account.email,
       "xtream_username": account.xtream_username,
       "xtream_password": account.xtream_password,
+      "xtream_lineup": account.lineup_id,
+      "effective_xtream_lineup": self.store.resolve_lineup_key(
+        account.lineup_id
+      ),
+      "available_lineups": options,
       "player_urls": self._build_player_urls(request, account),
     }
 
@@ -1412,7 +1487,7 @@ class WebGuideApp:
     self, request: web.Request
   ) -> web.StreamResponse:
     _session, account = self._require_request_context(request)
-    return json_response(self._account_info_payload(request, account))
+    return json_response(await self._account_info_payload(request, account))
 
   async def _handle_account_password(
     self, request: web.Request
@@ -1484,6 +1559,21 @@ class WebGuideApp:
   async def _handle_account_regenerate_creds(
     self, request: web.Request
   ) -> web.StreamResponse:
+    ctype = (
+      (request.headers.get("Content-Type") or "")
+      .split(";", 1)[0]
+      .strip()
+      .lower()
+    )
+    if ctype in {
+      "application/x-www-form-urlencoded",
+      "multipart/form-data",
+      "text/plain",
+    }:
+      return json_response(
+        {"error": "Expected application/json"},
+        status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+      )
     if self._stream_creds_regenerator is None:
       return json_response(
         {"error": "Credential regeneration is not enabled in this mode."},
@@ -1496,7 +1586,44 @@ class WebGuideApp:
       )
     except (ValueError, KeyError) as exc:
       return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-    return json_response(self._account_info_payload(request, updated))
+    return json_response(await self._account_info_payload(request, updated))
+
+  async def _handle_account_lineup(
+    self, request: web.Request
+  ) -> web.StreamResponse:
+    if self._account_lineup_setter is None:
+      return json_response(
+        {"error": "Lineup selection is not writable in this mode."},
+        status=HTTPStatus.NOT_IMPLEMENTED,
+      )
+    payload, err_resp = await self._read_json_object(request)
+    if err_resp is not None:
+      return err_resp
+    assert payload is not None
+    raw_lineup = payload.get("lineup")
+    if raw_lineup is not None and not isinstance(raw_lineup, str):
+      return json_response(
+        {"error": "`lineup` must be a string or null."},
+        status=HTTPStatus.BAD_REQUEST,
+      )
+    cleaned = raw_lineup.strip() if isinstance(raw_lineup, str) else ""
+    if cleaned:
+      options = await self.store.async_list_lineup_options()
+      valid_keys = {opt["key"] for opt in options}
+      if cleaned not in valid_keys:
+        return json_response(
+          {"error": f"Unknown lineup {cleaned!r}."},
+          status=HTTPStatus.BAD_REQUEST,
+        )
+    target: str | None = cleaned or None
+    session, _account = self._require_request_context(request)
+    try:
+      updated = await asyncio.to_thread(
+        self._account_lineup_setter, session.account_id, target
+      )
+    except (ValueError, KeyError) as exc:
+      return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+    return json_response(await self._account_info_payload(request, updated))
 
   def epg_status(self, *, now_ts: int | None = None) -> EpgStatusDict:
     """Return current runtime EPG refresh and coverage status."""
@@ -1506,13 +1633,15 @@ class WebGuideApp:
 
   async def _handle_health(self, request: web.Request) -> web.StreamResponse:
     session, _account = self._require_request_context(request)
-    snap = await self.store.async_get_snapshot()
+    lkey = self._requested_lineup_key(request)
+    snap = await self.store.async_get_snapshot(lineup_key=lkey)
     if self.epg_refresher is not None:
       self.epg_refresher.trigger_background_if_needed(reason_prefix="health")
     now_ts = int(self._clock())
     epg_status = self.epg_status(now_ts=now_ts)
     payload: HealthApiResponseDict = {
       "status": "ok",
+      "active_lineup": lkey,
       "lineup_id": snap.lineup_id,
       "provider": snap.provider,
       "market": snap.market,
@@ -1528,8 +1657,23 @@ class WebGuideApp:
     return json_response(payload)
 
   async def _handle_epg_refresh(
-    self, _request: web.Request
+    self, request: web.Request
   ) -> web.StreamResponse:
+    ctype = (
+      (request.headers.get("Content-Type") or "")
+      .split(";", 1)[0]
+      .strip()
+      .lower()
+    )
+    if ctype in {
+      "application/x-www-form-urlencoded",
+      "multipart/form-data",
+      "text/plain",
+    }:
+      return json_response(
+        {"error": "Expected application/json"},
+        status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+      )
     if self.epg_refresher is None:
       await self.store.async_get_snapshot(force_reload=True)
       return json_response(
@@ -1563,7 +1707,9 @@ class WebGuideApp:
     return json_response({"released": released})
 
   async def _handle_lineup(self, request: web.Request) -> web.StreamResponse:
-    snap = await self.store.async_get_snapshot()
+    lkey = self._requested_lineup_key(request)
+    snap = await self.store.async_get_snapshot(lineup_key=lkey)
+    options = await self.store.async_list_lineup_options()
     if self.epg_refresher is not None:
       self.epg_refresher.trigger_background_if_needed(reason_prefix="lineup")
     now_ts = int(self._clock())
@@ -1579,11 +1725,25 @@ class WebGuideApp:
     refresher = self.epg_refresher
 
     def _build_lineup_bytes() -> bytes:
-      by_chno: dict[int, list[ProgramItem]] = {}
-      by_epg_id: dict[str, list[ProgramItem]] = {}
+      by_cid: dict[str, list[ProgramItem]] = {}
       if refresher is not None:
         refresher.sync_external_if_needed(now_ts)
-        by_chno, by_epg_id = refresher.db.query_lineup_window(
+        wanted_cids = list(
+          dict.fromkeys(
+            cand
+            for ch in snap.channels
+            for cand in (
+              ch.channel_id,
+              resolve_channel_id(epg_channel_id=ch.epg_channel_id)
+              if ch.epg_channel_id
+              else "",
+              f"ch-{ch.chno}",
+            )
+            if cand
+          )
+        )
+        by_cid = refresher.db.query_channels_window(
+          wanted_cids,
           min_stop_ts=now_ts - EPG_RECENT_FLOOR_SEC,
           max_start_ts=now_ts + 172800,
           per_channel_limit=48,
@@ -1607,7 +1767,15 @@ class WebGuideApp:
         ):
           continue
 
-        progs = by_chno.get(ch.chno) or by_epg_id.get(ch.epg_channel_id, [])
+        progs = (
+          by_cid.get(ch.channel_id)
+          or (
+            by_cid.get(resolve_channel_id(epg_channel_id=ch.epg_channel_id))
+            if ch.epg_channel_id
+            else None
+          )
+          or by_cid.get(f"ch-{ch.chno}", [])
+        )
         pub = ch.to_public_dict(progs, now_ts=now_ts, upcoming_limit=48)
         if require_epg and not (
           pub["now_playing"] or pub["up_next"] or pub["schedule"]
@@ -1619,8 +1787,9 @@ class WebGuideApp:
           now_title = (
             (now_playing.get("title") or "").lower() if now_playing else ""
           )
+          ch_label = default_channel_number(ch.chno, ch.channel_number).lower()
           haystack = (
-            f"{ch.chno} {ch.sd_chno or ''} {ch.name.lower()} "
+            f"{ch_label} {ch.chno} {ch.sd_chno or ''} {ch.name.lower()} "
             f"{(ch.callsign or '').lower()} {ch.category_name.lower()} {now_title}"
           )
           if search_q not in haystack:
@@ -1635,6 +1804,8 @@ class WebGuideApp:
       )
       lineup_payload: LineupApiResponseDict = {
         "server_timestamp": now_ts,
+        "active_lineup": lkey,
+        "available_lineups": options,
         "lineup": {
           "lineup_id": snap.lineup_id,
           "provider": snap.provider,
@@ -1655,19 +1826,26 @@ class WebGuideApp:
     payload_bytes = await asyncio.to_thread(_build_lineup_bytes)
     return bytes_response(payload_bytes, "application/json; charset=utf-8")
 
+  async def _resolve_web_channel(
+    self, raw_ref: str, lineup_key: str
+  ) -> WebChannel | None:
+    return await self.store.async_resolve_channel(
+      raw_ref, lineup_key=lineup_key
+    )
+
   async def _handle_channel_epg(
     self, request: web.Request
   ) -> web.StreamResponse:
-    chno = int(request.match_info["chno"])
+    req_ref = request.match_info["channel_ref"]
+    lkey = self._requested_lineup_key(request)
     if self.epg_refresher is not None:
       self.epg_refresher.trigger_background_if_needed(
         reason_prefix="channel_epg"
       )
-    snap = await self.store.async_get_snapshot()
-    ch = snap.channels_by_chno.get(chno)
+    ch = await self._resolve_web_channel(req_ref, lkey)
     if ch is None:
       return json_response(
-        {"error": f"Unknown channel {chno}"}, status=HTTPStatus.NOT_FOUND
+        {"error": f"Unknown channel {req_ref}"}, status=HTTPStatus.NOT_FOUND
       )
 
     now_ts = int(self._clock())
@@ -1675,8 +1853,9 @@ class WebGuideApp:
     if self.epg_refresher is not None:
       progs = await asyncio.to_thread(
         self.epg_refresher.db.query_channel_schedule,
-        ch.chno,
+        ch.channel_id,
         ch.epg_channel_id,
+        chno=ch.chno,
         min_stop_ts=now_ts - 1800,
         limit=120,
       )
@@ -1686,7 +1865,9 @@ class WebGuideApp:
       if p.stop_timestamp == 0 or p.stop_timestamp > now_ts - 1800
     ]
     epg_payload: ChannelEpgResponseDict = {
+      "channel_id": ch.channel_id,
       "chno": ch.chno,
+      "channel_number": default_channel_number(ch.chno, ch.channel_number),
       "name": ch.name,
       "epg_channel_id": ch.epg_channel_id,
       "programs": upcoming,
@@ -1735,12 +1916,9 @@ class WebGuideApp:
   def _is_offline_placeholder(
     final_url: str, headers: Mapping[str, str]
   ) -> bool:
-    path_lower = final_url.split("?", 1)[0].lower()
-    if any(
-      m in path_lower
-      for m in ("/black.ts", "/offline.ts", "/dummy.ts", "/unavailable.ts")
-    ):
+    if is_offline_placeholder_url(final_url):
       return True
+    path_lower = final_url.split("?", 1)[0].lower()
     return bool(
       not path_lower.endswith(".m3u8")
       and headers.get("last-modified") is not None
@@ -1749,20 +1927,20 @@ class WebGuideApp:
     )
 
   def _clear_all_hls_state(self, account_id: str) -> None:
-    for aid, chno in list(self._hls_edge_urls):
+    for aid, cid in list(self._hls_edge_urls):
       if aid == account_id:
-        self._hls_edge_urls.pop((aid, chno), None)
-    for tok, (asset_aid, _ch, _u, _exp) in list(self._hls_assets.items()):
+        self._hls_edge_urls.pop((aid, cid), None)
+    for tok, (asset_aid, _cid, _u, _exp) in list(self._hls_assets.items()):
       if asset_aid == account_id:
         self._hls_assets.pop(tok, None)
     self._hls_owner_clients.pop(account_id, None)
 
-  def _prune_hls_other_channels(self, account_id: str, chno: int) -> None:
-    for aid, other_ch in list(self._hls_edge_urls):
-      if aid == account_id and other_ch != chno:
-        self._hls_edge_urls.pop((aid, other_ch), None)
-    for tok, (asset_aid, asset_ch, _u, _exp) in list(self._hls_assets.items()):
-      if asset_aid == account_id and asset_ch != chno:
+  def _prune_hls_other_channels(self, account_id: str, channel_id: str) -> None:
+    for aid, other_cid in list(self._hls_edge_urls):
+      if aid == account_id and other_cid != channel_id:
+        self._hls_edge_urls.pop((aid, other_cid), None)
+    for tok, (asset_aid, asset_cid, _u, _exp) in list(self._hls_assets.items()):
+      if asset_aid == account_id and asset_cid != channel_id:
         self._hls_assets.pop(tok, None)
 
   @staticmethod
@@ -1770,25 +1948,26 @@ class WebGuideApp:
     return request.transport is None or request.transport.is_closing()
 
   def _allowed_private_origins_for(
-    self, ch: WebChannel | None, account: UserAccount | None = None
+    self,
+    ch: WebChannel | None,
+    account: UserAccount | None = None,
   ) -> frozenset[tuple[str, int]]:
     if ch is None:
       return frozenset()
     urls = list(self._candidate_urls_for(ch, account))
     if account is not None and (
-      edge := self._hls_edge_urls.get((account.account_id, ch.chno))
+      edge := self._hls_edge_urls.get((account.account_id, ch.channel_id))
     ):
       urls.append(edge[0])
     return extract_explicit_private_origins(urls)
 
   def _register_hls_asset(
     self,
+    ch: WebChannel,
     account: UserAccount,
-    chno: int,
     resolved_url: str,
   ) -> str:
     """Register an HTTP(S) HLS URL and return its opaque relay token."""
-    ch = self.store.get_snapshot().channels_by_chno.get(chno)
     allowed_origins = self._allowed_private_origins_for(ch, account)
     try:
       validate_upstream_url(
@@ -1798,7 +1977,7 @@ class WebGuideApp:
       return ""
     now = self._clock()
     if len(self._hls_assets) >= HLS_MAX_ASSETS:
-      for k, (_aid, _ch, _u, exp) in list(self._hls_assets.items()):
+      for k, (_aid, _cid, _u, exp) in list(self._hls_assets.items()):
         if exp <= now:
           self._hls_assets.pop(k, None)
       if len(self._hls_assets) >= HLS_MAX_ASSETS:
@@ -1806,34 +1985,37 @@ class WebGuideApp:
         self._hls_assets.pop(oldest_k, None)
     tok = hmac.new(
       self._hls_secret,
-      f"{account.account_id}:{chno}:{resolved_url}".encode(),
+      f"{account.account_id}:{ch.channel_id}:{resolved_url}".encode(),
       hashlib.sha256,
     ).hexdigest()[:24]
     self._hls_assets[tok] = (
       account.account_id,
-      chno,
+      ch.channel_id,
       resolved_url,
       now + HLS_ASSET_TTL_SEC,
     )
     return tok
 
   def _resolve_hls_asset(
-    self, account_id: str, chno: int, token: str
+    self,
+    account_id: str,
+    channel_id: str,
+    token: str,
   ) -> str | None:
-    """Resolve an opaque HLS asset token scoped to `(account_id, chno)`."""
+    """Resolve an opaque HLS asset token scoped to `(account, channel_id)`."""
     entry = self._hls_assets.get(token)
     if entry is None:
       return None
-    entry_aid, entry_chno, resolved_url, exp = entry
+    entry_aid, entry_cid, resolved_url, exp = entry
     now = self._clock()
     if exp <= now:
       self._hls_assets.pop(token, None)
       return None
-    if entry_aid != account_id or entry_chno != chno:
+    if entry_aid != account_id or entry_cid != channel_id:
       return None
     self._hls_assets[token] = (
       account_id,
-      chno,
+      channel_id,
       resolved_url,
       now + HLS_ASSET_TTL_SEC,
     )
@@ -1845,14 +2027,17 @@ class WebGuideApp:
     session_ctx, account = self._require_request_context(request)
     account_id = session_ctx.account_id
     tuner = self.tuner_for(account_id)
-    chno = int(request.match_info["chno"])
+    raw_ref = request.match_info["channel_ref"]
+    stripped_ref = raw_ref[:-3] if raw_ref.lower().endswith(".ts") else raw_ref
+    lkey = self._requested_lineup_key(request)
     client_id = request.query.get("client", "").strip()
-    snap = await self.store.async_get_snapshot()
-    ch: WebChannel | None = snap.channels_by_chno.get(chno)
+    ch = await self._resolve_web_channel(stripped_ref, lkey)
+    if ch is None and stripped_ref != raw_ref:
+      ch = await self._resolve_web_channel(raw_ref, lkey)
     cand_urls = self._candidate_urls_for(ch, account) if ch is not None else []
     if ch is None or not cand_urls:
       return json_response(
-        {"error": f"Channel {chno} has no playable stream URL"},
+        {"error": f"Channel {raw_ref} has no playable stream URL"},
         status=HTTPStatus.NOT_FOUND,
       )
 
@@ -1866,6 +2051,7 @@ class WebGuideApp:
       mode="mpegts",
       task=asyncio.current_task(),
       client_id=client_id,
+      channel_id=ch.channel_id,
       is_disconnected=lambda: self._is_request_disconnected(request),
       on_preempt=lambda: self._clear_all_hls_state(account_id),
     )
@@ -1928,7 +2114,7 @@ class WebGuideApp:
             return response
         except UpstreamTargetBlockedError as exc:
           logger.warning(
-            "Blocked upstream stream target on ch %d: %s", chno, exc
+            "Blocked upstream stream target on ch %s: %s", ch.channel_id, exc
           )
           last_err = "Upstream target blocked by SSRF policy"
           if response is not None:
@@ -1936,8 +2122,8 @@ class WebGuideApp:
           continue
         except UPSTREAM_ERRORS as exc:
           logger.debug(
-            "MPEG-TS candidate failed on ch %d: %s",
-            chno,
+            "MPEG-TS candidate failed on ch %s: %s",
+            ch.channel_id,
             _redact_upstream_text(str(exc), secret=account.upstream_password),
           )
           last_err = "Upstream connection failed"
@@ -1980,27 +2166,28 @@ class WebGuideApp:
     session_ctx, account = self._require_request_context(request)
     account_id = session_ctx.account_id
     tuner = self.tuner_for(account_id)
-    chno = int(request.match_info["chno"])
+    req_ref = request.match_info["channel_ref"]
+    lkey = self._requested_lineup_key(request)
     client_id = request.query.get("client", "").strip()
     tune_token = request.query.get("t", "").strip()
-    snap = await self.store.async_get_snapshot()
-    ch = snap.channels_by_chno.get(chno)
+    ch = await self._resolve_web_channel(req_ref, lkey)
     cand_urls = self._candidate_urls_for(ch, account) if ch is not None else []
     if ch is None or not cand_urls:
       return json_response(
-        {"error": f"Channel {chno} not found"}, status=HTTPStatus.NOT_FOUND
+        {"error": f"Channel {req_ref} not found"}, status=HTTPStatus.NOT_FOUND
       )
 
     allowed_origins = self._allowed_private_origins_for(ch, account)
     session, is_new = await tuner.acquire_or_renew_hls(
       chno=ch.chno,
       channel_name=ch.name,
+      channel_id=ch.channel_id,
       client_id=client_id,
       tune_token=tune_token,
       task=asyncio.current_task(),
       is_disconnected=lambda: self._is_request_disconnected(request),
-      on_preempt=lambda active_ch: self._prune_hls_other_channels(
-        account_id, active_ch
+      on_preempt=lambda active_cid: self._prune_hls_other_channels(
+        account_id, active_cid
       ),
     )
     if session is None or session.cancel_event.is_set():
@@ -2011,14 +2198,14 @@ class WebGuideApp:
     if client_id:
       self._hls_owner_clients[account_id] = client_id
 
-    def _reg_asset(ch_num: int, resolved_u: str) -> str:
-      return self._register_hls_asset(account, ch_num, resolved_u)
+    def _reg_asset(resolved_u: str) -> str:
+      return self._register_hls_asset(ch, account, resolved_u)
 
     served_manifest = False
     try:
       # 1. Reuse the cached edge playlist URL so 5s hls.js polls stay on one
-      #    edge session for this account.
-      cached = self._hls_edge_urls.get((account_id, chno))
+      #    edge session for this account & station.
+      cached = self._hls_edge_urls.get((account_id, ch.channel_id))
       if cached is not None:
         edge_url, ts = cached
         if self._clock() - ts < 60.0:
@@ -2027,23 +2214,23 @@ class WebGuideApp:
               edge_url, allowed_private_origins=allowed_origins
             )
             if status == 200 and "#EXTM3U" in text:
-              self._hls_edge_urls[(account_id, chno)] = (
+              self._hls_edge_urls[(account_id, ch.channel_id)] = (
                 final_url,
                 self._clock(),
               )
-              tuner.touch_hls_lease(chno)
+              tuner.touch_hls_lease(ch.channel_id)
               served_manifest = True
               return self._manifest_response(
                 rewrite_hls_manifest(
                   text,
                   final_url,
-                  chno,
+                  ch.channel_id,
                   register_asset=_reg_asset,
                 )
               )
           except UPSTREAM_ERRORS:
             pass
-        self._hls_edge_urls.pop((account_id, chno), None)
+        self._hls_edge_urls.pop((account_id, ch.channel_id), None)
 
       # 2. Acquire a fresh HLS session across candidate URLs (skipping black.ts
       #    placeholders).
@@ -2062,13 +2249,13 @@ class WebGuideApp:
             hls_url, allowed_private_origins=allowed_origins
           )
         except UpstreamTargetBlockedError as exc:
-          logger.warning("Blocked HLS target on ch %d: %s", chno, exc)
+          logger.warning("Blocked HLS target on ch %s: %s", ch.channel_id, exc)
           last_err = "HLS target blocked by SSRF policy"
           continue
         except UPSTREAM_ERRORS as exc:
           logger.debug(
-            "HLS candidate failed on ch %d: %s",
-            chno,
+            "HLS candidate failed on ch %s: %s",
+            ch.channel_id,
             _redact_upstream_text(str(exc), secret=account.upstream_password),
           )
           last_err = "HLS upstream connection failed"
@@ -2083,14 +2270,17 @@ class WebGuideApp:
           last_err = "Stream redirected to offline black.ts placeholder"
           continue
         if final_url != hls_url:
-          self._hls_edge_urls[(account_id, chno)] = (final_url, self._clock())
-        tuner.touch_hls_lease(chno)
+          self._hls_edge_urls[(account_id, ch.channel_id)] = (
+            final_url,
+            self._clock(),
+          )
+        tuner.touch_hls_lease(ch.channel_id)
         served_manifest = True
         return self._manifest_response(
           rewrite_hls_manifest(
             manifest_text,
             final_url,
-            chno,
+            ch.channel_id,
             register_asset=_reg_asset,
           )
         )
@@ -2116,25 +2306,31 @@ class WebGuideApp:
     session_ctx, account = self._require_request_context(request)
     account_id = session_ctx.account_id
     tuner = self.tuner_for(account_id)
-    chno = int(request.match_info["chno"])
+    req_ref = request.match_info["channel_ref"]
+    lkey = self._requested_lineup_key(request)
     token = request.query.get("u", "").strip()
     if not token:
       return json_response(
         {"error": "Missing asset token"}, status=HTTPStatus.BAD_REQUEST
       )
-    if not tuner.touch_hls_lease(chno):
+    ch = await self._resolve_web_channel(req_ref, lkey)
+    if ch is None:
       return json_response(
-        {"error": "HLS session preempted"},
-        status=HTTPStatus.SERVICE_UNAVAILABLE,
+        {"error": "Invalid or expired HLS asset token"},
+        status=HTTPStatus.FORBIDDEN,
       )
-    asset_url = self._resolve_hls_asset(account_id, chno, token)
+    asset_url = self._resolve_hls_asset(account_id, ch.channel_id, token)
     if asset_url is None:
       return json_response(
         {"error": "Invalid or expired HLS asset token"},
         status=HTTPStatus.FORBIDDEN,
       )
+    if not tuner.touch_hls_lease(ch.channel_id):
+      return json_response(
+        {"error": "HLS session preempted"},
+        status=HTTPStatus.SERVICE_UNAVAILABLE,
+      )
 
-    ch = (await self.store.async_get_snapshot()).channels_by_chno.get(chno)
     allowed_origins = self._allowed_private_origins_for(ch, account)
     response: web.StreamResponse | None = None
     try:
@@ -2160,9 +2356,9 @@ class WebGuideApp:
               rewrite_hls_manifest(
                 text,
                 str(resp.url),
-                chno,
-                register_asset=lambda ch_num, resolved_u: (
-                  self._register_hls_asset(account, ch_num, resolved_u)
+                ch.channel_id,
+                register_asset=lambda resolved_u: self._register_hls_asset(
+                  ch, account, resolved_u
                 ),
               )
             )
@@ -2196,7 +2392,9 @@ class WebGuideApp:
     ):
       return response or web.Response(status=HTTPStatus.SERVICE_UNAVAILABLE)
     except UpstreamTargetBlockedError as exc:
-      logger.warning("Blocked HLS segment redirect on ch %d: %s", chno, exc)
+      logger.warning(
+        "Blocked HLS segment redirect on ch %s: %s", ch.channel_id, exc
+      )
       if response is not None:
         return response
       return json_response(
@@ -2205,8 +2403,8 @@ class WebGuideApp:
       )
     except UPSTREAM_ERRORS as exc:
       logger.debug(
-        "HLS segment error on ch %d: %s",
-        chno,
+        "HLS segment error on ch %s: %s",
+        ch.channel_id,
         _redact_upstream_text(str(exc), secret=account.upstream_password),
       )
       if response is not None:

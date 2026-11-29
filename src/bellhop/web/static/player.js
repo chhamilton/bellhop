@@ -1,11 +1,11 @@
 /**
  * Single-tuner live video player overlay controller (`mpegts.js` & `hls.js`).
  */
-import { escapeHtml, formatTime, qualityBadgeClass } from "./guide_logic.js";
+import { escapeHtml, formatChannelNumber, formatTime, parseChannelParam, qualityBadgeClass, } from "./guide_logic.js";
 import { renderLogoHtml, restoreFocus } from "./render.js";
 const errorMessage = (err) => err instanceof Error ? err.message : String(err);
 export const createPlayerController = (deps) => {
-    const { pageClientId, state, elOverlay, elBackdrop, elPlayerStage, elVideo, elUnmuteBtn, elClickPlayBox, elClickPlayBtn, elSpinner, elStatusText, elErrorBox, elErrorText, elPlayerLogoWrap, elPlayerChno, elPlayerName, elPlayerQuality, elPlayerLivePill, elPlayerCategory, elPlayerNowTitle, elPlayerNowTime, elPlayerProgressWrap, elPlayerProgressBar, elPlayerNowDesc, elPlayerUpcomingList, elSettingsOverlay, requireEl, syncUrlFromState, syncModeButtons, } = deps;
+    const { pageClientId, state, elOverlay, elBackdrop, elPlayerStage, elVideo, elUnmuteBtn, elClickPlayBox, elClickPlayBtn, elSpinner, elStatusText, elErrorBox, elErrorText, elPlayerLogoWrap, elPlayerChno, elPlayerName, elPlayerQuality, elPlayerLivePill, elPlayerCategory, elPlayerNowTitle, elPlayerNowTime, elPlayerProgressWrap, elPlayerProgressBar, elPlayerNowDesc, elPlayerUpcomingList, elSettingsOverlay, requireEl, syncUrlFromState, syncModeButtons, withLineupQuery = (basePath) => basePath, } = deps;
     let mpegtsPlayer = null;
     let hlsPlayer = null;
     let autoMuted = false;
@@ -117,11 +117,15 @@ export const createPlayerController = (deps) => {
         };
         renderProgramPanel(ch.schedule || []);
         try {
-            const resp = await fetch(`/api/epg/${ch.chno}`);
+            const channelKey = ch.channel_id || String(ch.chno);
+            const resp = await fetch(withLineupQuery(`/api/epg/${encodeURIComponent(channelKey)}`));
             if (resp.ok) {
                 const data = (await resp.json());
+                const activeKey = state.activeChannel
+                    ? state.activeChannel.channel_id || String(state.activeChannel.chno)
+                    : "";
                 if (state.activeChannel &&
-                    state.activeChannel.chno === ch.chno &&
+                    activeKey === channelKey &&
                     Array.isArray(data.programs)) {
                     renderProgramPanel(data.programs);
                 }
@@ -129,6 +133,11 @@ export const createPlayerController = (deps) => {
         }
         catch {
             // Keep locally cached schedule if EPG detail fetch fails.
+        }
+    };
+    const refreshActiveOverlayEpg = () => {
+        if (!elOverlay.hidden && state.activeChannel) {
+            void populateOverlayEpg(state.activeChannel);
         }
     };
     const attemptPlayback = async (playFn) => {
@@ -173,7 +182,7 @@ export const createPlayerController = (deps) => {
     };
     const startPlayback = (ch, { preferMuted = false } = {}) => {
         destroyActivePlayers(false);
-        setPlayerStatus("connecting", `Tuning ${ch.chno} ${ch.name}…`);
+        setPlayerStatus("connecting", `Tuning ${formatChannelNumber(ch)} ${ch.name}…`);
         if (preferMuted) {
             elVideo.muted = true;
             autoMuted = true;
@@ -186,9 +195,10 @@ export const createPlayerController = (deps) => {
         }
         const cacheBuster = Date.now();
         const clientParam = encodeURIComponent(pageClientId);
+        const sep = (url) => (url.includes("?") ? "&" : "?");
         if (state.streamMode === "mpegts") {
             if (window.mpegts && window.mpegts.isSupported()) {
-                const absStreamUrl = new URL(`${ch.stream_url}?t=${cacheBuster}&client=${clientParam}`, window.location.origin).href;
+                const absStreamUrl = new URL(`${ch.stream_url}${sep(ch.stream_url)}t=${cacheBuster}&client=${clientParam}`, window.location.origin).href;
                 const player = window.mpegts.createPlayer({
                     type: "mpegts",
                     isLive: true,
@@ -219,7 +229,7 @@ export const createPlayerController = (deps) => {
             }
         }
         else {
-            const hlsUrl = `${ch.hls_url}?t=${cacheBuster}&client=${clientParam}`;
+            const hlsUrl = `${ch.hls_url}${sep(ch.hls_url)}t=${cacheBuster}&client=${clientParam}`;
             if (window.Hls && window.Hls.isSupported()) {
                 const hls = new window.Hls({
                     lowLatencyMode: true,
@@ -272,7 +282,11 @@ export const createPlayerController = (deps) => {
         }
     });
     const openChannelOverlay = (chno, { updateUrl = true, replaceUrl = false, fromDeepLink = false, } = {}) => {
-        const ch = state.channels.find((c) => c.chno === Number(chno));
+        const parsedChno = typeof chno === "number"
+            ? chno
+            : parseChannelParam(chno !== undefined ? String(chno) : "");
+        const targetChno = parsedChno !== null ? parsedChno : Number(chno);
+        const ch = state.channels.find((c) => c.chno === targetChno);
         if (!ch)
             return;
         const wasHidden = elOverlay.hidden;
@@ -281,7 +295,7 @@ export const createPlayerController = (deps) => {
         }
         state.activeChannel = ch;
         elPlayerLogoWrap.innerHTML = renderLogoHtml(ch);
-        elPlayerChno.textContent = String(ch.chno);
+        elPlayerChno.textContent = formatChannelNumber(ch);
         elPlayerName.textContent = ch.name;
         elPlayerCategory.textContent = `${ch.callsign ? `${ch.callsign} • ` : ""}${ch.category_name}`;
         if (ch.quality_tier && ch.quality_tier !== "unknown") {
@@ -423,6 +437,7 @@ export const createPlayerController = (deps) => {
     return {
         openChannelOverlay,
         closeOverlay,
+        refreshActiveOverlayEpg,
         toggleFullscreen,
         stepChannel,
         destroyActivePlayers,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,7 +25,11 @@ from bellhop.config import (
 )
 from bellhop.epg.db import EPG_DB_SCHEMA_VERSION, EpgDatabase
 from bellhop.epg.refresh import EpgRefreshConfig, EpgRefreshService
-from bellhop.epg.sd_epg import SchedulesDirectEpgConfig, hash_sd_password
+from bellhop.epg.sd_epg import (
+  SchedulesDirectEpgClient,
+  SchedulesDirectEpgConfig,
+  hash_sd_password,
+)
 from bellhop.serve import UnifiedServeServer
 from bellhop.web.store import LineupGuideStore
 from tests.conftest import TEST_PASSWORD_HASH
@@ -479,13 +484,16 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
     assert not hasattr(snap, "programs_by_epg_id")
     assert not hasattr(snap, "programs_by_chno")
     epg_by_chno = {c.chno: c.epg_channel_id for c in snap.channels}
+    cid_by_chno = {c.chno: c.channel_id for c in snap.channels}
     assert epg_by_chno[50] == "sd.9266073169"
     assert epg_by_chno[220] == "sd.9200002511"
     assert epg_by_chno[1285] == "sd.9200009999"
 
     # 1. `50 AMI-télé` (missing from XMLTV) is populated from Schedules Direct
     #    with rich episode/rating/genre metadata!
-    ami_progs = refresher.db.query_channel_schedule(50, "sd.9266073169")
+    ami_progs = refresher.db.query_channel_schedule(
+      cid_by_chno[50], "sd.9266073169"
+    )
     assert ami_progs[0].title == "Et si c'était toi?"
     assert ami_progs[0].sub_title == "S02E04 · Rencontres d'automne"
     assert ami_progs[0].episode_num == "S02E04"
@@ -496,14 +504,18 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
 
     # 2. `1306 HBO` (present in both) prioritizes Schedules Direct over upstream
     #    XMLTV!
-    hbo_progs = refresher.db.query_channel_schedule(1306, "HBO.us")
+    hbo_progs = refresher.db.query_channel_schedule(cid_by_chno[1306], "HBO.us")
     assert hbo_progs[0].title == "Dune: Part Two"
     assert hbo_progs[0].sub_title == "2024"
 
     # 3. `220 NBC (Plattsburgh)` and `1285 NBC (Seattle)` get distinct
     #    station schedules AND unique XMLTV IDs despite upstream `NBC.us`!
-    wptz_progs = refresher.db.query_channel_schedule(220, "sd.9200002511")
-    king_progs = refresher.db.query_channel_schedule(1285, "sd.9200009999")
+    wptz_progs = refresher.db.query_channel_schedule(
+      cid_by_chno[220], "sd.9200002511"
+    )
+    king_progs = refresher.db.query_channel_schedule(
+      cid_by_chno[1285], "sd.9200009999"
+    )
     assert wptz_progs[0].title == "NBC 5 News at Noon"
     assert king_progs[0].title == "Live: Seahawks Pre-Game"
     assert king_progs[0].sub_title == "49ers vs. Seahawks"
@@ -511,7 +523,9 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
 
     # 4. `2621 Intl Specialty` (absent from SD) is seamlessly backfilled from
     #    upstream XMLTV!
-    intl_progs = refresher.db.query_channel_schedule(2621, "IntlSpec.tv")
+    intl_progs = refresher.db.query_channel_schedule(
+      cid_by_chno[2621], "IntlSpec.tv"
+    )
     assert intl_progs[0].title == "Global World Cinema"
 
     # 5. Second refresh with unchanged MD5s + simulated expired token (`4003`)
@@ -865,3 +879,110 @@ xtream_server:
   xml_out = b"".join(chunks).decode("utf-8")
   assert "Dune: Part Two" in xml_out
   assert 'channel="ch.' not in xml_out
+
+
+@pytest.mark.asyncio
+async def test_sd_numeric_station_id_resolves_when_absent_from_subscribed_lineups(
+  tmp_path: Path,
+) -> None:
+  """Verify 5-digit `stationID` resolves even when subscribed maps lack it."""
+  now_ts = int(time.time())
+  dt_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts - 300))
+  xt_dir = tmp_path / "output" / "xtream"
+  xt_dir.mkdir(parents=True, exist_ok=True)
+  (xt_dir / "bellhop_xtream_playlist.json").write_text(
+    json.dumps(
+      {
+        "lineup_info": {"lineup_id": "CAN-0000001-X", "provider": "Cable"},
+        "live_categories": [{"category_id": "1", "category_name": "News"}],
+        "live_streams": [
+          {
+            "num": 202,
+            "name": "CNN HD",
+            "stream_id": 2202,
+            "epg_channel_id": "sd.58646",
+            "category_id": "1",
+            "guide": {"gracenote_station_id": "58646"},
+          }
+        ],
+      }
+    ),
+    encoding="utf-8",
+  )
+
+  seen_station_requests: list[str] = []
+
+  async def _handler(req: web.Request) -> web.Response:
+    if req.path == "/token":
+      return web.json_response({"code": 0, "token": "tok"})
+    if req.path == "/status":
+      return web.json_response({"lineups": [{"lineup": "CAN-0000001-X"}]})
+    if req.path == "/lineups/CAN-0000001-X":
+      # Notice station "58646" is NOT in the subscribed lineup map
+      return web.json_response({"map": [], "stations": []})
+    if req.path == "/schedules/md5":
+      body = await req.json()
+      return web.json_response(
+        {
+          row["stationID"]: {
+            d: {"code": 0, "md5": f"m-{d}"} for d in row.get("date", [])
+          }
+          for row in body
+        }
+      )
+    if req.path == "/schedules":
+      body = await req.json()
+      seen_station_requests.extend(row["stationID"] for row in body)
+      return web.json_response(
+        [
+          {
+            "stationID": row["stationID"],
+            "metadata": {"startDate": d, "md5": f"m-{d}"},
+            "programs": [
+              {
+                "programID": "SH5864600001",
+                "airDateTime": dt_iso,
+                "duration": 3600,
+                "md5": "pm1",
+              }
+            ],
+          }
+          for row in body
+          for d in row.get("date", [])[:1]
+        ]
+      )
+    if req.path == "/programs":
+      return web.json_response(
+        [
+          {
+            "programID": "SH5864600001",
+            "md5": "pm1",
+            "titles": [{"title120": "Direct Station News"}],
+          }
+        ]
+      )
+    return web.Response(status=404)
+
+  async with MockHttpServer(_handler) as mock:
+    store = LineupGuideStore(xt_dir)
+    db = EpgDatabase(tmp_path / "cache" / "epg.sqlite3")
+    client = SchedulesDirectEpgClient(
+      SchedulesDirectEpgConfig(
+        username="u",
+        password="p",
+        base_url=mock.base_url,
+        days=1,
+        token_cache_file=tmp_path / "cache" / "sd_token.json",
+      ),
+      db=db,
+      session_factory=mock.session_factory,
+      clock=lambda: float(now_ts),
+    )
+    summary = await client.fetch_for_snapshots(
+      {"default": store.get_snapshot()}, now_ts=now_ts
+    )
+  assert "58646" in seen_station_requests
+  assert "58646" in summary.programs_by_channel_id
+  assert (
+    summary.programs_by_channel_id["58646"][0].title == "Direct Station News"
+  )

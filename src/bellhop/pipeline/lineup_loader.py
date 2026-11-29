@@ -12,6 +12,7 @@ from typing import Any
 
 import yaml
 
+from bellhop.common.dial import dial_sort_key
 from bellhop.config.model import (
   DEFAULT_BELL_FIBE_MTL_LINEUP_ID as DEFAULT_BELL_FIBE_MTL_LINEUP_ID,
 )
@@ -110,7 +111,7 @@ class CableLineup:
       if not ch.logo and ch.chno in logos:
         ch.logo = logos[ch.chno]
       channels.append(ch)
-    channels.sort(key=lambda c: c.chno)
+    channels.sort(key=lambda c: dial_sort_key(c.chno, c.channel_number))
     return cls(
       lineup_id=resolved_id,
       provider=resolved_provider,

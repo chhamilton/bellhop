@@ -12,6 +12,12 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
+from bellhop.common.dial import (
+  SUBCHANNEL_MINOR_STRIDE,
+  DialNumber,
+  encode_subchannel_chno,
+  parse_sd_map_channel,
+)
 from bellhop.epg.sd_client import (
   DEFAULT_SD_BASE_URL as DEFAULT_SD_BASE_URL,
 )
@@ -35,7 +41,6 @@ if TYPE_CHECKING:
 from bellhop.pipeline.providers.base import (
   LineupBackendError,
   LineupProvider,
-  ProviderHeadend,
 )
 from bellhop.pipeline.providers.normalizer import (
   RawProviderSlot,
@@ -90,6 +95,55 @@ class SdStationInfo:
     )
 
 
+_HD_TITLE_TOKEN_RE = re.compile(r"\b(?:HD|FHD|4K|UHD|DT|SD)\b", re.IGNORECASE)
+_CALLSIGN_SIMULCAST_SUFFIX_RE = re.compile(
+  r"(?:FHD|-HD|-DT|HD|DT)$", re.IGNORECASE
+)
+_HD_MARK_RE = re.compile(r"\b(?:HD|FHD|4K|UHD)\b", re.IGNORECASE)
+_HD_CALLSIGN_RE = re.compile(r"(?:HD|HDA|FHD|-HD|-DT)$", re.IGNORECASE)
+
+
+def _sd_clean_simulcast_title(name: str) -> str:
+  cleaned = re.sub(r"\((?:SD|HD|FHD|4K|UHD|DT)\)", "", name, flags=re.I)
+  cleaned = _HD_TITLE_TOKEN_RE.sub("", cleaned)
+  return " ".join(re.findall(r"[a-z0-9]+", cleaned.lower()))
+
+
+def _sd_callsign_stem(callsign: str | None) -> str:
+  if not callsign:
+    return ""
+  stem = _CALLSIGN_SIMULCAST_SUFFIX_RE.sub("", callsign.strip())
+  stem_alnum = re.sub(r"[^a-z0-9]+", "", stem.lower())
+  return stem_alnum if len(stem_alnum) >= 2 else ""
+
+
+def _is_sd_station_hd(st: SdStationInfo) -> bool:
+  return bool(
+    st.is_hd_hint is True
+    or _HD_MARK_RE.search(st.name)
+    or (st.callsign and _HD_CALLSIGN_RE.search(st.callsign))
+  )
+
+
+def _stations_same_simulcast(a: SdStationInfo, b: SdStationInfo) -> bool:
+  ta = _sd_clean_simulcast_title(a.name)
+  tb = _sd_clean_simulcast_title(b.name)
+  if ta and tb and len(ta) >= 3 and ta == tb:
+    return True
+  ca = _sd_callsign_stem(a.callsign)
+  cb = _sd_callsign_stem(b.callsign)
+  return bool(ca and cb and ca == cb)
+
+
+def _station_hd_rank(st: SdStationInfo) -> tuple[int, int, int]:
+  sid_num = int(st.station_id) if st.station_id.isdigit() else 0
+  return (
+    1 if _is_sd_station_hd(st) else 0,
+    1 if st.logo_url else 0,
+    sid_num,
+  )
+
+
 class SchedulesDirectLineupProvider(LineupProvider):
   """Official Schedules Direct SD-JSON API lineup backend.
 
@@ -116,6 +170,7 @@ class SchedulesDirectLineupProvider(LineupProvider):
     self.auto_add_lineup = auto_add_lineup
     self.timeout_sec = timeout_sec
     self._external_client = client
+    self._acct_lineups_cache: list[Mapping[str, Any]] | None = None
     self._sd = SchedulesDirectSession(
       username=self.username,
       password=self.password,
@@ -165,64 +220,6 @@ class SchedulesDirectLineupProvider(LineupProvider):
       if owns:
         await client.close()
 
-  async def discover_lineups(
-    self,
-    *,
-    country: str = "CAN",
-    postal_code: str = "",
-    query: str = "",
-  ) -> list[ProviderHeadend]:
-    country_iso = (country or "CAN").strip().upper()
-    if country_iso == "CA":
-      country_iso = "CAN"
-    elif country_iso == "US":
-      country_iso = "USA"
-
-    # Schedules Direct expects Canadian postal codes without spaces (e.g.
-    # "M5V2T6")
-    clean_pc = re.sub(r"\s+", "", postal_code.strip().upper())
-    if not clean_pc:
-      raise LineupBackendError(
-        "Schedules Direct headend discovery requires pipeline.lineup.postal_code "
-        "in config.yaml (e.g. 'M5V2T6' or '10001')."
-      )
-
-    raw_headends = await self._request(
-      "GET",
-      "headends",
-      params={"country": country_iso, "postalcode": clean_pc},
-    )
-    if not isinstance(raw_headends, list):
-      return []
-
-    q_low = query.strip().lower()
-    results: list[ProviderHeadend] = []
-    for he in raw_headends:
-      if not isinstance(he, dict):
-        continue
-      transport = str(he.get("transport") or "cable").strip().lower()
-      location = str(he.get("location") or "").strip()
-      for lu in he.get("lineups") or []:
-        if not isinstance(lu, dict) or not lu.get("lineup"):
-          continue
-        lid = str(lu["lineup"]).strip()
-        lname = str(lu.get("name") or lid).strip()
-        if (
-          q_low and q_low not in f"{lname} {lid} {location} {transport}".lower()
-        ):
-          continue
-        results.append(
-          ProviderHeadend(
-            backend=self.backend_name,
-            lineup_id=lid,
-            name=lname,
-            provider_type=transport,
-            location=location,
-            country=country_iso,
-          )
-        )
-    return results
-
   async def retrieve_lineup(
     self,
     lineup_id: str,
@@ -267,7 +264,10 @@ class SchedulesDirectLineupProvider(LineupProvider):
     meta: Mapping[str, Any] = meta_raw if isinstance(meta_raw, Mapping) else {}
     country_prefix = canonical_id.split("-", 1)[0].upper()
 
-    raw_slots: list[RawProviderSlot] = []
+    dial_buckets: dict[
+      tuple[int, int], list[tuple[DialNumber, str, SdStationInfo]]
+    ] = {}
+    seen_dial_station: set[tuple[int, int, str]] = set()
     for idx, entry in enumerate(channel_map, start=1):
       if not isinstance(entry, dict):
         continue
@@ -277,19 +277,60 @@ class SchedulesDirectLineupProvider(LineupProvider):
         name=f"Station {sid}",
       )
 
-      raw_ch = (
-        entry.get("channel") or entry.get("atscMajor") or entry.get("uhfVhf")
+      dial = parse_sd_map_channel(entry, fallback_seq=idx)
+      dial_station_key = (dial.major, dial.minor, sid)
+      if dial_station_key in seen_dial_station:
+        continue
+      seen_dial_station.add(dial_station_key)
+      dial_buckets.setdefault((dial.major, dial.minor), []).append(
+        (dial, sid, st)
       )
-      chno_str = str(raw_ch or "").strip()
-      if chno_str.isdigit():
-        chno = int(chno_str)
-      else:
-        digits = re.findall(r"\d+", chno_str)
-        chno = int(digits[0]) if digits else idx
+
+    # Collapse same-dial SD/HD simulcasts (e.g. DirecTV listing both SD and HD
+    # on "206") to the HD station before bumping distinct networks to minors.
+    deduped_entries: list[tuple[DialNumber, str, SdStationInfo]] = []
+    for _pair, group_entries in dial_buckets.items():
+      clusters: list[tuple[DialNumber, str, SdStationInfo]] = []
+      for dial, sid, st in group_entries:
+        matched_idx: int | None = None
+        for c_idx, (_c_dial, _c_sid, c_st) in enumerate(clusters):
+          if _stations_same_simulcast(st, c_st):
+            matched_idx = c_idx
+            break
+        if matched_idx is None:
+          clusters.append((dial, sid, st))
+        else:
+          prev_dial, _prev_sid, prev_st = clusters[matched_idx]
+          if _station_hd_rank(st) > _station_hd_rank(prev_st):
+            clusters[matched_idx] = (prev_dial, sid, st)
+      deduped_entries.extend(clusters)
+
+    raw_slots: list[RawProviderSlot] = []
+    claimed_pairs: set[tuple[int, int]] = set()
+    for dial, sid, st in deduped_entries:
+      maj = dial.major
+      minor = dial.minor
+      chno = dial.chno
+      display_num = dial.display
+      if (maj, minor) in claimed_pairs:
+        sep = "-" if "-" in display_num else "."
+        next_minor = max(1, minor + 1)
+        while (
+          next_minor < SUBCHANNEL_MINOR_STRIDE
+          and (maj, next_minor) in claimed_pairs
+        ):
+          next_minor += 1
+        if next_minor >= SUBCHANNEL_MINOR_STRIDE:
+          continue
+        minor = next_minor
+        chno = encode_subchannel_chno(maj, minor)
+        display_num = f"{maj}{sep}{minor}"
+      claimed_pairs.add((maj, minor))
 
       raw_slots.append(
         RawProviderSlot(
           chno=chno,
+          channel_number=display_num,
           raw_name=st.name,
           callsign=st.callsign,
           network_name=st.affiliate,
@@ -306,18 +347,21 @@ class SchedulesDirectLineupProvider(LineupProvider):
     sd_location = str(meta.get("location") or "").strip()
     if provider_label.upper() == canonical_id or not sd_location:
       try:
-        acct_lus = await self._request("GET", "lineups")
-        if isinstance(acct_lus, Mapping):
-          for item in acct_lus.get("lineups") or []:
-            if (
-              isinstance(item, Mapping)
-              and str(item.get("lineup") or "").strip().upper() == canonical_id
-            ):
-              if provider_label.upper() == canonical_id and item.get("name"):
-                provider_label = str(item["name"]).strip()
-              if not sd_location and item.get("location"):
-                sd_location = str(item["location"]).strip()
-              break
+        if self._acct_lineups_cache is None:
+          acct_lus = await self._request("GET", "lineups")
+          if isinstance(acct_lus, Mapping):
+            self._acct_lineups_cache = [
+              item
+              for item in (acct_lus.get("lineups") or [])
+              if isinstance(item, Mapping)
+            ]
+        for item in self._acct_lineups_cache or ():
+          if str(item.get("lineup") or "").strip().upper() == canonical_id:
+            if provider_label.upper() == canonical_id and item.get("name"):
+              provider_label = str(item["name"]).strip()
+            if not sd_location and item.get("location"):
+              sd_location = str(item["location"]).strip()
+            break
       except LineupBackendError:
         pass
 

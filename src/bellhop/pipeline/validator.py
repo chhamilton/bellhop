@@ -20,11 +20,16 @@ import aiohttp
 
 from bellhop.common.http_utils import (
   ClientSessionFactory,
+  UpstreamTargetBlockedError,
   default_session_factory,
+  extract_explicit_private_origins,
+  open_upstream_url,
   redact_url_secrets,
-  upstream_url,
+  validate_upstream_url,
 )
+from bellhop.common.text_utils import is_offline_placeholder_url
 from bellhop.config import AppConfig, UserAccount
+from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.models import (
   MappedChannel,
   MatchCandidate,
@@ -299,6 +304,18 @@ class StreamValidator:
     )
     self._probe_cache: dict[int, ProbeResult] = {}
     self._inflight: dict[int, asyncio.Future[ProbeResult]] = {}
+    self._pinned_by_cid: dict[str, int] = dict(
+      config.state.pinned_channel_streams
+    )
+    for lu in config.lineups.values():
+      for cid, sid in lu.pinned_channel_streams.items():
+        self._pinned_by_cid.setdefault(cid, sid)
+    self._pinned_by_chno: dict[int, int] = (
+      dict(config.lineup.pinned_streams)
+      if not config.is_multi_lineup_layout
+      else {}
+    )
+    self._slot_pinned_by_cid: dict[str, int] = {}
     self.ffprobe_path: str | None = (
       shutil.which("ffprobe") if self.val_cfg.use_ffprobe else None
     )
@@ -311,6 +328,47 @@ class StreamValidator:
       logger.warning(
         "ffprobe not found on PATH; proceeding with Stage 1 HTTP/MPEG-TS/HLS stream checks only."
       )
+
+  def sync_lineup_pins(
+    self,
+    lineups: Sequence[CableLineup],
+    channel_pins: Mapping[str, int] | None = None,
+  ) -> None:
+    """Register per-lineup dial & mapping slot pins keyed by `channel_id`."""
+    resolved: dict[str, int] = {}
+    by_lu_id = {lu.lineup_id.strip().lower(): lu for lu in lineups}
+    single_lu = len(lineups) == 1
+    for lu_cfg in self.config.lineups.values():
+      matching_lu = (
+        lineups[0]
+        if (single_lu and len(self.config.lineups) == 1)
+        else by_lu_id.get(lu_cfg.lineup_id.strip().lower())
+      )
+      if matching_lu is not None and lu_cfg.pinned_streams:
+        for ch in matching_lu.channels:
+          if ch.chno in lu_cfg.pinned_streams:
+            resolved.setdefault(ch.channel_id, lu_cfg.pinned_streams[ch.chno])
+          elif ch.sd_chno is not None and ch.sd_chno in lu_cfg.pinned_streams:
+            resolved.setdefault(
+              ch.channel_id, lu_cfg.pinned_streams[ch.sd_chno]
+            )
+    if channel_pins:
+      resolved.update(channel_pins)
+    self._slot_pinned_by_cid = resolved
+
+  def _pinned_stream_for(self, mapped: MappedChannel) -> int | None:
+    cid = mapped.channel.channel_id
+    pinned_id = self._slot_pinned_by_cid.get(cid)
+    if pinned_id is not None:
+      return pinned_id
+    pinned_id = self._pinned_by_cid.get(cid)
+    if pinned_id is not None:
+      return pinned_id
+    if not self.config.is_multi_lineup_layout:
+      pinned_id = self._pinned_by_chno.get(mapped.channel.chno)
+      if pinned_id is None and mapped.channel.sd_chno is not None:
+        pinned_id = self._pinned_by_chno.get(mapped.channel.sd_chno)
+    return pinned_id
 
   def build_stream_url(self, stream: XtreamStream) -> str:
     xt = self.config.xtream
@@ -395,9 +453,7 @@ class StreamValidator:
       or "music" in mapped.channel.group.lower()
     )
 
-    pinned_id = self.config.lineup.pinned_streams.get(mapped.channel.chno)
-    if pinned_id is None and mapped.channel.sd_chno is not None:
-      pinned_id = self.config.lineup.pinned_streams.get(mapped.channel.sd_chno)
+    pinned_id = self._pinned_stream_for(mapped)
 
     for candidate in mapped.candidates[:max_tries]:
       mapped.probes_attempted += 1
@@ -501,7 +557,15 @@ class StreamValidator:
     allow_audio_only: bool = False,
   ) -> ProbeResult:
     url = self.build_stream_url(stream)
-    result = await self._stage1_http_check(stream.stream_id, url, client)
+    allowed_origins = extract_explicit_private_origins(
+      (self.config.xtream.server_url, url)
+    )
+    result = await self._stage1_http_check(
+      stream.stream_id,
+      url,
+      client,
+      allowed_private_origins=allowed_origins,
+    )
     if not result.ok:
       return result
 
@@ -511,7 +575,9 @@ class StreamValidator:
       if self.val_cfg.inter_probe_delay_sec > 0:
         await asyncio.sleep(self.val_cfg.inter_probe_delay_sec)
       await self._stage2_ffprobe_check(
-        result, allow_audio_only=allow_audio_only
+        result,
+        allow_audio_only=allow_audio_only,
+        allowed_private_origins=allowed_origins,
       )
 
     if (
@@ -523,7 +589,10 @@ class StreamValidator:
     ):
       if self.val_cfg.inter_probe_delay_sec > 0:
         await asyncio.sleep(self.val_cfg.inter_probe_delay_sec)
-      await self._stage3_black_screen_check(result)
+      await self._stage3_black_screen_check(
+        result,
+        allowed_private_origins=allowed_origins,
+      )
 
     return result
 
@@ -537,9 +606,14 @@ class StreamValidator:
     t0: float,
     min_bytes: int,
     _hls_depth: int,
+    allowed_private_origins: frozenset[tuple[str, int]] = frozenset(),
   ) -> tuple[ProbeResult | None, int, str, str, bool, bytes]:
     try:
-      async with client.get(upstream_url(url)) as resp:
+      async with open_upstream_url(
+        client,
+        url,
+        allowed_private_origins=allowed_private_origins,
+      ) as resp:
         latency_ms = (time.perf_counter() - t0) * 1000.0
         status = resp.status
         content_type = resp.headers.get("Content-Type", "")
@@ -567,15 +641,7 @@ class StreamValidator:
         path_lower = final_url.split("?", 1)[0].lower()
         # Reject Xtream panel offline placeholder / dummy loop redirects.
         if _hls_depth == 0 and (
-          any(
-            marker in path_lower
-            for marker in (
-              "/black.ts",
-              "/offline.ts",
-              "/dummy.ts",
-              "/unavailable.ts",
-            )
-          )
+          is_offline_placeholder_url(final_url)
           or (
             not path_lower.endswith(".m3u8")
             and resp.headers.get("Last-Modified") is not None
@@ -623,6 +689,22 @@ class StreamValidator:
           _read_initial(), timeout=self.val_cfg.http_timeout_sec
         )
         return (None, status, content_type, final_url, is_hls_hint, bytes(buf))
+    except UpstreamTargetBlockedError as exc:
+      return (
+        ProbeResult(
+          stream_id=stream_id,
+          url=url,
+          ok=False,
+          latency_ms=(time.perf_counter() - t0) * 1000.0,
+          error=f"Blocked upstream redirect/target: {exc}",
+          checked_at=checked_at,
+        ),
+        0,
+        "",
+        url,
+        False,
+        b"",
+      )
     except asyncio.TimeoutError:
       return (
         ProbeResult(
@@ -672,6 +754,7 @@ class StreamValidator:
     latency_ms: float,
     checked_at: str,
     _hls_depth: int,
+    allowed_private_origins: frozenset[tuple[str, int]] = frozenset(),
   ) -> ProbeResult:
     manifest_text = data.decode("utf-8", errors="replace")
     if "#EXTM3U" not in manifest_text:
@@ -722,6 +805,7 @@ class StreamValidator:
       resolved_child,
       client,
       _hls_depth=_hls_depth + 1,
+      allowed_private_origins=allowed_private_origins,
     )
     seg_probe.url = url
     seg_probe.is_hls = True
@@ -735,10 +819,18 @@ class StreamValidator:
     client: aiohttp.ClientSession,
     *,
     _hls_depth: int = 0,
+    allowed_private_origins: frozenset[tuple[str, int]] | None = None,
   ) -> ProbeResult:
     checked_at = datetime.now(timezone.utc).isoformat()
     t0 = time.perf_counter()
     min_bytes = self.val_cfg.min_bytes_to_read
+    eff_origins = (
+      allowed_private_origins
+      if allowed_private_origins is not None
+      else extract_explicit_private_origins(
+        (self.config.xtream.server_url, url)
+      )
+    )
 
     (
       early,
@@ -755,6 +847,7 @@ class StreamValidator:
       t0=t0,
       min_bytes=min_bytes,
       _hls_depth=_hls_depth,
+      allowed_private_origins=eff_origins,
     )
     if early is not None:
       return early
@@ -784,6 +877,7 @@ class StreamValidator:
         latency_ms=latency_ms,
         checked_at=checked_at,
         _hls_depth=_hls_depth,
+        allowed_private_origins=eff_origins,
       )
 
     if _looks_like_error_payload(data, content_type):
@@ -848,8 +942,24 @@ class StreamValidator:
     probe: ProbeResult,
     *,
     allow_audio_only: bool = False,
+    allowed_private_origins: frozenset[tuple[str, int]] | None = None,
   ) -> None:
     assert self.ffprobe_path is not None
+    eff_origins = (
+      allowed_private_origins
+      if allowed_private_origins is not None
+      else extract_explicit_private_origins((self.config.xtream.server_url,))
+    )
+    try:
+      validate_upstream_url(
+        probe.url,
+        allowed_private_origins=eff_origins,
+      )
+    except UpstreamTargetBlockedError as exc:
+      probe.ffprobe_checked = True
+      probe.ok = False
+      probe.error = f"Blocked upstream URL: {exc}"
+      return
     cmd = [
       self.ffprobe_path,
       "-v",
@@ -959,9 +1069,28 @@ class StreamValidator:
       probe.ok = False
       probe.error = "ffprobe found no decodable video stream"
 
-  async def _stage3_black_screen_check(self, probe: ProbeResult) -> None:
+  async def _stage3_black_screen_check(
+    self,
+    probe: ProbeResult,
+    *,
+    allowed_private_origins: frozenset[tuple[str, int]] | None = None,
+  ) -> None:
     """Decode a short video sample via `ffmpeg` and reject black feeds."""
     assert self.ffmpeg_path is not None
+    eff_origins = (
+      allowed_private_origins
+      if allowed_private_origins is not None
+      else extract_explicit_private_origins((self.config.xtream.server_url,))
+    )
+    try:
+      validate_upstream_url(
+        probe.url,
+        allowed_private_origins=eff_origins,
+      )
+    except UpstreamTargetBlockedError as exc:
+      probe.ok = False
+      probe.error = f"Blocked upstream URL: {exc}"
+      return
     sample_sec = max(0.5, float(self.val_cfg.black_sample_sec))
     min_black_dur = round(sample_sec * 0.85, 2)
     cmd = [

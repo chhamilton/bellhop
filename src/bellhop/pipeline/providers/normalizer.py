@@ -8,8 +8,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from bellhop.common.dial import (
+  SUBCHANNEL_CHNO_BASE,
+  default_channel_number,
+  dial_sort_key,
+)
+from bellhop.common.text_utils import compact_alnum, strip_accents
 from bellhop.pipeline.dial_grouping import assign_dial_contiguous_groups
-from bellhop.pipeline.iptv_org import IptvOrgIndex, fold_latin_accents
+from bellhop.pipeline.iptv_org import IptvOrgIndex
 from bellhop.pipeline.lineup_loader import (
   _load_official_logo_index,
   is_bell_fibe_lineup,
@@ -358,12 +364,11 @@ CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
 
 
 def _strip_accents(text: str) -> str:
-  return fold_latin_accents(text)
+  return strip_accents(text)
 
 
 def _norm_key(text: str) -> str:
-  s = _strip_accents(text).lower()
-  return re.sub(r"[^a-z0-9]+", "", s)
+  return compact_alnum(text)
 
 
 @dataclass(slots=True)
@@ -372,6 +377,7 @@ class RawProviderSlot:
 
   chno: int
   raw_name: str
+  channel_number: str = ""
   callsign: str | None = None
   network_name: str | None = None
   station_id: str | None = None
@@ -738,6 +744,26 @@ def _infer_regions(
         else ""
       )
       if (
+        "burlington" in market_norm
+        or "plattsburgh" in market_norm
+        or "vermont" in market_norm
+        or state_token == "VT"
+        or zip3
+        in {
+          "050",
+          "051",
+          "052",
+          "053",
+          "054",
+          "056",
+          "057",
+          "058",
+          "059",
+          "129",
+        }
+      ):
+        _append_unique(regions, "burlington", "vt")
+      elif (
         "new york" in market_norm
         or "manhattan" in market_norm
         or zip3 in {"100", "101", "102", "103", "104", "110", "111", "112"}
@@ -752,6 +778,8 @@ def _infer_regions(
 
       if state_token == "NY":
         _append_unique(regions, "ny")
+      elif state_token == "VT":
+        _append_unique(regions, "vt")
       elif state_token == "CA":
         _append_unique(regions, "us_ca", "west")
       elif state_token == "IL":
@@ -797,7 +825,7 @@ def normalize_provider_slots(
 
   parsed_list: list[_ParsedSlot] = []
   for rs in raw_slots:
-    if rs.chno <= 0 or rs.chno in excluded:
+    if rs.chno <= 0:
       continue
     display, aliases, detected_hd = _clean_station_title(
       rs.raw_name,
@@ -807,7 +835,7 @@ def normalize_provider_slots(
     is_hd = (
       rs.is_hd_hint
       if rs.is_hd_hint is not None
-      else (detected_hd or rs.chno >= 1000)
+      else (detected_hd or (1000 <= rs.chno < SUBCHANNEL_CHNO_BASE))
     )
     cs_base = (
       CALLSIGN_HD_SUFFIX_RE.sub("", (rs.callsign or "").strip())
@@ -833,10 +861,11 @@ def normalize_provider_slots(
       )
     )
 
-  parsed_list.sort(key=lambda p: p.slot.chno)
+  parsed_list.sort(
+    key=lambda p: dial_sort_key(p.slot.chno, p.slot.channel_number)
+  )
 
-  # Pair SD (<1000) and HD (>=1000 or explicit HD) slots representing the same
-  # station
+  # Pair SD and HD whole-channel slots representing the same station
   by_chno: dict[int, _ParsedSlot] = {p.slot.chno: p for p in parsed_list}
   consumed_sd_chnos: set[int] = set()
   sd_for_hd: dict[int, int] = {}
@@ -849,51 +878,55 @@ def normalize_provider_slots(
     )
     return _norm_key(cleaned)
 
+  def _slots_match_sd_hd(sd_slot: _ParsedSlot, hd_slot: _ParsedSlot) -> bool:
+    return bool(
+      sd_slot.base_identity_key == hd_slot.base_identity_key
+      or (
+        bool(_norm_key(sd_slot.clean_name))
+        and _norm_key(sd_slot.clean_name) == _norm_key(hd_slot.clean_name)
+      )
+      or (
+        len(_dial_pair_key(sd_slot.clean_name)) >= 3
+        and _dial_pair_key(sd_slot.clean_name)
+        == _dial_pair_key(hd_slot.clean_name)
+      )
+      or (
+        len(hd_slot.base_callsign) >= 3
+        and sd_slot.base_callsign == f"{hd_slot.base_callsign}1"
+      )
+      or (
+        len(sd_slot.base_callsign) >= 5
+        and len(hd_slot.base_callsign) >= 5
+        and sd_slot.base_callsign[:5] == hd_slot.base_callsign[:5]
+      )
+      or (
+        sd_slot.slot.logo_url and sd_slot.slot.logo_url == hd_slot.slot.logo_url
+      )
+      or (
+        sd_slot.slot.station_id
+        and sd_slot.slot.station_id == hd_slot.slot.station_id
+      )
+    )
+
+  whole_parsed = [p for p in parsed_list if p.slot.chno < SUBCHANNEL_CHNO_BASE]
   if pair_sd_hd:
-    # Pass 1: Classic +1000 offset pairing (Bell Fibe 101 <-> 1101, Telus, etc.)
-    for p in parsed_list:
+    # Pass 1: Classic +1000 (Bell/Telus) and +600 (Vidéotron) offset pairing
+    for p in whole_parsed:
+      cand_sd: int | None = None
       if p.slot.chno >= 1000:
         cand_sd = p.slot.chno - 1000
-        sd_slot = by_chno.get(cand_sd)
-        if (
-          sd_slot is not None
-          and cand_sd not in consumed_sd_chnos
-          and (
-            sd_slot.base_identity_key == p.base_identity_key
-            or (
-              bool(_norm_key(sd_slot.clean_name))
-              and _norm_key(sd_slot.clean_name) == _norm_key(p.clean_name)
-            )
-            or (
-              len(_dial_pair_key(sd_slot.clean_name)) >= 3
-              and _dial_pair_key(sd_slot.clean_name)
-              == _dial_pair_key(p.clean_name)
-            )
-            or (
-              len(p.base_callsign) >= 3
-              and sd_slot.base_callsign == f"{p.base_callsign}1"
-            )
-            or (
-              len(sd_slot.base_callsign) >= 5
-              and len(p.base_callsign) >= 5
-              and sd_slot.base_callsign[:5] == p.base_callsign[:5]
-            )
-            or (
-              sd_slot.slot.logo_url and sd_slot.slot.logo_url == p.slot.logo_url
-            )
-            or (
-              sd_slot.slot.station_id
-              and sd_slot.slot.station_id == p.slot.station_id
-            )
-          )
-        ):
-          consumed_sd_chnos.add(cand_sd)
-          sd_for_hd[p.slot.chno] = cand_sd
+      elif 600 <= p.slot.chno < 1000 and (p.slot.chno - 600) < 400:
+        cand_sd = p.slot.chno - 600
+      if cand_sd is None or cand_sd <= 0 or cand_sd in consumed_sd_chnos:
+        continue
+      sd_slot = by_chno.get(cand_sd)
+      if sd_slot is not None and _slots_match_sd_hd(sd_slot, p):
+        consumed_sd_chnos.add(cand_sd)
+        sd_for_hd[p.slot.chno] = cand_sd
 
-    # Pass 2: Same base_callsign / station_id pairing for non-1000 cable systems
-    # (e.g. Ch 28 SD <-> Ch 528 HD)
+    # Pass 2: Same base_identity_key pairing for non-offset whole-channel dials
     unpaired_sd_by_key: dict[str, _ParsedSlot] = {}
-    for p in parsed_list:
+    for p in whole_parsed:
       if (
         p.slot.chno not in consumed_sd_chnos
         and not p.is_hd
@@ -901,7 +934,7 @@ def normalize_provider_slots(
       ):
         unpaired_sd_by_key.setdefault(p.base_identity_key, p)
 
-    for p in parsed_list:
+    for p in whole_parsed:
       if p.slot.chno in sd_for_hd or p.slot.chno in consumed_sd_chnos:
         continue
       if p.is_hd and p.base_identity_key in unpaired_sd_by_key:
@@ -917,6 +950,8 @@ def normalize_provider_slots(
       continue
 
     sd_no = sd_for_hd.get(chno)
+    if chno in excluded or (sd_no is not None and sd_no in excluded):
+      continue
     merged_aliases = list(p.aliases)
     if sd_no is not None and sd_no in by_chno:
       merged_aliases = _dedupe_strs(merged_aliases + by_chno[sd_no].aliases)
@@ -927,10 +962,12 @@ def normalize_provider_slots(
     country_tld = "ca" if p.slot.country.upper() in {"CAN", "CA"} else "us"
     tvg_id = f"{cs}.{country_tld}" if cs else None
     logo = official_logos_by_chno.get(chno) or p.slot.logo_url or None
+    ch_label = default_channel_number(chno, p.slot.channel_number)
 
     channels.append(
       LineupChannel(
         chno=chno,
+        channel_number=ch_label,
         sd_chno=sd_no,
         name=p.clean_name,
         group=p.group,
@@ -956,7 +993,7 @@ def normalize_provider_slots(
   # Infer automatic sibling exclusions (e.g., "RDS" excludes "2" and "info" if
   # "RDS2" / "RDS Info" exist)
   populate_sibling_exclusions(channels)
-  channels.sort(key=lambda c: c.chno)
+  channels.sort(key=lambda c: dial_sort_key(c.chno, c.channel_number))
   return channels
 
 

@@ -1,4 +1,4 @@
-"""Phase (1): Multi-backend Cable Lineup Retriever (TVGuide, SD, YAML).
+"""Phase (1): Lineup Retriever (Schedules Direct / Gracenote & YAML).
 
 Lineup Snapshot Schema (`state/lineups/<lineup_id>.json`)
 ---------------------------------------------------------
@@ -36,11 +36,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from bellhop.common.dial import dial_sort_key
 from bellhop.common.file_utils import write_private_text
 from bellhop.config import (
   DEFAULT_IPTV_ORG_API_URL,
   DEFAULT_SD_BASE_URL,
-  DEFAULT_TVGUIDE_BASE_URL,
   AppConfig,
 )
 from bellhop.pipeline.dial_grouping import assign_dial_contiguous_groups
@@ -57,11 +57,8 @@ from bellhop.pipeline.models import LineupChannel
 from bellhop.pipeline.providers import (
   LineupBackendError,
   LineupProvider,
-  ProviderHeadend,
   SchedulesDirectLineupProvider,
-  TvGuideLineupProvider,
   YamlLineupProvider,
-  parse_tvguide_provider_id,
 )
 from bellhop.pipeline.providers.normalizer import populate_sibling_exclusions
 
@@ -80,7 +77,7 @@ class LineupRetrieverError(LineupBackendError):
 
 @dataclass(frozen=True, slots=True)
 class GracenoteLineupId:
-  """Parsed lineup ID (Gracenote `<ISO3>-<HEADEND>-<DEV>` or `TVG-<id>`)."""
+  """Parsed Gracenote/SD lineup ID (`<ISO3>-<HEADEND>-<DEV>`)."""
 
   raw_id: str
   country: str
@@ -95,18 +92,12 @@ class GracenoteLineupId:
         cleaned = cleaned[len(prefix) :].strip()
         break
 
-    tvg_id = parse_tvguide_provider_id(cleaned)
-    if tvg_id is not None:
-      return cls(
-        raw_id=f"TVG-{tvg_id}", country="TVG", headend=tvg_id, device="WEB"
-      )
-
     m = GRACENOTE_LINEUP_ID_RE.match(cleaned)
     if not m:
       raise LineupRetrieverError(
-        f"Invalid lineup ID {value!r}. Expected Gracenote format '<ISO3>-<HEADEND>-<DEVICE>' "
-        f"(e.g. 'USA-NY10001-X' or '{DEFAULT_BELL_FIBE_MTL_LINEUP_ID}') or TV Guide ID "
-        f"(e.g. 'TVG-9100000001')."
+        f"Invalid lineup ID {value!r}. Expected Gracenote format "
+        f"'<ISO3>-<HEADEND>-<DEVICE>' (e.g. 'USA-NY10001-X', "
+        f"'USA-OTA-10001', or '{DEFAULT_BELL_FIBE_MTL_LINEUP_ID}')."
       )
     country = m.group("country")
     headend = m.group("headend")
@@ -172,7 +163,6 @@ def build_default_providers(config: AppConfig) -> list[LineupProvider]:
   sd_cfg = config.lineup.schedules_direct
 
   return [
-    TvGuideLineupProvider(base_url=DEFAULT_TVGUIDE_BASE_URL),
     SchedulesDirectLineupProvider(
       username=sd_cfg.username,
       password=sd_cfg.password,
@@ -194,8 +184,6 @@ def select_lineup_provider(
   norm_hint = (backend_hint or "auto").strip().lower().replace("-", "_")
   if norm_hint == "sd":
     norm_hint = "schedules_direct"
-  elif norm_hint == "tvg":
-    norm_hint = "tvguide"
 
   # In "auto" mode, prefer curated YAML for the built-in Bell Fibe default ID
   # when YAML exists
@@ -220,54 +208,6 @@ def select_lineup_provider(
   )
 
 
-async def discover_provider_lineups(
-  config: AppConfig,
-  *,
-  backend: str = "tvguide",
-  country: str = "CAN",
-  postal_code: str = "",
-  query: str = "",
-  providers: list[LineupProvider] | None = None,
-) -> list[ProviderHeadend]:
-  """Query lineup backends for available regional provider headends."""
-  active_providers = (
-    providers if providers is not None else build_default_providers(config)
-  )
-  target_backend = (backend or "tvguide").strip().lower().replace("-", "_")
-  if target_backend == "sd":
-    target_backend = "schedules_direct"
-  elif target_backend == "tvg":
-    target_backend = "tvguide"
-
-  effective_postal = postal_code.strip() or config.lineup.postal_code
-  matched_backends = [
-    p
-    for p in active_providers
-    if target_backend in {"all", "auto"} or p.backend_name == target_backend
-  ]
-  if not matched_backends:
-    raise LineupRetrieverError(f"Unknown lineup backend {backend!r}")
-
-  out: list[ProviderHeadend] = []
-  last_err: Exception | None = None
-  for p in matched_backends:
-    try:
-      items = await p.discover_lineups(
-        country=country,
-        postal_code=effective_postal,
-        query=query,
-      )
-      out.extend(items)
-    except LineupBackendError as exc:
-      last_err = exc
-      if target_backend not in {"all", "auto"}:
-        raise LineupRetrieverError(str(exc)) from exc
-
-  if not out and last_err is not None and target_backend in {"all", "auto"}:
-    raise LineupRetrieverError(str(last_err)) from last_err
-  return out
-
-
 def compute_lineup_diff(
   previous: CableLineup | None, current: CableLineup
 ) -> LineupDiff:
@@ -282,15 +222,16 @@ def compute_lineup_diff(
     ch.chno: ch for ch in current.channels
   }
 
-  added = sorted(set(curr_by_no) - set(prev_by_no))
-  removed = sorted(set(prev_by_no) - set(curr_by_no))
+  added = sorted(set(curr_by_no) - set(prev_by_no), key=dial_sort_key)
+  removed = sorted(set(prev_by_no) - set(curr_by_no), key=dial_sort_key)
   modified: list[int] = []
 
-  for chno in sorted(set(curr_by_no) & set(prev_by_no)):
+  for chno in sorted(set(curr_by_no) & set(prev_by_no), key=dial_sort_key):
     p = prev_by_no[chno]
     c = curr_by_no[chno]
     if (
-      p.name != c.name
+      p.channel_number != c.channel_number
+      or p.name != c.name
       or p.sd_chno != c.sd_chno
       or p.callsign != c.callsign
       or p.tvg_id != c.tvg_id
@@ -315,6 +256,38 @@ def _filter_excluded_audio(
   channels: list[LineupChannel],
 ) -> list[LineupChannel]:
   return [c for c in channels if "music & audio" not in c.group.lower()]
+
+
+def _filter_excluded_channels(
+  channels: list[LineupChannel], excluded: set[int]
+) -> list[LineupChannel]:
+  return [
+    c
+    for c in channels
+    if c.chno not in excluded
+    and (c.sd_chno is None or c.sd_chno not in excluded)
+  ]
+
+
+def _apply_lineup_filters(
+  lineup: CableLineup, config: AppConfig
+) -> CableLineup:
+  channels = list(lineup.channels)
+  if config.lineup.excluded_channels:
+    channels = _filter_excluded_channels(
+      channels, config.lineup.excluded_channels
+    )
+  if config.lineup.exclude_audio:
+    channels = _filter_excluded_audio(channels)
+  return CableLineup(
+    lineup_id=lineup.lineup_id,
+    provider=lineup.provider,
+    market=lineup.market,
+    postal_prefix=lineup.postal_prefix,
+    retrieved_at=lineup.retrieved_at,
+    metadata=dict(lineup.metadata),
+    channels=channels,
+  )
 
 
 async def retrieve_cable_lineup(
@@ -377,10 +350,7 @@ async def retrieve_cable_lineup(
       saved_ts = float(raw.get("saved_timestamp", snap_path.stat().st_mtime))
       saved_backend = str(raw.get("backend") or chosen_provider.backend_name)
       age_sec = max(0.0, time.time() - saved_ts)
-      previous_lineup = CableLineup.from_dict(
-        raw.get("lineup") or {},
-        excluded_channels=config.lineup.excluded_channels,
-      )
+      previous_lineup = CableLineup.from_dict(raw.get("lineup") or {})
       cached_diff = LineupDiff.from_dict(raw.get("last_diff"))
 
       lineup_cache_fresh = (
@@ -401,13 +371,9 @@ async def retrieve_cable_lineup(
       )
 
       if lineup_cache_fresh and not iptv_org_needs_reapply:
-        if config.lineup.exclude_audio:
-          previous_lineup.channels = _filter_excluded_audio(
-            previous_lineup.channels
-          )
         return LineupRetrievalResult(
           lineup_id=parsed_id,
-          lineup=previous_lineup,
+          lineup=_apply_lineup_filters(previous_lineup, config),
           backend=chosen_provider.backend_name,
           from_cache=True,
           age_days=round(age_sec / 86400.0, 2),
@@ -420,16 +386,9 @@ async def retrieve_cable_lineup(
         and iptv_org_needs_reapply
         and iptv_org_index is not None
       ):
-        re_grouped = CableLineup.from_dict(
-          previous_lineup.to_dict(),
-          excluded_channels=config.lineup.excluded_channels,
-        )
+        re_grouped = CableLineup.from_dict(previous_lineup.to_dict())
         country_hint = (
-          "CAN"
-          if parsed_id.country == "TVG" and "QC" in re_grouped.market.upper()
-          else (
-            parsed_id.country if parsed_id.country in {"CAN", "USA"} else "CAN"
-          )
+          parsed_id.country if parsed_id.country in {"CAN", "USA"} else "CAN"
         )
         assign_dial_contiguous_groups(
           re_grouped.channels,
@@ -455,11 +414,9 @@ async def retrieve_cable_lineup(
           write_private_text(
             snap_path, json.dumps(payload, indent=2, ensure_ascii=False)
           )
-        if config.lineup.exclude_audio:
-          re_grouped.channels = _filter_excluded_audio(re_grouped.channels)
         return LineupRetrievalResult(
           lineup_id=parsed_id,
-          lineup=re_grouped,
+          lineup=_apply_lineup_filters(re_grouped, config),
           backend=chosen_provider.backend_name,
           from_cache=False,
           age_days=round(age_sec / 86400.0, 2),
@@ -473,7 +430,7 @@ async def retrieve_cable_lineup(
     fresh_lineup = await chosen_provider.retrieve_lineup(
       raw_id_input,
       postal_code=config.lineup.postal_code,
-      excluded_channels=config.lineup.excluded_channels,
+      excluded_channels=None,
       iptv_org_index=iptv_org_index,
     )
   except LineupBackendError as exc:
@@ -494,12 +451,9 @@ async def retrieve_cable_lineup(
       snap_path, json.dumps(payload, indent=2, ensure_ascii=False)
     )
 
-  if config.lineup.exclude_audio:
-    fresh_lineup.channels = _filter_excluded_audio(fresh_lineup.channels)
-
   return LineupRetrievalResult(
     lineup_id=parsed_id,
-    lineup=fresh_lineup,
+    lineup=_apply_lineup_filters(fresh_lineup, config),
     backend=chosen_provider.backend_name,
     from_cache=False,
     age_days=0.0,

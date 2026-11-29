@@ -29,6 +29,9 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
   const guideMain = reg("main", "guide-main");
   const lineupTitle = reg("h1", "lineup-title");
   const lineupBadge = reg("span", "lineup-id-badge");
+  const lineupSwitcherWrap = reg("div", "lineup-switcher-wrap", { hidden: true });
+  const lineupSelect = reg("select", "lineup-select");
+  lineupSwitcherWrap.appendChild(lineupSelect);
   const channelCounter = reg("span", "channel-counter");
   const liveClock = reg("span", "live-clock");
   const searchInput = reg("input", "search-input");
@@ -166,6 +169,7 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
   const locationsReplaced = [];
   const historyCalls = [];
   let themeBound = null;
+  let savedLineup = "";
 
   const win = {
     location: {
@@ -195,6 +199,13 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
     BellhopSettings: {
       bindThemeToggle(btn) {
         themeBound = btn;
+      },
+      getLineup() {
+        return savedLineup;
+      },
+      setLineup(key) {
+        savedLineup = key;
+        return key;
       },
     },
     getComputedStyle: () => ({
@@ -246,6 +257,8 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
       guideMain,
       lineupTitle,
       lineupBadge,
+      lineupSwitcherWrap,
+      lineupSelect,
       channelCounter,
       liveClock,
       searchInput,
@@ -606,6 +619,326 @@ test("app.js redirects to /login on 401 lineup responses and unauthenticated aut
       assert.ok(
         harness.locationsReplaced.some((u) => u.startsWith("/login?next=")),
       );
+    } finally {
+      appHandle.destroy();
+    }
+  });
+});
+
+test("app.js switches lineups via topbar dropdown, resets group to all, persists in settings, and displays subchannels", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const fetchedUrls = [];
+  const harness = buildAppHarness({
+    fetchImpl: async (url) => {
+      fetchedUrls.push(url);
+      if (url === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => ({ auth_required: true, authenticated: true }) };
+      }
+      if (url === "/api/account") {
+        return { ok: false, status: 404, json: async () => ({}) };
+      }
+      if (url.startsWith("/api/lineup")) {
+        const isDtv = url.includes("lineup=directv_vt");
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            server_timestamp: nowSec,
+            active_lineup: isDtv ? "directv_vt" : "bell_fibe",
+            available_lineups: [
+              { key: "bell_fibe", label: "Bell Fibe MTL", lineup_id: "CAN-0000001-X", provider: "Bell Fibe", market: "Montreal", channel_count: 2, is_default: true },
+              { key: "directv_vt", label: "DirecTV Metro", lineup_id: "USA-DITV500-X", provider: "DIRECTV", market: "Metro", channel_count: 2, is_default: false },
+            ],
+            lineup: isDtv
+              ? { lineup_id: "USA-DITV500-X", provider: "DIRECTV", market: "Metro", timezone: "America/New_York", lineup_updated_at: 200, total_channels: 2, category_channels: 2, filtered_channels: 2 }
+              : { lineup_id: "CAN-0000001-X", provider: "Bell Fibe", market: "Montreal", timezone: "America/Toronto", lineup_updated_at: 100, total_channels: 2, category_channels: 2, filtered_channels: 2 },
+            epg_status: { refreshing: false },
+            categories: [
+              { category_id: "1", category_name: "Broadcast", channel_count: 1 },
+              { category_id: "2", category_name: "Sports", channel_count: 1 },
+            ],
+            channels: isDtv
+              ? [
+                  {
+                    channel_id: "123",
+                    chno: 1020601,
+                    channel_number: "206-1",
+                    sd_chno: null,
+                    name: "ESPN Sub",
+                    callsign: "ESPN-1",
+                    logo: "",
+                    category_id: "1",
+                    category_name: "Broadcast",
+                    language: "en",
+                    quality_tier: "hd",
+                    epg_channel_id: "sd.123",
+                    has_native_epg: false,
+                    stream_id: 901,
+                    stream_url: "/api/stream/123.ts",
+                    hls_url: "/api/hls/123/index.m3u8",
+                    now_playing: null,
+                    up_next: null,
+                    schedule: [],
+                  },
+                  {
+                    channel_id: "32645",
+                    chno: 206,
+                    channel_number: "206",
+                    sd_chno: null,
+                    name: "ESPN",
+                    callsign: "ESPNHD",
+                    logo: "",
+                    category_id: "2",
+                    category_name: "Sports",
+                    language: "en",
+                    quality_tier: "hd",
+                    epg_channel_id: "sd.32645",
+                    has_native_epg: false,
+                    stream_id: 902,
+                    stream_url: "/api/stream/32645.ts",
+                    hls_url: "/api/hls/32645/index.m3u8",
+                    now_playing: null,
+                    up_next: null,
+                    schedule: [],
+                  },
+                ]
+              : [
+                  {
+                    channel_id: "id-icirdi.ca",
+                    chno: 1101,
+                    channel_number: "1101",
+                    sd_chno: 101,
+                    name: "ICI",
+                    callsign: "CBFT",
+                    logo: "",
+                    category_id: "1",
+                    category_name: "Broadcast",
+                    language: "fr",
+                    quality_tier: "hd",
+                    epg_channel_id: "ICIRDI.ca",
+                    has_native_epg: false,
+                    stream_id: 101,
+                    stream_url: "/api/stream/id-icirdi.ca.ts",
+                    hls_url: "/api/hls/id-icirdi.ca/index.m3u8",
+                    now_playing: null,
+                    up_next: null,
+                    schedule: [],
+                  },
+                  {
+                    channel_id: "58592",
+                    chno: 1108,
+                    channel_number: "1108",
+                    sd_chno: 108,
+                    name: "RDS",
+                    callsign: "RDS",
+                    logo: "",
+                    category_id: "2",
+                    category_name: "Sports",
+                    language: "fr",
+                    quality_tier: "hd",
+                    epg_channel_id: "sd.58592",
+                    has_native_epg: false,
+                    stream_id: 108,
+                    stream_url: "/api/stream/58592.ts",
+                    hls_url: "/api/hls/58592/index.m3u8",
+                    now_playing: null,
+                    up_next: null,
+                    schedule: [],
+                  },
+                ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  await harness.runWithGlobals(async () => {
+    const appHandle = initGuideApp();
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(harness.els.lineupSwitcherWrap.hidden, false);
+      assert.equal(harness.els.lineupSelect.value, "bell_fibe");
+      assert.equal(harness.els.lineupBadge.textContent, "CAN-0000001-X");
+
+      // Select group "2" (Sports) before switching lineups.
+      const cat2Btn = harness.els.categoryList.querySelector('[data-cat="2"]');
+      await harness.els.categoryList.dispatch("click", { target: cat2Btn });
+      assert.ok(harness.win.location.search.includes("cat=2"));
+      assert.equal(
+        harness.els.cardsView.querySelectorAll(".channel-card").length,
+        1,
+      );
+
+      harness.els.lineupSelect.value = "directv_vt";
+      await harness.els.lineupSelect.dispatch("change");
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      assert.equal(harness.win.BellhopSettings.getLineup(), "directv_vt");
+      assert.ok(fetchedUrls.includes("/api/lineup?lineup=directv_vt"));
+      assert.equal(harness.els.lineupBadge.textContent, "USA-DITV500-X");
+      // Switching lineup resets selected group back to "all" (and clears ?cat=),
+      // while preserving ?lineup=<key> across subsequent filter changes.
+      assert.ok(!harness.win.location.search.includes("cat="));
+      assert.ok(harness.win.location.search.includes("lineup=directv_vt"));
+      const dtvBadges = harness.els.cardsView
+        .querySelectorAll(".chno-pill")
+        .map((el) => el.textContent);
+      assert.deepEqual(dtvBadges, ["206-1", "206"]);
+
+      const dtvCat2 = harness.els.categoryList.querySelector('[data-cat="2"]');
+      await harness.els.categoryList.dispatch("click", { target: dtvCat2 });
+      assert.ok(harness.win.location.search.includes("lineup=directv_vt"));
+      assert.ok(harness.win.location.search.includes("cat=2"));
+
+      // Browser popstate back to `/` switches lineup back to the default lineup.
+      harness.win.location.search = "";
+      await harness.win.dispatch("popstate");
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(harness.win.BellhopSettings.getLineup(), "bell_fibe");
+      assert.equal(harness.els.lineupBadge.textContent, "CAN-0000001-X");
+      const allBtn = harness.els.categoryList.querySelector('[data-cat="all"]');
+      assert.ok(allBtn.classList.contains("active"));
+      const badges = harness.els.cardsView
+        .querySelectorAll(".chno-pill")
+        .map((el) => el.textContent);
+      assert.deepEqual(badges, ["1101", "1108"]);
+    } finally {
+      appHandle.destroy();
+    }
+  });
+});
+
+test("app.js preserves subchannel ?ch=206.1 deep links and HD simulcast selection on reload", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const fetchedUrls = [];
+  let epgVersion = 1;
+  const harness = buildAppHarness({
+    search: "?lineup=ota_east&ch=206.1",
+    fetchImpl: async (url) => {
+      fetchedUrls.push(String(url));
+      if (String(url).startsWith("/api/auth/status")) {
+        return { ok: true, status: 200, json: async () => ({ auth_required: false, authenticated: true }) };
+      }
+      if (String(url).startsWith("/api/account")) {
+        return { ok: false, status: 404, json: async () => ({}) };
+      }
+      if (String(url).startsWith("/api/epg/")) {
+        return { ok: true, status: 200, json: async () => ({ programs: [] }) };
+      }
+      if (String(url).startsWith("/api/lineup")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            server_timestamp: nowSec,
+            active_lineup: "ota_east",
+            available_lineups: [
+              { key: "cable_a", label: "Cable A", lineup_id: "CAN-0000001-X", provider: "Cable", market: "Montreal", channel_count: 1, is_default: true },
+              { key: "ota_east", label: "OTA East", lineup_id: "USA-OTA-10001", provider: "OTA", market: "Metro", channel_count: 3, is_default: false },
+            ],
+            lineup: { lineup_id: "USA-OTA-10001", provider: "OTA", market: "Metro", timezone: "America/New_York", lineup_updated_at: 100 + epgVersion, total_channels: 3, category_channels: 3, filtered_channels: 3 },
+            epg_status: { refreshing: false },
+            categories: [{ category_id: "1", category_name: "Broadcast", channel_count: 3 }],
+            channels: [
+              {
+                channel_id: "200",
+                chno: 200,
+                channel_number: "200",
+                sd_chno: 200,
+                name: "NET SD",
+                callsign: "NET",
+                logo: "",
+                category_id: "1",
+                category_name: "Broadcast",
+                language: "en",
+                quality_tier: "sd",
+                epg_channel_id: "sd.200",
+                has_native_epg: false,
+                stream_id: 200,
+                stream_url: "/api/stream/200.ts",
+                hls_url: "/api/hls/200/index.m3u8",
+                now_playing: null,
+                up_next: null,
+                schedule: [],
+              },
+              {
+                channel_id: "200",
+                chno: 1200,
+                channel_number: "1200",
+                sd_chno: 200,
+                name: "NET HD",
+                callsign: "NETHD",
+                logo: "",
+                category_id: "1",
+                category_name: "Broadcast",
+                language: "en",
+                quality_tier: "hd",
+                epg_channel_id: "sd.200",
+                has_native_epg: false,
+                stream_id: 1200,
+                stream_url: "/api/stream/200.ts",
+                hls_url: "/api/hls/200/index.m3u8",
+                now_playing: null,
+                up_next: null,
+                schedule: [],
+              },
+              {
+                channel_id: "123",
+                chno: 1020601,
+                channel_number: "206.1",
+                sd_chno: null,
+                name: "SUB HD",
+                callsign: "SUB",
+                logo: "",
+                category_id: "1",
+                category_name: "Broadcast",
+                language: "en",
+                quality_tier: "hd",
+                epg_channel_id: "sd.123",
+                has_native_epg: false,
+                stream_id: 901,
+                stream_url: "/api/stream/123.ts",
+                hls_url: "/api/hls/123/index.m3u8",
+                now_playing: null,
+                up_next: null,
+                schedule: [],
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  await harness.runWithGlobals(async () => {
+    const appHandle = initGuideApp();
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+      // ?ch=206.1 opened overlay for 1020601 and passed ?lineup=ota_east to /api/epg/123
+      assert.equal(harness.els.overlay.hidden, false);
+      assert.equal(harness.doc.getElementById("player-chno").textContent, "206.1");
+      assert.ok(fetchedUrls.includes("/api/epg/123?lineup=ota_east"));
+
+      // Clicking HD simulcast 1200 under `both` mode updates URL to ?lineup=ota_east&ch=1200
+      const hdCard = harness.els.cardsView.querySelector('.channel-card[data-chno="1200"]');
+      assert.ok(hdCard !== null);
+      await harness.els.cardsView.dispatch("click", { target: hdCard });
+      assert.ok(harness.win.location.search.includes("ch=1200"));
+
+      // Reloading lineup preserves HD chno=1200 instead of falling back to SD chno=200
+      epgVersion += 1;
+      await harness.els.refreshBtn.dispatch("click");
+      await flushMicrotasks();
+      await flushMicrotasks();
+      await harness.els.modeHlsBtn.dispatch("click");
+      assert.ok(harness.win.location.search.includes("ch=1200"));
+      assert.ok(harness.win.location.search.includes("mode=hls"));
     } finally {
       appHandle.destroy();
     }

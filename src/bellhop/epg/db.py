@@ -3,7 +3,7 @@
 Manages the embedded SQLite database (`cache/epg.sqlite3`):
 - Safe concurrent access (`PRAGMA journal_mode=WAL`, `busy_timeout=5000`) across
   `bellhop serve` HTTP readers and `bellhop run --phase epg` batch writers.
-- Sub-millisecond indexed range queries for `/api/lineup`, `/api/epg/<chno>`,
+- Sub-millisecond indexed range queries for `/api/lineup`, `/api/epg/<id>`,
   and Xtream `get_short_epg` / `get_simple_data_table`.
 - Constant-memory (`~64 KB` chunked) cursor streaming for `/xmltv.php`.
 - Persistent MD5 differential tables (`sd_schedule_days`, `sd_programs`)
@@ -28,11 +28,13 @@ from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
+from bellhop.common.dial import resolve_channel_id
 from bellhop.common.file_utils import (
   PRIVATE_FILE_MODE,
   chmod_private_file,
   ensure_private_dir,
 )
+from bellhop.common.text_utils import strip_xml_illegal_chars
 from bellhop.epg.constants import EPG_RECENT_FLOOR_SEC
 from bellhop.epg.constants import (
   SD_PROGRAM_RETENTION_DAYS as SD_PROGRAM_RETENTION_DAYS,
@@ -41,14 +43,16 @@ from bellhop.epg.constants import (
   SD_PROGRAM_RETENTION_SEC as SD_PROGRAM_RETENTION_SEC,
 )
 from bellhop.epg.models import (
+  DEFAULT_LINEUP_KEY,
   GuideSnapshotProto,
   ProgramItem,
+  channel_storage_id,
   reconcile_non_overlapping_schedule,
 )
 
 logger = logging.getLogger("bellhop.epg.db")
 
-EPG_DB_SCHEMA_VERSION = 2
+EPG_DB_SCHEMA_VERSION = 4
 DEFAULT_EPG_DB_FILE = Path("cache/epg.sqlite3")
 _SQL_CHUNK = 450
 _XMLTV_PAGE_ROWS = 2000
@@ -115,8 +119,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
   """,
   """
   CREATE TABLE IF NOT EXISTS guide_airings (
-    chno INTEGER NOT NULL,
-    epg_channel_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
     start_ts INTEGER NOT NULL,
     stop_ts INTEGER NOT NULL,
     program_uid TEXT NOT NULL,
@@ -130,14 +133,17 @@ _DDL_STATEMENTS: tuple[str, ...] = (
     is_new INTEGER NOT NULL DEFAULT 0,
     is_live INTEGER NOT NULL DEFAULT 0,
     source TEXT NOT NULL,
-    PRIMARY KEY (chno, epg_channel_id, start_ts)
+    PRIMARY KEY (channel_id, start_ts)
   )
   """,
+  "DROP TABLE IF EXISTS lineup_channels",
   "DROP INDEX IF EXISTS idx_guide_chno_stop",
   "DROP INDEX IF EXISTS idx_guide_epg_stop",
+  "DROP INDEX IF EXISTS idx_guide_chno_start",
+  "DROP INDEX IF EXISTS idx_guide_ckey_start",
   """
-  CREATE INDEX IF NOT EXISTS idx_guide_chno_start
-    ON guide_airings (chno, start_ts, stop_ts)
+  CREATE INDEX IF NOT EXISTS idx_guide_cid_start
+    ON guide_airings (channel_id, start_ts, stop_ts)
   """,
   """
   CREATE INDEX IF NOT EXISTS idx_guide_stop
@@ -203,13 +209,22 @@ def _b64_utf8(text: str) -> str:
   return base64.b64encode(text.encode("utf-8")).decode("ascii")
 
 
+def _xml_text(value: str, *, escape_quotes: bool = False) -> str:
+  cleaned = strip_xml_illegal_chars(value)
+  return (
+    xml_escape(cleaned, {'"': "&quot;"})
+    if escape_quotes
+    else xml_escape(cleaned)
+  )
+
+
 class EpgDatabase:
   """Embedded WAL-mode SQLite 3 repository for EPG listings and SD MD5 state."""
 
   def __init__(self, db_path: Path = DEFAULT_EPG_DB_FILE) -> None:
     self.db_path = db_path
     self._initialized = False
-    self._init_lock = threading.Lock()
+    self._init_lock = threading.RLock()
     self._summary_lock = threading.Lock()
     self._pool_lock = threading.Lock()
     self._idle_conns: list[tuple[tuple[int, int], sqlite3.Connection]] = []
@@ -264,7 +279,7 @@ class EpgDatabase:
         COUNT(*),
         COALESCE(SUM(CASE WHEN stop_ts = 0 OR stop_ts > ? THEN 1 ELSE 0 END), 0),
         COALESCE(MAX(stop_ts), 0),
-        COUNT(DISTINCT CASE WHEN chno > 0 THEN 'c:' || chno ELSE 'e:' || epg_channel_id END)
+        COUNT(DISTINCT channel_id)
       FROM guide_airings
       """,
       (recent_floor,),
@@ -377,13 +392,14 @@ class EpgDatabase:
 
   def delete_database(self) -> None:
     """Remove the SQLite database file and any `-wal` / `-shm` sidecars."""
-    self._initialized = False
-    self.close()
-    self._set_cached_summary(EpgCoverageSummary())
-    for suffix in ("", "-wal", "-shm"):
-      cand = Path(f"{self.db_path}{suffix}")
-      with contextlib.suppress(OSError):
-        cand.unlink(missing_ok=True)
+    with self._init_lock:
+      self._initialized = False
+      self.close()
+      self._set_cached_summary(EpgCoverageSummary())
+      for suffix in ("", "-wal", "-shm"):
+        cand = Path(f"{self.db_path}{suffix}")
+        with contextlib.suppress(OSError):
+          cand.unlink(missing_ok=True)
 
   def ensure_initialized(self) -> None:
     """Create or migrate SQLite tables under a thread-safe lock."""
@@ -431,7 +447,21 @@ class EpgDatabase:
       conn.execute("BEGIN IMMEDIATE")
       try:
         if cur_ver != EPG_DB_SCHEMA_VERSION:
-          if cur_ver != 0:
+          if cur_ver == 3:
+            # Preserve cached SD schedule MD5 & program metadata across v3->v4.
+            for tbl in ("guide_airings", "lineup_channels"):
+              conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+          elif cur_ver == 2:
+            # Preserve cached SD schedule MD5 & program metadata across v2->v4.
+            for tbl in (
+              "guide_airings",
+              "lineup_channels",
+              "sd_lineups",
+              "sd_stations",
+              "sd_channel_map",
+            ):
+              conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
+          elif cur_ver != 0:
             existing_tables = [
               str(r[0])
               for r in conn.execute(
@@ -502,19 +532,27 @@ class EpgDatabase:
   def replace_guide_schedules(
     self,
     *,
-    snap: GuideSnapshotProto,
-    programs_by_id: Mapping[str, Sequence[ProgramItem]],
-    programs_by_chno: Mapping[int, Sequence[ProgramItem]] | None = None,
+    snap: GuideSnapshotProto | None = None,
+    snapshots: Mapping[str, GuideSnapshotProto] | None = None,
+    programs_by_id: Mapping[str, Sequence[ProgramItem]] | None = None,
+    programs_by_channel_id: Mapping[str, Sequence[ProgramItem]] | None = None,
     fetched_at: float,
     covered_channel_ids: frozenset[str] = frozenset(),
     guide_fingerprint: str = "",
     xmltv_url_redacted: str = "",
   ) -> int:
-    """Atomically replace all `guide_airings` and metadata inside one tx."""
+    """Atomically replace `guide_airings` and metadata."""
+    by_id = programs_by_id or {}
+    by_cid = programs_by_channel_id or {}
+    eff_snaps: dict[str, GuideSnapshotProto] = (
+      dict(snapshots)
+      if snapshots is not None
+      else ({DEFAULT_LINEUP_KEY: snap} if snap is not None else {})
+    )
+
     row_by_pk: dict[
-      tuple[int, str, int],
+      tuple[str, int],
       tuple[
-        int,
         str,
         int,
         int,
@@ -531,50 +569,19 @@ class EpgDatabase:
         str,
       ],
     ] = {}
+    reconciled_cids: set[str] = set()
     emitted_epg_ids: set[str] = set()
 
-    if snap.channels:
-      for ch in snap.channels:
-        raw_list: Sequence[ProgramItem] = ()
-        if programs_by_chno is not None and ch.chno in programs_by_chno:
-          raw_list = programs_by_chno[ch.chno]
-        elif ch.epg_channel_id in programs_by_id:
-          raw_list = programs_by_id[ch.epg_channel_id]
-        if not raw_list:
-          continue
-        reconciled = reconcile_non_overlapping_schedule(raw_list)
-        cid = ch.epg_channel_id or f"ch.{ch.chno}"
-        emitted_epg_ids.add(cid)
-        for p in reconciled:
-          src = "sd" if p.id.startswith("sd-") else "xmltv"
-          row_by_pk[(ch.chno, cid, p.start_timestamp)] = (
-            ch.chno,
-            cid,
-            p.start_timestamp,
-            p.stop_timestamp,
-            p.id,
-            p.title,
-            p.sub_title,
-            p.description,
-            p.category,
-            p.episode_num,
-            p.air_date,
-            p.rating,
-            1 if p.is_new else 0,
-            1 if p.is_live_airing else 0,
-            src,
-          )
-
-    # Also store any unattached `programs_by_id` entries (`chno = 0`).
-    for cid, plist in programs_by_id.items():
-      if cid in emitted_epg_ids or not plist:
-        continue
-      reconciled = reconcile_non_overlapping_schedule(plist)
-      for p in reconciled:
+    def _add_reconciled(
+      target_cid: str, raw_items: Sequence[ProgramItem]
+    ) -> None:
+      if not raw_items or target_cid in reconciled_cids:
+        return
+      reconciled_cids.add(target_cid)
+      for p in reconcile_non_overlapping_schedule(raw_items):
         src = "sd" if p.id.startswith("sd-") else "xmltv"
-        row_by_pk[(0, cid, p.start_timestamp)] = (
-          0,
-          cid,
+        row_by_pk[(target_cid, p.start_timestamp)] = (
+          target_cid,
           p.start_timestamp,
           p.stop_timestamp,
           p.id,
@@ -590,18 +597,48 @@ class EpgDatabase:
           src,
         )
 
+    for lsnap in eff_snaps.values():
+      for ch in lsnap.channels:
+        base_cid = channel_storage_id(ch)
+        if ch.epg_channel_id:
+          emitted_epg_ids.add(ch.epg_channel_id)
+        raw_list: Sequence[ProgramItem] = ()
+        if base_cid in by_cid:
+          raw_list = by_cid[base_cid]
+        elif ch.epg_channel_id in by_id:
+          raw_list = by_id[ch.epg_channel_id]
+        elif ch.gracenote_station_id.strip():
+          sd_eid = f"sd.{ch.gracenote_station_id.strip()}"
+          if sd_eid in by_id:
+            raw_list = by_id[sd_eid]
+
+        _add_reconciled(base_cid, raw_list)
+
+    # Also store any unattached `programs_by_id` entries under canonical IDs.
+    for raw_eid, plist in by_id.items():
+      if raw_eid in emitted_epg_ids or not plist:
+        continue
+      if (
+        raw_eid.lower().startswith(("ch.", "ch:", "ch-"))
+        and raw_eid[3:].isdigit()
+      ):
+        unattached_id = f"ch-{int(raw_eid[3:])}"
+      else:
+        unattached_id = resolve_channel_id(epg_channel_id=raw_eid)
+      _add_reconciled(unattached_id, plist)
+
     rows = list(row_by_pk.values())
     recent_floor = int(fetched_at) - EPG_RECENT_FLOOR_SEC
     active_count = 0
     max_stop = 0
     channels_seen: set[str] = set()
     for row in rows:
-      s_stop = row[3]
+      s_stop = row[2]
       if s_stop == 0 or s_stop > recent_floor:
         active_count += 1
       if s_stop > max_stop:
         max_stop = s_stop
-      channels_seen.add(f"c:{row[0]}" if row[0] > 0 else f"e:{row[1]}")
+      channels_seen.add(row[0])
     summary = EpgCoverageSummary(
       total_programs=len(rows),
       active_programs=active_count,
@@ -611,7 +648,7 @@ class EpgDatabase:
 
     effective_covered = sorted(
       covered_channel_ids
-      or {cid.strip().lower() for cid in programs_by_id if cid.strip()}
+      or {cid.strip().lower() for cid in by_id if cid.strip()}
     )
 
     with self._write_transaction() as conn:
@@ -620,10 +657,10 @@ class EpgDatabase:
         conn.executemany(
           """
           INSERT OR REPLACE INTO guide_airings
-            (chno, epg_channel_id, start_ts, stop_ts, program_uid,
+            (channel_id, start_ts, stop_ts, program_uid,
              title, sub_title, description, category, episode_num,
              air_date, rating, is_new, is_live, source)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           """,
           rows,
         )
@@ -664,126 +701,135 @@ class EpgDatabase:
 
   def query_channel_schedule(
     self,
-    chno: int,
+    channel_id: str,
     epg_channel_id: str = "",
     *,
+    chno: int = 0,
     min_stop_ts: int = 0,
     limit: int = 120,
   ) -> list[ProgramItem]:
-    """Query ordered schedule items for one channel.
-
-    Uses `chno` as primary key with `epg_channel_id` fallback.
-    """
+    """Query ordered schedule items for one canonical channel identifier."""
     if not self.db_path.is_file():
       return []
     self.ensure_initialized()
+    raw_cands: list[str] = []
+    cleaned = channel_id.strip()
+    if cleaned:
+      raw_cands.append(resolve_channel_id(channel_id=cleaned))
+      raw_cands.append(cleaned)
+    if epg_channel_id.strip():
+      raw_cands.append(resolve_channel_id(epg_channel_id=epg_channel_id))
+    if chno > 0:
+      raw_cands.append(f"ch-{chno}")
+    if cleaned.isdigit():
+      raw_cands.append(f"ch-{int(cleaned)}")
+    candidate_ids = list(dict.fromkeys(c for c in raw_cands if c))
+
+    rows: list[tuple[Any, ...]] = []
+    matched_cid = ""
     with self._connect() as conn:
-      rows = conn.execute(
-        """
-        SELECT program_uid, epg_channel_id, title, sub_title, description,
-               category, start_ts, stop_ts, episode_num, air_date, rating,
-               is_new, is_live
-        FROM guide_airings
-        WHERE chno = ? AND (stop_ts = 0 OR stop_ts > ?)
-        ORDER BY start_ts ASC
-        LIMIT ?
-        """,
-        (chno, min_stop_ts, limit),
-      ).fetchall()
-      if not rows and epg_channel_id:
+      for cid in candidate_ids:
         rows = conn.execute(
           """
-          SELECT program_uid, epg_channel_id, title, sub_title, description,
+          SELECT program_uid, title, sub_title, description,
                  category, start_ts, stop_ts, episode_num, air_date, rating,
                  is_new, is_live
           FROM guide_airings
-          WHERE chno = 0 AND epg_channel_id = ? AND (stop_ts = 0 OR stop_ts > ?)
+          WHERE channel_id = ? AND (stop_ts = 0 OR stop_ts > ?)
           ORDER BY start_ts ASC
           LIMIT ?
           """,
-          (epg_channel_id, min_stop_ts, limit),
+          (cid, min_stop_ts, limit),
         ).fetchall()
+        if rows:
+          matched_cid = cid
+          break
+
+    resolved_eid = epg_channel_id.strip()
+    item_channel_id = (
+      resolved_eid or matched_cid or (f"ch.{chno}" if chno > 0 else cleaned)
+    )
     return [
       ProgramItem(
         id=str(r[0]),
-        channel_id=str(r[1]),
-        title=str(r[2]),
-        sub_title=str(r[3]),
-        description=str(r[4]),
-        category=str(r[5]),
-        start_timestamp=int(r[6]),
-        stop_timestamp=int(r[7]),
-        episode_num=str(r[8]),
-        air_date=str(r[9]),
-        rating=str(r[10]),
-        is_new=bool(r[11]),
-        is_live_airing=bool(r[12]),
+        channel_id=item_channel_id,
+        title=str(r[1]),
+        sub_title=str(r[2]),
+        description=str(r[3]),
+        category=str(r[4]),
+        start_timestamp=int(r[5]),
+        stop_timestamp=int(r[6]),
+        episode_num=str(r[7]),
+        air_date=str(r[8]),
+        rating=str(r[9]),
+        is_new=bool(r[10]),
+        is_live_airing=bool(r[11]),
       )
       for r in rows
     ]
 
-  def query_lineup_window(
+  def query_channels_window(
     self,
+    channel_ids: Sequence[str],
     *,
     min_stop_ts: int,
     max_start_ts: int,
     per_channel_limit: int = 24,
-  ) -> tuple[dict[int, list[ProgramItem]], dict[str, list[ProgramItem]]]:
-    """Query bounded timeline window across all channels via indexed scan."""
+  ) -> dict[str, list[ProgramItem]]:
+    """Query bounded timeline window for a set of canonical channel IDs."""
     if not self.db_path.is_file():
-      return {}, {}
+      return {}
+    unique_cids = list(
+      dict.fromkeys(cid.strip() for cid in channel_ids if cid.strip())
+    )
+    if not unique_cids:
+      return {}
     self.ensure_initialized()
-    by_chno: dict[int, list[ProgramItem]] = {}
-    by_epg_id: dict[str, list[ProgramItem]] = {}
+    out: dict[str, list[ProgramItem]] = {}
     with self._connect() as conn:
-      cur = conn.execute(
-        """
-        SELECT chno, epg_channel_id, program_uid, title, sub_title,
-               description, category, start_ts, stop_ts, episode_num,
-               air_date, rating, is_new, is_live
-        FROM guide_airings
-        WHERE (stop_ts = 0 OR stop_ts > ?) AND start_ts <= ?
-        ORDER BY chno ASC, start_ts ASC
-        """,
-        (min_stop_ts, max_start_ts),
-      )
-      for r in cur:
-        chno = int(r[0])
-        cid = str(r[1])
-        if chno > 0:
-          bucket = by_chno.setdefault(chno, [])
-          if len(bucket) >= per_channel_limit:
-            continue
-        elif cid:
-          bucket = by_epg_id.setdefault(cid, [])
-          if len(bucket) >= per_channel_limit:
-            continue
-        else:
-          continue
-        bucket.append(
-          ProgramItem(
-            id=str(r[2]),
-            channel_id=cid,
-            title=str(r[3]),
-            sub_title=str(r[4]),
-            description=str(r[5]),
-            category=str(r[6]),
-            start_timestamp=int(r[7]),
-            stop_timestamp=int(r[8]),
-            episode_num=str(r[9]),
-            air_date=str(r[10]),
-            rating=str(r[11]),
-            is_new=bool(r[12]),
-            is_live_airing=bool(r[13]),
-          )
+      for idx in range(0, len(unique_cids), _SQL_CHUNK):
+        chunk = unique_cids[idx : idx + _SQL_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        sql = (
+          f"SELECT channel_id, program_uid, title, sub_title, description, "
+          f"       category, start_ts, stop_ts, episode_num, air_date, rating, "
+          f"       is_new, is_live "
+          f"FROM guide_airings "
+          f"WHERE channel_id IN ({placeholders}) "
+          f"  AND (stop_ts = 0 OR stop_ts > ?) "
+          f"  AND start_ts <= ? "
+          f"ORDER BY channel_id ASC, start_ts ASC"
         )
-    return by_chno, by_epg_id
+        for r in conn.execute(sql, [*chunk, min_stop_ts, max_start_ts]):
+          cid = str(r[0])
+          bucket = out.setdefault(cid, [])
+          if len(bucket) >= per_channel_limit:
+            continue
+          bucket.append(
+            ProgramItem(
+              id=str(r[1]),
+              channel_id=cid,
+              title=str(r[2]),
+              sub_title=str(r[3]),
+              description=str(r[4]),
+              category=str(r[5]),
+              start_timestamp=int(r[6]),
+              stop_timestamp=int(r[7]),
+              episode_num=str(r[8]),
+              air_date=str(r[9]),
+              rating=str(r[10]),
+              is_new=bool(r[11]),
+              is_live_airing=bool(r[12]),
+            )
+          )
+    return out
 
   def query_xtream_epg_listings(
     self,
     *,
-    chno: int,
-    epg_channel_id: str,
+    channel_id: str = "",
+    chno: int = 0,
+    epg_channel_id: str = "",
     language: str = "en",
     now_ts: int | None = None,
     limit: int = 4,
@@ -794,8 +840,9 @@ class EpgDatabase:
     """
     now = int(time.time()) if now_ts is None else now_ts
     items = self.query_channel_schedule(
-      chno,
+      channel_id or (f"ch-{chno}" if chno > 0 else ""),
       epg_channel_id,
+      chno=chno,
       min_stop_ts=now - 60,
       limit=max(1, min(200, limit)),
     )
@@ -840,21 +887,25 @@ class EpgDatabase:
     ]
     buf_bytes = sum(len(s) for s in buf)
 
-    primary_chno_for_cid: dict[str, int] = {}
-    chno_to_cid: dict[int, str] = {}
+    emitted_cids: set[str] = set()
+    xmltv_ids_by_cid: dict[str, list[str]] = {}
     for ch in snap.channels:
       cid = ch.epg_channel_id.strip()
       if not cid:
         continue
-      chno_to_cid[ch.chno] = cid
-      if cid in primary_chno_for_cid:
+      if cid in emitted_cids:
         continue
-      primary_chno_for_cid[cid] = ch.chno
-      esc_cid = xml_escape(cid, {'"': "&quot;"})
-      esc_name = xml_escape(ch.name)
-      entry = f'  <channel id="{esc_cid}">\n    <display-name>{esc_name}</display-name>\n'
+      emitted_cids.add(cid)
+      storage_cid = channel_storage_id(ch)
+      xmltv_ids_by_cid.setdefault(storage_cid, []).append(cid)
+      esc_cid = _xml_text(cid, escape_quotes=True)
+      esc_name = _xml_text(ch.name)
+      entry = (
+        f'  <channel id="{esc_cid}">\n'
+        f"    <display-name>{esc_name}</display-name>\n"
+      )
       if ch.logo:
-        esc_logo = xml_escape(ch.logo, {'"': "&quot;"})
+        esc_logo = _xml_text(ch.logo, escape_quotes=True)
         entry += f'    <icon src="{esc_logo}"/>\n'
       entry += "  </channel>\n"
       buf.append(entry)
@@ -864,106 +915,110 @@ class EpgDatabase:
         buf.clear()
         buf_bytes = 0
 
-    eff_page_rows = max(1, page_rows)
-    last_chno = -1
-    last_epg_id = ""
-    last_start_ts = -1
+    if xmltv_ids_by_cid:
+      eff_page_rows = max(1, page_rows)
+      sorted_storage_cids = sorted(xmltv_ids_by_cid)
+      for idx in range(0, len(sorted_storage_cids), _SQL_CHUNK):
+        cid_chunk = sorted_storage_cids[idx : idx + _SQL_CHUNK]
+        placeholders = ",".join("?" for _ in cid_chunk)
+        last_cid = ""
+        last_start_ts = -1
 
-    while True:
-      with self._connect() as conn:
-        rows = conn.execute(
-          """
-          SELECT chno, epg_channel_id, start_ts, stop_ts,
-                 title, sub_title, description, category,
-                 episode_num, air_date, rating, is_new, is_live
-          FROM guide_airings
-          WHERE (chno, epg_channel_id, start_ts) > (?, ?, ?)
-          ORDER BY chno ASC, epg_channel_id ASC, start_ts ASC
-          LIMIT ?
-          """,
-          (
-            last_chno,
-            last_epg_id,
-            last_start_ts,
-            eff_page_rows,
-          ),
-        ).fetchall()
-      if not rows:
-        break
+        while True:
+          with self._connect() as conn:
+            rows = conn.execute(
+              f"""
+              SELECT channel_id, start_ts, stop_ts,
+                     title, sub_title, description, category,
+                     episode_num, air_date, rating, is_new, is_live
+              FROM guide_airings
+              WHERE channel_id IN ({placeholders})
+                AND (channel_id, start_ts) > (?, ?)
+              ORDER BY channel_id ASC, start_ts ASC
+              LIMIT ?
+              """,
+              (
+                *cid_chunk,
+                last_cid,
+                last_start_ts,
+                eff_page_rows,
+              ),
+            ).fetchall()
+          if not rows:
+            break
 
-      tail = rows[-1]
-      last_chno = int(tail[0])
-      last_epg_id = str(tail[1])
-      last_start_ts = int(tail[2])
+          tail = rows[-1]
+          last_cid = str(tail[0])
+          last_start_ts = int(tail[1])
 
-      for r in rows:
-        chno = int(r[0])
-        cid = chno_to_cid.get(chno, "") if chno > 0 else str(r[1]).strip()
-        if not cid or cid not in primary_chno_for_cid:
-          continue
-        if chno > 0 and primary_chno_for_cid.get(cid) != chno:
-          continue
-        start_ts = int(r[2])
-        stop_ts = int(r[3])
-        if start_ts <= 0 or stop_ts <= start_ts:
-          continue
-        esc_cid = xml_escape(cid, {'"': "&quot;"})
-        prog = (
-          f'  <programme start="{_format_xmltv_ts(start_ts)}" '
-          f'stop="{_format_xmltv_ts(stop_ts)}" channel="{esc_cid}">\n'
-          f"    <title>{xml_escape(str(r[4]))}</title>\n"
-        )
-        sub_raw = str(r[5] or "")
-        ep_num = str(r[8] or "").strip()
-        if ep_num and sub_raw == ep_num:
-          sub_clean = ""
-        elif ep_num and sub_raw.startswith(f"{ep_num} · "):
-          sub_clean = sub_raw[len(ep_num) + 3 :]
-        else:
-          sub_clean = sub_raw
-        if sub_clean:
-          prog += f"    <sub-title>{xml_escape(sub_clean)}</sub-title>\n"
-        if r[6]:
-          prog += f"    <desc>{xml_escape(str(r[6]))}</desc>\n"
-        air_date = str(r[9] or "").strip()
-        if air_date:
-          prog += f"    <date>{xml_escape(air_date)}</date>\n"
-        raw_cat = str(r[7] or "")
-        if raw_cat:
-          for cat_tok in [c.strip() for c in raw_cat.split(",") if c.strip()][
-            :3
-          ]:
-            prog += f"    <category>{xml_escape(cat_tok)}</category>\n"
-        if ep_num:
-          prog += (
-            f'    <episode-num system="onscreen">'
-            f"{xml_escape(ep_num)}</episode-num>\n"
-          )
-          m_ep = _EP_SEASON_EP_RE.match(ep_num)
-          if m_ep:
-            s_idx = int(m_ep.group(1))
-            e_idx = int(m_ep.group(2))
-            if s_idx >= 1 and e_idx >= 1:
-              prog += (
-                f'    <episode-num system="xmltv_ns">'
-                f"{s_idx - 1}.{e_idx - 1}.</episode-num>\n"
+          for r in rows:
+            storage_cid = str(r[0])
+            target_cids = xmltv_ids_by_cid.get(storage_cid)
+            if not target_cids:
+              continue
+            start_ts = int(r[1])
+            stop_ts = int(r[2])
+            if start_ts <= 0 or stop_ts <= start_ts:
+              continue
+            for cid in target_cids:
+              esc_cid = _xml_text(cid, escape_quotes=True)
+              prog = (
+                f'  <programme start="{_format_xmltv_ts(start_ts)}" '
+                f'stop="{_format_xmltv_ts(stop_ts)}" channel="{esc_cid}">\n'
+                f"    <title>{_xml_text(str(r[3]))}</title>\n"
               )
-        rating_val = str(r[10] or "").strip()
-        if rating_val:
-          prog += (
-            f"    <rating><value>{xml_escape(rating_val)}</value></rating>\n"
-          )
-        if int(r[11] or 0):
-          prog += "    <new/>\n"
-        if int(r[12] or 0):
-          prog += "    <live/>\n"
-        prog += "  </programme>\n"
-        buf.append(prog)
-        buf_bytes += len(prog)
-        if buf_bytes >= chunk_target_bytes:
-          yield "".join(buf).encode("utf-8")
-          buf.clear()
-          buf_bytes = 0
+              sub_raw = str(r[4] or "")
+              ep_num = str(r[7] or "").strip()
+              if ep_num and sub_raw == ep_num:
+                sub_clean = ""
+              elif ep_num and sub_raw.startswith(f"{ep_num} · "):
+                sub_clean = sub_raw[len(ep_num) + 3 :]
+              else:
+                sub_clean = sub_raw
+              if sub_clean:
+                prog += f"    <sub-title>{_xml_text(sub_clean)}</sub-title>\n"
+              if r[5]:
+                prog += f"    <desc>{_xml_text(str(r[5]))}</desc>\n"
+              air_date = str(r[8] or "").strip()
+              if air_date:
+                prog += f"    <date>{_xml_text(air_date)}</date>\n"
+              raw_cat = str(r[6] or "")
+              if raw_cat:
+                for cat_tok in [
+                  c.strip() for c in raw_cat.split(",") if c.strip()
+                ][:3]:
+                  prog += f"    <category>{_xml_text(cat_tok)}</category>\n"
+              if ep_num:
+                prog += (
+                  f'    <episode-num system="onscreen">'
+                  f"{_xml_text(ep_num)}</episode-num>\n"
+                )
+                m_ep = _EP_SEASON_EP_RE.match(ep_num)
+                if m_ep:
+                  s_idx = int(m_ep.group(1))
+                  e_idx = int(m_ep.group(2))
+                  if s_idx >= 1 and e_idx >= 1:
+                    prog += (
+                      f'    <episode-num system="xmltv_ns">'
+                      f"{s_idx - 1}.{e_idx - 1}.</episode-num>\n"
+                    )
+              rating_val = str(r[9] or "").strip()
+              if rating_val:
+                prog += f"    <rating><value>{_xml_text(rating_val)}</value></rating>\n"
+              if int(r[10] or 0):
+                prog += "    <new/>\n"
+              if int(r[11] or 0):
+                prog += "    <live/>\n"
+              prog += "  </programme>\n"
+              buf.append(prog)
+              buf_bytes += len(prog)
+              if buf_bytes >= chunk_target_bytes:
+                yield "".join(buf).encode("utf-8")
+                buf.clear()
+                buf_bytes = 0
+
+          if len(rows) < eff_page_rows:
+            break
 
     buf.append("</tv>\n")
     yield "".join(buf).encode("utf-8")

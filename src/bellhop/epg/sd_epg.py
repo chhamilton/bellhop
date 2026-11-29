@@ -27,10 +27,12 @@ from typing import Any
 
 import aiohttp
 
+from bellhop.common.dial import parse_sd_map_channel
 from bellhop.common.http_utils import (
   ClientSessionFactory,
   default_session_factory,
 )
+from bellhop.common.text_utils import callsign_stem, compact_alnum
 from bellhop.epg.constants import (
   EPG_STALE_ENTRY_GRACE_SEC,
   SD_LINEUP_MAP_TTL_SEC,
@@ -45,6 +47,7 @@ from bellhop.epg.models import (
   GuideChannelProto,
   GuideSnapshotProto,
   ProgramItem,
+  channel_storage_id,
   reconcile_non_overlapping_schedule,
 )
 from bellhop.epg.sd_client import (
@@ -62,7 +65,7 @@ __all__ = [
   "SchedulesDirectEpgClient",
   "SchedulesDirectEpgConfig",
   "SchedulesDirectEpgError",
-  "SdFetchSummary",
+  "SdMultiFetchSummary",
   "clean_sd_lineup_id",
   "hash_sd_password",
 ]
@@ -73,21 +76,17 @@ LINEUP_MAP_TTL_SEC = SD_LINEUP_MAP_TTL_SEC
 MAX_SCHEDULE_BATCH = 500
 MAX_PROGRAM_BATCH = 500
 
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
-_CALLSIGN_SUFFIX_RE = re.compile(r"(?:[-_ ]?(?:DT|HD|TV|FM|CA|CAN|\d+))+$")
 _SKIP_STATION_CODES = frozenset({7010, 7020, 7030, 7100, 2201})
 
 SchedulesDirectEpgError = SchedulesDirectApiError
 
 
 def _norm_key(text: str) -> str:
-  return _NON_ALNUM_RE.sub("", text.strip().lower())
+  return compact_alnum(text)
 
 
 def _callsign_stem(callsign: str) -> str:
-  up = callsign.strip().upper()
-  stemmed = _CALLSIGN_SUFFIX_RE.sub("", up)
-  return stemmed if len(stemmed) >= 3 else up
+  return callsign_stem(callsign, strip_country_and_digits=True)
 
 
 def _parse_air_ts(raw_iso: str) -> int:
@@ -114,6 +113,11 @@ def _tokens(text: str) -> set[str]:
   }
 
 
+def _is_gracenote_station_id(raw: str) -> bool:
+  cleaned = raw.strip()
+  return cleaned.isdigit() and 4 <= len(cleaned) <= 8
+
+
 @dataclass(slots=True)
 class SchedulesDirectEpgConfig:
   """Settings for Schedules Direct SD-JSON EPG augmentation."""
@@ -123,7 +127,9 @@ class SchedulesDirectEpgConfig:
   base_url: str = DEFAULT_SD_BASE_URL
   auto_add_lineup: bool = True
   preferred_lineup_id: str = ""
+  preferred_lineup_ids: tuple[str, ...] = ()
   postal_code: str = ""
+  postal_codes: tuple[str, ...] = ()
   days: int = 3
   timeout_sec: float = 45.0
   token_cache_file: Path = Path("cache/sd_token.json")
@@ -135,10 +141,10 @@ class SchedulesDirectEpgConfig:
 
 
 @dataclass(slots=True)
-class SdFetchSummary:
-  """Result and telemetry from a Schedules Direct EPG refresh pass."""
+class SdMultiFetchSummary:
+  """Deduplicated multi-lineup Schedules Direct EPG refresh summary."""
 
-  programs_by_chno: dict[int, list[ProgramItem]]
+  programs_by_channel_id: dict[str, list[ProgramItem]]
   matched_channels: int = 0
   fetched_schedule_days: int = 0
   fetched_programs: int = 0
@@ -190,20 +196,50 @@ class SchedulesDirectEpgClient:
   # ---------------------------------------------------------------------------
   # Lineup & Station Mapping (SQLite-backed)
   # ---------------------------------------------------------------------------
-  async def _discover_and_add_lineup(
-    self, session: aiohttp.ClientSession, snap: GuideSnapshotProto
-  ) -> list[dict[str, str]]:
-    preferred = clean_sd_lineup_id(
-      self.config.preferred_lineup_id or snap.lineup_id
-    )
-    if preferred and not preferred.endswith("BELLFIBE-MTL-X"):
-      await self._request_json(session, "PUT", f"lineups/{preferred}")
-      return [{"lineup": preferred, "modified": ""}]
+  def _wanted_sd_lineup_ids(
+    self, snaps: Sequence[GuideSnapshotProto]
+  ) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    candidates = [
+      *self.config.preferred_lineup_ids,
+      self.config.preferred_lineup_id,
+      *(snap.lineup_id for snap in snaps),
+    ]
+    for raw in candidates:
+      cleaned = clean_sd_lineup_id(raw)
+      if (
+        cleaned
+        and not cleaned.endswith("BELLFIBE-MTL-X")
+        and cleaned not in seen
+      ):
+        seen.add(cleaned)
+        ordered.append(cleaned)
+    return ordered
 
-    postal, country = normalize_sd_postal(
-      self.config.postal_code or snap.postal_prefix
+  async def _discover_and_add_lineup(
+    self,
+    session: aiohttp.ClientSession,
+    snaps: Sequence[GuideSnapshotProto],
+  ) -> list[dict[str, str]]:
+    added: list[dict[str, str]] = []
+    for preferred in self._wanted_sd_lineup_ids(snaps):
+      try:
+        await self._request_json(session, "PUT", f"lineups/{preferred}")
+        added.append({"lineup": preferred, "modified": ""})
+      except SchedulesDirectEpgError as exc:
+        logger.warning("Could not auto-add SD lineup %s: %s", preferred, exc)
+    if added:
+      return added
+
+    first_snap = snaps[0] if snaps else None
+    raw_postal = (
+      (self.config.postal_codes[0] if self.config.postal_codes else "")
+      or self.config.postal_code
+      or (first_snap.postal_prefix if first_snap is not None else "")
     )
-    if not postal:
+    postal, country = normalize_sd_postal(raw_postal)
+    if not postal or first_snap is None:
       return []
 
     headends = await self._request_json(
@@ -215,7 +251,7 @@ class SchedulesDirectEpgClient:
     if not isinstance(headends, list):
       return []
 
-    prov_tokens = _tokens(snap.provider)
+    prov_tokens = _tokens(first_snap.provider)
     best_lid = ""
     best_score = -1
     best_name = ""
@@ -231,7 +267,7 @@ class SchedulesDirectEpgClient:
         lname = str(lu.get("name") or "")
         cand_tokens = _tokens(f"{lname} {loc}")
         score = len(prov_tokens & cand_tokens) * 10
-        if "fibe" in lname.lower() and "fibe" in snap.provider.lower():
+        if "fibe" in lname.lower() and "fibe" in first_snap.provider.lower():
           score += 25
         if score > best_score:
           best_score = score
@@ -245,7 +281,7 @@ class SchedulesDirectEpgClient:
     logger.info(
       "Auto-subscribing Schedules Direct account to lineup %s for %s",
       best_lid,
-      snap.provider,
+      first_snap.provider,
     )
     await self._request_json(session, "PUT", f"lineups/{best_lid}")
     return [
@@ -258,12 +294,20 @@ class SchedulesDirectEpgClient:
     ]
 
   async def _refresh_lineup_maps(
-    self, session: aiohttp.ClientSession, snap: GuideSnapshotProto
+    self,
+    session: aiohttp.ClientSession,
+    snaps: Sequence[GuideSnapshotProto],
   ) -> list[SdLineupRecord]:
     now = float(self._clock())
     cached_map = await asyncio.to_thread(self.db.load_sd_lineups)
-    if cached_map and all(
-      (now - lu.fetched_at) < LINEUP_MAP_TTL_SEC for lu in cached_map.values()
+    wanted_ids = self._wanted_sd_lineup_ids(snaps)
+    cached_upper = {k.upper() for k in cached_map}
+    if (
+      cached_map
+      and all(
+        (now - lu.fetched_at) < LINEUP_MAP_TTL_SEC for lu in cached_map.values()
+      )
+      and all(wid in cached_upper for wid in wanted_ids)
     ):
       return list(cached_map.values())
 
@@ -282,22 +326,21 @@ class SchedulesDirectEpgClient:
           )
 
     if not acct_lineups and self.config.auto_add_lineup:
-      acct_lineups = await self._discover_and_add_lineup(session, snap)
+      acct_lineups = await self._discover_and_add_lineup(session, snaps)
 
-    explicit_sd = clean_sd_lineup_id(
-      self.config.preferred_lineup_id or snap.lineup_id
-    )
-    if (
-      explicit_sd
-      and not explicit_sd.endswith("BELLFIBE-MTL-X")
-      and self.config.auto_add_lineup
-      and all(x["lineup"].upper() != explicit_sd for x in acct_lineups)
-    ):
-      try:
-        await self._request_json(session, "PUT", f"lineups/{explicit_sd}")
-        acct_lineups.insert(0, {"lineup": explicit_sd, "modified": ""})
-      except SchedulesDirectEpgError as exc:
-        logger.warning("Could not auto-add SD lineup %s: %s", explicit_sd, exc)
+    if self.config.auto_add_lineup:
+      subscribed = {x["lineup"].upper() for x in acct_lineups}
+      for explicit_sd in wanted_ids:
+        if explicit_sd in subscribed:
+          continue
+        try:
+          await self._request_json(session, "PUT", f"lineups/{explicit_sd}")
+          acct_lineups.insert(0, {"lineup": explicit_sd, "modified": ""})
+          subscribed.add(explicit_sd)
+        except SchedulesDirectEpgError as exc:
+          logger.warning(
+            "Could not auto-add SD lineup %s: %s", explicit_sd, exc
+          )
 
     entries: list[SdLineupRecord] = []
     for lu_meta in acct_lineups:
@@ -339,16 +382,11 @@ class SchedulesDirectEpgClient:
         if not isinstance(m_raw, dict):
           continue
         sid = str(m_raw.get("stationID") or "").strip()
-        raw_ch = str(
-          m_raw.get("channel")
-          or m_raw.get("atscMajor")
-          or m_raw.get("uhfVhf")
-          or ""
-        ).strip()
-        digits = re.findall(r"\d+", raw_ch)
-        if sid and digits:
-          chno_val = int(digits[0])
-          chno_map.setdefault(chno_val, sid)
+        if not sid:
+          continue
+        dial = parse_sd_map_channel(m_raw, fallback_seq=0)
+        if dial.chno > 0:
+          chno_map.setdefault(dial.chno, sid)
 
       meta_info = payload.get("metadata")
       meta_dict = meta_info if isinstance(meta_info, Mapping) else {}
@@ -397,6 +435,12 @@ class SchedulesDirectEpgClient:
       ),
       reverse=True,
     )
+    exact_lus = [
+      lu
+      for lu in ordered_lus
+      if snap.lineup_id and lu.lineup_id.upper() == snap.lineup_id.upper()
+    ]
+    dial_lus = exact_lus if exact_lus else ordered_lus
     same_provider_headend = bool(
       ordered_lus
       and (
@@ -405,9 +449,11 @@ class SchedulesDirectEpgClient:
       )
     )
 
-    for lu in ordered_lus:
+    for lu in dial_lus:
       for ch_num, sid in lu.chno_to_station.items():
         chno_to_sid.setdefault(ch_num, sid)
+
+    for lu in ordered_lus:
       for sid, st in lu.stations.items():
         if sid in all_stations:
           continue
@@ -440,7 +486,7 @@ class SchedulesDirectEpgClient:
       gid = ch.gracenote_station_id.strip()
       if gid and (
         gid in all_stations
-        or (gid.isdigit() and 4 <= len(gid) <= 7 and not all_stations)
+        or (not all_stations and _is_gracenote_station_id(gid))
       ):
         resolved[ch.chno] = gid
         continue
@@ -479,6 +525,8 @@ class SchedulesDirectEpgClient:
 
       if same_provider_headend and dial_sid and dial_sid in all_stations:
         resolved[ch.chno] = dial_sid
+      elif _is_gracenote_station_id(gid):
+        resolved[ch.chno] = gid
 
     return resolved
 
@@ -729,16 +777,14 @@ class SchedulesDirectEpgClient:
     return fetched_progs
 
   @staticmethod
-  def _assemble_snapshot_programs(
-    snap: GuideSnapshotProto,
-    chno_to_sid: Mapping[int, str],
+  def _assemble_station_programs(
     unique_sids: Sequence[str],
     airings_by_sid: Mapping[str, Sequence[Mapping[str, Any]]],
     active_prog_meta: Mapping[str, Mapping[str, str]],
     *,
     recent_cutoff: int,
     max_per_channel: int,
-  ) -> dict[int, list[ProgramItem]]:
+  ) -> dict[str, list[ProgramItem]]:
     station_programs: dict[str, list[ProgramItem]] = {}
     seq = 0
     for sid in unique_sids:
@@ -776,43 +822,19 @@ class SchedulesDirectEpgClient:
       reconciled = reconcile_non_overlapping_schedule(raw_items)
       if reconciled:
         station_programs[sid] = reconciled[:max_per_channel]
+    return station_programs
 
-    by_chno: dict[int, list[ProgramItem]] = {}
-    for ch in snap.channels:
-      matched_sid = chno_to_sid.get(ch.chno)
-      if not matched_sid or matched_sid not in station_programs:
-        continue
-      cid = ch.epg_channel_id or f"sd.{matched_sid}"
-      by_chno[ch.chno] = [
-        ProgramItem(
-          id=p.id,
-          channel_id=cid,
-          title=p.title,
-          sub_title=p.sub_title,
-          description=p.description,
-          category=p.category,
-          start_timestamp=p.start_timestamp,
-          stop_timestamp=p.stop_timestamp,
-          episode_num=p.episode_num,
-          air_date=p.air_date,
-          rating=p.rating,
-          is_new=p.is_new,
-          is_live_airing=p.is_live_airing,
-        )
-        for p in station_programs[matched_sid]
-      ]
-    return by_chno
-
-  async def fetch_for_snapshot(
+  async def fetch_for_snapshots(
     self,
-    snap: GuideSnapshotProto,
+    snapshots: Mapping[str, GuideSnapshotProto],
     *,
     now_ts: int | None = None,
     max_per_channel: int = 120,
-  ) -> SdFetchSummary:
-    """Fetch Schedules Direct listings via SQLite MD5 differential sync."""
-    if not self.enabled or not snap.channels:
-      return SdFetchSummary(programs_by_chno={})
+  ) -> SdMultiFetchSummary:
+    """Fetch deduplicated SD listings across one or more lineup snapshots."""
+    non_empty = {k: s for k, s in snapshots.items() if s.channels}
+    if not self.enabled or not non_empty:
+      return SdMultiFetchSummary(programs_by_channel_id={})
 
     await asyncio.to_thread(self.db.ensure_initialized)
     ref_now = int(self._clock()) if now_ts is None else now_ts
@@ -836,12 +858,30 @@ class SchedulesDirectEpgClient:
       },
     )
     try:
-      lineups = await self._refresh_lineup_maps(session, snap)
-      chno_to_sid = self._match_channels_to_stations(snap, lineups)
-      if not chno_to_sid:
-        return SdFetchSummary(programs_by_chno={})
+      all_have_numeric_gid = all(
+        _is_gracenote_station_id(ch.gracenote_station_id)
+        for lsnap in non_empty.values()
+        for ch in lsnap.channels
+      )
+      lineups = (
+        []
+        if all_have_numeric_gid
+        else await self._refresh_lineup_maps(session, list(non_empty.values()))
+      )
+      matches_by_lkey: dict[str, dict[int, str]] = {
+        lkey: self._match_channels_to_stations(lsnap, lineups)
+        for lkey, lsnap in non_empty.items()
+      }
+      unique_sids = sorted(
+        {
+          sid
+          for mapping in matches_by_lkey.values()
+          for sid in mapping.values()
+        }
+      )
+      if not unique_sids:
+        return SdMultiFetchSummary(programs_by_channel_id={})
 
-      unique_sids = sorted(set(chno_to_sid.values()))
       cached_sched_md5s = await asyncio.to_thread(
         self.db.get_sd_schedule_md5s, unique_sids, dates
       )
@@ -884,9 +924,8 @@ class SchedulesDirectEpgClient:
       active_prog_meta = await asyncio.to_thread(
         self.db.load_sd_programs, list(wanted_pids)
       )
-      by_chno = self._assemble_snapshot_programs(
-        snap,
-        chno_to_sid,
+      station_programs = await asyncio.to_thread(
+        self._assemble_station_programs,
         unique_sids,
         airings_by_sid,
         active_prog_meta,
@@ -894,16 +933,53 @@ class SchedulesDirectEpgClient:
         max_per_channel=max_per_channel,
       )
 
+      by_cid: dict[str, list[ProgramItem]] = {}
+      total_slots = 0
+      resolved_slots = 0
+      matched_total = 0
+
+      for lkey, lsnap in non_empty.items():
+        chno_to_sid = matches_by_lkey[lkey]
+        matched_total += len(chno_to_sid)
+        total_slots += len(lsnap.channels)
+        for ch in lsnap.channels:
+          matched_sid = chno_to_sid.get(ch.chno)
+          if not matched_sid or matched_sid not in station_programs:
+            continue
+          resolved_slots += 1
+          cid = channel_storage_id(ch)
+          if cid not in by_cid:
+            epg_id = ch.epg_channel_id or f"sd.{matched_sid}"
+            by_cid[cid] = [
+              ProgramItem(
+                id=p.id,
+                channel_id=epg_id,
+                title=p.title,
+                sub_title=p.sub_title,
+                description=p.description,
+                category=p.category,
+                start_timestamp=p.start_timestamp,
+                stop_timestamp=p.stop_timestamp,
+                episode_num=p.episode_num,
+                air_date=p.air_date,
+                rating=p.rating,
+                is_new=p.is_new,
+                is_live_airing=p.is_live_airing,
+              )
+              for p in station_programs[matched_sid]
+            ]
+
       logger.info(
-        "Schedules Direct EPG resolved %d/%d channels (%d schedule-days fetched, %d programs fetched)",
-        len(by_chno),
-        len(snap.channels),
+        "Schedules Direct EPG resolved %d/%d slots (%d stations, %d schedule-days fetched, %d programs fetched)",
+        resolved_slots,
+        total_slots,
+        len(station_programs),
         fetched_sched_days,
         fetched_progs,
       )
-      return SdFetchSummary(
-        programs_by_chno=by_chno,
-        matched_channels=len(chno_to_sid),
+      return SdMultiFetchSummary(
+        programs_by_channel_id=by_cid,
+        matched_channels=matched_total,
         fetched_schedule_days=fetched_sched_days,
         fetched_programs=fetched_progs,
       )

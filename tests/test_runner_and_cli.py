@@ -323,11 +323,12 @@ pipeline:
     )
     assert stream_probes == []
     saved = json.loads((state_dir / "channel_mapping.json").read_text())
+    assert saved["schema_version"] == 2
     assert (
-      saved["slots"]["552"]["candidates"][0]["validation_status"]
+      saved["channels"]["id-ytv.ca"]["candidates"][0]["validation_status"]
       == "unvalidated"
     )
-    assert saved["slots"]["552"]["preferred_stream_id"] == 501
+    assert saved["channels"]["id-ytv.ca"]["preferred_stream_id"] == 501
   finally:
     await runner_srv.cleanup()
 

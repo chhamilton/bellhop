@@ -20,6 +20,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from bellhop.common.dial import dial_major, dial_sort_key
 from bellhop.pipeline.iptv_org import (
   IptvOrgIndex,
   normalize_country_iso2,
@@ -659,7 +660,8 @@ def _solve_dial_mdl_dp(
 
       cut_bonus = 0.0
       if i > 0:
-        a, b = leaves[i - 1].chno, leaves[i].chno
+        a = dial_major(leaves[i - 1].chno)
+        b = dial_major(leaves[i].chno)
         if (a // 100) != (b // 100) or (b - a) >= 20:
           cut_bonus = 0.35 * header_cost_bits
         elif (a // 50) != (b // 50) or (b - a) >= 10:
@@ -717,8 +719,8 @@ def _merge_and_label_dial_segments(
 
   segments: list[DialSegment] = []
   for i, j, ln, gn, title in merged:
-    lo = leaves[i].chno
-    hi = leaves[j - 1].chno
+    lo = dial_major(leaves[i].chno)
+    hi = dial_major(leaves[j - 1].chno)
     uniq_title = f"{title} ({lo}–{hi})" if lo != hi else f"{title} ({lo})"
     segments.append(
       DialSegment(
@@ -757,7 +759,7 @@ def assign_dial_contiguous_groups(
   """Sort channels by dial number, enrich, and assign MDL dial groups."""
   if not channels:
     return []
-  channels.sort(key=lambda c: c.chno)
+  channels.sort(key=lambda c: dial_sort_key(c.chno, c.channel_number))
   leaves = build_channel_leaves_and_enrich(
     channels,
     iptv_org_index=iptv_org_index,

@@ -30,9 +30,9 @@ Extend `WebGuideApp` with admin endpoints:
 - `POST /api/admin/run` — Trigger an immediate background run (`{phases, skip_phases, dry_run, force_refresh, reprobe_all}`), streaming live phase/slot progress via `GET /api/admin/events` (`text/event-stream` SSE).
 - `GET /api/admin/config` — Future lineup-customization endpoint backed by `ConfigManager` returning strictly non-secret lineup/pipeline settings without exposing `web_server`, `xtream_server`, filesystem `paths`, or `credentials.yaml` secrets.
 - `PUT /api/admin/config` — Validates and atomically persists future lineup-customization updates to `config.yaml` via `ConfigManager`, preserving YAML comments while leaving infrastructure settings and `credentials.yaml` secrets read-only from this endpoint.
-- `GET /api/admin/discover-lineups` — Wraps `discover_provider_lineups()` so users can search TV Guide or Schedules Direct lineups by ZIP/postal code right from a dropdown in the web UI!
+- `GET /api/admin/discover-lineups` — Wraps `discover_provider_lineups()` so users can search Schedules Direct / Gracenote lineups by ZIP/postal code right from a dropdown in the web UI!
 
 ## 4. Web UI Additions (`Admin / Settings` Drawer or Tab)
 Add a clean **Settings & Sync Status** view alongside `Guide` and `Timeline`:
 - **Dashboard:** Last sync timestamp, channel coverage metrics, EPG item count, active tuner badge, and one-click buttons (`Sync Now (Skip Validation)`, `Dry-Run Preview`, `Full Off-Hours Validate`).
-- **Lineup Picker:** Search by postal/ZIP code (`tvguide` or `schedules_direct`), pick a provider lineup, toggle `collapse_sd_dupes` / `exclude_audio`, and pin/exclude specific channel slots interactively.
+- **Lineup Picker:** Search by postal/ZIP code (`schedules_direct`), add/manage `pipeline.lineups`, toggle `collapse_sd_dupes` / `exclude_audio`, and pin/exclude specific channel slots interactively.

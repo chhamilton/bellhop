@@ -16,6 +16,7 @@ from bellhop.config import (
   ValidationConfig,
   XtreamConfig,
 )
+from bellhop.pipeline.catalog_fetcher import fetch_daily_iptv_catalog
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.models import (
   LineupChannel,
@@ -99,6 +100,7 @@ async def test_fetch_xtream_catalog_and_cache(tmp_path: Path) -> None:
   )
 
   async with MockHttpServer(handler) as mock, mock.new_session() as client:
+    cfg.xtream.server_url = mock.base_url
     cat1 = await fetch_xtream_catalog(cfg, client=client)
     assert not cat1.from_cache
     assert cat1.account.max_connections == 2
@@ -106,14 +108,20 @@ async def test_fetch_xtream_catalog_and_cache(tmp_path: Path) -> None:
     assert cat1.streams[0].category_name == "Canada | French"
     assert calls["count"] == 3
 
-    # Second call should hit disk cache with zero network requests
-    cat2 = await fetch_xtream_catalog(cfg, client=client)
-    assert cat2.from_cache
-    assert len(cat2.streams) == 1
-    assert calls["count"] == 3
+    # `fetch_daily_iptv_catalog` persists a single authoritative state cache
+    # with zero upstream password leaks and serves subsequent calls from disk.
+    res1 = await fetch_daily_iptv_catalog(cfg, client=client)
+    assert not res1.from_cache
+    assert calls["count"] == 6
+    res2 = await fetch_daily_iptv_catalog(cfg, client=client)
+    assert res2.from_cache
+    assert len(res2.catalog.streams) == 1
+    assert calls["count"] == 6
 
   # Verify password was sanitized before writing cache file
-  cache_files = list((tmp_path / "cache").glob("xtream_catalog_*.json"))
+  cache_files = list(
+    (tmp_path / "state" / "catalogs").glob("iptv_catalog_*.json")
+  )
   assert len(cache_files) == 1
   assert "secret_password" not in cache_files[0].read_text(encoding="utf-8")
 

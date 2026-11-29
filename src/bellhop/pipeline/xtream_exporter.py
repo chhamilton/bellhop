@@ -1,7 +1,7 @@
 """Phase (5): Export the mapped lineup as Xtream Codes JSON artifacts.
 
-Exported Directory Layout (`output/xtream/`)
---------------------------------------------
+Exported Directory Layout (`output/xtream/<key>/`)
+--------------------------------------------------
 1. `get_live_categories.json` (`list[ExportedCategoryDict]`):
    ```json
    [{ "category_id": "1", "category_name": "Francophone - Généralistes",
@@ -86,7 +86,7 @@ from bellhop.epg.xmltv import (
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.models import MappedChannel, XtreamAccountInfo
 from bellhop.pipeline.playlist import (
-  _expand_entries_by_numbering,
+  _expand_entries_with_labels,
   _normalize_base_url,
   _resolve_stream_url,
   resolve_group_display_map,
@@ -127,6 +127,7 @@ class ExportedStreamGuideMeta:
   market: str
   postal_prefix: str
   chno: int
+  channel_number: str
   hd_chno: int
   sd_chno: int | None
   official_name: str
@@ -140,16 +141,19 @@ class ExportedStreamGuideMeta:
   gracenote_station_id: str | None
   has_native_epg: bool
   quality_tier: str
+  channel_id: str = ""
   fallback_sources: list[str] = field(default_factory=list)
   fallback_stream_ids: list[int] = field(default_factory=list)
 
   def to_dict(self) -> dict[str, Any]:
     return {
+      "channel_id": self.channel_id,
       "lineup_id": self.lineup_id,
       "provider": self.provider,
       "market": self.market,
       "postal_prefix": self.postal_prefix,
       "chno": self.chno,
+      "channel_number": self.channel_number,
       "hd_chno": self.hd_chno,
       "sd_chno": self.sd_chno,
       "official_name": self.official_name,
@@ -186,12 +190,14 @@ class ExportedLiveStream:
   direct_source: str
   callsign: str | None
   guide: ExportedStreamGuideMeta
+  channel_id: str = ""
   stream_type: str = "live"
   is_adult: int = 0
   tv_archive_duration: int = 0
 
   def to_dict(self) -> dict[str, Any]:
     return {
+      "channel_id": self.channel_id,
       "num": self.num,
       "name": self.name,
       "stream_type": self.stream_type,
@@ -300,7 +306,7 @@ class XtreamExportBundle:
 
 @dataclass(slots=True)
 class XtreamExportResult:
-  """Paths and statistics produced by Phase (6) Xtream JSON playlist export."""
+  """Paths and statistics produced by Phase (5) Xtream JSON playlist export."""
 
   bundle_path: Path
   live_streams_path: Path
@@ -344,7 +350,7 @@ def build_xtream_export_bundle(
   now_epoch = int(time.time())
   now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
-  entries = _expand_entries_by_numbering(
+  entries = _expand_entries_with_labels(
     mappings,
     config.lineup.numbering_mode,
     collapse_sd_dupes=config.lineup.collapse_sd_dupes,
@@ -357,7 +363,7 @@ def build_xtream_export_bundle(
 
   category_id_by_group: dict[str, str] = {}
   categories: list[ExportedCategory] = []
-  for _chno, _name, mapped in entries:
+  for _chno, _ch_label, _name, mapped in entries:
     if mapped.selected is None:
       continue
     grp = group_labels.get(mapped.channel.group, mapped.channel.group)
@@ -389,7 +395,7 @@ def build_xtream_export_bundle(
           official_tvg_id=mapped.channel.tvg_id or "",
         ),
       )
-      for chno, _name, mapped in entries
+      for chno, _ch_label, _name, mapped in entries
       if mapped.selected is not None
     ]
   )
@@ -397,7 +403,7 @@ def build_xtream_export_bundle(
   streams: list[ExportedLiveStream] = []
   channel_guides: dict[str, ExportedChannelGuideBinding] = {}
 
-  for chno, display_name, mapped in entries:
+  for chno, ch_label, display_name, mapped in entries:
     if mapped.selected is None:
       continue
 
@@ -443,6 +449,7 @@ def build_xtream_export_bundle(
       market=lineup.market,
       postal_prefix=lineup.postal_prefix,
       chno=chno,
+      channel_number=ch_label,
       hd_chno=ch.chno,
       sd_chno=ch.sd_chno,
       official_name=display_name,
@@ -456,6 +463,7 @@ def build_xtream_export_bundle(
       gracenote_station_id=ch.gracenote_station_id,
       has_native_epg=cand.has_native_epg,
       quality_tier=cand.quality_tier,
+      channel_id=ch.channel_id,
       fallback_sources=fallback_sources,
       fallback_stream_ids=fallback_stream_ids,
     )
@@ -471,11 +479,12 @@ def build_xtream_export_bundle(
         category_id=cat_id,
         category_ids=[cat_id_int],
         category_name=grp_label,
-        custom_sid=str(chno),
+        custom_sid=ch_label,
         tv_archive=1 if stream.tv_archive else 0,
         direct_source=playback_url,
         callsign=ch.callsign,
         guide=guide_meta,
+        channel_id=ch.channel_id,
       )
     )
 

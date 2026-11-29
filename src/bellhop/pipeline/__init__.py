@@ -1,4 +1,4 @@
-"""Declarative 6-phase Bellhop pipeline package.
+"""Declarative 5-phase Bellhop pipeline package.
 
 Covers lineup retrieval, matching, validation, and playlist export.
 """

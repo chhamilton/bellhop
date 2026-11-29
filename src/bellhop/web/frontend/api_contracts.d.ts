@@ -5,6 +5,16 @@
  * `src/bellhop/common/api_contracts.py` via `render_typescript_api_contracts()`.
  */
 
+interface LineupOption {
+  key: string;
+  label: string;
+  lineup_id: string;
+  provider: string;
+  market: string;
+  channel_count: number;
+  is_default: boolean;
+}
+
 interface LineupMeta {
   lineup_id: string;
   provider: string;
@@ -37,7 +47,9 @@ interface ProgramItem {
 }
 
 interface PublicChannel {
+  channel_id: string;
   chno: number;
+  channel_number: string;
   sd_chno: number | null;
   name: string;
   callsign: string | null;
@@ -74,6 +86,7 @@ interface EpgStatus {
 
 interface TunerActiveInfo {
   session_id: number;
+  channel_id: string;
   chno: number;
   channel_name: string;
   mode: string;
@@ -82,6 +95,8 @@ interface TunerActiveInfo {
 
 interface LineupApiResponse {
   server_timestamp: number;
+  active_lineup: string;
+  available_lineups: LineupOption[];
   lineup: LineupMeta;
   epg_status: EpgStatus;
   categories: GuideCategory[];
@@ -90,6 +105,7 @@ interface LineupApiResponse {
 
 interface HealthApiResponse {
   status: string;
+  active_lineup: string;
   lineup_id: string;
   provider: string;
   market: string;
@@ -112,7 +128,9 @@ interface AuthStatusResponse {
 }
 
 interface ChannelEpgResponse {
+  channel_id: string;
   chno: number;
+  channel_number: string;
   name: string;
   epg_channel_id: string;
   programs: ProgramItem[];
@@ -130,6 +148,9 @@ interface AccountInfoResponse {
   email: string;
   xtream_username: string;
   xtream_password: string;
+  xtream_lineup: string | null;
+  effective_xtream_lineup: string;
+  available_lineups: LineupOption[];
   player_urls: PlayerUrls;
 }
 

@@ -47,6 +47,8 @@ upstream_xtream:
 
 pipeline:
   lineup:
+    # Backends: "auto", "schedules_direct" (SD-JSON / Gracenote), or "yaml"
+    # Multi-lineup mode is also supported via `pipeline.default_lineup` + `pipeline.lineups`.
     backend: "auto"
     lineup_id: "CAN-BELLFIBE-MTL-X"
     postal_code: ""
@@ -54,6 +56,8 @@ pipeline:
     numbering_mode: "both"
     collapse_sd_dupes: true
     exclude_audio: false
+    # Per-lineup pin map accepts dial ints (1204), fractional subchannels ("206.1"), or station IDs ("58646").
+    # Top-level `pipeline.pinned_streams` accepts station-ID strings only (`"58646": 12345`).
     pinned_streams: {}
     excluded_channels: []
     schedules_direct:
@@ -83,9 +87,6 @@ pipeline:
   epg:
     verify: true
     refresh_hours: 6.0
-
-  output:
-    include_unmatched_comment: false
 
 email:
   enabled: false

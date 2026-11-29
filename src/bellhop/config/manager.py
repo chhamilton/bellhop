@@ -8,7 +8,6 @@ mutations for an account's web password and Bellhop Xtream credentials.
 from __future__ import annotations
 
 import hmac
-import os
 import threading
 from collections.abc import MutableMapping
 from io import StringIO
@@ -33,12 +32,7 @@ from bellhop.config.load import (
 )
 from bellhop.config.model import AppConfig
 
-__all__ = [
-  "ConfigManager",
-  "clear_config_cache",
-  "get_cached_config",
-  "get_config_manager",
-]
+__all__ = ["ConfigManager"]
 
 
 def _stat_sig(path: Path) -> tuple[str, int, int]:
@@ -184,9 +178,8 @@ class ConfigManager:
     write_private_text(path, buf.getvalue())
 
   def _persist_account_web_password_locked(
-    self, account_id: str, creds_path: Path, new_password: str
+    self, account_id: str, creds_path: Path, new_hash: str
   ) -> UserAccount:
-    new_hash = hash_web_password(new_password)
     ryaml, doc, entry = self._load_account_entry(creds_path, account_id)
     entry["web_password_hash"] = DoubleQuotedScalarString(new_hash)
     entry.pop("web_password", None)
@@ -210,18 +203,30 @@ class ConfigManager:
       KeyError: If `account_id` does not exist.
     """
     with self._lock:
-      _cfg, acct, creds_path = self._require_account_and_creds_path(account_id)
-      if not verify_web_password(current_password, acct.web_password_hash):
-        raise PermissionError("Current password is incorrect.")
-      validate_new_web_password(new_password)
-      if hmac.compare_digest(
-        new_password.encode("utf-8"), current_password.encode("utf-8")
-      ):
-        raise ValueError(
-          "New password must be different from your current password."
+      _cfg, acct, _creds_path = self._require_account_and_creds_path(account_id)
+      expected_old_hash = acct.web_password_hash
+
+    if not verify_web_password(current_password, expected_old_hash):
+      raise PermissionError("Current password is incorrect.")
+    validate_new_web_password(new_password)
+    if hmac.compare_digest(
+      new_password.encode("utf-8"), current_password.encode("utf-8")
+    ):
+      raise ValueError(
+        "New password must be different from your current password."
+      )
+    new_hash = hash_web_password(new_password)
+
+    with self._lock:
+      _cfg2, cur_acct, creds_path = self._require_account_and_creds_path(
+        account_id
+      )
+      if cur_acct.web_password_hash != expected_old_hash:
+        raise RuntimeError(
+          "Account password changed concurrently; please retry."
         )
       return self._persist_account_web_password_locked(
-        account_id, creds_path, new_password
+        account_id, creds_path, new_hash
       )
 
   def set_account_web_password(
@@ -233,11 +238,23 @@ class ConfigManager:
       ValueError: If `new_password` fails length rules.
       KeyError: If `account_id` does not exist.
     """
+    validate_new_web_password(new_password)
     with self._lock:
-      _cfg, _acct, creds_path = self._require_account_and_creds_path(account_id)
-      validate_new_web_password(new_password)
+      _cfg, acct, _creds_path = self._require_account_and_creds_path(account_id)
+      expected_old_hash = acct.web_password_hash
+
+    new_hash = hash_web_password(new_password)
+
+    with self._lock:
+      _cfg2, cur_acct, creds_path = self._require_account_and_creds_path(
+        account_id
+      )
+      if cur_acct.web_password_hash != expected_old_hash:
+        raise RuntimeError(
+          "Account password changed concurrently; please retry."
+        )
       return self._persist_account_web_password_locked(
-        account_id, creds_path, new_password
+        account_id, creds_path, new_hash
       )
 
   def regenerate_account_stream_credentials(
@@ -258,40 +275,33 @@ class ConfigManager:
       assert updated is not None
       return updated
 
+  def set_account_xtream_lineup(
+    self, account_id: str, lineup_key: str | None
+  ) -> UserAccount:
+    """Persist an account's preferred Xtream API lineup in `credentials.yaml`.
 
-_MANAGERS_LOCK = threading.Lock()
-_MANAGERS: dict[str, ConfigManager] = {}
+    Passing `None` or an empty string clears any account override so the account
+    tracks `pipeline.default_lineup`.
 
-
-def get_config_manager(
-  config_path: Path | str | None = None,
-) -> ConfigManager:
-  """Return a process-wide cached `ConfigManager` for `config_path`."""
-  raw_target = config_path or os.environ.get("BELLHOP_CONFIG") or None
-  _root, explicit_cfg, yaml_target, _base_dir = resolve_config_targets(
-    raw_target
-  )
-  key = str(yaml_target.resolve())
-  with _MANAGERS_LOCK:
-    mgr = _MANAGERS.get(key)
-    if mgr is None:
-      mgr = ConfigManager(
-        config_path=yaml_target if explicit_cfg is not None else None
-      )
-      _MANAGERS[key] = mgr
-    return mgr
-
-
-def get_cached_config(
-  config_path: Path | str | None = None,
-  *,
-  force_reload: bool = False,
-) -> AppConfig:
-  """Return cached `AppConfig`, reloading only when disk files change."""
-  return get_config_manager(config_path).get(force_reload=force_reload)
-
-
-def clear_config_cache() -> None:
-  """Clear the process-wide `ConfigManager` cache (primarily for tests)."""
-  with _MANAGERS_LOCK:
-    _MANAGERS.clear()
+    Raises:
+      KeyError: If `account_id` does not exist.
+      ValueError: If `lineup_key` does not match any configured lineup.
+    """
+    with self._lock:
+      cfg, _acct, creds_path = self._require_account_and_creds_path(account_id)
+      cleaned = (lineup_key or "").strip().lower()
+      if cleaned and cleaned not in cfg.lineups:
+        valid = ", ".join(cfg.lineups)
+        raise ValueError(
+          f"Unknown lineup {lineup_key!r}. Configured lineups: {valid}."
+        )
+      ryaml, doc, entry = self._load_account_entry(creds_path, account_id)
+      if cleaned:
+        entry["lineup_id"] = DoubleQuotedScalarString(cleaned)
+      else:
+        entry.pop("lineup_id", None)
+      self._write_ruamel(ryaml, doc, creds_path)
+      reloaded = self._reload_locked()
+      updated = reloaded.account_by_id(account_id)
+      assert updated is not None
+      return updated

@@ -207,6 +207,8 @@
 .tl-empty-hint:focus-visible,
 .cat-item:focus-visible,
 .action-btn:focus-visible,
+.lineup-select:focus-visible,
+.settings-field select:focus-visible,
 .seg-btn:focus-visible,
 .modal-btn:focus-visible,
 .modal-close-btn:focus-visible,
@@ -329,6 +331,30 @@ html, body {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+.lineup-switcher {
+  display: flex;
+  align-items: center;
+}
+
+.lineup-select {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  padding: 7px 10px;
+  max-width: 240px;
+  cursor: pointer;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.lineup-select:focus {
+  border-color: var(--accent-cyan);
+  box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
 .search-box {
@@ -1658,7 +1684,8 @@ html, body {
 }
 
 .settings-field input[type="text"],
-.settings-field input[type="password"] {
+.settings-field input[type="password"],
+.settings-field select {
   width: 100%;
   padding: 8px 10px;
   border-radius: 8px;
@@ -1668,6 +1695,10 @@ html, body {
   font-size: 0.84rem;
   font-family: inherit;
   outline: none;
+}
+
+.settings-field select {
+  cursor: pointer;
 }
 
 .copy-row {
@@ -1706,7 +1737,8 @@ html, body {
   font-size: 0.8rem;
 }
 
-.settings-field input:focus {
+.settings-field input:focus,
+.settings-field select:focus {
   border-color: var(--accent-cyan);
   box-shadow: 0 0 0 2px var(--focus-ring);
 }

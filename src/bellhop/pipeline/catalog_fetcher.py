@@ -254,13 +254,11 @@ async def fetch_daily_iptv_catalog(
       snapshot_path=snap_path,
     )
 
-  # Fetch from Xtream client (`persist_cache=False` avoids duplicating the
-  # full catalog JSON into `cache/` when state snapshot already persists it).
+  # Fetch live catalog via Xtream client without duplicating JSON in `cache/`.
   try:
     fresh = await fetch_xtream_catalog(
       config,
       force_refresh=force_refresh,
-      persist_cache=False,
       client=client,
     )
   except XtreamError:

@@ -23,6 +23,10 @@ from pathlib import Path
 import aiohttp
 
 from bellhop.common.api_contracts import EpgStatusDict as EpgStatusDict
+from bellhop.common.export_bundle import (
+  build_epg_chains_from_pairs,
+  build_epg_lookup_from_pairs,
+)
 from bellhop.common.file_utils import ensure_private_dir
 from bellhop.common.http_utils import (
   ClientSessionFactory,
@@ -38,14 +42,18 @@ from bellhop.epg.constants import (
 )
 from bellhop.epg.db import DEFAULT_EPG_DB_FILE, EpgDatabase
 from bellhop.epg.models import (
+  DEFAULT_LINEUP_KEY,
   GuideSnapshotProto,
   GuideStoreProto,
+  MultiGuideStoreProto,
   ProgramItem,
-  compute_guide_fingerprint,
+  channel_storage_id,
+  compute_multi_guide_fingerprint,
 )
 from bellhop.epg.sd_epg import (
   SchedulesDirectEpgClient,
   SchedulesDirectEpgConfig,
+  SdMultiFetchSummary,
 )
 from bellhop.epg.xmltv import (
   DEFAULT_EPG_USER_AGENT,
@@ -182,13 +190,40 @@ class EpgRefreshService:
     self._covered_guide_fingerprint: str = ""
     self._seen_db_mtime_ns: int = -1
 
-  def _resolve_effective_xmltv_url(self) -> str:
-    try:
-      snap = self.store.get_snapshot()
-      if snap.xmltv_url:
-        return snap.xmltv_url
-    except (OSError, ValueError) as exc:
-      logger.debug("Could not read XMLTV URL from snapshot: %s", exc)
+  def _cached_snapshots_if_ready(
+    self,
+  ) -> Mapping[str, GuideSnapshotProto] | None:
+    cached_fn = getattr(self.store, "cached_snapshots", None)
+    if callable(cached_fn):
+      snaps = cached_fn()
+      if isinstance(snaps, Mapping) and snaps:
+        return snaps
+    return None
+
+  def _load_snapshots(self) -> dict[str, GuideSnapshotProto]:
+    if isinstance(self.store, MultiGuideStoreProto):
+      snaps = dict(self.store.get_all_snapshots())
+      if snaps:
+        return snaps
+    return {DEFAULT_LINEUP_KEY: self.store.get_snapshot()}
+
+  def _resolve_effective_xmltv_url(
+    self, snaps: Mapping[str, GuideSnapshotProto] | None = None
+  ) -> str:
+    target_snaps = (
+      snaps if snaps is not None else self._cached_snapshots_if_ready()
+    )
+    if target_snaps is not None:
+      for snap in target_snaps.values():
+        if snap.xmltv_url:
+          return snap.xmltv_url
+    elif snaps is None:
+      try:
+        for snap in self._load_snapshots().values():
+          if snap.xmltv_url:
+            return snap.xmltv_url
+      except (OSError, ValueError) as exc:
+        logger.debug("Could not read XMLTV URL from snapshot: %s", exc)
     if self.config.xmltv_url_provider is not None:
       return self.config.xmltv_url_provider().strip()
     return self.config.xmltv_url
@@ -204,9 +239,14 @@ class EpgRefreshService:
 
   @property
   def is_configured(self) -> bool:
-    if self.sd_enabled:
+    if self.sd_enabled or self.config.xmltv_file is not None:
       return True
-    if self.config.xmltv_file is not None:
+    if self.config.xmltv_url:
+      return True
+    if (
+      self.config.xmltv_url_provider is not None
+      and self.config.xmltv_url_provider().strip()
+    ):
       return True
     return bool(self._resolve_effective_xmltv_url())
 
@@ -258,6 +298,7 @@ class EpgRefreshService:
         self._seen_db_mtime_ns = cur_mtime
         if cov.total_programs > 0:
           self._apply_meta_dict(meta)
+          self.store.touch_epg_revision()
           if self._state == "idle":
             self._state = "ok"
 
@@ -277,6 +318,7 @@ class EpgRefreshService:
         self._seen_db_mtime_ns = cur_mtime
         if cov.total_programs > 0:
           self._apply_meta_dict(meta)
+          self.store.touch_epg_revision()
           if self._state == "idle":
             self._state = "ok"
 
@@ -319,8 +361,8 @@ class EpgRefreshService:
       self._apply_meta_dict(meta, fallback_mtime=cache_path.stat().st_mtime)
       if not self._covered_guide_fingerprint:
         with contextlib.suppress(OSError, ValueError):
-          self._covered_guide_fingerprint = compute_guide_fingerprint(
-            self.store.get_snapshot()
+          self._covered_guide_fingerprint = compute_multi_guide_fingerprint(
+            self._load_snapshots()
           )
       self.store.touch_epg_revision()
       if self._state == "idle":
@@ -359,7 +401,12 @@ class EpgRefreshService:
       refresh_hours=self.config.refresh_hours,
     ).to_dict()
 
-  def needs_refresh(self, *, now_ts: int | None = None) -> tuple[bool, str]:
+  def needs_refresh(
+    self,
+    *,
+    now_ts: int | None = None,
+    snaps: Mapping[str, GuideSnapshotProto] | None = None,
+  ) -> tuple[bool, str]:
     if not self.config.enabled:
       return False, "disabled"
     if not self.is_configured:
@@ -367,7 +414,7 @@ class EpgRefreshService:
 
     now = int(self._clock()) if now_ts is None else now_ts
     try:
-      snap = self.store.get_snapshot()
+      eff_snaps = snaps if snaps is not None else self._load_snapshots()
     except (OSError, ValueError) as exc:
       logger.warning("Failed to load lineup snapshot for EPG check: %s", exc)
       return False, "no_snapshot"
@@ -377,12 +424,13 @@ class EpgRefreshService:
     max_stop_ts = cov.max_stop_timestamp
     current_epg_ids = frozenset(
       cid.strip().lower()
+      for snap in eff_snaps.values()
       for cid in snap.build_epg_channel_lookup().values()
       if cid.strip()
     )
-    cur_fp = compute_guide_fingerprint(snap)
+    cur_fp = compute_multi_guide_fingerprint(eff_snaps)
     lineup_changed = bool(
-      (current_epg_ids or snap.channels)
+      (current_epg_ids or any(snap.channels for snap in eff_snaps.values()))
       and self._last_updated is not None
       and (
         (
@@ -434,11 +482,41 @@ class EpgRefreshService:
     self, *, reason_prefix: str = "on_demand"
   ) -> bool:
     """Kick off a background refresh non-blockingly if EPG is stale."""
-    if not self.config.enabled or not self.is_configured:
+    if not self.config.enabled:
       return False
     if self._in_flight is not None and not self._in_flight.done():
       return False
-    should_refresh, reason = self.needs_refresh()
+    cached_snaps = self._cached_snapshots_if_ready()
+    if cached_snaps is not None:
+      if not self.is_configured:
+        return False
+      should_refresh, reason = self.needs_refresh(snaps=cached_snaps)
+    else:
+      if (
+        not self.sd_enabled
+        and self.config.xmltv_file is None
+        and not self.config.xmltv_url
+        and (
+          self.config.xmltv_url_provider is None
+          or not self.config.xmltv_url_provider().strip()
+        )
+      ):
+        return False
+      now = int(self._clock())
+      cov = self.db.cached_coverage_stats(now_ts=now)
+      ttl_sec = max(60.0, self.config.refresh_hours * 3600.0)
+      if cov.active_programs == 0:
+        should_refresh, reason = True, "no_active_programs"
+      elif cov.max_stop_timestamp > 0 and cov.max_stop_timestamp < (
+        now + int(self.config.min_future_coverage_sec)
+      ):
+        should_refresh, reason = True, "low_coverage"
+      elif self._last_updated is None:
+        should_refresh, reason = True, "cache_missing"
+      elif (now - self._last_updated) >= ttl_sec:
+        should_refresh, reason = True, "ttl_expired"
+      else:
+        should_refresh, reason = False, "fresh"
     if not should_refresh:
       return False
     bypass_retry_backoff = reason == "lineup_changed" and self._state != "error"
@@ -565,20 +643,20 @@ class EpgRefreshService:
 
   async def _fetch_sd_schedules(
     self,
-    snap: GuideSnapshotProto,
+    snaps: Mapping[str, GuideSnapshotProto],
     *,
     has_xmltv_source: bool,
-  ) -> tuple[dict[int, list[ProgramItem]], Exception | None]:
-    """Fetch primary Schedules Direct schedules when configured."""
+  ) -> tuple[SdMultiFetchSummary | None, Exception | None]:
+    """Fetch deduplicated primary Schedules Direct schedules when configured."""
     if self._sd_client is None or not self._sd_client.enabled:
-      return {}, None
+      return None, None
     try:
-      sd_summary = await self._sd_client.fetch_for_snapshot(
-        snap,
+      sd_summary = await self._sd_client.fetch_for_snapshots(
+        snaps,
         now_ts=int(self._clock()),
         max_per_channel=self.config.max_per_channel,
       )
-      return sd_summary.programs_by_chno, None
+      return sd_summary, None
     except Exception as exc:
       if not has_xmltv_source:
         raise
@@ -586,7 +664,7 @@ class EpgRefreshService:
         "Schedules Direct EPG failed (%s); falling back to XMLTV.",
         _format_safe_error(exc),
       )
-      return {}, exc
+      return None, exc
 
   async def _fetch_xmltv_schedules(
     self,
@@ -669,8 +747,8 @@ class EpgRefreshService:
   async def _merge_and_commit_schedules(
     self,
     *,
-    snap: GuideSnapshotProto,
-    sd_by_chno: dict[int, list[ProgramItem]],
+    snaps: Mapping[str, GuideSnapshotProto],
+    sd_summary: SdMultiFetchSummary | None,
     xmltv_programs: dict[str, list[ProgramItem]],
     covered_ids: frozenset[str],
     guide_fp: str,
@@ -679,26 +757,36 @@ class EpgRefreshService:
     """Merge SD primary and XMLTV backfill into SQLite atomically."""
     now_epoch = self._clock()
     redacted_url = redact_url_secrets(effective_url) if effective_url else ""
-    if sd_by_chno:
-      merged_by_chno: dict[int, list[ProgramItem]] = {}
+    if sd_summary is not None and sd_summary.programs_by_channel_id:
+      sd_by_cid = sd_summary.programs_by_channel_id
+      merged_by_cid: dict[str, list[ProgramItem]] = dict(sd_by_cid)
       merged_by_id: dict[str, list[ProgramItem]] = dict(xmltv_programs)
       sd_claimed_ids: set[str] = set()
+      covered_slots = 0
+      total_slots = 0
+      sd_slot_count = 0
       xmltv_backfilled = 0
-      for ch in snap.channels:
-        if ch.chno in sd_by_chno:
-          merged_by_chno[ch.chno] = sd_by_chno[ch.chno]
-          if ch.epg_channel_id and ch.epg_channel_id not in sd_claimed_ids:
-            merged_by_id[ch.epg_channel_id] = sd_by_chno[ch.chno]
-            sd_claimed_ids.add(ch.epg_channel_id)
-        elif ch.epg_channel_id in xmltv_programs:
-          merged_by_chno[ch.chno] = xmltv_programs[ch.epg_channel_id]
-          xmltv_backfilled += 1
+      for lsnap in snaps.values():
+        for ch in lsnap.channels:
+          total_slots += 1
+          cid = channel_storage_id(ch)
+          if cid in sd_by_cid:
+            sd_slot_count += 1
+            covered_slots += 1
+            if ch.epg_channel_id and ch.epg_channel_id not in sd_claimed_ids:
+              merged_by_id[ch.epg_channel_id] = sd_by_cid[cid]
+              sd_claimed_ids.add(ch.epg_channel_id)
+          elif ch.epg_channel_id in xmltv_programs:
+            covered_slots += 1
+            xmltv_backfilled += 1
+            if cid not in merged_by_cid:
+              merged_by_cid[cid] = xmltv_programs[ch.epg_channel_id]
 
       total_loaded = await asyncio.to_thread(
         self.db.replace_guide_schedules,
-        snap=snap,
+        snapshots=snaps,
         programs_by_id=merged_by_id,
-        programs_by_chno=merged_by_chno,
+        programs_by_channel_id=merged_by_cid,
         fetched_at=now_epoch,
         covered_channel_ids=covered_ids,
         guide_fingerprint=guide_fp,
@@ -706,18 +794,18 @@ class EpgRefreshService:
       )
       self.store.touch_epg_revision(xmltv_url=effective_url)
       logger.info(
-        "EPG guide refreshed (%d listings across %d/%d channels: %d Schedules Direct + %d XMLTV backfill; saved to %s).",
+        "EPG guide refreshed (%d listings across %d/%d slots: %d Schedules Direct + %d XMLTV backfill; saved to %s).",
         total_loaded,
-        len(merged_by_chno),
-        len(snap.channels),
-        len(sd_by_chno),
+        covered_slots,
+        total_slots,
+        sd_slot_count,
         xmltv_backfilled,
         self.db.db_path,
       )
     else:
       total_loaded = await asyncio.to_thread(
         self.db.replace_guide_schedules,
-        snap=snap,
+        snapshots=snaps,
         programs_by_id=xmltv_programs,
         fetched_at=now_epoch,
         covered_channel_ids=covered_ids,
@@ -740,67 +828,112 @@ class EpgRefreshService:
       self._last_reason = reason
       self._last_error = None
       try:
-        snap = self.store.get_snapshot()
-        guide_fp = compute_guide_fingerprint(snap)
-        channel_id_map = snap.build_epg_channel_lookup()
-        candidate_chains = snap.build_epg_candidate_chains()
+        snaps = await asyncio.to_thread(self._load_snapshots)
+        guide_fp = compute_multi_guide_fingerprint(snaps)
+        channel_id_map: dict[str, str] = {}
+        candidate_chains: dict[str, tuple[str, ...]] = {}
+        total_slots = 0
+        for lsnap in snaps.values():
+          total_slots += len(lsnap.channels)
+          for k, v in lsnap.build_epg_channel_lookup().items():
+            channel_id_map.setdefault(k, v)
+          for epg_id, chain in lsnap.build_epg_candidate_chains().items():
+            existing = candidate_chains.get(epg_id)
+            if existing is None:
+              candidate_chains[epg_id] = chain
+            else:
+              merged_chain = list(dict.fromkeys((*existing, *chain)))
+              candidate_chains[epg_id] = tuple(merged_chain)
+
         covered_ids = frozenset(
           cid.strip().lower() for cid in candidate_chains if cid.strip()
         )
-        if not candidate_chains and not snap.channels:
-          self._covered_channel_ids = covered_ids
-          self._covered_guide_fingerprint = guide_fp
-          self._state = "ok"
+        if not candidate_chains and total_slots == 0:
+          with self._sync_lock:
+            self._covered_channel_ids = covered_ids
+            self._covered_guide_fingerprint = guide_fp
+            self._state = "ok"
           return self.status_dict()
 
-        effective_url = self._resolve_effective_xmltv_url()
+        effective_url = self._resolve_effective_xmltv_url(snaps)
         has_xmltv_source = self.config.xmltv_file is not None or bool(
           effective_url
         )
 
-        sd_by_chno, sd_error = await self._fetch_sd_schedules(
-          snap, has_xmltv_source=has_xmltv_source
+        sd_summary, sd_error = await self._fetch_sd_schedules(
+          snaps, has_xmltv_source=has_xmltv_source
         )
+        sd_cids = (
+          set(sd_summary.programs_by_channel_id)
+          if sd_summary is not None
+          else set()
+        )
+        sd_has_data = bool(sd_cids)
 
-        need_xmltv = (not sd_by_chno) or (len(sd_by_chno) < len(snap.channels))
+        allow_synth = self.config.xmltv_file is not None or not sd_has_data
+        uncovered_pairs: list[tuple[str, tuple[str, ...]]] = []
+        for lsnap in snaps.values():
+          for ch in lsnap.channels:
+            if channel_storage_id(ch) in sd_cids:
+              continue
+            raw_aliases = tuple(
+              a.strip()
+              for a in ch.epg_aliases
+              if a.strip()
+              and (allow_synth or not a.strip().lower().startswith("bellhop."))
+            )
+            eff_epg = ch.epg_channel_id.strip()
+            if not allow_synth and eff_epg.lower().startswith("bellhop."):
+              if not raw_aliases:
+                continue
+              eff_epg = raw_aliases[0]
+            if eff_epg:
+              uncovered_pairs.append((eff_epg, raw_aliases))
+
+        uncovered_chains = build_epg_chains_from_pairs(uncovered_pairs)
+        uncovered_id_map = build_epg_lookup_from_pairs(uncovered_pairs)
+        need_xmltv = (not sd_has_data) or bool(uncovered_chains)
         xmltv_programs: dict[str, list[ProgramItem]] = {}
-        if need_xmltv and has_xmltv_source and candidate_chains:
-          try:
-            xmltv_programs = await self._fetch_xmltv_schedules(
-              effective_url=effective_url,
-              channel_id_map=channel_id_map,
-              candidate_chains=candidate_chains,
-              reason=reason,
-            )
-          except Exception as exc:
-            if not sd_by_chno:
-              if sd_error is not None:
-                raise sd_error from exc
-              raise
-            logger.warning(
-              "XMLTV backfill failed (%s); retaining %d Schedules Direct channels.",
-              _format_safe_error(exc),
-              len(sd_by_chno),
-            )
-        elif not sd_by_chno and not has_xmltv_source:
+        if need_xmltv and has_xmltv_source:
+          target_id_map = uncovered_id_map if sd_has_data else channel_id_map
+          target_chains = uncovered_chains if sd_has_data else candidate_chains
+          if target_chains:
+            try:
+              xmltv_programs = await self._fetch_xmltv_schedules(
+                effective_url=effective_url,
+                channel_id_map=target_id_map,
+                candidate_chains=target_chains,
+                reason=reason,
+              )
+            except Exception as exc:
+              if not sd_has_data:
+                if sd_error is not None:
+                  raise sd_error from exc
+                raise
+              logger.warning(
+                "XMLTV backfill failed (%s); retaining %d Schedules Direct channels.",
+                _format_safe_error(exc),
+                len(sd_cids),
+              )
+        elif not sd_has_data and not has_xmltv_source:
           raise RuntimeError("No upstream XMLTV passthrough URL available.")
 
         now_epoch = await self._merge_and_commit_schedules(
-          snap=snap,
-          sd_by_chno=sd_by_chno,
+          snaps=snaps,
+          sd_summary=sd_summary,
           xmltv_programs=xmltv_programs,
           covered_ids=covered_ids,
           guide_fp=guide_fp,
           effective_url=effective_url,
         )
 
-        self._seen_db_mtime_ns = await asyncio.to_thread(
-          self._current_db_mtime_ns
-        )
-        self._covered_channel_ids = covered_ids
-        self._covered_guide_fingerprint = guide_fp
-        self._last_updated = now_epoch
-        self._state = "ok"
+        db_mtime_ns = await asyncio.to_thread(self._current_db_mtime_ns)
+        with self._sync_lock:
+          self._seen_db_mtime_ns = db_mtime_ns
+          self._covered_channel_ids = covered_ids
+          self._covered_guide_fingerprint = guide_fp
+          self._last_updated = now_epoch
+          self._state = "ok"
       except asyncio.CancelledError:
         raise
       except Exception as exc:

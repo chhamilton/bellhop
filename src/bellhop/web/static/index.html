@@ -31,6 +31,11 @@
       </div>
 
       <div class="controls-group">
+        <div id="lineup-switcher-wrap" class="lineup-switcher" hidden>
+          <label for="lineup-select" class="sr-only">Active TV lineup</label>
+          <select id="lineup-select" class="lineup-select" aria-label="Active TV lineup" title="Switch active TV lineup"></select>
+        </div>
+
         <div class="search-box">
           <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="11" cy="11" r="8"></circle>
@@ -131,7 +136,7 @@
 
         <!-- View 2: Multi-Hour 2D Scrollable EPG Timeline Grid -->
         <section id="timeline-view" class="timeline-wrapper" aria-label="Program timeline" hidden>
-          <div id="timeline-canvas" class="timeline-canvas">
+          <div class="timeline-canvas">
             <div id="timeline-header" class="timeline-header"></div>
             <div id="timeline-body" class="timeline-body"></div>
           </div>

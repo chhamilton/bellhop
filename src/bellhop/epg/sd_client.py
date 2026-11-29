@@ -9,6 +9,7 @@ in one place.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -219,7 +220,7 @@ class SchedulesDirectSession:
       raise SchedulesDirectApiError(
         f"Schedules Direct authentication failed (code={code}): {msg}"
       )
-    self.save_cached_token(token)
+    await asyncio.to_thread(self.save_cached_token, token)
     return token
 
   async def request_json(
@@ -233,7 +234,9 @@ class SchedulesDirectSession:
     allow_error_codes: frozenset[int] = frozenset(),
   ) -> Any:
     """Execute an authenticated SD-JSON request with 1x token refresh."""
-    token = self.load_cached_token() or await self.authenticate(client)
+    token = self._token or await asyncio.to_thread(self.load_cached_token)
+    if not token:
+      token = await self.authenticate(client)
     url = f"{self.base_url}/{path.lstrip('/')}"
 
     for attempt in range(2):
