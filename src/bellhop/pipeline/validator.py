@@ -277,7 +277,7 @@ def _parse_fps(rate_str: str | None) -> float | None:
 
 
 class StreamValidator:
-  """Validates candidate live streams via HTTP/HLS and ffprobe stages."""
+  """Validates candidate live streams via HTTP/HLS, ffprobe, & ffmpeg."""
 
   def __init__(
     self,
@@ -556,6 +556,7 @@ class StreamValidator:
     *,
     allow_audio_only: bool = False,
   ) -> ProbeResult:
+    """Execute Stage-1 HTTP/HLS, Stage-2 ffprobe, and Stage-3 black checks."""
     url = self.build_stream_url(stream)
     allowed_origins = extract_explicit_private_origins(
       (self.config.xtream.server_url, url)

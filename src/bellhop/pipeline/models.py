@@ -6,7 +6,9 @@ Serialized JSON Layouts
    `lineup.channels[]`):
    ```json
    {
+     "channel_id": "14873",
      "chno": 1108,
+     "channel_number": "1108",
      "sd_chno": 108,
      "name": "RDS",
      "group": "Sports",
@@ -36,6 +38,9 @@ Serialized JSON Layouts
      "ffprobe_checked": true,
      "video_codec": "h264",
      "audio_codec": "aac",
+     "audio_languages": ["fr"],
+     "audio_language_mismatch": false,
+     "black_screen": false,
      "width": 1920,
      "height": 1080,
      "fps": 59.94,
@@ -49,7 +54,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypedDict
+from typing import Any, TypedDict
 
 from bellhop.common.dial import default_channel_number, resolve_channel_id
 from bellhop.common.http_utils import redact_url_secrets
@@ -59,10 +64,6 @@ from bellhop.xtream.client import (
 from bellhop.xtream.client import (
   XtreamStream as XtreamStream,
 )
-
-QualityTier = Literal["4k", "fhd", "hd", "sd", "unknown"]
-ValidationStatus = Literal["unvalidated", "valid", "invalid"]
-PreferredSource = Literal["pinned", "validated", "rough_match", "none"]
 
 
 class LineupChannelDict(TypedDict):

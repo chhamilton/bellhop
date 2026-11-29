@@ -20,7 +20,7 @@ class _ProgramItemRequiredDict(TypedDict):
 
 
 class ProgramItemDict(_ProgramItemRequiredDict, total=False):
-  """Program schedule entry in `/api/lineup` and `/api/epg/<chno>`."""
+  """Program schedule entry in `/api/lineup` and `/api/epg/<channel_id>`."""
 
   id: str
   channel_id: str

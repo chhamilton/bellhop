@@ -13,6 +13,8 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.coverage
+.coverage.*
 
 # Machine-local secrets, configs, runtime state & exports
 .env
@@ -21,6 +23,9 @@ __pycache__/
 config.yaml
 credentials.yaml
 *.yaml.tmp
+*.tmp
+.*.tmp
+*~
 *.bak
 *.key
 cache/

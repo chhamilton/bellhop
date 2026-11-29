@@ -140,6 +140,7 @@ def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
     encoding="utf-8"
   )
   assert "chown -R" not in entrypoint_text
+  assert "chmod 700 /data" not in entrypoint_text
   assert "find " in entrypoint_text
   assert "refusing to run as root" in entrypoint_text
 
@@ -779,6 +780,33 @@ accounts:
         timeout=10,
       )
       assert raw_exec_id.stdout.strip() == "0"
+
+      perm_check = await asyncio.to_thread(
+        subprocess.run,
+        [
+          container_cli,
+          "exec",
+          container_name,
+          "stat",
+          "-c",
+          "%a",
+          "/config",
+          "/data/state",
+          "/data/cache",
+          "/data/output",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+      )
+      assert perm_check.returncode == 0
+      assert perm_check.stdout.strip().splitlines() == [
+        "700",
+        "700",
+        "700",
+        "700",
+      ]
 
       run_pipe = await asyncio.to_thread(
         subprocess.run,

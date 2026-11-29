@@ -25,17 +25,21 @@ from bellhop.pipeline.matcher_vocab import (
   DECADE_OR_NUM_RE,
   DELIMITER_SPLIT_RE,
   E_EXCLAMATION_RE,
+  FAST_PLATFORM_TOKENS,
   FOREIGN_PREFIX_MARKERS,
   GLUED_HD_SUFFIX_RE,
   INFIX_PLUS_RE,
+  INITIALISM_SKIP_WORDS,
   LEADING_BRACKET_RE,
   LEADING_COUNTRY_CODES,
   LETTER_DIGIT_RE,
   MAJOR_SPINOFF_UMBRELLA_BRANDS,
+  METRO_CITY_TOKENS,
   MONTREAL_MARKERS,
   NON_LINEAR_RE,
   OTA_CALLSIGN_RE,
   PAREN_CITY_RE,
+  PRIMARY_OTA_BRAND_TOKENS,
   QUALITY_AND_TECH_TOKENS,
   QUEBEC_MARKERS,
   SEPARATOR_RE,
@@ -46,6 +50,7 @@ from bellhop.pipeline.matcher_vocab import (
   US_MARKERS,
   US_METRO_MARKERS,
   US_OTA_CALLSIGN_RE,
+  US_OTA_VIRTUAL_DIGIT_RE,
   US_PRIMARY_REGIONS,
   US_STATE_MARKERS,
 )
@@ -63,8 +68,15 @@ _PLUS_WORD_RE = re.compile(r"\bplus\b")
 _YEAR_2000S_RE = re.compile(r"\b2000s\b")
 _DECADE_19XX_RE = re.compile(r"\b19([6789]0s)\b")
 _RAW_TOKEN_RE = re.compile(r"[a-z0-9]+|[+&]")
+_XTRA_WORD_RE = re.compile(r"\bxtra\b")
+_INTERNACIONAL_WORD_RE = re.compile(r"\binternacional\b")
 _BARKER_ORIGINATION_RE = re.compile(
-  r"\b(?:epg\s+local\s+origination|local\s+origination|ppv\s+barker)\b",
+  r"(?:\b(?:epg\s+local\s+origination|local\s+origination|local\s+programming|"
+  r"ppv\s+barker|barker\s+channel|vod\s+entry\s+point|"
+  r"time\s+shifting\s+information|on\s*demand|sur\s+demande)\b|"
+  r"^(?:ditv|dtv|dt)\s*\d+$|^direct\s*tv\s+(?:dt\s*)?\d+\b|"
+  r"\b(?:hottest\s+products|as\s+seen\s+on\s+tv|coolest\s+products|"
+  r"productos\s+mejores)\b)",
   re.IGNORECASE,
 )
 
@@ -77,7 +89,34 @@ _QUAL_CAT_HD_RE = re.compile(r"\b(?:4K|UHD|FHD|HD|RAW|60FPS)\b")
 _QUAL_CAT_FPS_RE = re.compile(r"\b(?:60FPS|59FPS)\b")
 _CODEC_HEVC_RE = re.compile(r"\b(?:HEVC|H\.?265)\b")
 _BACKUP_FEED_RE = re.compile(r"(?:\b(?:BACKUP|BKP|BK|LOW)\b|\(BK\))")
-_NON_ALNUM_COMPACT_RE = re.compile(r"[^a-z0-9]+")
+
+_SOFT_GENRE_SPINOFFS = frozenset({"movies", "movie", "cinema", "+"})
+_GENERIC_1W_TARGETS = frozenset(
+  {"first", "one", "live", "max", "now", "star", "series", "tele"}
+)
+_TAIL_GENERIC_TOKENS = frozenset(
+  {"classic", "classics", "hits", "music", "video"}
+)
+_LEGACY_ALIAS_EXEMPT_TOKENS = frozenset(
+  {
+    "canada",
+    "canadian",
+    "usa",
+    "us",
+    "america",
+    "american",
+    "en",
+    "fr",
+    "english",
+    "french",
+    "francais",
+    "hd",
+    "sd",
+    "+",
+    "&",
+  }
+)
+_ARTICLE_SET = frozenset({"the", "le", "la", "les", "l", "+", "&"})
 
 _ALL_METRO_KEYS: tuple[str, ...] = tuple(CA_METRO_MARKERS) + tuple(
   US_METRO_MARKERS
@@ -137,6 +176,8 @@ def _normalize_symbols(text: str) -> str:
   s = s.lower()
   s = _AND_WORD_RE.sub("&", s)
   s = _PLUS_WORD_RE.sub("+", s)
+  s = _XTRA_WORD_RE.sub("extra", s)
+  s = _INTERNACIONAL_WORD_RE.sub("international", s)
   s = _YEAR_2000S_RE.sub("00s", s)
   s = _DECADE_19XX_RE.sub(r"\1", s)
   s = CARDINAL_AFTER_BRAND_RE.sub(
@@ -208,8 +249,8 @@ def _score_quality_tags(
     tier = "sd"
     notes.append("quality:SD")
   elif _QUAL_RAW_RE.search(upper):
-    score += 11.0
-    tier = "fhd"
+    score += 9.0
+    tier = "hd"
     notes.append("quality:RAW")
   elif _QUAL_CAT_HD_RE.search(cat_upper):
     # Category-level HD/RAW indicator when stream name omits explicit tag.
@@ -218,9 +259,9 @@ def _score_quality_tags(
     notes.append("quality:cat_HD")
 
   if _QUAL_RAW_RE.search(upper) and "quality:RAW" not in notes:
-    score += 4.0
+    score += 3.0
     notes.append("60fps/raw")
-  elif _QUAL_CAT_FPS_RE.search(cat_upper):
+  elif "quality:RAW" not in notes and _QUAL_CAT_FPS_RE.search(cat_upper):
     score += 2.0
     notes.append("cat:60fps")
 
@@ -230,16 +271,39 @@ def _score_quality_tags(
   if _BACKUP_FEED_RE.search(upper):
     score -= 10.0
     notes.append("backup_feed")
+  prefix_part = f"{raw_name.split(':', 1)[0]} {category_name}"
+  if set(_tokenize_raw(prefix_part, split_alnum=False)) & FAST_PLATFORM_TOKENS:
+    score -= 6.0
+    notes.append("fast_platform")
 
   return score, tier, notes
 
 
 def _compact_epg_stem(epg_id_lower: str) -> str:
-  if not epg_id_lower:
-    return ""
-  return _NON_ALNUM_COMPACT_RE.sub(
-    "", strip_accents(epg_id_lower.rsplit(".", 1)[0])
-  )
+  return compact_alnum(epg_id_lower.rsplit(".", 1)[0]) if epg_id_lower else ""
+
+
+def _epg_tld_matches_target(
+  epg_id_lower: str,
+  target_regions: AbstractSet[str] | None,
+  *,
+  channel_language: str | None = None,
+) -> bool:
+  """Verify `.ca`/`.fr`/`.uk` EPG TLDs belong to target lineup regions."""
+  if target_regions is None or "." not in epg_id_lower:
+    return True
+  epg_tld = epg_id_lower.rsplit(".", 1)[1]
+  if epg_tld == "ca":
+    return "ca" in target_regions
+  if epg_tld == "fr":
+    if "fr" in target_regions:
+      return True
+    return "qc" in target_regions and (
+      channel_language is None or channel_language == "fr"
+    )
+  if epg_tld == "uk":
+    return "uk" in target_regions
+  return True
 
 
 def _is_plausible_native_epg(
@@ -250,9 +314,13 @@ def _is_plausible_native_epg(
   alias_specs: list[tuple[int, str, tuple[str, ...]]],
   epg_compact: str | None = None,
   tvg_compact: str | None = None,
+  target_regions: AbstractSet[str] | None = None,
+  channel_language: str | None = None,
 ) -> bool:
   """Verify a provider's epg_channel_id plausibly belongs to this channel."""
-  if not epg_id_lower:
+  if not epg_id_lower or not _epg_tld_matches_target(
+    epg_id_lower, target_regions, channel_language=channel_language
+  ):
     return False
   if tvg_id_lower and epg_id_lower == tvg_id_lower:
     return True
@@ -261,7 +329,11 @@ def _is_plausible_native_epg(
   )
   if not compact_epg:
     return False
-  if callsign_tok and len(callsign_tok) >= 3 and callsign_tok in compact_epg:
+  if (
+    callsign_tok
+    and len(callsign_tok) >= 3
+    and (compact_epg == callsign_tok or compact_epg.startswith(callsign_tok))
+  ):
     return True
   if tvg_id_lower:
     compact_tvg = (
@@ -277,15 +349,19 @@ def _is_plausible_native_epg(
   distinctive_found_in_aliases = False
   for _, _, a_toks in alias_specs:
     joined_alias = "".join(a_toks)
-    if len(joined_alias) >= 2 and (
-      joined_alias in compact_epg or compact_epg in joined_alias
+    if len(joined_alias) >= 4 and (
+      compact_epg == joined_alias
+      or compact_epg.startswith(joined_alias)
+      or (len(compact_epg) >= 4 and joined_alias.startswith(compact_epg))
     ):
       return True
     for tok in a_toks:
       if tok in _NATIVE_EPG_STOPWORDS:
         continue
       distinctive_found_in_aliases = True
-      if len(tok) >= 3 and tok in compact_epg:
+      if len(tok) >= 6 and tok in compact_epg:
+        return True
+      if len(tok) >= 4 and compact_epg.startswith(tok):
         return True
 
   # If every token is a common network word, require full multi-word alias hit.
@@ -344,22 +420,38 @@ def _infer_stream_regions(
       regions.update((st_code, "us"))
 
   has_fr_prefix = bool(prefix_toks & {"fr", "french", "francais"})
+  if re.search(
+    r"\b(?:tva|noovo|ici|citytv|cbc|ctv|global)\s+(?:tv\s+)?quebec\b",
+    full_str,
+  ):
+    regions.update(("quebeccity", "qc", "ca"))
   if (
-    (full_tokens & QUEBEC_MARKERS)
+    (prefix_toks & QUEBEC_MARKERS)
+    or bool(full_tokens & (QUEBEC_MARKERS - {"quebec"}))
     or ("ca" in prefix_toks and has_fr_prefix)
     or ("canada" in prefix_toks and has_fr_prefix)
   ):
     regions.update(("qc", "ca"))
     prefix_regions.add("qc")
+  elif "quebec" in full_tokens and "quebeccity" not in regions:
+    regions.update(("qc", "ca"))
   if (full_tokens & CANADA_MARKERS) or epg_lower.endswith(".ca"):
     regions.add("ca")
+  epg_stem = _compact_epg_stem(epg_lower)
+  if len(epg_stem) >= 6:
+    for metro in CA_METRO_MARKERS:
+      if len(metro) >= 6 and metro in epg_stem:
+        regions.update((metro, "ca"))
+    for metro in US_METRO_MARKERS:
+      if len(metro) >= 6 and metro in epg_stem:
+        regions.update((metro, "us"))
   if prefix_toks & CANADA_MARKERS:
     prefix_regions.add("ca")
   if (full_tokens & US_MARKERS) or epg_lower.endswith(".us"):
     regions.add("us")
   if prefix_toks & US_MARKERS:
     prefix_regions.add("us")
-  if (prefix_toks & {"uk", "gb", "british"}) or epg_lower.endswith(".uk"):
+  if (prefix_toks & UK_MARKERS) or epg_lower.endswith(".uk"):
     regions.add("uk")
     prefix_regions.add("uk")
   if (
@@ -432,6 +524,33 @@ def _prepare_stream(stream: XtreamStream) -> _PreparedStream | None:
     trimmed_core_tokens = core_tokens[2:]
   else:
     trimmed_core_tokens = core_tokens
+
+  # Strip conglomerate carrier prefixes on distinct cable networks
+  # (e.g. "US: NBC USA NETWORK" -> "USA NETWORK", "US: FOX SPORTS YES NETWORK")
+  if (
+    len(trimmed_core_tokens) >= 3
+    and trimmed_core_tokens[0] == "nbc"
+    and trimmed_core_tokens[1]
+    in {
+      "usa",
+      "cnbc",
+      "bravo",
+      "syfy",
+      "eexclamation",
+      "oxygen",
+      "telemundo",
+      "universo",
+    }
+  ):
+    trimmed_core_tokens = trimmed_core_tokens[1:]
+    core_tokens = trimmed_core_tokens
+  elif len(trimmed_core_tokens) >= 4 and trimmed_core_tokens[:3] == (
+    "fox",
+    "sports",
+    "yes",
+  ):
+    trimmed_core_tokens = trimmed_core_tokens[2:]
+    core_tokens = trimmed_core_tokens
 
   combined_meta = (
     f"{' '.join(prefix_chunks)} {stream.category_name} "
@@ -517,14 +636,43 @@ def _weighted_levenshtein(
 
 
 def _station_group_key(ch: LineupChannel) -> str:
-  """Group identical stations placed at multiple dial slots by language."""
+  """Group same-lineup identical stations or HD/4K twins of the same brand."""
+  brand_toks = tuple(
+    t
+    for t in _strip_quality_tokens(_tokenize_raw(ch.name, split_alnum=True))
+    if t not in {"canada", "usa", "us"}
+  )
+  brand_core = "".join(brand_toks)
+  dir_tag = (
+    "west"
+    if (
+      "west" in ch.regions
+      or any(w in ch.name.lower() for w in ("west", "pacific"))
+    )
+    else (
+      "east" if any(w in ch.name.lower() for w in ("east", "eastern")) else ""
+    )
+  )
   if ch.gracenote_station_id and ch.gracenote_station_id.strip():
+    if brand_core and len(brand_core) >= 4:
+      return f"gn:{ch.language}:{brand_core}:{dir_tag}"
     return f"gn:{ch.language}:{ch.gracenote_station_id.strip()}"
   cs = (ch.callsign or "").strip().upper()
   nm = compact_alnum(ch.name)
   if cs:
     return f"cs:{ch.language}:{cs}:{nm}"
   return f"nm:{ch.language}:{nm}"
+
+
+def _resolve_cs_root(callsign_tok: str, channel: LineupChannel) -> str:
+  """Return canonical callsign root, stripping virtual digits on US OTA."""
+  root = CALLSIGN_ROOT_RE.sub("", callsign_tok).strip("-")
+  if US_OTA_VIRTUAL_DIGIT_RE.match(root):
+    name_words = set(_tokenize_raw(channel.name, split_alnum=False))
+    alias_toks = set(_tokenize_raw(" ".join(channel.aliases), split_alnum=True))
+    if root[:4] in name_words or bool(alias_toks & PRIMARY_OTA_BRAND_TOKENS):
+      return root[:4]
+  return root
 
 
 def _is_high_confidence_claim(cand: MatchCandidate, ch: LineupChannel) -> bool:
@@ -542,11 +690,14 @@ def _is_high_confidence_claim(cand: MatchCandidate, ch: LineupChannel) -> bool:
     )
   ):
     return False
-  primary_toks = (
-    set(_strip_quality_tokens(_tokenize_raw(ch.name)))
-    - BENIGN_QUALIFIER_TOKENS
-    - {"+", "&"}
-  )
+  claim_sources = [ch.name, ch.callsign or ""]
+  primary_toks: set[str] = set()
+  for src in claim_sources:
+    primary_toks.update(
+      set(_strip_quality_tokens(_tokenize_raw(src)))
+      - BENIGN_QUALIFIER_TOKENS
+      - {"+", "&"}
+    )
   cand_toks = set(_strip_quality_tokens(_tokenize_raw(cand.stream.name)))
   cand_joined = "".join(t for t in cand_toks if t not in {"+", "&"})
   if primary_toks and not (
@@ -675,10 +826,10 @@ class ChannelMatcher:
       viable_cands = [c for c in cands if c.stream.stream_id not in bad_ids]
       if not viable_cands:
         continue
-      top_cands = [c for c in viable_cands if _is_high_confidence_claim(c, ch)]
-      for c in top_cands:
-        stream_claims[c.stream.stream_id].append(
-          (c.score, -ch.chno, ch.channel_id, gk)
+      top_cand = viable_cands[0]
+      if _is_high_confidence_claim(top_cand, ch):
+        stream_claims[top_cand.stream.stream_id].append(
+          (top_cand.score, -ch.chno, ch.channel_id, gk)
         )
 
     exclusive_owner: dict[int, str] = {}
@@ -780,7 +931,7 @@ class ChannelMatcher:
     if tvg_id_lower and tvg_id_lower in self._epg_index:
       candidate_indices.update(self._epg_index[tvg_id_lower])
     if callsign_tok:
-      cs_root_str = CALLSIGN_ROOT_RE.sub("", callsign_tok).strip("-")
+      cs_root_str = _resolve_cs_root(callsign_tok, channel)
       cs_root = cs_root_str
       for cs_variant in {callsign_tok, cs_root_str}:
         if not cs_variant:
@@ -791,8 +942,12 @@ class ChannelMatcher:
           cs_epg = f"{cs_variant}{sfx}"
           if cs_epg in self._epg_index:
             candidate_indices.update(self._epg_index[cs_epg])
-      # US 4-letter OTA callsign on-air branding tail (e.g. WPIX -> "PIX").
-      if US_OTA_CALLSIGN_RE.match(cs_root_str):
+      # US 4-letter OTA callsign on-air branding tail (e.g. WPIX -> "PIX"),
+      # skipping major network roots (`WABC` -> `abc`, `KCBS` -> `cbs`).
+      if (
+        US_OTA_CALLSIGN_RE.match(cs_root_str)
+        and cs_root_str[1:] not in MAJOR_SPINOFF_UMBRELLA_BRANDS
+      ):
         cs_tail = cs_root_str[1:]
         if (
           cs_tail in self._token_index
@@ -876,6 +1031,23 @@ class ChannelMatcher:
     ch_name_toks = tuple(
       _strip_quality_tokens(_tokenize_raw(channel.name, split_alnum=True))
     )
+    init_words = [
+      w
+      for w in ch_name_toks
+      if w and w[0].isalpha() and w not in INITIALISM_SKIP_WORDS
+    ]
+    init_all = "".join(w[0] for w in init_words)
+    head_words = [
+      w
+      for w in init_words
+      if w not in {"channel", "network", "television", "tv", "canada", "usa"}
+    ]
+    init_head = "".join(w[0] for w in head_words)
+    primary_init_forms = {
+      form
+      for form in (init_all, init_head, f"{init_head}tv" if init_head else "")
+      if form
+    }
     tvg_compact = _compact_epg_stem(tvg_id_lower) if tvg_id_lower else ""
     alias_text_low = " ".join(channel.aliases).lower()
     edit_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], float] = {}
@@ -908,6 +1080,7 @@ class ChannelMatcher:
         cs_root=cs_root,
         tvg_compact=tvg_compact,
         alias_text_low=alias_text_low,
+        primary_init_forms=primary_init_forms,
       )
       if score >= self.min_score:
         results.append(
@@ -1036,17 +1209,13 @@ class ChannelMatcher:
 
     a_clean = "".join(t for t in a_toks if t != "&")
     c_clean = "".join(t for t in c_toks if t != "&")
-    if a_clean == c_clean and len(a_clean) >= 3:
-      return 0.99
 
     alias_set = set(a_toks)
     cand_set = set(c_toks)
     added_spinoffs = (cand_set - alias_set) & effective_spinoff_tokens
     if added_spinoffs:
-      # Allow "international" or "news" feed suffixes ONLY on ultra-rare
-      # specialty brands
-      # (df <= 3 in catalog, e.g. "Aaj Tak" -> "AAJTAK INTERNATIONAL", "NTD" ->
-      # "NTD NEWS")
+      # Allow "international" or "news" feed suffixes on ultra-rare specialty
+      # brands (e.g. "Aaj Tak" -> "AAJTAK INTERNATIONAL", "NTD" -> "NTD NEWS").
       if not (
         added_spinoffs <= {"international", "news"}
         and self._is_rare_specialty_brand(a_toks, c_toks, allowed_extra)
@@ -1056,15 +1225,21 @@ class ChannelMatcher:
 
     dropped_spinoffs = (alias_set - cand_set) & SPINOFF_MODIFIER_TOKENS
     if dropped_spinoffs:
-      # Only allow omitting a redundant genre suffix ("Hollywood Suite 70s+
-      # Movies" ->
-      # "Hollywood Suite 70s+") when >= 2 distinctive brand tokens remain!
-      soft_genre_spinoffs = {"movies", "movie", "cinema", "+"}
+      # Allow dropping redundant genre suffixes ("Movies", "+") when >= 2 brand
+      # tokens remain, or "international" on a rare specialty brand ("Telefe").
+      is_rare_intl_drop = dropped_spinoffs <= {
+        "international"
+      } and self._is_rare_specialty_brand(a_toks, c_toks, allowed_extra)
       if not (
-        dropped_spinoffs <= soft_genre_spinoffs
-        and len((cand_set - allowed_extra) - {"+", "&"}) >= 2
+        is_rare_intl_drop
+        or (
+          dropped_spinoffs <= _SOFT_GENRE_SPINOFFS
+          and len((cand_set - allowed_extra) - {"+", "&"}) >= 2
+        )
       ):
         return 0.0
+      if is_rare_intl_drop:
+        allowed_extra = set(allowed_extra) | dropped_spinoffs
 
     # 1-char brands ("Z", "W") must match on word boundaries, never inside
     # unrelated words
@@ -1072,27 +1247,41 @@ class ChannelMatcher:
       return 0.0
 
     # Leading brand anchor safety: prevent matching solely on trailing
-    # boilerplate
-    # ("MBC America" != "BBC America", "RAI International" != "CNN
-    # International",
-    # "ABP News" != "ABC News", "CCTV Documentary" != "Documentary")
+    # boilerplate ("MBC America" vs "BBC America", "ABP News" vs "ABC News").
     a_brand = [
       t for t in a_toks if t not in allowed_extra and t not in {"+", "&"}
     ]
     c_brand = [
       t for t in c_toks if t not in allowed_extra and t not in {"+", "&"}
     ]
+    if len(c_brand) == 1 and c_brand[0] in _GENERIC_1W_TARGETS:
+      a_non_art = [t for t in a_toks if t not in _ARTICLE_SET]
+      c_non_art = [t for t in c_toks if t not in _ARTICLE_SET]
+      if a_non_art != c_non_art:
+        return 0.0
     if a_brand and c_brand:
       lead_a = a_brand[0]
       lead_c = c_brand[0]
-      if lead_a != lead_c and not (
-        c_clean.startswith(lead_a) or a_clean.startswith(lead_c)
-      ):
+      lead_prefix_hit = (
+        (
+          len(lead_a) >= 3
+          or (len(a_toks) >= 2 and c_clean.startswith(a_toks[0] + a_toks[1]))
+        )
+        and c_clean.startswith(lead_a)
+      ) or (
+        (
+          len(lead_c) >= 3
+          or (len(c_toks) >= 2 and a_clean.startswith(c_toks[0] + c_toks[1]))
+        )
+        and a_clean.startswith(lead_c)
+      )
+      if lead_a != lead_c and not lead_prefix_hit:
         if (
           lead_a in {"atn", "stc"}
           and len(a_brand) >= 2
           and a_brand[1:] == c_brand
           and len("".join(c_brand)) >= 4
+          and bool(set(c_brand) - SPINOFF_MODIFIER_TOKENS)
         ):
           allowed_extra = set(allowed_extra) | {lead_a}
         elif (
@@ -1102,6 +1291,36 @@ class ChannelMatcher:
           pass
         else:
           return 0.0
+      # Shared-prefix distinct-tail guard (prevents "Music Choice Blues" ->
+      # "Music Choice Max" or "Stingray Classic Masters" -> "Stingray Classica")
+      shared_prefix = 0
+      while (
+        shared_prefix < len(a_brand)
+        and shared_prefix < len(c_brand)
+        and a_brand[shared_prefix] == c_brand[shared_prefix]
+      ):
+        shared_prefix += 1
+      if shared_prefix >= 1:
+        a_tail = a_brand[shared_prefix:]
+        c_tail = c_brand[shared_prefix:]
+        if a_tail and c_tail:
+          a_tail_dist = [
+            t for t in a_tail if t not in _TAIL_GENERIC_TOKENS and t != "&"
+          ]
+          c_tail_dist = [
+            t for t in c_tail if t not in _TAIL_GENERIC_TOKENS and t != "&"
+          ]
+          if bool(a_tail_dist) != bool(c_tail_dist):
+            return 0.0
+          tail_overlap = (set(a_tail) & set(c_tail)) - _TAIL_GENERIC_TOKENS
+          if not tail_overlap:
+            tail_sim = difflib.SequenceMatcher(
+              None,
+              "".join(a_tail_dist or a_tail),
+              "".join(c_tail_dist or c_tail),
+            ).ratio()
+            if tail_sim < 0.76:
+              return 0.0
       # Short distinctive brand words (<= 4 chars, e.g. "Pop", "Hits") cannot be
       # silently dropped
       for short_tok in a_brand:
@@ -1144,6 +1363,19 @@ class ChannelMatcher:
     return sim
 
   @staticmethod
+  def _is_local_channel(
+    channel: LineupChannel,
+    eff_cs_root: str | None,
+    alias_text_low: str,
+  ) -> bool:
+    if eff_cs_root and OTA_CALLSIGN_RE.match(eff_cs_root):
+      return True
+    name_toks = set(_tokenize_raw(f"{channel.name} {alias_text_low}"))
+    return bool(name_toks & METRO_CITY_TOKENS) or (
+      "local" in channel.group.lower()
+    )
+
+  @staticmethod
   def _build_identity_context(
     *,
     prep: _PreparedStream,
@@ -1152,11 +1384,15 @@ class ChannelMatcher:
     target_regions: set[str],
     ch_name_toks: Sequence[str] | None = None,
     cs_root: str | None = None,
+    alias_text_low: str | None = None,
   ) -> tuple[
     str | None,
     str,
     set[str],
     frozenset[str],
+    bool,
+    bool,
+    bool,
     bool,
     bool,
     tuple[tuple[str, ...], ...],
@@ -1165,78 +1401,156 @@ class ChannelMatcher:
     eff_cs_root = (
       cs_root
       if cs_root is not None
-      else (
-        CALLSIGN_ROOT_RE.sub("", callsign_tok).strip("-")
-        if callsign_tok
-        else None
-      )
+      else (_resolve_cs_root(callsign_tok, channel) if callsign_tok else None)
     )
     epg_stem = prep.epg_compact
+    eff_alias_low = (
+      alias_text_low
+      if alias_text_low is not None
+      else " ".join(channel.aliases).lower()
+    )
+    is_local = ChannelMatcher._is_local_channel(
+      channel, eff_cs_root, eff_alias_low
+    )
     allowed_extra = set(BENIGN_QUALIFIER_TOKENS)
     for reg_key in target_regions:
-      allowed_extra.update(TARGET_REGION_QUALIFIER_TOKENS.get(reg_key, ()))
+      if is_local or reg_key == "west":
+        allowed_extra.update(TARGET_REGION_QUALIFIER_TOKENS.get(reg_key, ()))
     eff_ch_name_toks = (
       ch_name_toks
       if ch_name_toks is not None
       else _strip_quality_tokens(_tokenize_raw(channel.name, split_alnum=True))
     )
-    has_station_brand_in_stream = any(
-      len(t) >= 2 and t not in allowed_extra and t in prep.full_tokens
+    cs_ignore = {t for t in (callsign_tok, eff_cs_root) if t}
+    alias_toks = set(_tokenize_raw(eff_alias_low, split_alnum=True))
+    brand_only_toks = [
+      t
       for t in eff_ch_name_toks
+      if len(t) >= 2
+      and not t.isdigit()
+      and t not in allowed_extra
+      and t not in cs_ignore
+    ]
+    is_ota_cs = bool(eff_cs_root and OTA_CALLSIGN_RE.match(eff_cs_root))
+    is_ota_diginet = bool(
+      is_ota_cs
+      and (
+        bool(callsign_tok and re.search(r"(?:dt|tv|cd|lp)[2-9]$", callsign_tok))
+        or (channel.chno >= 1_000_000 and (channel.chno % 100) >= 2)
+        or (
+          bool(brand_only_toks)
+          and not (set(brand_only_toks) & PRIMARY_OTA_BRAND_TOKENS)
+        )
+      )
+    )
+    station_brand_tokens = (
+      (set(eff_ch_name_toks) | (alias_toks & PRIMARY_OTA_BRAND_TOKENS))
+      - allowed_extra
+      - cs_ignore
+    )
+    has_station_brand_in_stream = any(
+      len(t) >= 2 and not t.isdigit() and t in prep.full_tokens
+      for t in station_brand_tokens
     )
     has_epg_callsign = bool(
       eff_cs_root
       and len(eff_cs_root) >= 3
       and epg_stem in {callsign_tok, eff_cs_root}
+      and (
+        not is_ota_diginet
+        or not callsign_tok
+        or epg_stem == callsign_tok
+        or has_station_brand_in_stream
+      )
+    )
+    cs_split = (
+      tuple(_tokenize_raw(callsign_tok, split_alnum=True))
+      if callsign_tok
+      else ()
     )
     raw_cs_token_hit = bool(
       callsign_tok
+      and len(callsign_tok) >= 3
       and (
         callsign_tok in prep.full_tokens
         or (
-          eff_cs_root
+          len(cs_split) >= 2
+          and _contains_token_sequence(prep.core_tokens, cs_split)
+        )
+        or (
+          (not is_ota_diginet or has_station_brand_in_stream)
+          and eff_cs_root
           and len(eff_cs_root) >= 3
           and eff_cs_root in prep.full_tokens
         )
       )
     )
+    stripped_core = tuple(
+      t
+      for t in prep.core_tokens
+      if t not in allowed_extra
+      and t not in METRO_CITY_TOKENS
+      and not (t.isdigit() and 1 <= int(t) <= 69)
+    )
     is_sole_callsign_core = bool(
       eff_cs_root
       and (
-        prep.core_tokens == (eff_cs_root,)
-        or prep.trimmed_core_tokens == (eff_cs_root,)
+        (
+          not is_ota_diginet
+          and (
+            prep.core_tokens == (eff_cs_root,)
+            or prep.trimmed_core_tokens == (eff_cs_root,)
+          )
+        )
         or (callsign_tok and prep.core_tokens == (callsign_tok,))
+        or (
+          not is_ota_diginet and is_ota_cs and stripped_core == (eff_cs_root,)
+        )
       )
     )
     has_direct_callsign = has_epg_callsign or (
       raw_cs_token_hit
       and (
-        not (eff_cs_root and OTA_CALLSIGN_RE.match(eff_cs_root))
-        or is_sole_callsign_core
-        or has_station_brand_in_stream
+        not is_ota_cs or is_sole_callsign_core or has_station_brand_in_stream
       )
     )
     cs_tail = (
       eff_cs_root[1:]
-      if (eff_cs_root and US_OTA_CALLSIGN_RE.match(eff_cs_root))
+      if (
+        not is_ota_diginet
+        and eff_cs_root
+        and US_OTA_CALLSIGN_RE.match(eff_cs_root)
+        and eff_cs_root[1:] not in MAJOR_SPINOFF_UMBRELLA_BRANDS
+      )
       else None
     )
     has_ota_tail_brand = bool(
       cs_tail and cs_tail in prep.full_tokens and has_station_brand_in_stream
     )
+    allow_callsign_only = bool(
+      has_epg_callsign
+      or is_sole_callsign_core
+      or (
+        not is_ota_diginet
+        and is_ota_cs
+        and (raw_cs_token_hit or has_ota_tail_brand)
+        and has_station_brand_in_stream
+      )
+    )
 
     if callsign_tok and has_direct_callsign:
       allowed_extra.add(callsign_tok)
-    if eff_cs_root and has_direct_callsign:
+      for ct in cs_split:
+        if len(ct) >= 2 or ct.isdigit():
+          allowed_extra.add(ct)
+    if eff_cs_root and has_direct_callsign and not is_ota_diginet:
       allowed_extra.add(eff_cs_root)
     if has_ota_tail_brand and cs_tail:
       allowed_extra.add(cs_tail)
     effective_spinoff_tokens = SPINOFF_MODIFIER_TOKENS - allowed_extra
 
-    is_ota_callsign_hit = bool(
-      eff_cs_root
-      and OTA_CALLSIGN_RE.match(eff_cs_root)
-      and (has_direct_callsign or has_ota_tail_brand)
+    is_ota_callsign_hit = is_ota_cs and (
+      has_direct_callsign or has_ota_tail_brand
     )
     raw_cores = (
       (prep.core_tokens,)
@@ -1258,7 +1572,10 @@ class ChannelMatcher:
       allowed_extra,
       effective_spinoff_tokens,
       has_direct_callsign,
+      has_epg_callsign,
       has_ota_tail_brand,
+      allow_callsign_only,
+      is_local,
       cand_cores,
     )
 
@@ -1273,36 +1590,74 @@ class ChannelMatcher:
     cs_root: str | None,
     callsign_tok: str | None,
     has_direct_callsign: bool,
+    primary_brand_toks: AbstractSet[str] = frozenset(),
+    primary_init_forms: AbstractSet[str] = frozenset(),
     edit_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], float]
     | None = None,
     seq_cache: dict[
       tuple[tuple[str, ...], frozenset[str]], tuple[str, list[float]]
     ]
     | None = None,
-  ) -> tuple[float, str]:
+  ) -> tuple[float, str, bool]:
     """Signal A: Score exact, phrase, fuzzy edit, and acronym alias hits."""
     best_alias_score = 0.0
     best_alias_reason = ""
+    used_legacy_alias = False
+    cs_split_toks = (
+      tuple(_tokenize_raw(callsign_tok, split_alnum=True))
+      if callsign_tok
+      else ()
+    )
 
     for rank_idx, alias_raw, a_toks in alias_specs:
       specificity_bonus = max(0.0, 4.0 - rank_idx * 0.75)
       a_spaceless = "".join(t for t in a_toks if t != "&")
+      a_brand_extra = (
+        set(a_toks)
+        - set(primary_brand_toks)
+        - allowed_extra
+        - _LEGACY_ALIAS_EXEMPT_TOKENS
+      )
+      p_brand_missing = (
+        set(primary_brand_toks)
+        - set(a_toks)
+        - allowed_extra
+        - _LEGACY_ALIAS_EXEMPT_TOKENS
+      )
+      is_cs_or_init = bool(
+        a_spaceless in primary_init_forms
+        or a_toks in {(callsign_tok,), (cs_root,), cs_split_toks}
+        or (
+          cs_root
+          and OTA_CALLSIGN_RE.match(cs_root)
+          and (set(a_toks) & PRIMARY_OTA_BRAND_TOKENS)
+        )
+      )
+      is_legacy = bool(
+        rank_idx > 0
+        and primary_brand_toks
+        and a_brand_extra
+        and p_brand_missing
+        and not is_cs_or_init
+      )
+      legacy_adj = -15.0 if is_legacy else 0.0
+
       for candidate_core in cand_cores:
-        if not candidate_core:
-          continue
         c_spaceless = "".join(t for t in candidate_core if t != "&")
         if candidate_core == a_toks:
-          cand_score = 65.0 + specificity_bonus
+          cand_score = 65.0 + specificity_bonus + legacy_adj
           if cand_score > best_alias_score:
             best_alias_score = cand_score
             best_alias_reason = f"exact_alias:{alias_raw}"
+            used_legacy_alias = is_legacy
           continue
 
         if len(a_spaceless) >= 3 and a_spaceless == c_spaceless:
-          cand_score = 63.5 + specificity_bonus
+          cand_score = 63.5 + specificity_bonus + legacy_adj
           if cand_score > best_alias_score:
             best_alias_score = cand_score
             best_alias_reason = f"compound_alias:{alias_raw}"
+            used_legacy_alias = is_legacy
           continue
 
         if len(a_toks) == 1 and len(a_toks[0]) == 1:
@@ -1312,10 +1667,13 @@ class ChannelMatcher:
             and 1 <= len(extra_1ch) <= 2
             and extra_1ch <= BROADCAST_WRAPPER_TOKENS
           ):
-            cand_score = 57.0 + specificity_bonus - 1.5 * len(extra_1ch)
+            cand_score = (
+              57.0 + specificity_bonus - 1.5 * len(extra_1ch) + legacy_adj
+            )
             if cand_score > best_alias_score:
               best_alias_score = cand_score
               best_alias_reason = f"wrapper_alias:{alias_raw}"
+              used_legacy_alias = is_legacy
           continue
 
         if _contains_token_sequence(candidate_core, a_toks):
@@ -1342,6 +1700,11 @@ class ChannelMatcher:
             if (
               not unknown_extras
               and set(spinoff_hits) <= {"international", "news"}
+              and not (
+                cs_root
+                and OTA_CALLSIGN_RE.match(cs_root)
+                and "news" in spinoff_hits
+              )
               and self._is_rare_specialty_brand(
                 a_toks, candidate_core, allowed_extra
               )
@@ -1351,14 +1714,21 @@ class ChannelMatcher:
               cand_score = 18.0 - 15.0 * len(spinoff_hits)
           elif not unknown_extras:
             cand_score = 60.0 + specificity_bonus - 1.5 * len(extra_tokens)
-          elif len(a_toks) == 1 and len(a_toks[0]) <= 3:
-            cand_score = 22.0 - 8.0 * len(unknown_extras)
+          elif len(a_toks) == 1:
+            if candidate_core[0] != a_toks[0] and candidate_core[0] not in (
+              allowed_extra | BROADCAST_WRAPPER_TOKENS
+            ):
+              cand_score = 20.0 - 6.0 * len(unknown_extras)
+            else:
+              cand_score = 36.0 + specificity_bonus - 8.0 * len(unknown_extras)
           else:
             cand_score = 48.0 + specificity_bonus - 6.0 * len(unknown_extras)
 
+          cand_score += legacy_adj
           if cand_score > best_alias_score:
             best_alias_score = cand_score
             best_alias_reason = f"phrase_alias:{alias_raw}"
+            used_legacy_alias = is_legacy
           continue
 
         cache_key = (a_toks, candidate_core)
@@ -1374,13 +1744,25 @@ class ChannelMatcher:
           )
           if edit_cache is not None:
             edit_cache[cache_key] = edit_sim
+        if (
+          rank_idx > 0
+          and len(a_toks) == 1
+          and alias_raw.isupper()
+          and len(a_toks[0]) >= 4
+          and edit_sim < 0.95
+        ):
+          edit_sim = 0.0
         if edit_sim >= 0.78:
           cand_score = (
-            45.0 + 17.0 * ((edit_sim - 0.78) / 0.22) + specificity_bonus * 0.75
+            45.0
+            + 17.0 * ((edit_sim - 0.78) / 0.22)
+            + specificity_bonus * 0.75
+            + legacy_adj
           )
           if cand_score > best_alias_score:
             best_alias_score = cand_score
             best_alias_reason = f"edit_alias:{alias_raw}({edit_sim:.2f})"
+            used_legacy_alias = is_legacy
           continue
 
         alias_set = set(a_toks)
@@ -1389,8 +1771,14 @@ class ChannelMatcher:
         c_nums = {t for t in cand_set if DECADE_OR_NUM_RE.match(t)}
         if a_nums != c_nums:
           continue
+        dropped_spinoffs_sub = (alias_set - cand_set) & SPINOFF_MODIFIER_TOKENS
+        allow_rare_intl_sub = dropped_spinoffs_sub <= {
+          "international"
+        } and self._is_rare_specialty_brand(
+          a_toks, candidate_core, allowed_extra
+        )
         if ((cand_set - alias_set) & effective_spinoff_tokens) or (
-          (alias_set - cand_set) & SPINOFF_MODIFIER_TOKENS
+          dropped_spinoffs_sub and not allow_rare_intl_sub
         ):
           continue
 
@@ -1407,6 +1795,14 @@ class ChannelMatcher:
           and _is_ordered_subsequence(candidate_core, a_toks)
           and q_idf > 0.0
           and (ov_idf / q_idf) >= 0.38
+        ) or (
+          len(candidate_core) == 1
+          and len(candidate_core[0]) >= 5
+          and len(a_toks) >= 2
+          and candidate_core[0] == a_toks[0]
+          and candidate_core[0] not in allowed_extra
+          and q_idf > 0.0
+          and (ov_idf / q_idf) >= 0.45
         ):
           distinctive_cand = cand_set - allowed_extra
           dropped_distinctive = (alias_set - cand_set) - allowed_extra
@@ -1425,13 +1821,17 @@ class ChannelMatcher:
             )
             if max_kept_idf + 0.6 >= max_dropped_idf:
               cand_score = (
-                46.0 + 10.0 * (ov_idf / q_idf) + specificity_bonus * 0.5
+                46.0
+                + 10.0 * (ov_idf / q_idf)
+                + specificity_bonus * 0.5
+                + legacy_adj
               )
               if cand_score > best_alias_score:
                 best_alias_score = cand_score
                 best_alias_reason = (
                   f"subseq_alias:{alias_raw}({ov_idf / q_idf:.2f})"
                 )
+                used_legacy_alias = is_legacy
         elif (
           len(candidate_core) == 1
           and len(candidate_core[0]) >= 3
@@ -1446,12 +1846,13 @@ class ChannelMatcher:
           if missing_distinctive and all(
             len(tok) >= 3 and tok in epg_norm for tok in missing_distinctive
           ):
-            cand_score = 56.0 + specificity_bonus * 0.75
+            cand_score = 56.0 + specificity_bonus * 0.75 + legacy_adj
             if cand_score > best_alias_score:
               best_alias_score = cand_score
               best_alias_reason = f"epg_acronym_alias:{alias_raw}"
+              used_legacy_alias = is_legacy
 
-    return best_alias_score, best_alias_reason
+    return best_alias_score, best_alias_reason, used_legacy_alias
 
   @staticmethod
   def _score_regional_and_language_alignment(
@@ -1460,17 +1861,52 @@ class ChannelMatcher:
     channel: LineupChannel,
     target_regions: set[str],
     alias_text_low: str | None = None,
+    is_local: bool = False,
+    has_direct_callsign: bool = False,
   ) -> tuple[float, list[str]]:
     """Signal D: Score metro, region, timezone, and language alignment."""
     delta = 0.0
     notes: list[str] = []
 
-    for metro in _ALL_METRO_KEYS:
-      if metro in target_regions and metro in prep.regions:
+    eff_alias_low = (
+      alias_text_low
+      if alias_text_low is not None
+      else " ".join(channel.aliases).lower()
+    )
+    alias_raw_toks = set(_tokenize_raw(eff_alias_low))
+    target_metros = {m for m in _ALL_METRO_KEYS if m in target_regions}
+    stream_metros = {m for m in _ALL_METRO_KEYS if m in prep.regions}
+    alias_mentions_stream_metro = bool(stream_metros & alias_raw_toks) or (
+      "quebeccity" in stream_metros and "quebec city" in eff_alias_low
+    )
+    if is_local:
+      for metro in target_metros & stream_metros:
         delta += 24.0
         notes.append(f"region:{metro}")
+      if (
+        not has_direct_callsign
+        and stream_metros
+        and not (target_metros & stream_metros)
+        and not alias_mentions_stream_metro
+      ):
+        delta -= 45.0
+        notes.append("penalty:wrong_metro")
+    else:
+      unexpected_cities = (
+        set(prep.core_tokens) & METRO_CITY_TOKENS
+      ) - alias_raw_toks
+      if unexpected_cities:
+        delta -= 12.0
+        notes.append("penalty:unexpected_metro_feed")
+
     for sub in _ALL_SUBREGION_KEYS:
       if sub in target_regions and sub in prep.regions:
+        if sub == "qc" and not (
+          channel.language == "fr"
+          or "quebec" in eff_alias_low
+          or "qc" in alias_raw_toks
+        ):
+          continue
         delta += 16.0
         notes.append(f"region:{sub}")
     if "ca" in target_regions and "ca" in prep.regions:
@@ -1505,7 +1941,7 @@ class ChannelMatcher:
       and "qc" not in prep.regions
       and "ca" not in prep.regions
     ):
-      delta -= 28.0
+      delta -= 40.0
       notes.append("penalty:france_feed")
     elif (
       "us" in prep.prefix_regions
@@ -1514,12 +1950,14 @@ class ChannelMatcher:
     ):
       delta -= 18.0
       notes.append("penalty:us_feed_for_ca_only")
+    elif (
+      "ca" in prep.prefix_regions
+      and "ca" not in target_regions
+      and "us" not in prep.regions
+    ):
+      delta -= 18.0
+      notes.append("penalty:ca_feed_for_us_only")
 
-    eff_alias_low = (
-      alias_text_low
-      if alias_text_low is not None
-      else " ".join(channel.aliases).lower()
-    )
     prefers_west = "west" in target_regions or any(
       w in eff_alias_low for w in ("west", "pacific")
     )
@@ -1545,14 +1983,40 @@ class ChannelMatcher:
       notes.append("penalty:timeshift")
 
     if channel.language == "fr":
-      if {"fr", "francais", "french", "qc", "quebec"} & prep.full_tokens:
-        delta += 5.0
+      if {
+        "fr",
+        "francais",
+        "french",
+        "qc",
+        "quebec",
+        "cafr",
+        "frca",
+      } & prep.full_tokens:
+        delta += 6.0
+        notes.append("lang:fr")
       elif {"en", "english", "caen", "enca"} & prep.full_tokens:
-        delta -= 15.0
-    elif channel.language == "en" and (
-      {"fr", "francais", "french", "cafr", "frca"} & prep.full_tokens
-    ):
-      delta -= 15.0
+        delta -= 26.0
+    elif channel.language == "en":
+      if {"en", "english", "caen", "enca"} & prep.full_tokens:
+        delta += 6.0
+        notes.append("lang:en")
+      elif {
+        "fr",
+        "francais",
+        "french",
+        "cafr",
+        "frca",
+        "es",
+        "espanol",
+        "spanish",
+      } & prep.full_tokens:
+        delta -= 26.0
+    elif channel.language == "es":
+      if {"es", "espanol", "spanish", "latino", "mx"} & prep.full_tokens:
+        delta += 8.0
+        notes.append("lang:es")
+      elif {"en", "english", "fr", "francais", "french"} & prep.full_tokens:
+        delta -= 26.0
 
     return delta, notes
 
@@ -1575,6 +2039,7 @@ class ChannelMatcher:
     cs_root: str | None = None,
     tvg_compact: str | None = None,
     alias_text_low: str | None = None,
+    primary_init_forms: AbstractSet[str] | None = None,
   ) -> tuple[float, list[str], bool]:
     score = 0.0
     reasons: list[str] = []
@@ -1585,7 +2050,10 @@ class ChannelMatcher:
       allowed_extra,
       effective_spinoff_tokens,
       has_direct_callsign,
+      has_epg_callsign,
       has_ota_tail_brand,
+      allow_callsign_only,
+      is_local,
       cand_cores,
     ) = self._build_identity_context(
       prep=prep,
@@ -1594,23 +2062,57 @@ class ChannelMatcher:
       target_regions=target_regions,
       ch_name_toks=ch_name_toks,
       cs_root=cs_root,
+      alias_text_low=alias_text_low,
     )
 
-    best_alias_score, best_alias_reason = self._score_alias_identity(
-      prep=prep,
-      alias_specs=alias_specs,
-      cand_cores=cand_cores,
-      allowed_extra=allowed_extra,
-      effective_spinoff_tokens=effective_spinoff_tokens,
-      cs_root=eff_cs_root,
-      callsign_tok=callsign_tok,
-      has_direct_callsign=has_direct_callsign,
-      edit_cache=edit_cache,
-      seq_cache=seq_cache,
+    eff_ch_toks = (
+      tuple(ch_name_toks)
+      if ch_name_toks is not None
+      else tuple(
+        _strip_quality_tokens(_tokenize_raw(channel.name, split_alnum=True))
+      )
+    )
+    primary_brand_toks = frozenset(eff_ch_toks) - allowed_extra - {"+", "&"}
+    if primary_init_forms is None:
+      init_words = [
+        w
+        for w in eff_ch_toks
+        if w and w[0].isalpha() and w not in INITIALISM_SKIP_WORDS
+      ]
+      init_all = "".join(w[0] for w in init_words)
+      head_words = [
+        w
+        for w in init_words
+        if w not in {"channel", "network", "television", "tv", "canada", "usa"}
+      ]
+      init_head = "".join(w[0] for w in head_words)
+      primary_init_forms = {
+        form
+        for form in (init_all, init_head, f"{init_head}tv" if init_head else "")
+        if form
+      }
+
+    best_alias_score, best_alias_reason, used_legacy_alias = (
+      self._score_alias_identity(
+        prep=prep,
+        alias_specs=alias_specs,
+        cand_cores=cand_cores,
+        allowed_extra=allowed_extra,
+        effective_spinoff_tokens=effective_spinoff_tokens,
+        cs_root=eff_cs_root,
+        callsign_tok=callsign_tok,
+        has_direct_callsign=has_direct_callsign,
+        primary_brand_toks=primary_brand_toks,
+        primary_init_forms=primary_init_forms,
+        edit_cache=edit_cache,
+        seq_cache=seq_cache,
+      )
     )
     if best_alias_score > 0:
       score += best_alias_score
       reasons.append(best_alias_reason)
+      if used_legacy_alias:
+        reasons.append("legacy_alias")
 
     # Signal B: Native Guide Data (EPG) preference.
     has_name_or_callsign = (
@@ -1620,8 +2122,13 @@ class ChannelMatcher:
     if (
       prep.epg_id_lower
       and has_name_or_callsign
+      and _epg_tld_matches_target(
+        prep.epg_id_lower,
+        target_regions,
+        channel_language=channel.language,
+      )
       and (
-        has_direct_callsign
+        has_epg_callsign
         or _is_plausible_native_epg(
           prep.epg_id_lower,
           tvg_id_lower=tvg_id_lower,
@@ -1629,15 +2136,35 @@ class ChannelMatcher:
           alias_specs=alias_specs,
           epg_compact=prep.epg_compact,
           tvg_compact=tvg_compact,
+          target_regions=None,
         )
       )
     ):
       has_native_epg = True
-      if (tvg_id_lower and prep.epg_id_lower == tvg_id_lower) or (
-        eff_cs_root
-        and len(eff_cs_root) >= 3
-        and epg_stem in {callsign_tok, eff_cs_root}
-      ):
+      has_exact_id_match = bool(
+        (tvg_id_lower and prep.epg_id_lower == tvg_id_lower)
+        or (
+          eff_cs_root
+          and len(eff_cs_root) >= 3
+          and epg_stem in {callsign_tok, eff_cs_root}
+        )
+      )
+      has_lang_conflict = (
+        channel.language == "en"
+        and bool(
+          {"fr", "francais", "french", "cafr", "frca"} & prep.full_tokens
+        )
+      ) or (
+        channel.language == "fr"
+        and bool({"en", "english", "caen", "enca"} & prep.full_tokens)
+      )
+      if used_legacy_alias and not has_exact_id_match:
+        score += 12.0
+        reasons.append(f"native_epg_legacy:{prep.stream.epg_channel_id}")
+      elif has_lang_conflict:
+        score += 12.0
+        reasons.append(f"native_epg_lang_conflict:{prep.stream.epg_channel_id}")
+      elif has_exact_id_match:
         score += 32.0
         reasons.append(f"native_epg_exact:{prep.stream.epg_channel_id}")
       else:
@@ -1645,7 +2172,9 @@ class ChannelMatcher:
         reasons.append(f"native_epg:{prep.stream.epg_channel_id}")
 
     # Signal C: Local Station Callsign Match.
-    if has_direct_callsign or has_ota_tail_brand:
+    if (has_direct_callsign or has_ota_tail_brand) and (
+      best_alias_score > 0 or allow_callsign_only
+    ):
       score += 56.0 if best_alias_score == 0 else 18.0
       reasons.append(f"callsign:{channel.callsign}")
 
@@ -1658,6 +2187,8 @@ class ChannelMatcher:
       channel=channel,
       target_regions=target_regions,
       alias_text_low=alias_text_low,
+      is_local=is_local,
+      has_direct_callsign=has_direct_callsign or has_ota_tail_brand,
     )
     score += reg_delta
     reasons.extend(reg_notes)

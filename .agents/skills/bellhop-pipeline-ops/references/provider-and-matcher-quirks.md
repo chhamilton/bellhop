@@ -1,14 +1,15 @@
 # Provider Wire Formats & Matcher Scoring Reference
 
 ## 1. `ChannelMatcher` Scoring Summary (`src/bellhop/pipeline/matcher.py` & `matcher_vocab.py`)
-- **Hard disqualifiers:** Category banners, `24/7`, `PPV`, `VOD`, `catchup`, `18+`/`XXX`, `audio only` (note: `Adult Swim` and `Radio-Canada` are explicitly whitelisted), generic Gracenote barker/origination placeholders (`EPG Local Origination`, `Local Origination`, `PPV Barker`), per-channel `exclude` phrases, identity baseline `< 40.0`, or total score `< 45.0`.
+- **Hard disqualifiers:** Category banners, `24/7`, `PPV`, `VOD`, `catchup`, `18+`/`XXX`, `audio only` (note: `Adult Swim` and `Radio-Canada` are explicitly whitelisted), generic Gracenote/provider barker/origination placeholders (`EPG Local Origination`, `Local Origination`, `Local Programming`, `PPV Barker`, `Barker Channel`, `VOD Entry Point`, `Time Shifting Information`, `On Demand`/`Sur Demande`, numeric `DITV`/`DTV`/`DT`/`DIRECTV` slots, infomercial barkers like `As Seen on TV`/`Hottest Products`), per-channel `exclude` phrases, identity baseline `< 40.0`, or total score `< 45.0`.
 - **Additive signals:**
   - Manual pin (`pinned_streams`): `1000.0`
-  - Exact core alias match: `+65.0` to `+69.0` (`+60.0` phrase match with benign qualifiers; heavy `-15.0` penalty per unrequested spin-off modifier like `2`, `Plus`, `Sci-Fi`, `West`, `Toronto`)
-  - Plausible native EPG (`_is_plausible_native_epg`): `+32.0` (exact `tvg_id`) or `+22.0` (verified name/callsign match)
-  - Callsign token (`CBFT`, `CFCF`, `WVNY`): `+18.0` (`+56.0` if callsign-only match)
-  - Regional alignment: Configured city FSA `+24`, sub-region `+16`, Canada `+12`, US `+12`, East TZ `+5`, FR hint `+5` (penalties: Foreign `-45`, UK `-40`, out-of-region francophone `-28`, unrequested West `-22`, timeshift `+1/+2` `-18`)
-  - Quality tier: `4K` `+15`, `FHD/1080p` `+14`, `RAW/60fps` `+11` (or `+4` bonus), `HD` `+10` (category HD `+5.5`), `HEVC` `+2`, `SD` `-8`, `(BK)/Backup` `-10`
+  - Exact core alias match: `+65.0` to `+69.0` (`+60.0` phrase match with benign qualifiers; `-15.0` per unrequested spin-off modifier like `2`, `Plus`, `Sci-Fi`, `West`, `Toronto`; `-15.0` `legacy_alias` penalty on rebranded secondary aliases such as `MSNBC` -> `MS NOW` or `HBO2` -> `HBO Hits`, plus hysteresis bypass via `escaping_legacy_alias` when upgrading to current branding)
+  - Plausible native EPG (`_is_plausible_native_epg` with `_epg_tld_matches_target` for `.ca`/`.fr`/`.uk`): `+32.0` (exact `tvg_id`/callsign), `+22.0` (verified name/callsign match), or `+12.0` (`native_epg_legacy` / `native_epg_lang_conflict`)
+  - Callsign token (`CBFT`, `CFCF`, `WVNY`): `+18.0` (`+56.0` when `allow_callsign_only` holds, gated so OTA `.2`/`.3` diginets cannot claim primary network feeds via shared parent callsign)
+  - Regional & language alignment: local/OTA metro match `+24`, cross-metro wrong-feed penalty `-45` (when `not has_direct_callsign`), national unexpected-metro `-12`; sub-region `+16` (`qc` gated on FR or explicit QC alias), Canada `+12` (`+6` secondary), US `+12` (`+5` secondary), UK `+8`; TZ East `+5` / unrequested West `-22` (or West `+8` / East `-12` when West requested); timeshift `+1/+2/+3` `-18`; prefixes Foreign `-45`, UK `-40`, France `-40`, US-for-CA-only `-18`, CA-for-US-only `-18`; language hints EN `+6`, FR `+6`, ES `+8`, explicit EN/FR conflict `-26`
+  - Quality tier: `4K` `+15`, `FHD/1080p` `+14`, `HD` `+10` (category HD `+5.5`), `RAW` `+9` (`hd` tier), `60fps`/`59fps` `+3` (category `+2`), `HEVC` `+2`, `SD` `-8`, `(BK)/Backup` `-10`, FAST platform prefix (`Pluto`, `Plex`, `Roku`, `Tubi`, etc.) `-6`
+- **Multi-lineup 2-stage consensus (`_match_multi_lineup_consensus`):** Matches each lineup independently in Stage 1 (`ChannelMatcher.with_pins`, per-lineup regions and sibling exclusions) and merges per `channel_id` in Stage 2 with `+4.0 * (lineups - 1)` consensus bonus, `+3.5 * min(other_top_lineups, 2)` overlap bonus, and `+2.5` prior-validated bonus (omitted on `legacy_alias` incumbents).
 
 ## 2. Schedules Direct / Gracenote SD-JSON Wire Format (`src/bellhop/epg/sd_client.py` & `src/bellhop/pipeline/providers/schedules_direct.py`)
 Base URL: `https://json.schedulesdirect.org/20141201`

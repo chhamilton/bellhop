@@ -1,15 +1,11 @@
 """2D `(Language x Genre)` Shannon self-information dial segmentation.
 
-Assigns strictly dial-contiguous channel groups by labeling each channel slot
-with an
-empirical `(language, genre)` leaf from `iptv-org` (with whole-word fallback
-when
-`iptv-org` omits categories), computing Shannon self-information `I(u) = -log2
-P(u)`
-over the lineup's own language and genre distributions (zero market hardcoding),
-and
-solving the exact 1D Minimum Description Length (MDL) dynamic program along the
-dial.
+Assigns strictly dial-contiguous channel groups by labeling each slot with an
+empirical `(language, genre)` leaf from `iptv-org` (falling back to whole-word
+title matching when needed), computing Shannon self-information
+`I(u) = -log2 P(u)` over the lineup's own distributions (zero market
+hardcoding), and solving the exact 1D Minimum Description Length (MDL) dynamic
+program along the dial.
 """
 
 from __future__ import annotations
@@ -21,11 +17,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from bellhop.common.dial import dial_major, dial_sort_key
+from bellhop.common.text_utils import compact_alnum, dedupe_casefold
 from bellhop.pipeline.iptv_org import (
   IptvOrgIndex,
   normalize_country_iso2,
-  normalize_lookup_key,
 )
+from bellhop.pipeline.matcher_vocab import PAREN_CITY_RE
 from bellhop.pipeline.models import LineupChannel
 
 MACRO_GENRE_MAP: dict[str, str] = {
@@ -153,8 +150,7 @@ SPORTS_OVERFLOW_RE = re.compile(
   re.IGNORECASE,
 )
 
-# Whole-word fallback rules applied ONLY when `iptv-org` lacks category tags for
-# a slot
+# Whole-word fallback applied only when `iptv-org` lacks category tags
 WORD_GENRE_FALLBACK: tuple[tuple[re.Pattern[str], str], ...] = (
   (SPORTS_OVERFLOW_RE, "sports_overflow"),
   (
@@ -173,7 +169,7 @@ WORD_GENRE_FALLBACK: tuple[tuple[re.Pattern[str], str], ...] = (
   ),
   (
     re.compile(
-      r"\b(?:news|nouvelles|cnn|hln| fox\s+business|rdi|lcn|cp24|cnbc|msnbc|bloomberg|weather|meteo|meteomedia|legislature|assemblee|parliament|c-span|cspan|cpac|qub|euronews|france\s*24|al\s+jazeera)\b",
+      r"\b(?:news|nouvelles|cnn|hln|fox\s+business|rdi|lcn|cp24|cnbc|msnbc|bloomberg|weather|meteo|meteomedia|legislature|assemblee|parliament|c-span|cspan|cpac|qub|euronews|france\s*24|al\s+jazeera)\b",
       re.IGNORECASE,
     ),
     "news",
@@ -222,8 +218,6 @@ WORD_GENRE_FALLBACK: tuple[tuple[re.Pattern[str], str], ...] = (
   ),
 )
 
-PAREN_GROUP_RE = re.compile(r"\(([^()]+)\)")
-
 
 @dataclass(slots=True)
 class ChannelTaxonomyLeaf:
@@ -255,8 +249,6 @@ def _normalize_iso3_lang(lang: str | None) -> str | None:
   low = lang.strip().lower()
   if not low:
     return None
-  if low == "intl_hint":
-    return "INTL_HINT"
   if low in ISO1_TO_ISO3_LANG:
     return ISO1_TO_ISO3_LANG[low]
   if low in ISO3_TO_ISO1_LANG:
@@ -272,20 +264,6 @@ def _fallback_genre_from_title(name: str, callsign: str | None) -> str | None:
   return None
 
 
-def _dedupe_preserve_order(items: Sequence[str]) -> list[str]:
-  seen: set[str] = set()
-  out: list[str] = []
-  for raw in items:
-    cleaned = " ".join(raw.split()).strip()
-    if not cleaned:
-      continue
-    k = cleaned.casefold()
-    if k not in seen:
-      seen.add(k)
-      out.append(cleaned)
-  return out
-
-
 def build_channel_leaves_and_enrich(
   channels: Sequence[LineupChannel],
   *,
@@ -295,7 +273,7 @@ def build_channel_leaves_and_enrich(
 ) -> list[ChannelTaxonomyLeaf]:
   """Enrich `LineupChannel` via `iptv-org` and build taxonomy leaves."""
   iso2_country = normalize_country_iso2(country)
-  market_city_norm = normalize_lookup_key(market.split(",", 1)[0])
+  market_city_norm = compact_alnum(market.split(",", 1)[0])
   leaves: list[ChannelTaxonomyLeaf] = []
 
   for ch in channels:
@@ -341,48 +319,61 @@ def build_channel_leaves_and_enrich(
     if SPORTS_OVERFLOW_RE.search(ch.name):
       leaf_genre = "sports_overflow"
 
-    if match is not None:
+    if match is not None and iptv_org_index is not None:
       info = match.channel
       if (
         match.was_replaced
         or not ch.tvg_id
-        or (iptv_org_index is not None and not iptv_org_index.has_id(ch.tvg_id))
+        or not iptv_org_index.has_id(ch.tvg_id)
       ):
         ch.tvg_id = info.channel_id
 
-      # Add active canonical name & alt_names whenever fuzzy station match
-      # succeeded
-      # (skipping generic US parent-network fallbacks on local affiliate slots
-      # like "ABC (Burlington)")
-      ch_base_norm = normalize_lookup_key(PAREN_GROUP_RE.sub("", ch.name))
+      # Add canonical name & alt_names on fuzzy station match (skipping US
+      # parent-network fallbacks on local slots like "ABC (Burlington)").
+      ch_base_norm = compact_alnum(PAREN_CITY_RE.sub("", ch.name))
       us_generic_networks = {"abc", "cbs", "nbc", "fox", "pbs", "cw", "thecw"}
-      feed_city = (
-        iptv_org_index.feed_city_for_callsign(ch.callsign)
-        if iptv_org_index is not None
-        else None
-      )
-      # Upgrade bare OTA callsign titles ("CBFT" -> "ICI Radio-Canada Télé
-      # (Montreal)")
+      feed_city = iptv_org_index.feed_city_for_callsign(ch.callsign)
+      # Upgrade bare OTA callsigns ("CBFT" -> "ICI Radio-Canada Télé (MTL)")
       if (
         ch.callsign
         and (
-          ch_base_norm == normalize_lookup_key(ch.callsign)
-          or normalize_lookup_key(ch.name)
-          == normalize_lookup_key(f"{info.name} {ch.callsign}")
+          ch_base_norm == compact_alnum(ch.callsign)
+          or compact_alnum(ch.name)
+          == compact_alnum(f"{info.name} {ch.callsign}")
         )
-        and normalize_lookup_key(info.name) != ch_base_norm
-        and normalize_lookup_key(info.name) not in us_generic_networks
+        and compact_alnum(info.name) != ch_base_norm
+        and compact_alnum(info.name) not in us_generic_networks
+        and info.country in {iso2_country, "US", "FR"}
       ):
         qual = feed_city or ch.callsign
         ch.name = f"{info.name} ({qual})"
-        ch_base_norm = normalize_lookup_key(info.name)
+        ch_base_norm = compact_alnum(info.name)
+      matched_iso1 = (
+        ISO3_TO_ISO1_LANG.get(info.languages[0]) if info.languages else None
+      )
+      name_low = ch.name.lower()
+      has_domestic_lang_hint = any(
+        w in name_low
+        for w in ("english", "canada", "canadian", "usa", "francais", "french")
+      )
+      lang_conflicts = (
+        matched_iso1 is not None
+        and matched_iso1 != ch.language
+        and (
+          ch.language != "en" or has_domestic_lang_hint or info.country == "FR"
+        )
+      )
+      allow_alias_import = not lang_conflicts and (
+        info.country in {iso2_country, "US"}
+        or (info.country == "FR" and ch.language == "fr")
+      )
       if match.was_replaced or (
-        match.similarity >= 0.78 and ch_base_norm not in us_generic_networks
+        ch_base_norm not in us_generic_networks and allow_alias_import
       ):
         extra_aliases: list[str] = [info.name, *info.alt_names]
-        parens = PAREN_GROUP_RE.findall(ch.name)
+        parens = PAREN_CITY_RE.findall(ch.name)
         city_qual = feed_city or (parens[-1].strip() if parens else "")
-        if city_qual and normalize_lookup_key(city_qual) not in {
+        if city_qual and compact_alnum(city_qual) not in {
           "canada",
           "us",
           "usa",
@@ -395,11 +386,10 @@ def build_channel_leaves_and_enrich(
               extra_aliases.append(f"{base_alt} {city_qual}")
           if "ici" in info.name.lower():
             extra_aliases.append(f"ICI {city_qual}")
-        if iptv_org_index is not None:
-          extra_aliases = iptv_org_index.filter_active_aliases(
-            extra_aliases, primary_name=ch.name, country=iso2_country
-          )
-        ch.aliases = _dedupe_preserve_order([*ch.aliases, *extra_aliases])
+        extra_aliases = iptv_org_index.filter_active_aliases(
+          extra_aliases, primary_name=ch.name, country=iso2_country
+        )
+        ch.aliases = dedupe_casefold([*ch.aliases, *extra_aliases])
 
       if leaf_genre is None:
         valid_cats = [c for c in info.categories if c in MACRO_GENRE_MAP]
@@ -410,16 +400,12 @@ def build_channel_leaves_and_enrich(
           else (valid_cats[0] if valid_cats else None)
         )
 
-      if info.languages:
+      if info.languages and not lang_conflicts:
         lang_iso3 = info.languages[0]
-        # Update 2-letter channel language when `iptv-org` provides an explicit
-        # feed language
-        # (unless local slot explicitly identified French on a bilingual
-        # Canadian station)
+        # Update 2-letter channel language only when safe (avoid overwriting
+        # English Canadian/US channels with French/Russian foreign metadata).
         mapped_iso1 = ISO3_TO_ISO1_LANG.get(lang_iso3)
-        if mapped_iso1 and not (
-          ch.language == "fr" and info.country == "CA" and mapped_iso1 == "en"
-        ):
+        if mapped_iso1:
           ch.language = mapped_iso1
 
     if leaf_genre is None:
@@ -434,9 +420,9 @@ def build_channel_leaves_and_enrich(
     # Distinguish out-of-market regional/time-shift broadcast feeds from
     # in-market locals
     if leaf_genre == "general":
-      parens = PAREN_GROUP_RE.findall(ch.name)
+      parens = PAREN_CITY_RE.findall(ch.name)
       if parens and market_city_norm:
-        city_tok = normalize_lookup_key(parens[-1])
+        city_tok = compact_alnum(parens[-1])
         if (
           city_tok
           and city_tok != market_city_norm

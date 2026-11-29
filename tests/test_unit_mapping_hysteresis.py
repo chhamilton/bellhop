@@ -2,14 +2,29 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
+from bellhop.config import AppConfig, LineupConfig, StateConfig
+from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.mapping_state import (
   CandidateRecord,
   ChannelMappingSlot,
+  MappingDocument,
+  MappingUpdateSummary,
   _reconcile_single_slot,
+  load_stream_probe_cache,
+  merge_lineups_unique_channels,
+  reconcile_rough_mapping,
+  save_stream_probe_cache,
 )
-from bellhop.pipeline.models import LineupChannel
+from bellhop.pipeline.models import (
+  LineupChannel,
+  ProbeResult,
+  XtreamAccountInfo,
+  XtreamStream,
+)
+from bellhop.xtream.client import XtreamCatalog
 
 
 def _rds_channel() -> LineupChannel:
@@ -172,24 +187,6 @@ def test_mapping_summary_roundtrip_west_merge_probe_redaction_and_pin_cleanup(
   tmp_path: Path,
 ) -> None:
   """Verify summary persistence, merge, probe redaction, and pin cleanup."""
-  import json
-
-  from bellhop.config import AppConfig, LineupConfig, StateConfig
-  from bellhop.pipeline.lineup_loader import CableLineup
-  from bellhop.pipeline.mapping_state import (
-    MappingDocument,
-    MappingUpdateSummary,
-    merge_lineups_unique_channels,
-    reconcile_rough_mapping,
-    save_stream_probe_cache,
-  )
-  from bellhop.pipeline.models import (
-    ProbeResult,
-    XtreamAccountInfo,
-    XtreamStream,
-  )
-  from bellhop.xtream.client import XtreamCatalog
-
   # 1. `MappingDocument.last_summary` round-trips cleanly
   doc = MappingDocument(
     last_summary=MappingUpdateSummary(
@@ -278,6 +275,55 @@ def test_mapping_summary_roundtrip_west_merge_probe_redaction_and_pin_cleanup(
   raw_probes = probe_path.read_text(encoding="utf-8")
   assert "super_secret_pw" not in raw_probes
   assert json.loads(raw_probes)["probes"]["501"]["ok"] is False
+  loaded_probes = load_stream_probe_cache(probe_path)
+  assert (
+    501 in loaded_probes and "super_secret_pw" not in loaded_probes[501].url
+  )
+  corrupt_probe_probe = tmp_path / "corrupt_probes.json"
+  corrupt_probe_probe.write_text("{bad json", encoding="utf-8")
+  assert load_stream_probe_cache(corrupt_probe_probe) == {}
+
+  # v1 `"slots"` sharing canonical `channel_id` keep strongest status + pins
+  merged_v1 = MappingDocument.from_dict(
+    {
+      "schema_version": 1,
+      "slots": {
+        "108": {
+          "chno": 108,
+          "name": "TSN",
+          "group": "Sports",
+          "tvg_id": "TSN.ca",
+          "pinned_stream_id": 41,
+          "preferred_stream_id": 41,
+          "preferred_source": "rough_match",
+          "candidates": [
+            {"stream_id": 41, "name": "CA: TSN SD", "score": 80.0}
+          ],
+        },
+        "1108": {
+          "chno": 1108,
+          "sd_chno": 108,
+          "name": "TSN HD",
+          "group": "Sports",
+          "tvg_id": "TSN.ca",
+          "preferred_stream_id": 42,
+          "preferred_source": "validated",
+          "candidates": [
+            {
+              "stream_id": 42,
+              "name": "CA: TSN FHD",
+              "score": 95.0,
+              "validation_status": "valid",
+            }
+          ],
+        },
+      },
+    }
+  )
+  assert len(merged_v1.channels) == 1
+  tsn_slot = next(iter(merged_v1.channels.values()))
+  assert tsn_slot.pinned_stream_id == 41
+  assert tsn_slot.preferred_stream_id == 42
 
   # 4. Per-lineup pin isolation + clearing removed zombie pins from YAML
   ch_lu1 = LineupChannel(

@@ -348,6 +348,19 @@ accounts:
     _load_yaml_dict(list_yaml)
   assert find_project_root(nested_cfg) == nested
 
+  locked_parent = tmp_path / "locked_root"
+  locked_data = locked_parent / "data"
+  locked_etc = locked_parent / "etc"
+  locked_data.mkdir(parents=True)
+  locked_etc.mkdir(parents=True)
+  locked_cfg = locked_etc / "config.yaml"
+  locked_cfg.write_text("credentials_file: creds.yaml\n", encoding="utf-8")
+  locked_data.chmod(0o000)
+  try:
+    assert find_project_root(locked_cfg) == locked_etc.resolve()
+  finally:
+    locked_data.chmod(0o700)
+
   init_cfg = AppConfig(project_root=nested, config_file=nested_cfg)
   mgr_init = ConfigManager(initial_config=init_cfg)
   assert mgr_init.target_path == nested_cfg.resolve()
@@ -527,7 +540,7 @@ async def test_auth_revocations_grace_window_and_xtream_host_hardening(
 async def test_lineup_providers_and_pipeline_models_edge_cases(
   tmp_path: Path,
 ) -> None:
-  """Verify YAML/TVGuide/SD provider error/discovery paths and models."""
+  """Verify YAML and Schedules Direct provider errors, discovery, & models."""
   assert _opt_int(True) is None
   assert _opt_int("bad") is None
   assert _opt_int("42") == 42
@@ -1025,20 +1038,6 @@ async def test_remaining_validator_client_auth_and_postal_branches(
   def _sd_disc_handler(req: web.Request) -> web.Response:
     if req.path == "/token":
       return web.json_response({"code": 0, "token": "tok"})
-    if req.path == "/headends":
-      return web.json_response(
-        [
-          {
-            "headend": "HE1",
-            "transport": "Cable",
-            "location": "Montréal",
-            "lineups": [
-              {"lineup": "CAN-0001-X", "name": "Bell Fibe TV"},
-              {"lineup": "CAN-0002-X", "name": "Other Cable"},
-            ],
-          }
-        ]
-      )
     if req.path == "/lineups/CAN-0001-X":
       return web.json_response(
         {

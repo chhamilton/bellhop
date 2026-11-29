@@ -99,28 +99,38 @@ def _load_yaml_dict(path: Path) -> dict[str, Any]:
   return loaded
 
 
+def _has_project_markers(candidate: Path) -> bool:
+  """Return True if ``candidate`` holds workspace markers."""
+  if candidate == candidate.parent:
+    return False
+  try:
+    return (candidate / "data" / "lineups").is_dir() or (
+      candidate / "pyproject.toml"
+    ).is_file()
+  except OSError:
+    return False
+
+
 def find_project_root(config_path: Path | None = None) -> Path:
   """Locate the workspace/project root directory containing `data/lineups`."""
   if config_path is not None:
     cfg_dir = config_path.resolve().parent
     for candidate in (cfg_dir, *cfg_dir.parents):
-      if (candidate / "data" / "lineups").is_dir() or (
-        candidate / "pyproject.toml"
-      ).is_file():
+      if _has_project_markers(candidate):
         return candidate
     return cfg_dir
 
   cwd = Path.cwd().resolve()
   for candidate in (cwd, *cwd.parents):
-    if (candidate / "data" / "lineups").is_dir() or (
-      candidate / "pyproject.toml"
-    ).is_file():
+    if _has_project_markers(candidate):
       return candidate
   pkg_root = Path(__file__).resolve().parents[3]
-  return pkg_root if (pkg_root / "data" / "lineups").is_dir() else cwd
-
-
-_find_project_root = find_project_root
+  try:
+    if (pkg_root / "data" / "lineups").is_dir():
+      return pkg_root
+  except OSError:
+    pass
+  return cwd
 
 
 def resolve_config_targets(
@@ -136,7 +146,7 @@ def resolve_config_targets(
   if explicit_cfg is not None and not explicit_cfg.is_file():
     raise FileNotFoundError(f"Configuration file not found: {explicit_cfg}")
 
-  root = _find_project_root(explicit_cfg)
+  root = find_project_root(explicit_cfg)
   yaml_target = (
     explicit_cfg if explicit_cfg is not None else (root / "config.yaml")
   )

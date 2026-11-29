@@ -6,7 +6,7 @@ Covers:
     indentation, no tabs) plus tab-free verification across source files.
   - TypeScript `tsc --noEmit` strict checking and build-sync verification
     between `src/bellhop/web/frontend/*.ts` and `src/bellhop/web/static/*.js`.
-  - Node unit tests for `BellhopSettings` (`tests/frontend/prefs.test.mjs`).
+  - Node unit tests across all frontend suites (`tests/frontend/*.test.mjs`).
 """
 
 from __future__ import annotations
@@ -295,11 +295,24 @@ def test_no_personal_setup_identifiers_in_tracked_files() -> None:
     ".woff2",
   }
   user_handle = "ch" + "hamilton"
+  local_user = "c" + "hamilton"
   allowed_github_url = "github.com/" + user_handle + "/bellhop"
   forbidden_patterns: list[tuple[str, re.Pattern[str]]] = [
     ("personal host", re.compile("smooth" + "road", re.IGNORECASE)),
     ("local home path", re.compile("/home/" + user_handle, re.IGNORECASE)),
+    (
+      "local system home path",
+      re.compile("/home/" + local_user, re.IGNORECASE),
+    ),
     ("personal user token", re.compile(user_handle, re.IGNORECASE)),
+    (
+      "local username token",
+      re.compile(r"\b" + local_user + r"\b", re.IGNORECASE),
+    ),
+    (
+      "personal upstream user",
+      re.compile(r"\ba4c192" + r"27ede6\b", re.IGNORECASE),
+    ),
     (
       "personal tvguide ids",
       re.compile(r"\b(?:910000" + r"0607|916606" + r"0733)\b"),

@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 
+from bellhop.common.text_utils import strip_accents
 from bellhop.config import (
   AppConfig,
   IptvOrgConfig,
@@ -20,7 +21,6 @@ from bellhop.pipeline.iptv_org import (
   IptvOrgClient,
   IptvOrgError,
   IptvOrgIndex,
-  fold_latin_accents,
 )
 from bellhop.pipeline.lineup_retriever import retrieve_cable_lineup
 from bellhop.pipeline.matcher import ChannelMatcher
@@ -393,6 +393,8 @@ async def test_iptv_org_etag_conditional_cache_304_revalidation_and_lineup_regro
     )
     with pytest.raises(IptvOrgError):
       await empty_client.fetch_index(allow_offline_empty=False)
+    res_empty = await empty_client.fetch_index(allow_offline_empty=True)
+    assert res_empty.channels_status == "offline_empty"
 
 
 def test_closed_and_replaced_by_lifecycle_resolution() -> None:
@@ -511,328 +513,48 @@ def test_closed_and_replaced_by_lifecycle_resolution() -> None:
 def test_2d_language_genre_mdl_segmentation_across_bilingual_intl_and_french_majority() -> (
   None
 ):
+  dataset = [
+    ("RDS.ca", "RDS", "CA", "sports", "fra"),
+    ("RDS2.ca", "RDS 2", "CA", "sports", "fra"),
+    ("RDSInfo.ca", "RDS Info", "CA", "sports", "fra"),
+    ("TVASports.ca", "TVA Sports", "CA", "sports", "fra"),
+    ("Teletoon.ca", "Télétoon", "CA", "kids", "fra"),
+    ("Tiji.fr", "Tiji", "FR", "kids", "fra"),
+    ("Gulli.fr", "Gulli", "FR", "animation", "fra"),
+    ("SuperEcran1.ca", "Super Écran 1", "CA", "movies", "fra"),
+    ("SuperEcran2.ca", "Super Écran 2", "CA", "movies", "fra"),
+    ("SuperEcran3.ca", "Super Écran 3", "CA", "movies", "fra"),
+    ("Cinepop.ca", "Cinépop", "CA", "movies", "fra"),
+    ("DW.de", "Deutsche Welle", "DE", "news", "deu"),
+    ("AlJazeera.qa", "Al Jazeera Arabic", "QA", "news", "ara"),
+    ("NHKWorld.jp", "NHK World Japan", "JP", "news", "jpn"),
+    ("RTPA.es", "Canal 24 Horas", "ES", "news", "spa"),
+    ("RaiNews24.it", "Rai News 24", "IT", "news", "ita"),
+    ("Crave1.ca", "Crave 1", "CA", "movies", "eng"),
+    ("HBO1.ca", "HBO 1", "CA", "movies", "eng"),
+    ("Starz1.ca", "Starz 1", "CA", "movies", "eng"),
+    ("TCM.us", "Turner Classic Movies", "US", "classic", "eng"),
+    ("TSN1.ca", "TSN 1", "CA", "sports", "eng"),
+    ("TSN2.ca", "TSN 2", "CA", "sports", "eng"),
+    ("SN1.ca", "Sportsnet One", "CA", "sports", "eng"),
+    ("ESPN.us", "ESPN", "US", "sports", "eng"),
+    ("History.ca", "History", "CA", "documentary", "eng"),
+    ("NatGeo.us", "National Geographic", "US", "science", "eng"),
+    ("Smithsonian.ca", "Smithsonian Channel", "CA", "education", "eng"),
+    ("BBCEarth.ca", "BBC Earth", "CA", "documentary", "eng"),
+    ("YTV.ca", "YTV", "CA", "kids", "eng"),
+    ("Treehouse.ca", "Treehouse", "CA", "kids", "eng"),
+    ("CartoonNetwork.ca", "Cartoon Network", "CA", "animation", "eng"),
+    ("DisneyChannel.ca", "Disney Channel", "CA", "kids", "eng"),
+  ]
   idx = IptvOrgIndex.from_json_payloads(
     channels_raw=[
-      # French sports & kids & movies
-      {
-        "id": "RDS.ca",
-        "name": "RDS",
-        "country": "CA",
-        "categories": ["sports"],
-      },
-      {
-        "id": "RDS2.ca",
-        "name": "RDS 2",
-        "country": "CA",
-        "categories": ["sports"],
-      },
-      {
-        "id": "RDSInfo.ca",
-        "name": "RDS Info",
-        "country": "CA",
-        "categories": ["sports"],
-      },
-      {
-        "id": "TVASports.ca",
-        "name": "TVA Sports",
-        "country": "CA",
-        "categories": ["sports"],
-      },
-      {
-        "id": "Teletoon.ca",
-        "name": "Télétoon",
-        "country": "CA",
-        "categories": ["kids"],
-      },
-      {
-        "id": "Tiji.fr",
-        "name": "Tiji",
-        "country": "FR",
-        "categories": ["kids"],
-      },
-      {
-        "id": "Gulli.fr",
-        "name": "Gulli",
-        "country": "FR",
-        "categories": ["animation"],
-      },
-      {
-        "id": "SuperEcran1.ca",
-        "name": "Super Écran 1",
-        "country": "CA",
-        "categories": ["movies"],
-      },
-      {
-        "id": "SuperEcran2.ca",
-        "name": "Super Écran 2",
-        "country": "CA",
-        "categories": ["movies"],
-      },
-      {
-        "id": "SuperEcran3.ca",
-        "name": "Super Écran 3",
-        "country": "CA",
-        "categories": ["movies"],
-      },
-      {
-        "id": "Cinepop.ca",
-        "name": "Cinépop",
-        "country": "CA",
-        "categories": ["movies"],
-      },
-      # International news block (different minority languages, same genre =
-      # news!)
-      {
-        "id": "DW.de",
-        "name": "Deutsche Welle",
-        "country": "DE",
-        "categories": ["news"],
-      },
-      {
-        "id": "AlJazeera.qa",
-        "name": "Al Jazeera Arabic",
-        "country": "QA",
-        "categories": ["news"],
-      },
-      {
-        "id": "NHKWorld.jp",
-        "name": "NHK World Japan",
-        "country": "JP",
-        "categories": ["news"],
-      },
-      {
-        "id": "RTPA.es",
-        "name": "Canal 24 Horas",
-        "country": "ES",
-        "categories": ["news"],
-      },
-      {
-        "id": "RaiNews24.it",
-        "name": "Rai News 24",
-        "country": "IT",
-        "categories": ["news"],
-      },
-      # English majority blocks (Movies, Sports, Science, Kids, Audio)
-      {
-        "id": "Crave1.ca",
-        "name": "Crave 1",
-        "country": "CA",
-        "categories": ["movies"],
-      },
-      {
-        "id": "HBO1.ca",
-        "name": "HBO 1",
-        "country": "CA",
-        "categories": ["movies"],
-      },
-      {
-        "id": "Starz1.ca",
-        "name": "Starz 1",
-        "country": "CA",
-        "categories": ["movies"],
-      },
-      {
-        "id": "TCM.us",
-        "name": "Turner Classic Movies",
-        "country": "US",
-        "categories": ["classic"],
-      },
-      {
-        "id": "TSN1.ca",
-        "name": "TSN 1",
-        "country": "CA",
-        "categories": ["sports"],
-      },
-      {
-        "id": "TSN2.ca",
-        "name": "TSN 2",
-        "country": "CA",
-        "categories": ["sports"],
-      },
-      {
-        "id": "SN1.ca",
-        "name": "Sportsnet One",
-        "country": "CA",
-        "categories": ["sports"],
-      },
-      {
-        "id": "ESPN.us",
-        "name": "ESPN",
-        "country": "US",
-        "categories": ["sports"],
-      },
-      {
-        "id": "History.ca",
-        "name": "History",
-        "country": "CA",
-        "categories": ["documentary"],
-      },
-      {
-        "id": "NatGeo.us",
-        "name": "National Geographic",
-        "country": "US",
-        "categories": ["science"],
-      },
-      {
-        "id": "Smithsonian.ca",
-        "name": "Smithsonian Channel",
-        "country": "CA",
-        "categories": ["education"],
-      },
-      {
-        "id": "BBCEarth.ca",
-        "name": "BBC Earth",
-        "country": "CA",
-        "categories": ["documentary"],
-      },
-      {"id": "YTV.ca", "name": "YTV", "country": "CA", "categories": ["kids"]},
-      {
-        "id": "Treehouse.ca",
-        "name": "Treehouse",
-        "country": "CA",
-        "categories": ["kids"],
-      },
-      {
-        "id": "CartoonNetwork.ca",
-        "name": "Cartoon Network",
-        "country": "CA",
-        "categories": ["animation"],
-      },
-      {
-        "id": "DisneyChannel.ca",
-        "name": "Disney Channel",
-        "country": "CA",
-        "categories": ["kids"],
-      },
+      {"id": cid, "name": name, "country": country, "categories": [cat]}
+      for cid, name, country, cat, _lang in dataset
     ],
     feeds_raw=[
-      {"channel": "RDS.ca", "id": "M", "is_main": True, "languages": ["fra"]},
-      {"channel": "RDS2.ca", "id": "M", "is_main": True, "languages": ["fra"]},
-      {
-        "channel": "RDSInfo.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["fra"],
-      },
-      {
-        "channel": "TVASports.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["fra"],
-      },
-      {
-        "channel": "Teletoon.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["fra"],
-      },
-      {"channel": "Tiji.fr", "id": "M", "is_main": True, "languages": ["fra"]},
-      {"channel": "Gulli.fr", "id": "M", "is_main": True, "languages": ["fra"]},
-      {
-        "channel": "SuperEcran1.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["fra"],
-      },
-      {
-        "channel": "SuperEcran2.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["fra"],
-      },
-      {
-        "channel": "SuperEcran3.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["fra"],
-      },
-      {
-        "channel": "Cinepop.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["fra"],
-      },
-      {"channel": "DW.de", "id": "M", "is_main": True, "languages": ["deu"]},
-      {
-        "channel": "AlJazeera.qa",
-        "id": "M",
-        "is_main": True,
-        "languages": ["ara"],
-      },
-      {
-        "channel": "NHKWorld.jp",
-        "id": "M",
-        "is_main": True,
-        "languages": ["jpn"],
-      },
-      {"channel": "RTPA.es", "id": "M", "is_main": True, "languages": ["spa"]},
-      {
-        "channel": "RaiNews24.it",
-        "id": "M",
-        "is_main": True,
-        "languages": ["ita"],
-      },
-      {
-        "channel": "Crave1.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["eng"],
-      },
-      {"channel": "HBO1.ca", "id": "M", "is_main": True, "languages": ["eng"]},
-      {
-        "channel": "Starz1.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["eng"],
-      },
-      {"channel": "TCM.us", "id": "M", "is_main": True, "languages": ["eng"]},
-      {"channel": "TSN1.ca", "id": "M", "is_main": True, "languages": ["eng"]},
-      {"channel": "TSN2.ca", "id": "M", "is_main": True, "languages": ["eng"]},
-      {"channel": "SN1.ca", "id": "M", "is_main": True, "languages": ["eng"]},
-      {"channel": "ESPN.us", "id": "M", "is_main": True, "languages": ["eng"]},
-      {
-        "channel": "History.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["eng"],
-      },
-      {
-        "channel": "NatGeo.us",
-        "id": "M",
-        "is_main": True,
-        "languages": ["eng"],
-      },
-      {
-        "channel": "Smithsonian.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["eng"],
-      },
-      {
-        "channel": "BBCEarth.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["eng"],
-      },
-      {"channel": "YTV.ca", "id": "M", "is_main": True, "languages": ["eng"]},
-      {
-        "channel": "Treehouse.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["eng"],
-      },
-      {
-        "channel": "CartoonNetwork.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["eng"],
-      },
-      {
-        "channel": "DisneyChannel.ca",
-        "id": "M",
-        "is_main": True,
-        "languages": ["eng"],
-      },
+      {"channel": cid, "id": "M", "is_main": True, "languages": [lang]}
+      for cid, _name, _country, _cat, lang in dataset
     ],
   )
 
@@ -948,9 +670,9 @@ def test_2d_language_genre_mdl_segmentation_across_bilingual_intl_and_french_maj
 
 
 def test_latin_accent_ligature_folding_and_corpus_idf_fuzzy_matching() -> None:
-  assert fold_latin_accents("Télé-Québec Français") == "Tele-Quebec Francais"
-  assert fold_latin_accents("Cœur & Sœur Æon") == "Coeur & Soeur Aeon"
-  assert fold_latin_accents("Straße Øresund Łódź") == "Strasse Oresund Lodz"
+  assert strip_accents("Télé-Québec Français") == "Tele-Quebec Francais"
+  assert strip_accents("Cœur & Sœur Æon") == "Coeur & Soeur Aeon"
+  assert strip_accents("Straße Øresund Łódź") == "Strasse Oresund Lodz"
 
   idx = IptvOrgIndex.from_json_payloads(
     channels_raw=[
@@ -1165,3 +887,180 @@ def test_latin_accent_ligature_folding_and_corpus_idf_fuzzy_matching() -> None:
   amc_match = hbo_idx.lookup("AMC", callsign="AMC", country="CA")
   assert amc_match is not None
   assert amc_match.channel.channel_id == "AMC.us"
+
+
+def test_iptv_org_lang_preservation_and_foreign_short_name_guard() -> None:
+  """Protect CA langs and reject foreign short names & geo parens."""
+  idx = IptvOrgIndex.from_json_payloads(
+    channels_raw=[
+      {
+        "id": "AlJazeeraEnglish.qa",
+        "name": "Al Jazeera English",
+        "alt_names": ["Al Jazeera", "AJE"],
+        "network": None,
+        "country": "QA",
+        "categories": ["news"],
+      },
+      {
+        "id": "TSN.ua",
+        "name": "TSN",
+        "alt_names": [],
+        "network": None,
+        "country": "UA",
+        "categories": ["news"],
+      },
+      {
+        "id": "TeleMag.ru",
+        "name": "TeleMag",
+        "alt_names": [],
+        "network": None,
+        "country": "RU",
+        "categories": ["general"],
+      },
+      {
+        "id": "BBCNews.uk",
+        "name": "BBC News",
+        "alt_names": ["BBC World News"],
+        "network": None,
+        "country": "UK",
+        "categories": ["news"],
+      },
+    ],
+    feeds_raw=[
+      {
+        "channel": "AlJazeeraEnglish.qa",
+        "id": "NorthAmerica",
+        "is_main": True,
+        "languages": ["eng"],
+      },
+      {
+        "channel": "AlJazeeraEnglish.qa",
+        "id": "ArabicAlt",
+        "is_main": False,
+        "languages": ["ara"],
+      },
+    ],
+  )
+
+  # Foreign non-neighbor short names (<= 6 chars or acronym) are rejected.
+  assert idx.lookup("TSN", callsign="TSN", country="CA") is None
+  assert idx.lookup("Tele-Mag", callsign="TELEMAG", country="CA") is None
+
+  # Normalized parenthetical descriptors never promote "North America" alone.
+  bbc_slots = normalize_provider_slots(
+    [
+      RawProviderSlot(
+        chno=500, raw_name="BBC News (North America)", country="CAN"
+      )
+    ],
+    postal_code="H3B",
+    market="Montréal, QC",
+  )
+  assert bbc_slots[0].aliases[0] == "BBC News"
+  assert "North America" not in bbc_slots[0].aliases
+
+  # Enriching "Al Jazeera English" keeps "en" instead of overwriting "ar".
+  aje_slots = normalize_provider_slots(
+    [
+      RawProviderSlot(
+        chno=501,
+        raw_name="Al Jazeera English",
+        callsign="AJE",
+        language="en",
+        country="CAN",
+      )
+    ],
+    postal_code="H3B",
+    market="Montréal, QC",
+  )
+  assign_dial_contiguous_groups(aje_slots, iptv_org_index=idx)
+  assert aje_slots[0].language == "en"
+
+
+def test_iptv_org_locode_chains_canonical_us_and_overflow_subgenres() -> None:
+  """Cover UN/LOCODE city lookup, 2-hop/cycle rebrands, & subgenre MDL."""
+  idx = IptvOrgIndex.from_json_payloads(
+    channels_raw=[
+      {
+        "id": "CBFT.ca",
+        "name": "ICI Radio-Canada Télé",
+        "country": "CA",
+        "categories": ["general"],
+      },
+      {
+        "id": "ABC.us",
+        "name": "ABC",
+        "country": "US",
+        "categories": ["general"],
+      },
+      {
+        "id": "OldHop1.ca",
+        "name": "Hop One",
+        "country": "CA",
+        "closed": "2022-01-01",
+        "replaced_by": "OldHop2.ca",
+      },
+      {
+        "id": "OldHop2.ca",
+        "name": "Hop Two",
+        "country": "CA",
+        "closed": "2023-01-01",
+        "replaced_by": "ABC.us",
+      },
+      {
+        "id": "CycleA.ca",
+        "name": "Cycle A",
+        "country": "CA",
+        "closed": "2023-01-01",
+        "replaced_by": "CycleB.ca",
+      },
+      {
+        "id": "CycleB.ca",
+        "name": "Cycle B",
+        "country": "CA",
+        "closed": "2023-01-01",
+        "replaced_by": "CycleA.ca",
+      },
+    ],
+    feeds_raw=[
+      {
+        "channel": "CBFT.ca",
+        "id": "CBFT-DT",
+        "is_main": False,
+        "broadcast_area": ["ct/CAMTR"],
+        "languages": ["fra"],
+      }
+    ],
+  )
+  assert idx.feed_city_for_callsign("CBFT-DT") == "Montreal"
+  abc_hit = idx.lookup("ABC (Burlington)", country="US")
+  assert abc_hit is not None and abc_hit.channel.channel_id == "ABC.us"
+  hop_hit = idx.lookup("Hop One", tvg_id="OldHop1.ca", country="CA")
+  assert hop_hit is not None and hop_hit.channel.channel_id == "ABC.us"
+  assert idx.is_permanently_closed_id("CycleA.ca") is True
+
+  slots = [
+    RawProviderSlot(chno=1, raw_name="On Demand Television"),
+    RawProviderSlot(chno=2, raw_name="International Programming"),
+    RawProviderSlot(chno=3, raw_name="Radio"),
+    RawProviderSlot(chno=101, raw_name="CBFT", callsign="CBFT", language="fr"),
+    *[
+      RawProviderSlot(chno=200 + i, raw_name=f"TSN {i}", country="CAN")
+      for i in range(1, 13)
+    ],
+    *[
+      RawProviderSlot(
+        chno=400 + i, raw_name=f"NHL Centre Ice {i}", country="CAN"
+      )
+      for i in range(1, 7)
+    ],
+  ]
+  normed = normalize_provider_slots(
+    slots,
+    postal_code="H3B",
+    market="Montréal, QC",
+    iptv_org_index=idx,
+  )
+  by_no = {c.chno: c for c in normed}
+  assert by_no[101].name == "ICI Radio-Canada Télé (Montreal)"
+  assert "League & Overflows" in by_no[401].group

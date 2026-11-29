@@ -50,7 +50,6 @@ QUALITY_AND_TECH_TOKENS = frozenset(
     "ac3",
     "eac3",
     "dolby",
-    "5.1",
     "stereo",
     "vip",
     "backup",
@@ -129,9 +128,16 @@ BENIGN_QUALIFIER_TOKENS = frozenset(
     "national",
     "main",
     "primary",
+    "cable",
+    "inc",
+    "corp",
     "r",
     "&",
   }
+)
+
+FAST_PLATFORM_TOKENS = frozenset(
+  {"rk", "roku", "pluto", "tubi", "xumo", "plex", "freevee"}
 )
 
 BROADCAST_WRAPPER_TOKENS = frozenset(
@@ -191,8 +197,15 @@ SPINOFF_MODIFIER_TOKENS = frozenset(
     "action",
     "world",
     "international",
+    "languages",
+    "archives",
+    "now",
     "extra",
     "xtra",
+    "hits",
+    "premiere",
+    "proud",
+    "zona",
     "redzone",
     "golazo",
     "espanol",
@@ -273,6 +286,7 @@ QUEBEC_MARKERS = frozenset(
 
 CA_METRO_MARKERS: dict[str, frozenset[str]] = {
   "montreal": MONTREAL_MARKERS,
+  "quebeccity": frozenset({"quebeccity", "cfcm", "cbvt", "cfap"}),
   "toronto": frozenset({"toronto", "gta", "cfto", "cblt", "ciii", "cp24"}),
   "ottawa": frozenset({"ottawa", "cjoh", "cbco", "cbot", "chot"}),
   "vancouver": frozenset({"vancouver", "cbut", "chan", "civt"}),
@@ -280,6 +294,13 @@ CA_METRO_MARKERS: dict[str, frozenset[str]] = {
   "edmonton": frozenset({"edmonton", "cfrn", "cbxt", "citv"}),
   "winnipeg": frozenset({"winnipeg", "cbwt", "cknd", "cjay"}),
   "halifax": frozenset({"halifax", "cjch", "cbht"}),
+  "london": frozenset({"london", "cfpl"}),
+  "barrie": frozenset({"barrie", "ckvr"}),
+  "windsor": frozenset({"windsor", "cbew", "chwi"}),
+  "kitchener": frozenset({"kitchener", "ckco"}),
+  "kingston": frozenset({"kingston", "ckws"}),
+  "peterborough": frozenset({"peterborough", "chex"}),
+  "durham": frozenset({"durham", "chex2"}),
 }
 
 US_METRO_MARKERS: dict[str, frozenset[str]] = {
@@ -305,6 +326,8 @@ US_METRO_MARKERS: dict[str, frozenset[str]] = {
     {"losangeles", "knbc", "kcbs", "kabc", "kttv", "ktla"}
   ),
   "chicago": frozenset({"chicago", "wmaq", "wbbm", "wls", "wgn", "wfld"}),
+  "seattle": frozenset({"seattle", "komo", "king", "kiro", "kcts", "kcpq"}),
+  "detroit": frozenset({"detroit", "wdiv", "wjbk", "wwj"}),
 }
 
 CA_PROVINCE_MARKERS: dict[str, frozenset[str]] = {
@@ -329,9 +352,17 @@ TARGET_REGION_QUALIFIER_TOKENS: dict[str, frozenset[str]] = {
   "burlington": frozenset({"burlington", "plattsburgh", "vermont", "vt"}),
   "vt": frozenset({"vt", "vermont", "burlington", "plattsburgh"}),
   "montreal": frozenset({"montreal", "mtl"}),
+  "quebeccity": frozenset({"quebec", "quebeccity"}),
   "qc": frozenset({"qc", "quebec"}),
   "toronto": frozenset({"toronto", "gta", "ontario", "on"}),
   "ottawa": frozenset({"ottawa", "ontario", "on"}),
+  "london": frozenset({"london", "ontario", "on"}),
+  "barrie": frozenset({"barrie", "ontario", "on"}),
+  "windsor": frozenset({"windsor", "ontario", "on"}),
+  "kitchener": frozenset({"kitchener", "ontario", "on"}),
+  "kingston": frozenset({"kingston", "ontario", "on"}),
+  "peterborough": frozenset({"peterborough", "ontario", "on"}),
+  "durham": frozenset({"durham", "ontario", "on"}),
   "on": frozenset({"ontario", "on"}),
   "vancouver": frozenset({"vancouver", "bc", "west", "pacific"}),
   "bc": frozenset({"bc", "west", "pacific"}),
@@ -347,6 +378,8 @@ TARGET_REGION_QUALIFIER_TOKENS: dict[str, frozenset[str]] = {
   "losangeles": frozenset({"los", "angeles", "la", "west", "pacific"}),
   "us_ca": frozenset({"california", "west", "pacific"}),
   "chicago": frozenset({"chicago", "il", "illinois", "central"}),
+  "seattle": frozenset({"seattle", "west", "pacific"}),
+  "detroit": frozenset({"detroit"}),
   "west": frozenset({"west", "pacific"}),
 }
 
@@ -372,9 +405,7 @@ US_MARKERS = frozenset(
     "wetk",
   }
 )
-UK_MARKERS = frozenset(
-  {"uk", "gb", "united kingdom", "british", "sky uk", "fhd uk"}
-)
+UK_MARKERS = frozenset({"uk", "gb", "british"})
 FOREIGN_PREFIX_MARKERS = frozenset(
   {
     "au",
@@ -425,6 +456,62 @@ GLUED_HD_SUFFIX_RE = re.compile(r"^([a-z]{4,})(fhd|uhd|hd)$")
 DECADE_OR_NUM_RE = re.compile(r"^\d+s?$")
 OTA_CALLSIGN_RE = re.compile(r"^(?:[cwk][a-z]{3}|[wk][a-z]{2})$")
 US_OTA_CALLSIGN_RE = re.compile(r"^[wk][a-z]{3}$")
+US_OTA_VIRTUAL_DIGIT_RE = re.compile(r"^[kw][a-z]{3}\d{1,2}$", re.IGNORECASE)
+INITIALISM_SKIP_WORDS = frozenset(
+  {
+    "the",
+    "of",
+    "de",
+    "du",
+    "des",
+    "la",
+    "le",
+    "les",
+    "l",
+    "d",
+    "and",
+    "et",
+  }
+)
+PRIMARY_OTA_BRAND_TOKENS = frozenset(
+  {
+    "abc",
+    "cbs",
+    "nbc",
+    "fox",
+    "pbs",
+    "cw",
+    "mynet",
+    "cbc",
+    "ctv",
+    "global",
+    "citytv",
+    "tva",
+    "noovo",
+    "ici",
+    "radio",
+    "tele",
+    "omni",
+    "independent",
+    "yestv",
+  }
+)
+METRO_CITY_TOKENS = frozenset(
+  frozenset(CA_METRO_MARKERS)
+  | frozenset(US_METRO_MARKERS)
+  | {
+    "mtl",
+    "quebec",
+    "moncton",
+    "plattsburgh",
+    "nyc",
+    "manhattan",
+    "regina",
+    "sherbrooke",
+    "saguenay",
+    "gatineau",
+  }
+)
 PAREN_CITY_RE = re.compile(r"\(([^()]+)\)")
 CALLSIGN_ROOT_RE = re.compile(r"-(?:e|w|c|f|p|tv|dt|hd)$", re.IGNORECASE)
 E_EXCLAMATION_RE = re.compile(r"(?<![a-z0-9])e!(?![a-z0-9])", re.IGNORECASE)

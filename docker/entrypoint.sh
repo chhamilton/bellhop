@@ -22,9 +22,6 @@ mkdir -p \
   "${CACHE_DIR}" \
   "${OUTPUT_DIR}" \
   "${OUTPUT_DIR}/xtream"
-if [ "${STATE_DIR}" = "/data/state" ] && [ -d /data ]; then
-  chmod 700 /data 2>/dev/null || true
-fi
 for dir in "${CONFIG_DIR}" "${STATE_DIR}" "${CACHE_DIR}" "${OUTPUT_DIR}" "${OUTPUT_DIR}/xtream"; do
   chmod 700 "${dir}" 2>/dev/null || true
 done
@@ -98,6 +95,9 @@ if [ "$(id -u)" -eq 0 ]; then
   fi
 
   # Only chown non-symlink paths that do not already match PUID:PGID.
+  if [ -d /data ] && [ ! -L /data ]; then
+    chown -h "${PUID}:${PGID}" /data 2>/dev/null || true
+  fi
   for dir in "${CONFIG_DIR}" "${STATE_DIR}" "${CACHE_DIR}" "${OUTPUT_DIR}"; do
     find -P "${dir}" ! -type l \( ! -user "${USER_NAME}" -o ! -group "${GROUP_NAME}" \) \
       -exec chown -h "${PUID}:${PGID}" {} + 2>/dev/null || true

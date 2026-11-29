@@ -1,14 +1,11 @@
 """Conditional-cached `iptv-org` channel and feed metadata client.
 
 Fetches `channels.json` and `feeds.json` from `https://iptv-org.github.io/api`
-(public
-domain / The Unlicense), tracks `ETag` and `Last-Modified` validators in
+(public domain / The Unlicense), tracks `ETag` and `Last-Modified` validators in
 `cache/iptv_org/http_cache_meta.json` so upstream datasets are re-downloaded
-only when
-changed (`HTTP 304 Not Modified` fast path), resolves `closed` / `replaced_by`
-station
-transitions, and indexes station categories, ISO-639-3 languages, XMLTV IDs, and
-alternate names for Phase (1) lineup normalization and dial grouping.
+only when changed (`HTTP 304 Not Modified` fast path), resolves `closed` /
+`replaced_by` station transitions, and indexes categories, ISO-639-3 languages,
+XMLTV IDs, and alternate names for Phase (1) normalization and dial grouping.
 """
 
 from __future__ import annotations
@@ -36,6 +33,7 @@ from bellhop.common.text_utils import (
 from bellhop.config.model import (
   DEFAULT_IPTV_ORG_API_URL as DEFAULT_IPTV_ORG_API_URL,
 )
+from bellhop.pipeline.matcher_vocab import LETTER_DIGIT_RE
 
 IPTV_ORG_USER_AGENT = "Bellhop/0.1 (+https://github.com/chhamilton/bellhop)"
 
@@ -90,7 +88,6 @@ COUNTRY_FALLBACK_ISO3_LANG: dict[str, str] = {
 }
 
 PAREN_STRIP_RE = re.compile(r"\([^()]*\)")
-LETTER_DIGIT_SPLIT_RE = re.compile(r"^([a-z]{2,})(\d+)$")
 
 US_NETWORK_CANONICAL_IDS: dict[str, str] = {
   "ABC": "ABC.us",
@@ -161,16 +158,36 @@ IPTV_ORG_SPINOFF_TOKENS = frozenset(
     "comedy",
     "drama",
     "life",
+    "hits",
+    "premiere",
+    "russian",
+    "arabic",
+    "spanish",
+    "espanol",
+    "french",
+    "francais",
+    "english",
+    "german",
+    "italian",
+    "portuguese",
+    "korean",
+    "japanese",
+    "chinese",
+    "hindi",
+    "punjabi",
+    "urdu",
+    "turkish",
+    "ukrainian",
   }
+)
+
+ALL_LANG_QUALIFIER_TOKENS: frozenset[str] = frozenset().union(
+  *LANG_ISO3_QUALIFIER_TOKENS.values()
 )
 
 
 class IptvOrgError(RuntimeError):
   """Raised when fetching or parsing `iptv-org` metadata fails."""
-
-
-fold_latin_accents = strip_accents
-normalize_lookup_key = compact_alnum
 
 
 def tokenize_station_name(text: str) -> tuple[str, ...]:
@@ -179,7 +196,7 @@ def tokenize_station_name(text: str) -> tuple[str, ...]:
   folded = folded.replace("&", " and ").replace("+", " plus ")
   out: list[str] = []
   for tok in re.findall(r"[a-z0-9]+", folded):
-    m = LETTER_DIGIT_SPLIT_RE.match(tok)
+    m = LETTER_DIGIT_RE.match(tok)
     if m:
       out.append(m.group(1))
       out.append(m.group(2))
@@ -204,7 +221,6 @@ class IptvOrgChannelInfo:
   name: str
   country: str
   alt_names: tuple[str, ...] = ()
-  network: str | None = None
   categories: tuple[str, ...] = ()
   languages: tuple[str, ...] = ()
 
@@ -215,7 +231,6 @@ class IptvOrgMatch:
 
   channel: IptvOrgChannelInfo
   was_replaced: bool = False
-  matched_closed_id: str | None = None
   similarity: float = 1.0
 
 
@@ -268,12 +283,11 @@ class IptvOrgIndex:
   """In-memory lookup index built from `iptv-org` channels and feeds."""
 
   def __init__(self) -> None:
-    self._by_id: dict[str, tuple[IptvOrgChannelInfo, bool, str | None]] = {}
+    self._by_id: dict[str, tuple[IptvOrgChannelInfo, bool]] = {}
     self._entries: list[
       tuple[
         IptvOrgChannelInfo,
         bool,
-        str | None,
         tuple[tuple[str, tuple[str, ...]], ...],
       ]
     ] = []
@@ -347,6 +361,7 @@ class IptvOrgIndex:
       "ct/CASJB": "Saint John",
     }
     langs_by_id: dict[str, list[str]] = defaultdict(list)
+    seen_main_lang_ids: set[str] = set()
     feed_callsigns_by_id: dict[str, list[str]] = defaultdict(list)
     for feed in feeds_raw:
       if not isinstance(feed, Mapping):
@@ -375,7 +390,12 @@ class IptvOrgIndex:
       if not isinstance(raw_langs, list):
         continue
       clean_langs = [str(lg).strip().lower() for lg in raw_langs if lg]
-      if bool(feed.get("is_main")):
+      if (
+        bool(feed.get("is_main"))
+        and cid not in seen_main_lang_ids
+        and clean_langs
+      ):
+        seen_main_lang_ids.add(cid)
         merged = list(clean_langs)
         for existing in langs_by_id[cid]:
           if existing not in merged:
@@ -412,14 +432,11 @@ class IptvOrgIndex:
       flangs = tuple(langs_by_id.get(cid, ()))
       if not flangs and country in COUNTRY_FALLBACK_ISO3_LANG:
         flangs = (COUNTRY_FALLBACK_ISO3_LANG[country],)
-      net_raw = raw_ch.get("network")
-      net = str(net_raw).strip() if net_raw else None
       return IptvOrgChannelInfo(
         channel_id=cid,
         name=str(raw_ch.get("name") or cid).strip(),
         country=country,
         alt_names=alts,
-        network=net,
         categories=cats,
         languages=flangs,
       )
@@ -446,7 +463,7 @@ class IptvOrgIndex:
       seen_compact: set[str] = set()
       forms: list[tuple[str, tuple[str, ...]]] = []
       for label in raw_labels:
-        compact = normalize_lookup_key(label)
+        compact = compact_alnum(label)
         toks = tokenize_station_name(label)
         if compact and toks and compact not in seen_compact:
           seen_compact.add(compact)
@@ -458,12 +475,11 @@ class IptvOrgIndex:
     def _register_entry(
       info: IptvOrgChannelInfo,
       was_replaced: bool,
-      closed_id: str | None,
       forms: list[tuple[str, tuple[str, ...]]],
       index_country: str,
     ) -> None:
       entry_idx = len(idx._entries)
-      idx._entries.append((info, was_replaced, closed_id, tuple(forms)))
+      idx._entries.append((info, was_replaced, tuple(forms)))
       entry_tokens: set[str] = set()
       for compact, toks in forms:
         if not was_replaced:
@@ -478,9 +494,9 @@ class IptvOrgIndex:
     #    redirects
     for cid, info in active_info_by_id.items():
       raw_ch = raw_by_id[cid]
-      idx._by_id[cid.lower()] = (info, False, None)
+      idx._by_id[cid.lower()] = (info, False)
       forms = _extract_forms(raw_ch, cid)
-      _register_entry(info, False, None, forms, info.country)
+      _register_entry(info, False, forms, info.country)
 
     # 2. Process `closed` channels: follow `replaced_by` chains or mark
     #    permanently defunct
@@ -510,8 +526,8 @@ class IptvOrgIndex:
       closed_forms = _extract_forms(raw_ch, cid)
 
       if resolved_target is not None:
-        idx._by_id.setdefault(cid.lower(), (resolved_target, True, cid))
-        _register_entry(resolved_target, True, cid, closed_forms, country)
+        idx._by_id.setdefault(cid.lower(), (resolved_target, True))
+        _register_entry(resolved_target, True, closed_forms, country)
       else:
         idx._closed_unreplaced_ids.add(cid.lower())
         for compact, _ in closed_forms:
@@ -528,7 +544,7 @@ class IptvOrgIndex:
     self, alias: str, *, country: str = "CA"
   ) -> bool:
     """Return True if `alias` names only a shut-down unreplaced channel."""
-    k = normalize_lookup_key(alias)
+    k = compact_alnum(alias)
     if not k:
       return False
     iso2 = normalize_country_iso2(country)
@@ -562,10 +578,10 @@ class IptvOrgIndex:
     """Drop closed defunct station aliases while keeping `primary_name`."""
     if self.is_empty:
       return list(aliases)
-    primary_norm = normalize_lookup_key(primary_name)
+    primary_norm = compact_alnum(primary_name)
     filtered: list[str] = []
     for alias in aliases:
-      if normalize_lookup_key(alias) == primary_norm:
+      if compact_alnum(alias) == primary_norm:
         filtered.append(alias)
         continue
       if self.is_permanently_closed_alias(alias, country=country):
@@ -594,6 +610,14 @@ class IptvOrgIndex:
     if q_nums != c_nums:
       return 0.0
 
+    q_set_raw = set(q_tokens)
+    c_set = set(c_tokens)
+    explicit_lang_toks = q_set_raw & ALL_LANG_QUALIFIER_TOKENS
+    if explicit_lang_toks and not (
+      explicit_lang_toks & (c_set | meta_qualifiers)
+    ):
+      return 0.0
+
     # Query language/country qualifiers satisfied by station metadata (e.g.
     # "Francais" -> languages=["fra"])
     effective_q_tokens = tuple(
@@ -607,7 +631,6 @@ class IptvOrgIndex:
 
     default_idf = math.log(1.0 + max(len(self._entries), 1))
     q_set = set(effective_q_tokens)
-    c_set = set(c_tokens)
     if ((q_set - c_set) | (c_set - q_set)) & IPTV_ORG_SPINOFF_TOKENS:
       return 0.0
     q_weight = sum(self._token_weight(t, default_idf) for t in q_set)
@@ -652,12 +675,11 @@ class IptvOrgIndex:
         return IptvOrgMatch(
           channel=hit[0],
           was_replaced=hit[1],
-          matched_closed_id=hit[2],
           similarity=1.0,
         )
 
     no_paren = PAREN_STRIP_RE.sub("", name).strip()
-    brand_upper = normalize_lookup_key(no_paren).upper()
+    brand_upper = compact_alnum(no_paren).upper()
     if brand_upper in US_NETWORK_CANONICAL_IDS:
       canon_id = US_NETWORK_CANONICAL_IDS[brand_upper].lower()
       if canon_id in self._by_id:
@@ -665,7 +687,6 @@ class IptvOrgIndex:
         return IptvOrgMatch(
           channel=hit[0],
           was_replaced=hit[1],
-          matched_closed_id=hit[2],
           similarity=1.0,
         )
 
@@ -676,7 +697,7 @@ class IptvOrgIndex:
     parsed_probes: list[tuple[str, tuple[str, ...]]] = []
     seen_probes: set[str] = set()
     for raw_probe in probe_strings:
-      comp = normalize_lookup_key(raw_probe)
+      comp = compact_alnum(raw_probe)
       toks = tokenize_station_name(raw_probe)
       if len(comp) >= 3 and toks and comp not in seen_probes:
         seen_probes.add(comp)
@@ -727,36 +748,54 @@ class IptvOrgIndex:
 
     best_score = -1.0
     best_sim = 0.0
-    best_entry: tuple[IptvOrgChannelInfo, bool, str | None] | None = None
+    best_entry: tuple[IptvOrgChannelInfo, bool] | None = None
 
     for e_idx in cand_entry_indices:
-      info, was_replaced, closed_id, forms = self._entries[e_idx]
+      info, was_replaced, forms = self._entries[e_idx]
       meta_quals: set[str] = set(
         COUNTRY_QUALIFIER_TOKENS.get(info.country, frozenset())
       )
-      for lg in info.languages:
-        meta_quals.update(LANG_ISO3_QUALIFIER_TOKENS.get(lg, frozenset()))
+      if info.languages:
+        meta_quals.update(
+          LANG_ISO3_QUALIFIER_TOKENS.get(info.languages[0], frozenset())
+        )
       meta_frozenset = frozenset(meta_quals)
 
       max_sim = 0.0
+      max_sim_q_len = 0
+      max_sim_q_comp = ""
       for q_comp, q_toks in parsed_probes:
         for c_comp, c_toks in forms:
           sim = self._text_similarity(
             q_comp, q_toks, c_comp, c_toks, meta_qualifiers=meta_frozenset
           )
-          if sim > max_sim:
+          if sim > max_sim or (sim == max_sim and len(q_comp) > max_sim_q_len):
             max_sim = sim
-            if max_sim >= 1.0:
+            max_sim_q_len = len(q_comp)
+            max_sim_q_comp = q_comp
+            if max_sim >= 1.0 and max_sim_q_len >= 7:
               break
-        if max_sim >= 1.0:
+        if max_sim >= 1.0 and max_sim_q_len >= 7:
           break
 
       if max_sim < 0.78:
         continue
-      # Foreign non-neighbor stations require near-exact match (>= 0.92) to
-      # avoid false hits
-      if info.country not in country_bonus_map and max_sim < 0.92:
+      # Foreign non-neighbor stations require near-exact full match (>= 0.96
+      # and >= 7 chars) so short acronyms ("TSN", "TELE", "GCN") do not collide.
+      if info.country not in country_bonus_map and (
+        max_sim < 0.96 or max_sim_q_len < 7
+      ):
         continue
+      # Protect short channels with distinct callsigns (`Star`/`STARBL`)
+      # from closed rebrands or secondary `alt_names` (`Star!.ca`/`E!.ca`).
+      if (
+        max_sim_q_len <= 4
+        and callsign
+        and (was_replaced or compact_alnum(info.name) != max_sim_q_comp)
+      ):
+        cs_comp = compact_alnum(callsign)
+        if len(cs_comp) >= 5 and cs_comp not in {c_comp for c_comp, _ in forms}:
+          continue
 
       c_bonus = country_bonus_map.get(info.country, -0.05)
       cat_bonus = 0.02 if info.categories else 0.0
@@ -765,7 +804,7 @@ class IptvOrgIndex:
       if composite > best_score:
         best_score = composite
         best_sim = max_sim
-        best_entry = (info, was_replaced, closed_id)
+        best_entry = (info, was_replaced)
 
     if best_entry is None:
       return None
@@ -773,7 +812,6 @@ class IptvOrgIndex:
     return IptvOrgMatch(
       channel=best_entry[0],
       was_replaced=best_entry[1],
-      matched_closed_id=best_entry[2],
       similarity=round(best_sim, 4),
     )
 
@@ -950,7 +988,7 @@ class IptvOrgClient:
   ) -> IptvOrgFetchResult:
     """Fetch or revalidate `channels.json` and `feeds.json` via `ETag`."""
     meta = self._load_meta()
-    before_meta_dump = {k: v.to_dict() for k, v in meta.items()}
+    before_meta = dict(meta)
 
     owns = self._external_client is None
     session = self._external_client or aiohttp.ClientSession(
@@ -986,8 +1024,7 @@ class IptvOrgClient:
       if owns:
         await session.close()
 
-    after_meta_dump = {k: v.to_dict() for k, v in meta.items()}
-    if not dry_run and after_meta_dump != before_meta_dump:
+    if not dry_run and meta != before_meta:
       self._save_meta(meta)
 
     index = IptvOrgIndex.from_json_payloads(channels_data, feeds_data)

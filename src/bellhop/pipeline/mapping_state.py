@@ -53,6 +53,7 @@ Persistent Mapping Schema (`state/channel_mapping.json`, `schema_version = 2`)
 from __future__ import annotations
 
 import json
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -65,12 +66,17 @@ from bellhop.common.dial import (
   resolve_channel_id,
 )
 from bellhop.common.file_utils import write_private_text
+from bellhop.common.text_utils import dedupe_casefold
 from bellhop.config import AppConfig
 from bellhop.pipeline.lineup_loader import (
   DEFAULT_BELL_FIBE_MTL_LINEUP_ID,
   CableLineup,
 )
-from bellhop.pipeline.matcher import ChannelMatcher
+from bellhop.pipeline.matcher import (
+  ChannelMatcher,
+  _strip_quality_tokens,
+  _tokenize_raw,
+)
 from bellhop.pipeline.models import (
   LineupChannel,
   MappedChannel,
@@ -98,6 +104,22 @@ MAPPING_SCHEMA_VERSION = 2
 
 def _is_audio_lang_mismatch(cand: CandidateRecord) -> bool:
   return bool(cand.probe is not None and cand.probe.audio_language_mismatch)
+
+
+def _is_legacy_alias_cand(cand: CandidateRecord) -> bool:
+  return "legacy_alias" in cand.reasons
+
+
+def _candidate_sort_key(
+  cand: CandidateRecord,
+) -> tuple[bool, bool, float, bool, int]:
+  return (
+    cand.validation_status == "invalid",
+    _is_audio_lang_mismatch(cand),
+    -cand.score,
+    not cand.has_native_epg,
+    cand.stream_id,
+  )
 
 
 @dataclass(slots=True)
@@ -582,25 +604,258 @@ def extract_probes_from_mapping(
   doc: MappingDocument,
 ) -> dict[int, ProbeResult]:
   """Return intrinsic `ProbeResult` objects recorded in `doc.channels`."""
-  probes: dict[int, ProbeResult] = {}
-  for _sid, (status, pr) in (
-    (sid, val)
-    for sid, val in collect_slot_validation_history(doc.channels).items()
-  ):
-    if pr is not None and status in {"valid", "invalid"}:
-      probes[pr.stream_id] = pr
-  return probes
+  return {
+    pr.stream_id: pr
+    for _status, pr in collect_slot_validation_history(doc.channels).values()
+    if pr is not None
+  }
 
 
-def _dedupe_preserve_order(items: Sequence[str]) -> list[str]:
-  out: list[str] = []
-  seen: set[str] = set()
-  for raw in items:
-    val = raw.strip()
-    if val and val not in seen:
-      seen.add(val)
-      out.append(val)
-  return out
+def _sanitize_channel_exclusions(ch: LineupChannel) -> LineupChannel:
+  """Drop self-referential `exclude` entries that match `ch`'s own names."""
+  if not ch.exclude:
+    return ch
+  own_phrases = {
+    tuple(_strip_quality_tokens(_tokenize_raw(s)))
+    for s in (ch.name, ch.callsign or "", *ch.aliases)
+    if s and s.strip()
+  }
+  own_phrases.discard(())
+  clean_ex = [
+    ex
+    for ex in ch.exclude
+    if tuple(_strip_quality_tokens(_tokenize_raw(ex))) not in own_phrases
+  ]
+  if len(clean_ex) == len(ch.exclude):
+    return ch
+  return replace(ch, exclude=clean_ex)
+
+
+def _build_invalid_by_channel(
+  channels: Sequence[LineupChannel],
+  *,
+  globally_invalid_ids: set[int],
+  valid_with_audio: Sequence[tuple[int, Sequence[str]]],
+  check_audio_language: bool,
+) -> dict[str | int, set[int]]:
+  """Build per-channel set of known-dead or audio-language-mismatched IDs."""
+  audio_bad_by_lang: dict[str, set[int]] = {}
+  invalid_by_cid: dict[str | int, set[int]] = {}
+  for ch in channels:
+    allow_ao = "audio" in ch.group.lower() or "music" in ch.group.lower()
+    if check_audio_language and not allow_ao and valid_with_audio:
+      lang_key = ch.language.strip().lower()
+      slot_bad = audio_bad_by_lang.get(lang_key)
+      if slot_bad is None:
+        slot_bad = set(globally_invalid_ids)
+        for sid, audio_langs in valid_with_audio:
+          compat, _ = check_audio_language_compatibility(
+            ch.language, audio_langs, allow_audio_only=False
+          )
+          if not compat:
+            slot_bad.add(sid)
+        audio_bad_by_lang[lang_key] = slot_bad
+      invalid_by_cid[ch.channel_id] = set(slot_bad)
+    else:
+      invalid_by_cid[ch.channel_id] = set(globally_invalid_ids)
+  return invalid_by_cid
+
+
+def _resolve_effective_pins(
+  lineups_seq: Sequence[CableLineup],
+  config: AppConfig,
+  extra_pins: Mapping[str | int, int] | None,
+  *,
+  channels_override: Sequence[LineupChannel] | None = None,
+  include_dial_keys: bool = False,
+) -> dict[str | int, int]:
+  """Build pin map keyed by `channel_id` (plus dial keys only if safe)."""
+  pins: dict[str | int, int] = {}
+  pins.update(config.state.pinned_channel_streams)
+  if extra_pins:
+    pins.update(extra_pins)
+  by_lu_id = {lu.lineup_id.strip().lower(): lu for lu in lineups_seq}
+  single_cfg_single_lu = (
+    include_dial_keys and len(lineups_seq) == 1 and len(config.lineups) == 1
+  )
+  for lu_cfg in config.lineups.values():
+    for cid, sid in lu_cfg.pinned_channel_streams.items():
+      pins.setdefault(cid, sid)
+    matching_lu = (
+      lineups_seq[0]
+      if single_cfg_single_lu
+      else by_lu_id.get(lu_cfg.lineup_id.strip().lower())
+    )
+    if matching_lu is None or not lu_cfg.pinned_streams:
+      continue
+    lu_channels = (
+      channels_override
+      if channels_override is not None
+      else matching_lu.channels
+    )
+    for ch in lu_channels:
+      if ch.chno in lu_cfg.pinned_streams:
+        pins.setdefault(ch.channel_id, lu_cfg.pinned_streams[ch.chno])
+      elif ch.sd_chno is not None and ch.sd_chno in lu_cfg.pinned_streams:
+        pins.setdefault(ch.channel_id, lu_cfg.pinned_streams[ch.sd_chno])
+    if include_dial_keys and len(lineups_seq) == 1:
+      for chno_key, sid in lu_cfg.pinned_streams.items():
+        pins.setdefault(chno_key, sid)
+  return pins
+
+
+_LineupKey = tuple[str, str, str, str, tuple[str, ...]]
+
+
+def _match_multi_lineup_consensus(
+  *,
+  base_matcher: ChannelMatcher,
+  lineups_seq: Sequence[CableLineup],
+  unique_channels: Sequence[LineupChannel],
+  config: AppConfig,
+  extra_pins: Mapping[str | int, int] | None,
+  effective_pins: Mapping[str | int, int],
+  globally_invalid_ids: set[int],
+  valid_with_audio: Sequence[tuple[int, Sequence[str]]],
+  invalid_by_cid: Mapping[str | int, set[int]],
+  prior_validation: Mapping[int, tuple[str, ProbeResult | None]],
+  max_cands: int,
+) -> dict[str, list[MatchCandidate]]:
+  """Match each lineup independently, then apply consensus & overlap ranking."""
+  top_margin = 5.0
+  stage1_pool = max(max_cands * 2, 12)
+  # Map `(channel_id, stream_id)` -> `(scores_by_lineup, best_candidate)`
+  per_cid_cands: dict[
+    str, dict[int, tuple[dict[_LineupKey, float], MatchCandidate]]
+  ] = defaultdict(dict)
+  top_lineups_by_sid: dict[int, set[_LineupKey]] = defaultdict(set)
+
+  indexed_lineups: list[tuple[_LineupKey, CableLineup]] = [
+    (
+      (
+        lu.lineup_id.strip().lower(),
+        lu.provider.strip().lower(),
+        lu.market.strip().lower(),
+        lu.postal_prefix.strip().lower(),
+        tuple(sorted(c.channel_id for c in lu.channels)),
+      ),
+      lu,
+    )
+    for lu in lineups_seq
+  ]
+  # Sort deterministically so tie-breaking never depends on input lineup order.
+  indexed_lineups.sort(key=lambda item: item[0])
+
+  seen_lu_keys: dict[_LineupKey, int] = {}
+  for raw_key, lu in indexed_lineups:
+    dup_n = seen_lu_keys.get(raw_key, 0)
+    seen_lu_keys[raw_key] = dup_n + 1
+    lu_key = (
+      raw_key
+      if dup_n == 0
+      else (
+        f"{raw_key[0]}#{dup_n}",
+        raw_key[1],
+        raw_key[2],
+        raw_key[3],
+        raw_key[4],
+      )
+    )
+    lu_channels = merge_lineups_unique_channels([lu])
+    lu_pins = _resolve_effective_pins(
+      [lu],
+      config,
+      extra_pins,
+      channels_override=lu_channels,
+      include_dial_keys=False,
+    )
+    lu_invalid = _build_invalid_by_channel(
+      lu_channels,
+      globally_invalid_ids=globally_invalid_ids,
+      valid_with_audio=valid_with_audio,
+      check_audio_language=config.validation.check_audio_language,
+    )
+    lu_matcher = base_matcher.with_pins(lu_pins)
+    lu_mapped = lu_matcher.match_lineup(
+      lu_channels,
+      max_candidates=stage1_pool,
+      invalid_stream_ids_by_channel=lu_invalid,
+    )
+    for mc_row in lu_mapped:
+      cid = mc_row.channel.channel_id
+      cands = mc_row.candidates
+      if not cands:
+        continue
+      top_score = cands[0].score
+      cid_bucket = per_cid_cands[cid]
+      for cand in cands:
+        sid = cand.stream.stream_id
+        if cand.score >= top_score - top_margin or cand.score >= 1000.0:
+          top_lineups_by_sid[sid].add(lu_key)
+        existing_entry = cid_bucket.get(sid)
+        if existing_entry is None:
+          cid_bucket[sid] = ({lu_key: cand.score}, cand)
+        else:
+          lu_scores, best_mc = existing_entry
+          prev_best = lu_scores.get(lu_key)
+          if prev_best is None or cand.score > prev_best:
+            lu_scores[lu_key] = cand.score
+          if (cand.score, cand.has_native_epg) > (
+            best_mc.score,
+            best_mc.has_native_epg,
+          ):
+            cid_bucket[sid] = (lu_scores, cand)
+
+  combined_by_cid: dict[str, list[MatchCandidate]] = {}
+  for ch in unique_channels:
+    cid = ch.channel_id
+    entries = per_cid_cands.get(cid)
+    if not entries:
+      combined_by_cid[cid] = []
+      continue
+    cid_invalid = invalid_by_cid.get(cid, set())
+    pinned_sid = effective_pins.get(cid)
+    merged_cands: list[MatchCandidate] = []
+    for sid, (lu_scores, best_mc) in entries.items():
+      if sid in cid_invalid and sid != pinned_sid:
+        continue
+      max_lu_score = max(lu_scores.values())
+      reasons = list(best_mc.reasons)
+      if max_lu_score >= 1000.0 or sid == pinned_sid:
+        combined_score = max_lu_score
+      else:
+        consensus_bonus = 4.0 * (len(lu_scores) - 1)
+        other_lu_count = len(
+          top_lineups_by_sid.get(sid, set()) - set(lu_scores.keys())
+        )
+        overlap_bonus = 3.5 * min(other_lu_count, 2)
+        valid_bonus = (
+          2.5
+          if prior_validation.get(sid, ("", None))[0] == "valid"
+          and "legacy_alias" not in reasons
+          else 0.0
+        )
+        combined_score = round(
+          max_lu_score + consensus_bonus + overlap_bonus + valid_bonus, 4
+        )
+        if consensus_bonus > 0:
+          reasons.append(f"consensus:{len(lu_scores)}lu")
+        if overlap_bonus > 0:
+          reasons.append(f"overlap:{other_lu_count}lu")
+      merged_cands.append(
+        MatchCandidate(
+          stream=best_mc.stream,
+          score=combined_score,
+          reasons=reasons,
+          quality_tier=best_mc.quality_tier,
+          has_native_epg=best_mc.has_native_epg,
+        )
+      )
+    merged_cands.sort(
+      key=lambda c: (-c.score, not c.has_native_epg, c.stream.stream_id)
+    )
+    combined_by_cid[cid] = merged_cands[:max_cands]
+  return combined_by_cid
 
 
 def merge_lineups_unique_channels(
@@ -612,61 +867,83 @@ def merge_lineups_unique_channels(
     for ch in lu.channels:
       buckets.setdefault(ch.channel_id, []).append(ch)
 
-  def _rep_rank(c: LineupChannel) -> tuple[int, int, int, int, int]:
+  def _rep_rank(c: LineupChannel) -> tuple[int, int, int, int, int, str]:
     non_audio = (
       0 if ("audio" in c.group.lower() or "music" in c.group.lower()) else 1
     )
     official_logo = 1 if (c.logo and "tv-logos" in c.logo) else 0
     is_hd = 1 if (c.sd_chno is not None or (1000 <= c.chno < 1_000_000)) else 0
     has_cs = 1 if c.callsign else 0
-    return (non_audio, official_logo, is_hd, has_cs, -c.chno)
+    return (non_audio, official_logo, is_hd, has_cs, -c.chno, c.name)
 
   merged: list[LineupChannel] = []
   for cid, group in buckets.items():
-    rep = max(group, key=_rep_rank)
-    raw_regions = _dedupe_preserve_order([r for c in group for r in c.regions])
-    if "west" in raw_regions and not all("west" in c.regions for c in group):
+    ordered_group = sorted(group, key=_rep_rank, reverse=True)
+    rep = ordered_group[0]
+    raw_regions = dedupe_casefold(r for c in ordered_group for r in c.regions)
+    if "west" in raw_regions and not all(
+      "west" in c.regions for c in ordered_group
+    ):
       regions = [r for r in raw_regions if r != "west"]
     else:
       regions = raw_regions
-    aliases = _dedupe_preserve_order(
-      [
-        *(rep.aliases or [rep.name]),
-        *(a for c in group for a in (c.aliases or [c.name])),
-      ]
+    aliases = dedupe_casefold(
+      a for c in ordered_group for a in (c.aliases or [c.name])
     )
-    exclude = _dedupe_preserve_order([x for c in group for x in c.exclude])
+    exclude = dedupe_casefold(x for c in ordered_group for x in c.exclude)
+    lang_counts = Counter(
+      c.language.strip().lower() for c in ordered_group if c.language.strip()
+    )
+    if lang_counts:
+      best_cnt = max(lang_counts.values())
+      top_langs = {lg for lg, cnt in lang_counts.items() if cnt == best_cnt}
+      language = (
+        rep.language
+        if rep.language.strip().lower() in top_langs
+        else next(
+          c.language
+          for c in ordered_group
+          if c.language.strip().lower() in top_langs
+        )
+      )
+    else:
+      language = rep.language
     logo = rep.logo
     if not (logo and "tv-logos" in logo):
-      for c in group:
+      for c in ordered_group:
         if c.logo and "tv-logos" in c.logo:
           logo = c.logo
           break
         if not logo and c.logo:
           logo = c.logo
     callsign = rep.callsign or next(
-      (c.callsign for c in group if c.callsign), None
+      (c.callsign for c in ordered_group if c.callsign), None
     )
-    tvg_id = rep.tvg_id or next((c.tvg_id for c in group if c.tvg_id), None)
+    tvg_id = rep.tvg_id or next(
+      (c.tvg_id for c in ordered_group if c.tvg_id), None
+    )
     gn_sid = rep.gracenote_station_id or next(
-      (c.gracenote_station_id for c in group if c.gracenote_station_id), None
+      (c.gracenote_station_id for c in ordered_group if c.gracenote_station_id),
+      None,
     )
     merged.append(
-      LineupChannel(
-        chno=rep.chno,
-        name=rep.name,
-        group=rep.group,
-        language=rep.language,
-        sd_chno=rep.sd_chno,
-        channel_number=rep.channel_number,
-        channel_id=cid,
-        callsign=callsign,
-        tvg_id=tvg_id,
-        gracenote_station_id=gn_sid,
-        logo=logo,
-        regions=regions or list(rep.regions),
-        aliases=aliases or list(rep.aliases),
-        exclude=exclude,
+      _sanitize_channel_exclusions(
+        LineupChannel(
+          chno=rep.chno,
+          name=rep.name,
+          group=rep.group,
+          language=language,
+          sd_chno=rep.sd_chno,
+          channel_number=rep.channel_number,
+          channel_id=cid,
+          callsign=callsign,
+          tvg_id=tvg_id,
+          gracenote_station_id=gn_sid,
+          logo=logo,
+          regions=regions or list(rep.regions),
+          aliases=aliases or list(rep.aliases),
+          exclude=exclude,
+        )
       )
     )
 
@@ -727,41 +1004,16 @@ def reconcile_rough_mapping(
 
   # Build combined pin map keyed cleanly by canonical `channel_id`
   # (keeping dial `int` keys only in single-lineup mode to avoid collisions).
-  effective_pins: dict[str | int, int] = {}
-  for cid, sid in config.state.pinned_channel_streams.items():
-    effective_pins[cid] = sid
-  if extra_pins:
-    for pk, sid in extra_pins.items():
-      effective_pins[pk] = sid
-
-  by_lu_id = {lu.lineup_id.strip().lower(): lu for lu in lineups_seq}
   single_lu_mode = len(lineups_seq) == 1
-  for lu_cfg in config.lineups.values():
-    for cid, sid in lu_cfg.pinned_channel_streams.items():
-      effective_pins.setdefault(cid, sid)
-    matching_lu = (
-      lineups_seq[0]
-      if (single_lu_mode and len(config.lineups) == 1)
-      else by_lu_id.get(lu_cfg.lineup_id.strip().lower())
-    )
-    if matching_lu is not None and lu_cfg.pinned_streams:
-      for ch in matching_lu.channels:
-        if ch.chno in lu_cfg.pinned_streams:
-          effective_pins.setdefault(
-            ch.channel_id, lu_cfg.pinned_streams[ch.chno]
-          )
-        elif ch.sd_chno is not None and ch.sd_chno in lu_cfg.pinned_streams:
-          effective_pins.setdefault(
-            ch.channel_id, lu_cfg.pinned_streams[ch.sd_chno]
-          )
-    if single_lu_mode and matching_lu is not None:
-      for chno_key, sid in lu_cfg.pinned_streams.items():
-        effective_pins.setdefault(chno_key, sid)
+  effective_pins = _resolve_effective_pins(
+    lineups_seq,
+    config,
+    extra_pins,
+    include_dial_keys=single_lu_mode,
+  )
 
-  active_matcher = (
-    matcher.with_pins(effective_pins)
-    if matcher is not None
-    else ChannelMatcher(catalog.streams, pinned_streams=effective_pins)
+  base_matcher = (
+    matcher if matcher is not None else ChannelMatcher(catalog.streams)
   )
   max_cands = max(5, config.validation.max_candidates_per_channel)
   hysteresis = config.state.upgrade_hysteresis_score
@@ -792,38 +1044,37 @@ def reconcile_rough_mapping(
     for sid, (st, pr) in prior_validation.items()
     if st == "valid" and pr is not None and pr.audio_languages
   ]
-  audio_bad_by_lang: dict[str, set[int]] = {}
-  invalid_by_cid: dict[str | int, set[int]] = {}
-  for ch in unique_channels:
-    allow_ao = "audio" in ch.group.lower() or "music" in ch.group.lower()
-    if (
-      config.validation.check_audio_language
-      and not allow_ao
-      and valid_with_audio
-    ):
-      lang_key = ch.language.strip().lower()
-      slot_bad = audio_bad_by_lang.get(lang_key)
-      if slot_bad is None:
-        slot_bad = set(globally_invalid_ids)
-        for sid, audio_langs in valid_with_audio:
-          compat, _ = check_audio_language_compatibility(
-            ch.language, audio_langs, allow_audio_only=False
-          )
-          if not compat:
-            slot_bad.add(sid)
-        audio_bad_by_lang[lang_key] = slot_bad
-      invalid_by_cid[ch.channel_id] = set(slot_bad)
-    else:
-      invalid_by_cid[ch.channel_id] = set(globally_invalid_ids)
+  invalid_by_cid = _build_invalid_by_channel(
+    unique_channels,
+    globally_invalid_ids=globally_invalid_ids,
+    valid_with_audio=valid_with_audio,
+    check_audio_language=config.validation.check_audio_language,
+  )
 
-  multipass_by_cid = {
-    mc_row.channel.channel_id: mc_row.candidates
-    for mc_row in active_matcher.match_lineup(
-      unique_channels,
-      max_candidates=max_cands,
-      invalid_stream_ids_by_channel=invalid_by_cid,
+  if len(lineups_seq) <= 1:
+    active_matcher = base_matcher.with_pins(effective_pins)
+    multipass_by_cid = {
+      mc_row.channel.channel_id: mc_row.candidates
+      for mc_row in active_matcher.match_lineup(
+        unique_channels,
+        max_candidates=max_cands,
+        invalid_stream_ids_by_channel=invalid_by_cid,
+      )
+    }
+  else:
+    multipass_by_cid = _match_multi_lineup_consensus(
+      base_matcher=base_matcher,
+      lineups_seq=lineups_seq,
+      unique_channels=unique_channels,
+      config=config,
+      extra_pins=extra_pins,
+      effective_pins=effective_pins,
+      globally_invalid_ids=globally_invalid_ids,
+      valid_with_audio=valid_with_audio,
+      invalid_by_cid=invalid_by_cid,
+      prior_validation=prior_validation,
+      max_cands=max_cands,
     )
-  }
 
   pipe_acct = config.pipeline_account
   pipe_secret = pipe_acct.upstream_password if pipe_acct is not None else ""
@@ -889,7 +1140,8 @@ def reconcile_rough_mapping(
           norm_expected = (
             normalize_audio_language_code(ch.language) or ch.language
           )
-          adj_score = round(adj_score + VERIFIED_AUDIO_LANG_BONUS, 2)
+          if "legacy_alias" not in adj_reasons:
+            adj_score = round(adj_score + VERIFIED_AUDIO_LANG_BONUS, 2)
           adj_reasons.append(f"audio_lang_verified:{norm_expected}")
 
       cand_records.append(
@@ -911,15 +1163,7 @@ def reconcile_rough_mapping(
 
     # Rank compatible/unvalidated ahead of demoted language-mismatch fallbacks,
     # and invalid last
-    cand_records.sort(
-      key=lambda c: (
-        c.validation_status == "invalid",
-        _is_audio_lang_mismatch(c),
-        -c.score,
-        not c.has_native_epg,
-        c.stream_id,
-      )
-    )
+    cand_records.sort(key=_candidate_sort_key)
 
     prior_slot = prev_channels.get(ch.channel_id)
     slot = _reconcile_single_slot(
@@ -1094,8 +1338,15 @@ def _reconcile_single_slot(
   escaping_lang_mismatch = _is_audio_lang_mismatch(
     prev_in_cands
   ) and not _is_audio_lang_mismatch(top)
+  escaping_legacy_alias = _is_legacy_alias_cand(
+    prev_in_cands
+  ) and not _is_legacy_alias_cand(top)
   score_gain = top.score - prev_in_cands.score
-  if not escaping_lang_mismatch and score_gain < hysteresis:
+  if (
+    not escaping_lang_mismatch
+    and not escaping_legacy_alias
+    and score_gain < hysteresis
+  ):
     return _slot(
       preferred_stream_id=prev_id,
       preferred_source=kept_source,
@@ -1146,31 +1397,19 @@ def _sync_slot_validation(
       if not pr.ok:
         cand.probe = pr
         cand.validation_status = "invalid"
-      elif check_audio_language and cand.stream_id != slot.pinned_stream_id:
-        compat, _ = check_audio_language_compatibility(
-          slot.language,
-          pr.audio_languages,
-          allow_audio_only=allow_audio_only,
-        )
-        if not compat:
-          cand.probe = clone_probe_with_language_mismatch(pr, slot.language)
-          cand.validation_status = "valid"
-        else:
-          cand.probe = pr
-          cand.validation_status = "valid"
       else:
-        cand.probe = pr
         cand.validation_status = "valid"
+        cand.probe = pr
+        if check_audio_language and cand.stream_id != slot.pinned_stream_id:
+          compat, _ = check_audio_language_compatibility(
+            slot.language,
+            pr.audio_languages,
+            allow_audio_only=allow_audio_only,
+          )
+          if not compat:
+            cand.probe = clone_probe_with_language_mismatch(pr, slot.language)
 
-  slot.candidates.sort(
-    key=lambda c: (
-      c.validation_status == "invalid",
-      _is_audio_lang_mismatch(c),
-      -c.score,
-      not c.has_native_epg,
-      c.stream_id,
-    )
-  )
+  slot.candidates.sort(key=_candidate_sort_key)
 
   if mapped.selected is not None:
     slot.preferred_stream_id = mapped.selected.stream.stream_id

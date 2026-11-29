@@ -6,7 +6,10 @@ import ast
 import json
 from pathlib import Path
 
-from bellhop.common.export_bundle import ExportBundleReader
+from bellhop.common.export_bundle import (
+  ExportBundleReader,
+  MultiExportBundleReader,
+)
 from bellhop.web.store import LineupGuideStore
 from bellhop.xtream.server import XtreamExportStore
 
@@ -49,6 +52,24 @@ def test_export_bundle_reader_empty_volume_and_store_parity(
   url_box[0] = "http://panel-b.example/xmltv.php"
   _sig2, b2 = dyn_reader.read_cached()
   assert b2.xmltv_url == "http://panel-b.example/xmltv.php"
+
+  multi_reader = MultiExportBundleReader(
+    fallback_xmltv_url="http://stale.example/xmltv.php",
+    fallback_xmltv_url_provider=lambda: url_box[0],
+    default_xtream_dir=xtream_dir,
+  )
+  multi_store = LineupGuideStore(xtream_dir, multi_reader=multi_reader)
+  assert (
+    multi_store.get_snapshot().xmltv_url == "http://panel-b.example/xmltv.php"
+  )
+  url_box[0] = "http://panel-c.example/xmltv.php"
+  assert (
+    multi_store.get_snapshot().xmltv_url == "http://panel-c.example/xmltv.php"
+  )
+  multi_store.fallback_xmltv_url = "http://override.example/xmltv.php"
+  assert (
+    multi_store.get_snapshot().xmltv_url == "http://override.example/xmltv.php"
+  )
 
 
 def test_export_bundle_reader_fallbacks_and_category_synthesis(

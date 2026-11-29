@@ -1,6 +1,7 @@
 """Shared lineup normalization, SD/HD pairing, and alias derivation.
 
-Also infers genres and languages for dynamic cable and OTA lineups.
+Normalizes provider titles/callsigns, pairs SD/HD channels, infers regions and
+languages, and assigns 2D dial groups via `dial_grouping`.
 """
 
 from __future__ import annotations
@@ -13,29 +14,46 @@ from bellhop.common.dial import (
   default_channel_number,
   dial_sort_key,
 )
-from bellhop.common.text_utils import compact_alnum, strip_accents
+from bellhop.common.text_utils import (
+  compact_alnum,
+  dedupe_casefold,
+  strip_accents,
+)
 from bellhop.pipeline.dial_grouping import assign_dial_contiguous_groups
 from bellhop.pipeline.iptv_org import IptvOrgIndex
 from bellhop.pipeline.lineup_loader import (
   _load_official_logo_index,
   is_bell_fibe_lineup,
 )
+from bellhop.pipeline.matcher_vocab import (
+  CA_METRO_MARKERS,
+  CALLSIGN_ROOT_RE,
+  INITIALISM_SKIP_WORDS,
+  LETTER_DIGIT_RE,
+  OTA_CALLSIGN_RE,
+  PAREN_CITY_RE,
+  US_METRO_MARKERS,
+  US_OTA_CALLSIGN_RE,
+  US_OTA_VIRTUAL_DIGIT_RE,
+)
 from bellhop.pipeline.models import LineupChannel
 
-PAREN_GROUP_RE = re.compile(r"\(([^()]+)\)")
 TRAILING_NOISE_RE = re.compile(
-  r"(?:\bChannel\s+\d+\b|\bNational\s+Schedule\b|\bNetwork\s+Feed\b|\bSchedule\b|\bAffiliate\b)",
+  r"(?:\bChannel\s+\d+\b|\bNational\s+Schedule\b|\bNetwork\s+Feed\b"
+  r"|\b(?:Satellite|Canadian|National|Cable|SD|HD|Outer\s+Market|Out\s+of\s+Market)\s+Feed\b"
+  r"|\b(?:Out\s+of\s+Market|Outer\s+Market|Time\s+Shifting)\b"
+  r"|\bBlackout(?:\s+[A-Za-z]+)?\b|\bB/O\b|\[CHARTER\]"
+  r"|\bTelevision\s+Inc\.?\b|\bCable\s+Network\b"
+  r"|\bSchedule\b|\bAffiliate\b)",
   re.IGNORECASE,
 )
 HD_SUFFIX_RE = re.compile(
   r"(?:\s+(?:HD|FHD|4K|UHD|DT|SD)|\s*-\s*(?:HD|DT))$", re.IGNORECASE
 )
-CALLSIGN_HD_SUFFIX_RE = re.compile(r"(?:HD|-HD|-DT|DT)$", re.IGNORECASE)
-CALLSIGN_DIR_SUFFIX_RE = re.compile(r"-(?:E|W|C|F|P|TV|DT|HD)$", re.IGNORECASE)
-INITIALISM_SKIP_WORDS = frozenset(
-  {"the", "of", "de", "du", "des", "la", "le", "les", "l", "d", "and", "et"}
+CALLSIGN_HD_SUFFIX_RE = re.compile(
+  r"(?:FHD|UHD|HD|SD|-HD|-SD|-DT|DT)$", re.IGNORECASE
 )
-WORD_SINGLE_DIGIT_RE = re.compile(r"^([A-Za-z]{5,})\s+([1-9])$")
+CALLSIGN_PAC_SUFFIX_RE = re.compile(r"(?:HDP|HDW|PA|WST)$", re.IGNORECASE)
 LOCAL_CALLSIGN_CITY_RE = re.compile(
   r"^([A-Z0-9-]{3,8})\s+([A-Za-zÀ-ÿ .'-]+),\s*([A-Za-zÀ-ÿ .'-]+?)(?:\s*\(([^()]+)\))?$"
 )
@@ -47,11 +65,17 @@ COUNTRY_PARENS = frozenset(
     "us",
     "u.s.",
     "united states",
+    "north america",
+    "latin america",
     "uk",
     "france",
+    "korea",
     "international",
     "english",
     "french",
+    "french hd",
+    "english hd",
+    "spanish",
     "east",
     "west",
     "pacific",
@@ -60,8 +84,146 @@ COUNTRY_PARENS = frozenset(
     "mountain",
     "hd",
     "sd",
+    "echostar",
+    "starchoice",
+    "rogers cable",
+    "french entry point",
+    "charter",
   }
 )
+
+_DESCRIPTOR_PAREN_TOKENS = frozenset(
+  {
+    "north",
+    "south",
+    "latin",
+    "central",
+    "america",
+    "asia",
+    "europe",
+    "korea",
+    "india",
+    "china",
+    "canada",
+    "canadian",
+    "usa",
+    "us",
+    "united",
+    "states",
+    "uk",
+    "france",
+    "french",
+    "francais",
+    "english",
+    "anglais",
+    "spanish",
+    "espanol",
+    "arabic",
+    "international",
+    "national",
+    "regional",
+    "local",
+    "east",
+    "west",
+    "pacific",
+    "atlantic",
+    "mountain",
+    "hd",
+    "fhd",
+    "uhd",
+    "4k",
+    "sd",
+    "dt",
+    "feed",
+    "cable",
+    "satellite",
+    "rogers",
+    "bell",
+    "shaw",
+    "starchoice",
+    "echostar",
+    "directv",
+    "charter",
+    "entry",
+    "point",
+    "b",
+    "o",
+    "blackout",
+    "vod",
+    "demand",
+    "montreal",
+    "quebec",
+    "city",
+    "toronto",
+    "ottawa",
+    "vancouver",
+    "calgary",
+    "edmonton",
+    "winnipeg",
+    "halifax",
+    "moncton",
+    "ontario",
+    "alberta",
+    "victoria",
+    "barrie",
+    "durham",
+    "peterborough",
+    "regina",
+    "kingston",
+    "london",
+    "burlington",
+    "plattsburgh",
+    "vermont",
+    "vt",
+    "new",
+    "york",
+    "ny",
+    "los",
+    "angeles",
+    "chicago",
+    "detroit",
+    "seattle",
+    "boston",
+  }
+)
+
+_COUNTRY_SUFFIX_RE = re.compile(
+  r"\s+(?:Canada|USA|U\.S\.A\.|US)$", re.IGNORECASE
+)
+_GENERIC_SINGLE_BRAND_TOKENS = frozenset(
+  {
+    "tv",
+    "news",
+    "sports",
+    "sport",
+    "movies",
+    "movie",
+    "music",
+    "radio",
+    "plus",
+    "life",
+    "world",
+    "channel",
+    "network",
+    "comedy",
+    "drama",
+    "cinema",
+    "action",
+    "family",
+    "kids",
+  }
+)
+_BRAND_SYNONYMS: dict[str, tuple[str, ...]] = {
+  "ms now": ("MSNBC",),
+  "the movie channel": ("TMC",),
+  "the movie channel extra": ("TMC Extra",),
+  "history 2": ("H2",),
+  "oxygen true crime": ("Oxygen",),
+  "assemblee nationale": (
+    "Le Canal de l'Assemblee",
+    "Canal de l'Assemblee",
+  ),
+}
 
 INITIALISM_END_NOUNS = frozenset(
   {
@@ -94,7 +256,6 @@ FRENCH_KEYWORDS = frozenset(
     "meteomedia",
     "super ecran",
     "cinemama",
-    "cinépop",
     "cinepop",
     "canal vie",
     "canal d",
@@ -109,7 +270,6 @@ FRENCH_KEYWORDS = frozenset(
     "temoin",
     "prisme",
     "teletoon fr",
-    "télé-mag",
     "tele-mag",
     "matv",
     "savoir",
@@ -135,240 +295,48 @@ FRENCH_KEYWORDS = frozenset(
   }
 )
 
-CATEGORY_RULES: list[tuple[str, tuple[str, ...]]] = [
-  (
-    "Music & Audio",
-    (
-      "stingray",
-      "music choice",
-      "mtv classic",
-      "mtv live",
-      "much",
-      "cmt",
-      "trace",
-      "mezzo",
-      "melody",
-      "audio",
-      "radio",
-      "canal m",
-      "ami-audio",
-    ),
-  ),
-  (
-    "Sports",
-    (
-      "tsn",
-      "sportsnet",
-      "rds",
-      "tva sports",
-      "espn",
-      "fs1",
-      "fs2",
-      "fox sports",
-      "cbs sports",
-      "nbc sports",
-      "golf",
-      "nfl",
-      "nba",
-      "nhl",
-      "mlb",
-      "tennis",
-      "bein",
-      "dazn",
-      "fubo",
-      "fight",
-      "wwe",
-      "rev tv",
-      "one soccer",
-      "onesoccer",
-      "fan duel",
-      "fanduel",
-      "bally",
-      "msg",
-      "nesn",
-      "yes network",
-      "marqueesports",
-      "centre ice",
-      "league pass",
-      "sunday ticket",
-      "eurosport",
-    ),
-  ),
-  (
-    "Movies & Premium",
-    (
-      "crave",
-      "hbo",
-      "starz",
-      "super ecran",
-      "cinepop",
-      "cinemama",
-      "showtime",
-      "cinemax",
-      "tmc",
-      "tcm",
-      "turner classic",
-      "amc",
-      "fxm",
-      "fx movie",
-      "sundance",
-      "ifc",
-      "silver screen",
-      "hollywood suite",
-      "movie",
-      "cinema",
-      "mgm",
-      "epix",
-      "encore",
-      "paramount+ with showtime",
-      "frissons",
-    ),
-  ),
-  (
-    "News & Information",
-    (
-      "news",
-      "nouvelles",
-      "cnn",
-      "HLN",
-      "msnbc",
-      "fox business",
-      "cnbc",
-      "bloomberg",
-      "bbc news",
-      "bbc world",
-      "euronews",
-      "france 24",
-      "al jazeera",
-      "lcn",
-      "rdi",
-      "cp24",
-      "cpac",
-      "c-span",
-      "cspan",
-      "weather",
-      "meteo",
-      "bnn",
-      "assemblee",
-      "parliament",
-      "ntd",
-      "i24",
-      "dw ",
-      "deutsche welle",
-      "nhk",
-    ),
-  ),
-  (
-    "Kids & Family",
-    (
-      "cartoon",
-      "disney",
-      "nickelodeon",
-      "nick ",
-      "nickjr",
-      "nicktoons",
-      "teennick",
-      "ytv",
-      "treehouse",
-      "teletoon",
-      "family",
-      "wildbrain",
-      "boomerang",
-      "baby",
-      "pbs kids",
-      "universal kids",
-      "tiji",
-      "gulli",
-      "yoopa",
-    ),
-  ),
-  (
-    "Science & History",
-    (
-      "discovery",
-      "history",
-      "historia",
-      "nat geo",
-      "national geographic",
-      "science",
-      "smithsonian",
-      "animal planet",
-      "love nature",
-      "bbc earth",
-      "curiosity",
-      "nasa",
-      "documentary",
-      "planete",
-      "explora",
-      "savoir",
-    ),
-  ),
-  (
-    "Lifestyle & Entertainment",
-    (
-      "hgtv",
-      "food",
-      "bravo",
-      "slice",
-      "tlc",
-      "lifetime",
-      "a&e",
-      "usa network",
-      "tnt",
-      "tbs",
-      "tru tv",
-      "trutv",
-      "fx",
-      "fxx",
-      "syfy",
-      "sci-fi",
-      "comedy",
-      "e!",
-      "bet",
-      "vh1",
-      "mtv",
-      "paramount network",
-      "own",
-      "oxygen",
-      "we tv",
-      "magnolia",
-      "cooking",
-      "travel",
-      "evasion",
-      "zeste",
-      "canal vie",
-      "canal d",
-      "series",
-      "addik",
-      "elle ",
-      "game show",
-      "gsn",
-      "hallmark",
-      "tv land",
-      "me tv",
-      "metv",
-      "grit",
-      "ion",
-      "bounce",
-      "cottage",
-      "makeful",
-      "dtour",
-      "dejaview",
-      "gusto",
-      "ctv drama",
-      "ctv comedy",
-      "ctv life",
-    ),
-  ),
-]
+SPANISH_KEYWORDS = frozenset(
+  {
+    "espanol",
+    "spanish",
+    "telemundo",
+    "univision",
+    "unimas",
+    "galavision",
+    "tudn",
+    "azteca",
+    "cinelatino",
+    "cine latino",
+    "cine estelar",
+    "centroamerica",
+    "centroamericatv",
+    "telefe",
+    "caracol international",
+    "nuestra tele",
+    "teleritmo",
+    "mexicanal",
+    "multimedios",
+    "estrella tv",
+    "estrellatv",
+  }
+)
 
-
-def _strip_accents(text: str) -> str:
-  return strip_accents(text)
-
-
-def _norm_key(text: str) -> str:
-  return compact_alnum(text)
+_FRENCH_KEYWORD_RE = re.compile(
+  r"(?<![a-z0-9])(?:"
+  + "|".join(
+    re.escape(k) for k in sorted(FRENCH_KEYWORDS, key=len, reverse=True)
+  )
+  + r")(?![a-z0-9])",
+  re.IGNORECASE,
+)
+_SPANISH_KEYWORD_RE = re.compile(
+  r"(?<![a-z0-9])(?:"
+  + "|".join(
+    re.escape(k) for k in sorted(SPANISH_KEYWORDS, key=len, reverse=True)
+  )
+  + r")(?![a-z0-9])",
+  re.IGNORECASE,
+)
 
 
 @dataclass(slots=True)
@@ -395,9 +363,75 @@ class _ParsedSlot:
   base_callsign: str
   is_hd: bool
   language: str
-  group: str
   regions: list[str]
   aliases: list[str] = field(default_factory=list)
+
+
+def _is_descriptor_paren(text: str) -> bool:
+  """Return True if a parenthetical holds only geo/language/provider terms."""
+  toks = re.findall(r"[a-z0-9]+", strip_accents(text.strip().lower()))
+  return bool(toks) and all(t in _DESCRIPTOR_PAREN_TOKENS for t in toks)
+
+
+def _extract_callsign_variants(
+  callsign: str, display: str
+) -> tuple[str, str, str, bool]:
+  """Return `(cs_base, cs_root, cs_dir_trimmed, is_pacific)` from callsign."""
+  cs_clean = callsign.strip()
+  cs_base = CALLSIGN_HD_SUFFIX_RE.sub("", cs_clean).strip("-")
+  is_pacific = False
+  if CALLSIGN_PAC_SUFFIX_RE.search(cs_base):
+    cs_root = CALLSIGN_PAC_SUFFIX_RE.sub("", cs_base).strip("-")
+    is_pacific = True
+  else:
+    if cs_base.upper().endswith(("-W", "-P")):
+      is_pacific = True
+    cs_root = CALLSIGN_ROOT_RE.sub("", cs_base).strip("-")
+
+  disp_low = display.lower()
+  disp_comp = compact_alnum(display)
+  disp_words_cs = re.findall(r"[a-z0-9]+", strip_accents(disp_low))
+  disp_first_word = disp_words_cs[0] if disp_words_cs else ""
+  cs_root_up = cs_root.upper()
+  if US_OTA_VIRTUAL_DIGIT_RE.match(cs_root_up) and (
+    any(
+      disp_words_cs[i : i + 2] == [cs_root_up[:4].lower(), cs_root_up[4:]]
+      for i in range(len(disp_words_cs) - 1)
+    )
+    or any(
+      b in disp_words_cs for b in ("cbs", "nbc", "abc", "fox", "pbs", "cw")
+    )
+  ):
+    cs_root = cs_root[:4]
+    cs_root_up = cs_root.upper()
+  cs_dir_trimmed = cs_root
+  if len(cs_root) >= 4 and (
+    (
+      cs_root_up[-1] in {"E", "W", "P"}
+      and any(d in disp_low for d in ("pacific", "west", "east"))
+    )
+    or cs_root_up in {"YTVP", "YTVW", "YTVE"}
+  ):
+    cs_dir_trimmed = cs_root[:-1]
+    if cs_root_up[-1] in {"W", "P"} and "east" not in disp_low:
+      is_pacific = True
+  elif re.match(r"^[CWK][A-Z]{3}[PW]$", cs_root_up) or (
+    len(cs_root) >= 4
+    and not OTA_CALLSIGN_RE.match(cs_root.lower())
+    and cs_root_up[-1] in {"P", "W"}
+    and cs_root_up[:-1].lower() in {disp_comp, disp_first_word}
+    and not disp_comp.endswith(cs_root_up.lower())
+  ):
+    cs_dir_trimmed = cs_root[:-1]
+    is_pacific = True
+  elif (
+    len(cs_root) >= 4
+    and cs_root_up.endswith("HW")
+    and (not disp_comp.endswith(cs_root_up.lower()))
+  ):
+    cs_dir_trimmed = cs_root[:-2]
+    is_pacific = True
+  return cs_base, cs_root, cs_dir_trimmed, is_pacific
 
 
 def _clean_station_title(
@@ -431,15 +465,11 @@ def _clean_station_title(
           cs,
         ]
       )
-      return display, _dedupe_strs(aliases), is_hd
+      return display, dedupe_casefold(aliases), is_hd
 
-  # Extract parenthetical hints (e.g. "(Canada)" -> drop; "(Tele-Mag)" -> keep
-  # as alias)
-  parens = PAREN_GROUP_RE.findall(text)
-  useful_parens = [
-    p.strip() for p in parens if p.strip().lower() not in COUNTRY_PARENS
-  ]
-  stripped = PAREN_GROUP_RE.sub("", text).strip()
+  # Extract parenthetical hints; never promote geo/language descriptors alone
+  parens = PAREN_CITY_RE.findall(text)
+  stripped = PAREN_CITY_RE.sub("", text).strip()
   stripped = TRAILING_NOISE_RE.sub("", stripped).strip(" -–—/")
   stripped_no_hd = HD_SUFFIX_RE.sub("", stripped).strip(" -–—/")
   # Normalize mid-title HD markers ("Cartoon Network HD Canada" -> "Cartoon
@@ -455,13 +485,78 @@ def _clean_station_title(
   ).strip(" -–—/")
 
   display = stripped_no_hd or stripped or text
-  if useful_parens and useful_parens[0].lower() not in display.lower():
-    aliases.append(useful_parens[0])
-    aliases.append(f"{useful_parens[0]} {display}")
-
+  # Keep the primary channel title first in `aliases` for top specificity rank.
   aliases.append(display)
   if stripped and stripped != display:
     aliases.append(stripped)
+
+  # Strip leading Gracenote provider prefix ("DIRECTV Lifetime" -> "Lifetime")
+  m_dtv_prefix = re.match(r"^(?:DIRECTV|Direct\s+TV)\s+([A-Za-z].+)$", display)
+  if m_dtv_prefix:
+    unprefixed = m_dtv_prefix.group(1).strip()
+    if (
+      len(unprefixed) >= 4
+      and not re.match(r"^(?:DT|DTV)\s*\d", unprefixed, re.I)
+      and not unprefixed.lower().startswith(
+        ("cinema", "news mix", "sports", "valu", "go4it", "getit")
+      )
+    ):
+      aliases.append(unprefixed)
+  m_digit_lead = re.match(r"^\d+([A-Z][a-z]+\s+.+)$", display)
+  if m_digit_lead:
+    aliases.append(m_digit_lead.group(1).strip())
+
+  # Split hyphenated bilingual/subtitle titles ("Historia - Canal Histoire")
+  if " - " in display:
+    left_part, right_part = (p.strip() for p in display.split(" - ", 1))
+    if (
+      len(left_part) >= 2
+      and left_part.lower() not in _GENERIC_SINGLE_BRAND_TOKENS
+      and (
+        len(right_part.split()) >= 2
+        or right_part.lower()
+        in {"canada", "usa", "us", "uk", "france", "hd", "sd"}
+      )
+    ):
+      aliases.append(left_part)
+
+  # Derive domestic un-suffixed brand from trailing country ("NBA TV Canada")
+  for src_title in list(aliases):
+    m_ctry = _COUNTRY_SUFFIX_RE.search(src_title)
+    if m_ctry:
+      ctry_stem = src_title[: m_ctry.start()].strip(" -–—/")
+      stem_toks = re.findall(r"[a-z0-9]+", ctry_stem.lower())
+      if len(stem_toks) >= 2 or (
+        len(stem_toks) == 1
+        and len(stem_toks[0]) >= 3
+        and stem_toks[0] not in _GENERIC_SINGLE_BRAND_TOKENS
+      ):
+        aliases.append(ctry_stem)
+
+  disp_folded_low = strip_accents(display).lower()
+  if disp_folded_low in _BRAND_SYNONYMS:
+    aliases.extend(_BRAND_SYNONYMS[disp_folded_low])
+  if re.match(r"^reseau\s+des\s+sports\b", disp_folded_low):
+    aliases.append(
+      re.sub(r"^reseau\s+des\s+sports\b", "RDS", disp_folded_low).strip()
+    )
+  if callsign and callsign.strip().upper().startswith("SHO"):
+    m_sho = re.match(r"^sho(?:\s*(\d+))?$", disp_folded_low)
+    if m_sho:
+      aliases.append(
+        f"Showtime {m_sho.group(1)}" if m_sho.group(1) else "Showtime"
+      )
+
+  for raw_p in parens:
+    p = raw_p.strip()
+    if not p or p.lower() in COUNTRY_PARENS or p.lower() in display.lower():
+      continue
+    if _is_descriptor_paren(p):
+      aliases.append(f"{display} {p}")
+    else:
+      aliases.append(p)
+      aliases.append(f"{display} {p}")
+
   if network_name and network_name.strip():
     net_raw = network_name.strip()
     aliases.append(net_raw)
@@ -478,59 +573,69 @@ def _clean_station_title(
       "societe radio-canada": "ICI Radio-Canada Télé",
     }
     short_net = net_short_map.get(net_raw.lower())
+    is_src_radio = (
+      "premiere" in disp_folded_low
+      or "musique" in disp_folded_low
+      or bool(callsign and callsign.strip().upper().endswith(("RAD", "FM")))
+    )
+    if short_net == "ICI Radio-Canada Télé" and is_src_radio:
+      short_net = None
     if short_net:
       aliases.append(short_net)
-      if callsign:
+      if callsign and callsign.strip():
         cs_stem_for_net = CALLSIGN_HD_SUFFIX_RE.sub("", callsign.strip()).strip(
           "-"
         )
-        if _norm_key(display) == _norm_key(cs_stem_for_net):
+        if compact_alnum(display) == compact_alnum(cs_stem_for_net):
           display = f"{short_net} ({cs_stem_for_net})"
           aliases.append(f"{short_net} {cs_stem_for_net}")
   aliases.extend(_extract_initialisms(display))
-  if callsign:
+  if callsign and callsign.strip():
     cs_clean = callsign.strip()
-    cs_base = CALLSIGN_HD_SUFFIX_RE.sub("", cs_clean).strip("-")
-    cs_root = CALLSIGN_DIR_SUFFIX_RE.sub("", cs_base).strip("-")
-    disp_low = display.lower()
-    if len(cs_root) >= 4 and (
-      (
-        cs_root[-1].upper() in {"E", "W", "P"}
-        and any(d in disp_low for d in ("pacific", "west", "east"))
-      )
-      or cs_root.upper() in {"YTVP", "YTVW", "YTVE"}
-    ):
-      cs_dir_trimmed = cs_root[:-1]
-    else:
-      cs_dir_trimmed = cs_root
-    disp_first_word = (
-      re.findall(r"[a-z0-9]+", disp_low)[0]
-      if re.findall(r"[a-z0-9]+", disp_low)
-      else ""
+    cs_base, cs_root, cs_dir_trimmed, _ = _extract_callsign_variants(
+      cs_clean, display
     )
-    is_prefix_word_cs = (
-      len(cs_base) >= 3
-      and cs_base.lower() == disp_first_word
-      and " " in display.strip()
-    )
-    if len(cs_base) >= 3 and not is_prefix_word_cs:
-      aliases.append(cs_base)
-    if cs_root != cs_base and len(cs_root) >= 3:
-      aliases.append(cs_root)
-    if cs_dir_trimmed != cs_root and len(cs_dir_trimmed) >= 3:
-      aliases.append(cs_dir_trimmed)
-    if cs_clean != cs_base and len(cs_clean) >= 3:
-      aliases.append(cs_clean)
+    disp_comp = compact_alnum(display)
+    disp_words = re.findall(r"[a-z0-9]+", disp_folded_low)
+    generic_cs_words = _GENERIC_SINGLE_BRAND_TOKENS | {
+      "tele",
+      "series",
+      "serie",
+      "faith",
+      "mega",
+      "megatv",
+    }
 
-  return display, _dedupe_strs(aliases), is_hd
+    def _allow_callsign_alias(cs_var: str) -> bool:
+      if len(cs_var) < 3:
+        return False
+      low_cs = cs_var.lower()
+      cs_no_qual = re.sub(r"(?:fhd|uhd|hd|sd|4k|dt|tv)+$", "", low_cs)
+      cs_probes = {low_cs} | ({cs_no_qual} if len(cs_no_qual) >= 3 else set())
+      if (cs_probes & generic_cs_words) and compact_alnum(cs_var) != disp_comp:
+        return False
+      if (
+        len(disp_words) >= 2
+        and disp_words[0] in cs_probes
+        and not (
+          US_OTA_CALLSIGN_RE.match(low_cs)
+          and len(disp_words) == 2
+          and disp_words[1].isdigit()
+        )
+      ):
+        return False
+      return not (len(disp_words) >= 3 and bool(cs_probes & set(disp_words)))
+
+    for cs_var in (cs_base, cs_root, cs_dir_trimmed, cs_clean):
+      if _allow_callsign_alias(cs_var):
+        aliases.append(cs_var)
+
+  return display, dedupe_casefold(aliases), is_hd
 
 
 def _extract_initialisms(title: str) -> list[str]:
-  """Derive multi-word initialisms and `<Word><Digit>` channel aliases.
-
-  Extracts 3–5 letter acronyms (`APTN`, `YTV`) and tokens like `H2`.
-  """
-  folded = _strip_accents(title)
+  """Derive multi-word initialisms from non-acronym channel titles."""
+  folded = strip_accents(title)
   words = [
     w
     for w in re.findall(r"[A-Za-z0-9]+", folded)
@@ -538,86 +643,113 @@ def _extract_initialisms(title: str) -> list[str]:
     and w.lower() not in {"east", "west", "pacific", "atlantic"}
   ]
   out: list[str] = []
-  if (
-    3 <= len(words) <= 6
-    and all(w[0].isalpha() for w in words)
-    and words[-1].lower() in INITIALISM_END_NOUNS
-  ):
-    acronym = "".join(w[0] for w in words).upper()
-    if 3 <= len(acronym) <= 5:
-      out.append(acronym)
-    # If trailing word is "Television", also emit `<Init>TV` (e.g. "New Tang
-    # Dynasty" -> "NTD", "Youth Television" -> "YTV")
-    if words[-1].lower() == "television" and 3 <= len(words) - 1 <= 4:
-      stem_acr = "".join(w[0] for w in words[:-1]).upper()
-      if len(stem_acr) >= 3:
-        out.append(stem_acr)
-  elif (
-    len(words) == 2
-    and all(w[0].isalpha() for w in words)
-    and words[1].lower() == "television"
-    and len(words[0]) >= 4
-  ):
-    out.append(f"{words[0][0].upper()}TV")
-  m_wd = WORD_SINGLE_DIGIT_RE.match(folded.strip())
-  if m_wd:
-    out.append(f"{m_wd.group(1)[0].upper()}{m_wd.group(2)}")
+  has_existing_acronym = (not folded.isupper()) and any(
+    len(w) >= 2 and w.isupper() for w in words
+  )
+  last_two_low = [w.lower() for w in words[-2:]] if len(words) >= 2 else []
+  if not has_existing_acronym:
+    if (
+      3 <= len(words) <= 6
+      and all(w[0].isalpha() for w in words)
+      and words[-1].lower() in INITIALISM_END_NOUNS
+      and last_two_low != ["cable", "network"]
+    ):
+      acronym = "".join(w[0] for w in words).upper()
+      if 3 <= len(acronym) <= 5:
+        out.append(acronym)
+      # If trailing word is "Television", also emit `<Stem>TV` (e.g.
+      # "Home & Garden Television" -> "HGTV", "New Tang Dynasty" -> "NTDTV").
+      if words[-1].lower() == "television" and 2 <= len(words) - 1 <= 4:
+        stem_acr = "".join(w[0] for w in words[:-1]).upper()
+        if len(stem_acr) >= 3:
+          out.append(stem_acr)
+        out.append(f"{stem_acr}TV")
+    elif (
+      len(words) == 2
+      and all(w[0].isalpha() for w in words)
+      and words[1].lower() == "television"
+      and len(words[0]) >= 4
+    ):
+      out.append(f"{words[0][0].upper()}TV")
+
+    if len(words) >= 4 and words[-1].lower() in {
+      "info",
+      "plus",
+      "extra",
+      "xtra",
+      "1",
+      "2",
+      "3",
+      "4",
+      "network",
+    }:
+      head = words[:-1]
+      if 3 <= len(head) <= 5 and all(w[0].isalpha() for w in head):
+        head_acr = "".join(w[0] for w in head).upper()
+        out.append(f"{head_acr} {words[-1]}")
+
   return out
 
 
-def _dedupe_strs(items: list[str]) -> list[str]:
-  out: list[str] = []
-  seen: set[str] = set()
-  for it in items:
-    cleaned = " ".join(it.split()).strip()
-    if not cleaned:
-      continue
-    k = cleaned.casefold()
-    if k not in seen:
-      seen.add(k)
-      out.append(cleaned)
-  return out
+_PRESERVED_ISO_LANGS = frozenset(
+  {
+    "fr",
+    "es",
+    "it",
+    "pt",
+    "ar",
+    "zh",
+    "hi",
+    "pa",
+    "ur",
+    "tl",
+    "el",
+    "ru",
+    "uk",
+    "ko",
+    "vi",
+    "ja",
+    "de",
+    "pl",
+    "ro",
+    "tr",
+  }
+)
 
 
 def _infer_language(
   display_name: str, callsign: str | None, explicit_lang: str | None
 ) -> str:
+  hay = strip_accents(f"{display_name} {callsign or ''}").lower()
   if explicit_lang:
-    low = explicit_lang.lower()
+    low = explicit_lang.strip().lower()
     if low.startswith("fr"):
       return "fr"
-    if low.startswith("en"):
-      return "en"
-  hay = _strip_accents(f"{display_name} {callsign or ''}").lower()
-  if any(kw in hay for kw in FRENCH_KEYWORDS):
+    iso2 = low[:2]
+    if iso2 in _PRESERVED_ISO_LANGS:
+      return iso2
+  # Detect unambiguous French/Spanish station markers even on "en" defaults.
+  if _SPANISH_KEYWORD_RE.search(hay):
+    return "es"
+  if _FRENCH_KEYWORD_RE.search(hay):
     return "fr"
   return "en"
 
 
-def _infer_group(display_name: str, callsign: str | None, language: str) -> str:
-  hay = _strip_accents(f"{display_name} {callsign or ''}").lower()
-  for group_name, keywords in CATEGORY_RULES:
-    if any(kw.lower() in hay for kw in keywords):
-      return group_name
-  if language == "fr":
-    return "Francophone"
-  return "Local & Networks"
-
-
-_EXPLICIT_NAME_METROS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-  ("montreal", "montreal", ("montreal", "qc")),
-  ("quebec city", "quebeccity", ("qc",)),
-  ("toronto", "toronto", ("toronto", "on")),
-  ("ottawa", "ottawa", ("ottawa", "on")),
-  ("vancouver", "vancouver", ("vancouver", "bc", "west")),
-  ("calgary", "calgary", ("calgary", "ab", "west")),
-  ("edmonton", "edmonton", ("edmonton", "ab", "west")),
-  ("winnipeg", "winnipeg", ("winnipeg", "mb")),
-  ("halifax", "halifax", ("halifax", "atlantic")),
-  ("moncton", "moncton", ("moncton", "atlantic")),
-  ("new york", "newyork", ("newyork", "ny")),
-  ("los angeles", "losangeles", ("losangeles", "us_ca", "west")),
-  ("chicago", "chicago", ("chicago", "il")),
+_EXPLICIT_NAME_METROS: tuple[tuple[str, tuple[str, ...]], ...] = (
+  ("montreal", ("montreal", "qc")),
+  ("quebec city", ("qc",)),
+  ("toronto", ("toronto", "on")),
+  ("ottawa", ("ottawa", "on")),
+  ("vancouver", ("vancouver", "bc", "west")),
+  ("calgary", ("calgary", "ab", "west")),
+  ("edmonton", ("edmonton", "ab", "west")),
+  ("winnipeg", ("winnipeg", "mb")),
+  ("halifax", ("halifax", "atlantic")),
+  ("moncton", ("moncton", "atlantic")),
+  ("new york", ("newyork", "ny")),
+  ("los angeles", ("losangeles", "us_ca", "west")),
+  ("chicago", ("chicago", "il")),
 )
 
 _CA_FSA_REGION_MAP: dict[str, tuple[str, ...]] = {
@@ -666,24 +798,83 @@ def _append_unique(items: list[str], *values: str) -> None:
       items.append(val)
 
 
+def _build_callsign_metro_map() -> dict[str, tuple[str, ...]]:
+  out: dict[str, tuple[str, ...]] = {}
+  ca_sub: dict[str, tuple[str, ...]] = {
+    "montreal": ("montreal", "qc"),
+    "quebeccity": ("quebeccity", "qc"),
+    "toronto": ("toronto", "on"),
+    "ottawa": ("ottawa", "on"),
+    "peterborough": ("peterborough", "on"),
+    "durham": ("durham", "on"),
+    "vancouver": ("vancouver", "bc", "west"),
+    "calgary": ("calgary", "ab", "west"),
+    "edmonton": ("edmonton", "ab", "west"),
+    "winnipeg": ("winnipeg", "mb"),
+    "halifax": ("halifax", "atlantic"),
+  }
+  us_sub: dict[str, tuple[str, ...]] = {
+    "burlington": ("burlington", "vt"),
+    "newyork": ("newyork", "ny"),
+    "losangeles": ("losangeles", "us_ca", "west"),
+    "chicago": ("chicago", "il"),
+    "seattle": ("seattle", "west"),
+  }
+  for metro, markers in CA_METRO_MARKERS.items():
+    for tok in markers:
+      if OTA_CALLSIGN_RE.match(tok) or tok == "chex2":
+        out[tok] = ca_sub.get(metro, (metro,))
+  for metro, markers in US_METRO_MARKERS.items():
+    for tok in markers:
+      if OTA_CALLSIGN_RE.match(tok):
+        out[tok] = us_sub.get(metro, (metro,))
+  # Regional/non-standard callsigns outside CA_METRO_MARKERS & US_METRO_MARKERS
+  out.update(
+    {
+      "chlt": ("qc",),
+      "cfks": ("qc",),
+      "cjpm": ("qc",),
+      "cktv": ("qc",),
+      "cfrs": ("qc",),
+      "chot": ("qc",),
+      "chem": ("qc",),
+      "cfkm": ("qc",),
+      "cfvs": ("qc",),
+      "cimt": ("qc",),
+      "cfem": ("qc",),
+      "ciiiot": ("ottawa", "on"),
+      "civi": ("vancouver", "bc", "west"),
+      "ckck": ("sk",),
+      "wsbk": (),
+    }
+  )
+  return out
+
+
+_CALLSIGN_METRO_REGIONS = _build_callsign_metro_map()
+
+
 def _infer_regions(
   display_name: str,
   country: str,
   postal_code: str,
   language: str,
   market: str = "",
+  *,
+  callsign: str | None = None,
+  raw_name: str = "",
 ) -> list[str]:
   regions: list[str] = []
-  hay = _strip_accents(display_name).lower()
-  market_norm = _strip_accents(market).lower()
+  hay = strip_accents(f"{display_name} {raw_name}").lower()
+  market_norm = strip_accents(market).lower()
   postal_clean = re.sub(r"\s+", "", postal_code.strip().upper())
   country_up = country.strip().upper()
   is_canada = country_up in {"CAN", "CA"}
   is_usa = country_up in {"USA", "US"}
 
-  # 1. Explicit metro/timezone qualifiers in the channel's own display name
+  # 1. Explicit metro/timezone qualifiers in channel display name or callsign
   explicit_metro = False
-  for needle, _metro_id, implied in _EXPLICIT_NAME_METROS:
+  for needle, implied in _EXPLICIT_NAME_METROS:
     if needle in hay:
       explicit_metro = True
       _append_unique(regions, *implied)
@@ -692,6 +883,29 @@ def _infer_regions(
     _append_unique(regions, "west")
   elif re.search(r"\b(?:east|eastern)\b", hay):
     explicit_metro = True
+
+  if callsign and callsign.strip():
+    cs_base, cs_root, _cs_dir, is_pac = _extract_callsign_variants(
+      callsign, display_name
+    )
+    if is_pac:
+      explicit_metro = True
+      _append_unique(regions, "west")
+    cs_root_low = cs_root.lower()
+    cs_probes = (
+      cs_root_low,
+      cs_root_low[:4] if US_OTA_VIRTUAL_DIGIT_RE.match(cs_root_low) else "",
+      cs_base.lower(),
+    )
+    for cs_probe in cs_probes:
+      if cs_probe and cs_probe in _CALLSIGN_METRO_REGIONS:
+        explicit_metro = True
+        _append_unique(regions, *_CALLSIGN_METRO_REGIONS[cs_probe])
+        break
+    else:
+      # Any non-local Western US `Kxxx` broadcast affiliate avoids headend bias
+      if is_usa and re.match(r"^K[A-Z]{3}\d*$", cs_root.upper()):
+        explicit_metro = True
 
   # 2. Headend postal-code & market inference (when channel isn't an
   #    out-of-market feed)
@@ -835,17 +1049,26 @@ def normalize_provider_slots(
     is_hd = (
       rs.is_hd_hint
       if rs.is_hd_hint is not None
-      else (detected_hd or (1000 <= rs.chno < SUBCHANNEL_CHNO_BASE))
+      else (detected_hd or (1000 <= rs.chno < 2000))
     )
     cs_base = (
       CALLSIGN_HD_SUFFIX_RE.sub("", (rs.callsign or "").strip())
       .strip("-")
       .upper()
     )
-    base_id = _norm_key(cs_base) if len(cs_base) >= 3 else _norm_key(display)
+    base_id = (
+      compact_alnum(cs_base) if len(cs_base) >= 3 else compact_alnum(display)
+    )
     lang = _infer_language(display, rs.callsign, rs.language)
-    grp = _infer_group(display, rs.callsign, lang)
-    regs = _infer_regions(display, rs.country, postal_code, lang, market=market)
+    regs = _infer_regions(
+      display,
+      rs.country,
+      postal_code,
+      lang,
+      market=market,
+      callsign=rs.callsign,
+      raw_name=rs.raw_name,
+    )
 
     parsed_list.append(
       _ParsedSlot(
@@ -855,7 +1078,6 @@ def normalize_provider_slots(
         base_callsign=cs_base,
         is_hd=is_hd,
         language=lang,
-        group=grp,
         regions=regs,
         aliases=aliases,
       )
@@ -874,30 +1096,22 @@ def normalize_provider_slots(
     cleaned = re.sub(
       r"\b(?:the|canada|canadian|television|tv|network|channel)\b",
       "",
-      _strip_accents(title).lower(),
+      strip_accents(title).lower(),
     )
-    return _norm_key(cleaned)
+    return compact_alnum(cleaned)
 
   def _slots_match_sd_hd(sd_slot: _ParsedSlot, hd_slot: _ParsedSlot) -> bool:
+    sd_name_key = compact_alnum(sd_slot.clean_name)
+    hd_name_key = compact_alnum(hd_slot.clean_name)
+    sd_pair_key = _dial_pair_key(sd_slot.clean_name)
+    hd_pair_key = _dial_pair_key(hd_slot.clean_name)
     return bool(
       sd_slot.base_identity_key == hd_slot.base_identity_key
-      or (
-        bool(_norm_key(sd_slot.clean_name))
-        and _norm_key(sd_slot.clean_name) == _norm_key(hd_slot.clean_name)
-      )
-      or (
-        len(_dial_pair_key(sd_slot.clean_name)) >= 3
-        and _dial_pair_key(sd_slot.clean_name)
-        == _dial_pair_key(hd_slot.clean_name)
-      )
+      or (sd_name_key and sd_name_key == hd_name_key)
+      or (len(sd_pair_key) >= 3 and sd_pair_key == hd_pair_key)
       or (
         len(hd_slot.base_callsign) >= 3
         and sd_slot.base_callsign == f"{hd_slot.base_callsign}1"
-      )
-      or (
-        len(sd_slot.base_callsign) >= 5
-        and len(hd_slot.base_callsign) >= 5
-        and sd_slot.base_callsign[:5] == hd_slot.base_callsign[:5]
       )
       or (
         sd_slot.slot.logo_url and sd_slot.slot.logo_url == hd_slot.slot.logo_url
@@ -915,7 +1129,7 @@ def normalize_provider_slots(
       cand_sd: int | None = None
       if p.slot.chno >= 1000:
         cand_sd = p.slot.chno - 1000
-      elif 600 <= p.slot.chno < 1000 and (p.slot.chno - 600) < 400:
+      elif p.slot.chno >= 600:
         cand_sd = p.slot.chno - 600
       if cand_sd is None or cand_sd <= 0 or cand_sd in consumed_sd_chnos:
         continue
@@ -924,18 +1138,24 @@ def normalize_provider_slots(
         consumed_sd_chnos.add(cand_sd)
         sd_for_hd[p.slot.chno] = cand_sd
 
-    # Pass 2: Same base_identity_key pairing for non-offset whole-channel dials
+    # Pass 2: Same base_identity_key pairing within cable dial tier (< 2000)
+    # so satellite mirrors (4000s/9000s) do not swallow `< 1000` dials.
     unpaired_sd_by_key: dict[str, _ParsedSlot] = {}
     for p in whole_parsed:
       if (
-        p.slot.chno not in consumed_sd_chnos
+        p.slot.chno < 2000
+        and p.slot.chno not in consumed_sd_chnos
         and not p.is_hd
         and p.base_identity_key
       ):
         unpaired_sd_by_key.setdefault(p.base_identity_key, p)
 
     for p in whole_parsed:
-      if p.slot.chno in sd_for_hd or p.slot.chno in consumed_sd_chnos:
+      if (
+        p.slot.chno >= 2000
+        or p.slot.chno in sd_for_hd
+        or p.slot.chno in consumed_sd_chnos
+      ):
         continue
       if p.is_hd and p.base_identity_key in unpaired_sd_by_key:
         sd_match = unpaired_sd_by_key.pop(p.base_identity_key)
@@ -954,7 +1174,7 @@ def normalize_provider_slots(
       continue
     merged_aliases = list(p.aliases)
     if sd_no is not None and sd_no in by_chno:
-      merged_aliases = _dedupe_strs(merged_aliases + by_chno[sd_no].aliases)
+      merged_aliases = dedupe_casefold(merged_aliases + by_chno[sd_no].aliases)
 
     cs = p.base_callsign or (
       p.slot.callsign.strip() if p.slot.callsign else None
@@ -970,7 +1190,7 @@ def normalize_provider_slots(
         channel_number=ch_label,
         sd_chno=sd_no,
         name=p.clean_name,
-        group=p.group,
+        group="General",
         language=p.language,
         callsign=cs,
         tvg_id=tvg_id,
@@ -998,10 +1218,10 @@ def normalize_provider_slots(
 
 
 def _split_alnum_tokens(text: str) -> tuple[str, ...]:
-  raw_toks = re.findall(r"[a-z0-9]+", _strip_accents(text).lower())
+  raw_toks = re.findall(r"[a-z0-9]+", strip_accents(text).lower())
   out: list[str] = []
   for tok in raw_toks:
-    m = re.match(r"^([a-z]{2,})(\d+)$", tok)
+    m = LETTER_DIGIT_RE.match(tok)
     if m:
       out.append(m.group(1))
       out.append(m.group(2))
@@ -1047,20 +1267,26 @@ def populate_sibling_exclusions(channels: list[LineupChannel]) -> None:
     "channel",
   }
 
-  by_prefix: dict[tuple[str, ...], list[tuple[int, tuple[str, ...]]]] = {}
+  by_prefix: dict[
+    tuple[str, ...], list[tuple[LineupChannel, tuple[str, ...]]]
+  ] = {}
   for other_ch, other_phrases in per_channel_phrases:
     for other_toks in other_phrases:
       for k in range(1, len(other_toks)):
         if other_toks[k] not in ignorable_suffix_starts:
           by_prefix.setdefault(other_toks[:k], []).append(
-            (other_ch.chno, other_toks)
+            (other_ch, other_toks)
           )
 
   for ch, my_phrases in per_channel_phrases:
     exclusions: set[str] = set()
     for my_toks in my_phrases:
-      for other_chno, other_toks in by_prefix.get(my_toks, ()):
-        if other_chno == ch.chno or other_toks in my_phrases:
+      for other_ch, other_toks in by_prefix.get(my_toks, ()):
+        if (
+          other_ch.chno == ch.chno
+          or other_ch.channel_id == ch.channel_id
+          or other_toks in my_phrases
+        ):
           continue
         exclusions.add(" ".join(other_toks))
     if exclusions:

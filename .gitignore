@@ -35,6 +35,9 @@ npm-debug.log*
 config.yaml
 credentials.yaml
 *.yaml.tmp
+*.tmp
+.*.tmp
+*~
 *.bak
 *.key
 docker-compose.yml

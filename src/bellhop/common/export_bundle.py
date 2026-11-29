@@ -236,12 +236,13 @@ class ExportBundleReader:
   @property
   def fallback_xmltv_url(self) -> str:
     with self._lock:
-      return self._fallback_xmltv_url
+      return self._resolve_fallback_xmltv_url()
 
   @fallback_xmltv_url.setter
   def fallback_xmltv_url(self, value: str) -> None:
     with self._lock:
       self._fallback_xmltv_url = value.strip()
+      self._fallback_xmltv_url_provider = None
 
   def _resolve_fallback_xmltv_url(self, explicit: str = "") -> str:
     direct = explicit.strip()
@@ -593,6 +594,8 @@ class MultiExportBundleReader:
   @property
   def fallback_xmltv_url(self) -> str:
     with self._lock:
+      if self._fallback_xmltv_url_provider is not None:
+        return self._fallback_xmltv_url_provider().strip()
       return self._fallback_xmltv_url
 
   @fallback_xmltv_url.setter
@@ -600,6 +603,7 @@ class MultiExportBundleReader:
     cleaned = value.strip()
     with self._lock:
       self._fallback_xmltv_url = cleaned
+      self._fallback_xmltv_url_provider = None
       for reader in self._readers.values():
         reader.fallback_xmltv_url = cleaned
 
@@ -754,7 +758,7 @@ class CachedBundleStore(Generic[TSnap]):
     self._on_reload = on_reload
     self._cache_lock = threading.RLock()
     self._reload_lock = threading.RLock()
-    self._snapshots: dict[str, tuple[tuple[float, ...], TSnap]] = {}
+    self._snapshots: dict[str, tuple[tuple[tuple[float, ...], str], TSnap]] = {}
 
   @property
   def multi_reader(self) -> MultiExportBundleReader | None:
@@ -855,10 +859,14 @@ class CachedBundleStore(Generic[TSnap]):
     """Return snapshot for `lineup_key`, reloading safely on disk change."""
     key, reader = self.reader_for(lineup_key)
     sig = reader.compute_signature()
+    with self._cache_lock:
+      fb_override = self._fallback_xmltv_url
+    eff_fb = fb_override or reader.fallback_xmltv_url
+    cache_key = (sig, eff_fb)
     if not force_reload:
       with self._cache_lock:
         cached = self._snapshots.get(key)
-        if cached is not None and cached[0] == sig:
+        if cached is not None and cached[0] == cache_key:
           return cached[1]
 
     with self._reload_lock:
@@ -866,18 +874,24 @@ class CachedBundleStore(Generic[TSnap]):
       sig = reader.compute_signature()
       with self._cache_lock:
         prev_entry = self._snapshots.get(key)
-        if not force_reload and prev_entry is not None and prev_entry[0] == sig:
-          return prev_entry[1]
-        fb_url = self._fallback_xmltv_url or reader.fallback_xmltv_url
+        fb_override = self._fallback_xmltv_url
+      eff_fb = fb_override or reader.fallback_xmltv_url
+      cache_key = (sig, eff_fb)
+      if (
+        not force_reload
+        and prev_entry is not None
+        and prev_entry[0] == cache_key
+      ):
+        return prev_entry[1]
 
       _, bundle_data = reader.read_cached(
         force_reload=force_reload,
-        fallback_xmltv_url=fb_url,
+        fallback_xmltv_url=fb_override,
       )
       snap = self._build_snapshot(bundle_data)
       with self._cache_lock:
         prev_after = self._snapshots.get(key)
-        self._snapshots[key] = (sig, snap)
+        self._snapshots[key] = (cache_key, snap)
       if prev_after is not None and self._on_reload is not None:
         self._on_reload(key, reader, prev_after[1], snap)
       return snap
@@ -891,10 +905,14 @@ class CachedBundleStore(Generic[TSnap]):
     """Async-safe snapshot retrieval offloading disk reloads."""
     key, reader = self.reader_for(lineup_key)
     sig = reader.compute_signature()
+    with self._cache_lock:
+      fb_override = self._fallback_xmltv_url
+    eff_fb = fb_override or reader.fallback_xmltv_url
+    cache_key = (sig, eff_fb)
     if not force_reload:
       with self._cache_lock:
         cached = self._snapshots.get(key)
-        if cached is not None and cached[0] == sig:
+        if cached is not None and cached[0] == cache_key:
           return cached[1]
     return await asyncio.to_thread(
       self.get_snapshot, lineup_key=key, force_reload=force_reload

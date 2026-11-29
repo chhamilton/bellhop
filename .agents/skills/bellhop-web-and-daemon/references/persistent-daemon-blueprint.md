@@ -5,7 +5,7 @@ This document captures the architectural plan for evolving `PipelineRunner` (`sr
 ## 1. Unified Tuner Arbitration (Viewer Always Wins)
 Because `max_connections == 1`, live viewing and Phase (4) stream validation share one upstream tuner:
 - Introduce a shared `TunerCoordinator`:
-  - **Interactive Viewer Priority:** When a user opens `/api/stream/<chno>.ts` or `/api/hls/<chno>/index.m3u8`, any in-progress background Phase (4) validation task immediately pauses/cancels its current probe (checkpointing already-probed slots to `state/channel_mapping.json`) and yields the tuner within `<200ms`.
+  - **Interactive Viewer Priority:** When a user opens `/api/stream/<channel_id>.ts` or `/api/hls/<channel_id>/index.m3u8`, any in-progress background Phase (4) validation task immediately pauses/cancels its current probe (checkpointing already-probed channels to `state/channel_mapping.json`) and yields the tuner within `<200ms`.
   - **Idle-Window Validation:** Scheduled `validate` runs execute during configured off-hours (e.g. `04:00` in configured timezone) and only while `active_viewer == None`.
 
 ## 2. Internal Async Scheduler (`SchedulerService`)

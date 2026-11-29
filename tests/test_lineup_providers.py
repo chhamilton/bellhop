@@ -28,9 +28,14 @@ from bellhop.pipeline.lineup_retriever import (
 from bellhop.pipeline.matcher import ChannelMatcher
 from bellhop.pipeline.models import XtreamStream
 from bellhop.pipeline.providers import (
+  RawProviderSlot,
   SchedulesDirectLineupProvider,
   YamlLineupProvider,
   hash_sd_password,
+  normalize_provider_slots,
+)
+from bellhop.pipeline.providers.schedules_direct import (
+  _sd_clean_simulcast_title,
 )
 from tests.http_mock import MockHttpServer
 
@@ -43,42 +48,6 @@ async def test_schedules_direct_provider_discovery_pairing_and_matching(
     path = req.path
     if path == "/token":
       return web.json_response({"code": 0, "token": "sd-tok-main"})
-    if path == "/headends":
-      country = req.query.get("country", "")
-      postal = req.query.get("postalcode", "")
-      if country == "CAN" and postal.startswith("H3B"):
-        return web.json_response(
-          [
-            {
-              "location": "Montreal, QC",
-              "lineups": [
-                {
-                  "lineup": "CAN-0000001-X",
-                  "name": "Bell Fibe TV - Montreal (Digital)",
-                },
-                {
-                  "lineup": "CAN-0000002-X",
-                  "name": "Videotron Helix - Montreal (Digital)",
-                },
-              ],
-            }
-          ]
-        )
-      if country == "USA" and postal == "10001":
-        return web.json_response(
-          [
-            {
-              "location": "New York, NY",
-              "lineups": [
-                {
-                  "lineup": "USA-NY10001-X",
-                  "name": "Astound - Manhattan (Digital)",
-                }
-              ],
-            }
-          ]
-        )
-      return web.json_response([])
     if path == "/lineups":
       return web.json_response(
         {
@@ -176,13 +145,9 @@ async def test_schedules_direct_provider_discovery_pairing_and_matching(
     assert ch_by_no[1101].language == "fr"
     assert ch_by_no[1108].sd_chno == 108
     assert ch_by_no[1108].group == "Sports (1108–1109)"
-    # Automatic sibling exclusion inferred: RDS (1108) excludes "2" so RDS2
-    # never bleeds into RDS!
-    assert (
-      "2" in ch_by_no[1108].exclude
-      or "rds2" in ch_by_no[1108].exclude
-      or any("2" in ex for ex in ch_by_no[1108].exclude)
-    )
+    # Automatic sibling exclusion inferred: RDS (1108) excludes "rds 2" so
+    # RDS2 never bleeds into RDS!
+    assert "rds 2" in ch_by_no[1108].exclude
 
     # Second call reuses monthly snapshot
     res2 = await retrieve_cable_lineup(cfg, providers=[sd])
@@ -241,26 +206,6 @@ async def test_schedules_direct_provider_auth_reauth_auto_add_and_retrieval(
       return web.json_response(
         {"code": 4003, "message": "INVALID_USER / EXPIRED_TOKEN"},
         status=403,
-      )
-
-    if path.endswith("/headends") and req.method == "GET":
-      assert req.query.get("country") == "CAN"
-      assert req.query.get("postalcode") == "H3B1A1"
-      return web.json_response(
-        [
-          {
-            "headend": "0000002",
-            "transport": "Cable",
-            "location": "Montreal, QC",
-            "lineups": [
-              {
-                "name": "Bell Fibe TV - Montreal",
-                "lineup": "CAN-0000002-X",
-                "uri": "/20141201/lineups/CAN-0000002-X",
-              }
-            ],
-          }
-        ]
       )
 
     if path.endswith("/lineups/CAN-0000002-X") and req.method == "PUT":
@@ -626,11 +571,6 @@ channels:
 
   # Post-pairing `excluded_channels={101}` in `normalize_provider_slots` also
   # excludes paired HD channel `1101` (`sd_chno=101`).
-  from bellhop.pipeline.providers import (
-    RawProviderSlot,
-    normalize_provider_slots,
-  )
-
   paired_excluded = normalize_provider_slots(
     [
       RawProviderSlot(chno=101, raw_name="News SD", callsign="NEWS"),
@@ -639,3 +579,288 @@ channels:
     excluded_channels={101},
   )
   assert paired_excluded == []
+
+
+def test_sd_simulcast_collapse_bounded_pairing_and_same_cid_exclusions() -> (
+  None
+):
+  """Verify same-dial collapse, bounded <2000 pairing, & same-cid exclusion."""
+  # Same-dial SD/HD simulcast title normalization strips trailing wrapper nouns.
+  assert _sd_clean_simulcast_title("FYI HD") == _sd_clean_simulcast_title(
+    "FYI Channel"
+  )
+
+  # Pass 2 pairing stays `< 2000` so >= 2000 satellite mirrors don't pair <1000.
+  paired = normalize_provider_slots(
+    [
+      RawProviderSlot(chno=250, raw_name="Cineplex Action", callsign="CPACT"),
+      RawProviderSlot(
+        chno=4250, raw_name="Cineplex Action HD", callsign="CPACT"
+      ),
+    ],
+  )
+  by_chno = {c.chno: c for c in paired}
+  assert 250 in by_chno and 4250 in by_chno
+  assert by_chno[4250].sd_chno is None
+
+  # Dual-dial channels sharing the same `channel_id` (e.g. TSN 1380 + TSN1 1401)
+  # must not exclude each other's tokens.
+  slots = normalize_provider_slots(
+    [
+      RawProviderSlot(
+        chno=1380,
+        raw_name="TSN",
+        callsign="TSN",
+        station_id="34313",
+      ),
+      RawProviderSlot(
+        chno=1401,
+        raw_name="TSN1",
+        callsign="TSN1",
+        station_id="34313",
+      ),
+      RawProviderSlot(
+        chno=1402,
+        raw_name="TSN2",
+        callsign="TSN2",
+        station_id="34314",
+      ),
+    ],
+  )
+  by_no = {c.chno: c for c in slots}
+  assert "tsn 1" not in [e.lower() for e in by_no[1380].exclude]
+  assert "tsn 2" in [e.lower() for e in by_no[1380].exclude]
+
+
+def test_normalizer_and_iptv_org_alias_safety_guards() -> None:
+  """Block nested acronyms, generic CS tokens, & short closed rebrands."""
+  normed = normalize_provider_slots(
+    [
+      RawProviderSlot(chno=1, raw_name="ATN Music Channel", callsign="ATNMTVI"),
+      RawProviderSlot(
+        chno=2, raw_name="Fanatiz 1", callsign="FAN1", country="USA"
+      ),
+      RawProviderSlot(
+        chno=3, raw_name="ESPNEWS", callsign="ESPNW", country="USA"
+      ),
+      RawProviderSlot(
+        chno=4, raw_name="Télé-Mag", callsign="TELE", language="fr"
+      ),
+      RawProviderSlot(
+        chno=5,
+        raw_name="Living Faith Network",
+        callsign="FAITH",
+        country="USA",
+      ),
+      RawProviderSlot(chno=6, raw_name="Mega Cosmos", callsign="MEGATV"),
+      RawProviderSlot(
+        chno=7,
+        raw_name="Ici Radio-Canada Première",
+        callsign="CJBRRAD",
+        network_name="Société Radio-Canada",
+        language="fr",
+      ),
+      RawProviderSlot(
+        chno=8, raw_name="TV5 Unis", callsign="UNIS", language="fr"
+      ),
+      RawProviderSlot(
+        chno=9, raw_name="Télé-Mag", callsign="TELEHD", language="fr"
+      ),
+      RawProviderSlot(
+        chno=10,
+        raw_name="KIRO 7",
+        callsign="KIRO7SD",
+        country="CAN",
+      ),
+    ],
+    postal_code="H3B",
+    pair_sd_hd=False,
+  )
+  by_no = {c.chno: c for c in normed}
+  assert "AMC" not in by_no[1].aliases
+  assert "F1" not in by_no[2].aliases
+  assert "ESPN" not in by_no[3].aliases
+  assert "TELE" not in by_no[4].aliases
+  assert "FAITH" not in by_no[5].aliases
+  assert "MEGATV" not in by_no[6].aliases
+  assert "ICI Radio-Canada Télé" not in by_no[7].aliases
+  assert "UNIS" in by_no[8].aliases
+  assert "TELEHD" not in by_no[9].aliases
+  assert "TELE" not in by_no[9].aliases
+  assert "KIRO" in by_no[10].aliases
+  assert "seattle" in by_no[10].regions
+
+  # Short generic active channel (`Star` / `STARBL`) must not map to defunct
+  # closed chain (`Star!.ca -> E!.ca`) or secondary `alt_names` on `E!`.
+  idx = IptvOrgIndex.from_json_payloads(
+    channels_raw=[
+      {
+        "id": "Star.ca",
+        "name": "Star!",
+        "alt_names": ["Star"],
+        "country": "CA",
+        "closed": "2010-11-01",
+        "replaced_by": "EEntertainment.ca",
+      },
+      {
+        "id": "EEntertainment.ca",
+        "name": "E!",
+        "alt_names": ["Entertainment", "Star!"],
+        "country": "CA",
+      },
+    ],
+    feeds_raw=[],
+  )
+  assert idx.lookup("Star", callsign="STARBL", country="CA") is None
+
+
+def test_normalizer_and_text_utils_edge_cases() -> None:
+  """Cover normalizer parens, Pacific suffixes, markets, pairing, & text."""
+  from bellhop.common.text_utils import (
+    callsign_stem,
+    dedupe_casefold,
+    strip_accents,
+    strip_xml_illegal_chars,
+  )
+
+  # text_utils helpers (empty guards, small-cap folding, dedupe)
+  assert callsign_stem(None) == ""
+  assert callsign_stem("  ") == ""
+  assert callsign_stem("CBFT-HD") == "CBFT"
+  assert strip_xml_illegal_chars("") == ""
+  assert strip_accents("ꜰɪꜱʏ ᴿᴬᵂ") == "fisy RAW"
+  assert dedupe_casefold([" RDS ", "rds", "", "RDS  2"]) == ["RDS", "RDS 2"]
+
+  slots = normalize_provider_slots(
+    [
+      RawProviderSlot(chno=0, raw_name="Skipped Zero"),
+      RawProviderSlot(chno=1, raw_name="CTV (Toronto)", callsign="CFTO"),
+      RawProviderSlot(chno=2, raw_name="CHCH (Independent)", callsign="CHCH"),
+      RawProviderSlot(chno=3, raw_name="TSN Pacific", callsign="TSNHDP"),
+      RawProviderSlot(chno=4, raw_name="HBO West", callsign="HBO-W"),
+      RawProviderSlot(chno=5, raw_name="TMC", callsign="TMCW"),
+      RawProviderSlot(chno=6, raw_name="TSN", callsign="TSNHW"),
+      RawProviderSlot(
+        chno=7, raw_name="DIRECTV Lifetime", callsign="LIFE", country="USA"
+      ),
+      RawProviderSlot(
+        chno=8, raw_name="DIRECTV Cinema", callsign="DTVC", country="USA"
+      ),
+      RawProviderSlot(
+        chno=9, raw_name="5Starmax East", callsign="5MAX", country="USA"
+      ),
+      RawProviderSlot(
+        chno=10,
+        raw_name="Historia - Canal Histoire",
+        callsign="HIST",
+        language="fr",
+      ),
+      RawProviderSlot(
+        chno=11, raw_name="The Movie Channel", callsign="TMC", country="USA"
+      ),
+      RawProviderSlot(
+        chno=12, raw_name="Oxygen True Crime", callsign="OXYG", country="USA"
+      ),
+      RawProviderSlot(
+        chno=13, raw_name="SHO 2", callsign="SHO2", country="USA"
+      ),
+      RawProviderSlot(
+        chno=14,
+        raw_name="WNBC-DT",
+        callsign="WNBC-DT",
+        network_name="National Broadcasting Company",
+        country="USA",
+      ),
+      RawProviderSlot(chno=15, raw_name="FX", callsign="FX", country="USA"),
+      RawProviderSlot(
+        chno=16, raw_name="Bravo East", callsign="BRAVO", country="USA"
+      ),
+      RawProviderSlot(
+        chno=17,
+        raw_name="Home & Garden Television",
+        callsign="HGTV",
+        country="USA",
+      ),
+      RawProviderSlot(
+        chno=18,
+        raw_name="World Fishing Network Plus",
+        callsign="WFNP",
+        country="USA",
+      ),
+      RawProviderSlot(
+        chno=19, raw_name="Rai Italia", callsign="RAI", language="it"
+      ),
+      RawProviderSlot(
+        chno=20, raw_name="Univision", callsign="UNI", country="USA"
+      ),
+      RawProviderSlot(chno=21, raw_name="TSN East", callsign="TSNE"),
+      RawProviderSlot(
+        chno=22, raw_name="Local US", callsign="KBOI", country="USA"
+      ),
+      RawProviderSlot(
+        chno=23, raw_name="UK Sample", callsign="UKS", country="GBR"
+      ),
+      RawProviderSlot(chno=25, raw_name="TSN", callsign="TSN"),
+      RawProviderSlot(chno=525, raw_name="TSN HD", callsign="TSNHD"),
+      RawProviderSlot(chno=505, raw_name="Weather Network", callsign="CWM"),
+      RawProviderSlot(
+        chno=1505,
+        raw_name="The Weather Network Canada HD",
+        callsign="TWN",
+      ),
+    ],
+    postal_code="K1A",
+    market="Ottawa, ON",
+  )
+  by_no = {c.chno: c for c in slots}
+  assert 0 not in by_no
+  assert "CTV Toronto" in by_no[1].aliases
+  assert "Toronto" not in by_no[1].aliases
+  assert "Independent" in by_no[2].aliases
+  assert "CHCH Independent" in by_no[2].aliases
+  assert "west" in by_no[3].regions
+  assert "west" in by_no[4].regions
+  assert "TMC" in by_no[5].aliases and "west" in by_no[5].regions
+  assert "TSN" in by_no[6].aliases and "west" in by_no[6].regions
+  assert "Lifetime" in by_no[7].aliases
+  assert "Cinema" not in by_no[8].aliases
+  assert "Starmax East" in by_no[9].aliases
+  assert "Historia" in by_no[10].aliases
+  assert "TMC" in by_no[11].aliases
+  assert "Oxygen" in by_no[12].aliases
+  assert "Showtime 2" in by_no[13].aliases
+  assert by_no[14].name == "NBC (WNBC)"
+  assert "NBC WNBC" in by_no[14].aliases
+  assert "FX" in by_no[15].aliases
+  assert "BRAVO" not in by_no[16].aliases
+  assert "HGTV" in by_no[17].aliases
+  assert "WFN Plus" in by_no[18].aliases
+  assert by_no[19].language == "it"
+  assert by_no[20].language == "es"
+  assert "ottawa" not in by_no[21].regions
+  assert "ottawa" not in by_no[22].regions
+  assert "gb" in by_no[23].regions
+  assert by_no[525].sd_chno == 25
+  assert by_no[1505].sd_chno == 505
+
+  # Headend regional inference across Calgary, Burlington VT, and Chicago IL
+  cal = normalize_provider_slots(
+    [RawProviderSlot(chno=1, raw_name="Local Cable", country="CAN")],
+    postal_code="T2P",
+    market="Calgary, AB",
+  )[0]
+  assert {"calgary", "ab", "west"} <= set(cal.regions)
+
+  vt = normalize_provider_slots(
+    [RawProviderSlot(chno=1, raw_name="Local Cable", country="USA")],
+    postal_code="05602",
+    market="Burlington, VT",
+  )[0]
+  assert {"burlington", "vt", "us"} <= set(vt.regions)
+
+  chi = normalize_provider_slots(
+    [RawProviderSlot(chno=1, raw_name="Local Cable", country="USA")],
+    postal_code="60601",
+    market="Chicago, IL",
+  )[0]
+  assert {"chicago", "il", "us"} <= set(chi.regions)

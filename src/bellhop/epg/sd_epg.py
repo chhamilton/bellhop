@@ -81,14 +81,6 @@ _SKIP_STATION_CODES = frozenset({7010, 7020, 7030, 7100, 2201})
 SchedulesDirectEpgError = SchedulesDirectApiError
 
 
-def _norm_key(text: str) -> str:
-  return compact_alnum(text)
-
-
-def _callsign_stem(callsign: str) -> str:
-  return callsign_stem(callsign, strip_country_and_digits=True)
-
-
 def _parse_air_ts(raw_iso: str) -> int:
   cleaned = raw_iso.strip()
   if not cleaned:
@@ -461,8 +453,8 @@ class SchedulesDirectEpgClient:
         if st.callsign:
           cs_up = st.callsign.upper()
           by_callsign.setdefault(cs_up, []).append(st)
-          by_stem.setdefault(_callsign_stem(cs_up), []).append(st)
-        nk = _norm_key(st.name)
+          by_stem.setdefault(callsign_stem(cs_up), []).append(st)
+        nk = compact_alnum(st.name)
         if nk:
           by_name.setdefault(nk, []).append(st)
 
@@ -470,15 +462,15 @@ class SchedulesDirectEpgClient:
       if (
         ch.callsign
         and st.callsign
-        and _callsign_stem(ch.callsign) == _callsign_stem(st.callsign)
+        and callsign_stem(ch.callsign) == callsign_stem(st.callsign)
       ):
         return True
       ch_toks = _tokens(f"{ch.name} {ch.callsign or ''}")
       st_toks = _tokens(f"{st.name} {st.callsign}")
       if ch_toks & st_toks:
         return True
-      ch_nk = _norm_key(ch.name)
-      st_nk = _norm_key(st.name)
+      ch_nk = compact_alnum(ch.name)
+      st_nk = compact_alnum(st.name)
       return bool(ch_nk and st_nk and (ch_nk in st_nk or st_nk in ch_nk))
 
     resolved: dict[int, str] = {}
@@ -508,12 +500,12 @@ class SchedulesDirectEpgClient:
         if exact_cs:
           resolved[ch.chno] = exact_cs[0].station_id
           continue
-        stem_cs = by_stem.get(_callsign_stem(cs_up))
+        stem_cs = by_stem.get(callsign_stem(cs_up))
         if stem_cs and len(stem_cs) == 1:
           resolved[ch.chno] = stem_cs[0].station_id
           continue
 
-      name_hits = by_name.get(_norm_key(ch.name))
+      name_hits = by_name.get(compact_alnum(ch.name))
       if name_hits:
         lang_low = ch.language.lower()[:2]
         lang_matched = [

@@ -470,12 +470,14 @@ class PipelineRunner:
             shared_probes.setdefault(sid, val[1])
 
       extra_pins: dict[str | int, int] = {}
-      extra_pins.update(self.config.state.pinned_channel_streams)
       for key in lineup_keys:
         lu_cfg = self.config.for_lineup(key)
-        extra_pins.update(lu_cfg.lineup.pinned_channel_streams)
         lu_obj = items[key].lineup
-        if lu_obj is not None:
+        if (
+          lu_obj is not None
+          and not lu_cfg.lineup.lineup_id.strip()
+          and lu_cfg.lineup.pinned_streams
+        ):
           for ch in lu_obj.channels:
             if ch.chno in lu_cfg.lineup.pinned_streams:
               extra_pins[ch.channel_id] = lu_cfg.lineup.pinned_streams[ch.chno]

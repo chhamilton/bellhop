@@ -18,21 +18,13 @@ from bellhop.common.dial import (
   encode_subchannel_chno,
   parse_sd_map_channel,
 )
+from bellhop.common.text_utils import compact_alnum
 from bellhop.epg.sd_client import (
-  DEFAULT_SD_BASE_URL as DEFAULT_SD_BASE_URL,
-)
-from bellhop.epg.sd_client import (
-  SD_USER_AGENT as SD_USER_AGENT,
-)
-from bellhop.epg.sd_client import (
+  DEFAULT_SD_BASE_URL,
+  SD_USER_AGENT,
   SchedulesDirectApiError,
   SchedulesDirectSession,
-)
-from bellhop.epg.sd_client import (
-  clean_sd_lineup_id as clean_sd_lineup_id,
-)
-from bellhop.epg.sd_client import (
-  hash_sd_password as hash_sd_password,
+  clean_sd_lineup_id,
 )
 from bellhop.pipeline.lineup_loader import CableLineup
 
@@ -95,25 +87,32 @@ class SdStationInfo:
     )
 
 
-_HD_TITLE_TOKEN_RE = re.compile(r"\b(?:HD|FHD|4K|UHD|DT|SD)\b", re.IGNORECASE)
+_HD_TITLE_TOKEN_RE = re.compile(
+  r"\b(?:HD|FHD|4K|UHD|DT|SD|Channel|Network|Television|TV|Feed|Satellite)\b",
+  re.IGNORECASE,
+)
 _CALLSIGN_SIMULCAST_SUFFIX_RE = re.compile(
-  r"(?:FHD|-HD|-DT|HD|DT)$", re.IGNORECASE
+  r"(?:FHD|UHD|-HD|-DT|-SD|HDA|HD|DT|SD|NF)(?=[PW]?$)", re.IGNORECASE
 )
 _HD_MARK_RE = re.compile(r"\b(?:HD|FHD|4K|UHD)\b", re.IGNORECASE)
-_HD_CALLSIGN_RE = re.compile(r"(?:HD|HDA|FHD|-HD|-DT)$", re.IGNORECASE)
+_HD_CALLSIGN_RE = re.compile(r"(?:HD|HDA|HDP|HDW|FHD|-HD|-DT)$", re.IGNORECASE)
 
 
 def _sd_clean_simulcast_title(name: str) -> str:
   cleaned = re.sub(r"\((?:SD|HD|FHD|4K|UHD|DT)\)", "", name, flags=re.I)
-  cleaned = _HD_TITLE_TOKEN_RE.sub("", cleaned)
-  return " ".join(re.findall(r"[a-z0-9]+", cleaned.lower()))
+  stripped = _HD_TITLE_TOKEN_RE.sub("", cleaned)
+  toks = re.findall(r"[a-z0-9]+", stripped.lower())
+  if not toks:
+    toks = re.findall(r"[a-z0-9]+", cleaned.lower())
+  return " ".join(toks)
 
 
 def _sd_callsign_stem(callsign: str | None) -> str:
   if not callsign:
     return ""
   stem = _CALLSIGN_SIMULCAST_SUFFIX_RE.sub("", callsign.strip())
-  stem_alnum = re.sub(r"[^a-z0-9]+", "", stem.lower())
+  stem = _CALLSIGN_SIMULCAST_SUFFIX_RE.sub("", stem)
+  stem_alnum = compact_alnum(stem)
   return stem_alnum if len(stem_alnum) >= 2 else ""
 
 

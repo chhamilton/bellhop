@@ -115,9 +115,6 @@ class UnifiedServeServer:
     )
     xtream_dir = config.resolve_path(config.output.xtream_dir)
     cache_dir = config.resolve_path(config.cache_dir)
-    fallback_xmltv_url = build_passthrough_xmltv_url(
-      config, redact_secret=False
-    )
 
     def _accounts_provider() -> tuple[UserAccount, ...]:
       return mgr.get().accounts
@@ -151,7 +148,6 @@ class UnifiedServeServer:
 
     shared_reader = MultiExportBundleReader(
       specs_provider=lambda: mgr.get().lineup_bundle_specs(),
-      fallback_xmltv_url=fallback_xmltv_url,
       fallback_xmltv_url_provider=_fallback_xmltv_url_provider,
       extra_watched_files=(
         mgr.target_path,

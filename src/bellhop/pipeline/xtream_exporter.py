@@ -24,7 +24,7 @@ Exported Directory Layout (`output/xtream/<key>/`)
        "category_name": "Sports",
        "custom_sid": "1108",
        "tv_archive": 0,
-       "direct_source": "http://provider/live/user/pass/410108.ts",
+       "direct_source": "",
        "tv_archive_duration": 0,
        "callsign": "RDS",
        "guide": {
@@ -46,17 +46,16 @@ Exported Directory Layout (`output/xtream/<key>/`)
          "gracenote_station_id": "14873",
          "has_native_epg": true,
          "quality_tier": "fhd",
-         "fallback_sources": ["http://provider/live/user/pass/410999.ts"]
+         "fallback_sources": []
        }
      }
    ]
    ```
 3. `bellhop_xtream_playlist.json` (`XtreamExportBundle`):
    Unified bundle containing `user_info`, `server_info` (with passthrough
-   `xmltv_url`),
-   `lineup_info`, `categories`, `live_categories`, `live_streams`,
-   `available_channels`,
-   and `epg_guide` (`mode: "passthrough"`, `verification`, `channels`).
+   `xmltv_url`), `lineup_info`, `categories`, `live_categories`, `live_streams`,
+   `available_channels`, and `epg_guide` (`mode: "passthrough"`, `verification`,
+   `channels`).
 """
 
 from __future__ import annotations

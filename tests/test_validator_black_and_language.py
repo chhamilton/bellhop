@@ -56,7 +56,7 @@ import sys
 
 url = sys.argv[-1]
 if "/4001." in url:
-  # Valid H.264/AAC French headers, but video frames are pure black (caught in Stage 3)
+  # Valid H.264/AAC French headers, but pure black frames (caught in Stage 3)
   streams = [
     {{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "avg_frame_rate": "30000/1001"}},
     {{"codec_type": "audio", "codec_name": "aac", "tags": {{"language": "fra"}}}},
@@ -81,7 +81,7 @@ elif "/6001." in url:
     {{"codec_type": "audio", "codec_name": "aac", "tags": {{"language": "und"}}}},
   ]
 elif "/7001." in url:
-  # Muxer-defaulted 'eng' tag on a working French broadcast (e.g. 146 Télé-Québec)
+  # Muxer-defaulted 'eng' tag on a working French feed (e.g. 146 Télé-Québec)
   streams = [
     {{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "avg_frame_rate": "30/1"}},
     {{"codec_type": "audio", "codec_name": "aac", "tags": {{"language": "eng"}}}},

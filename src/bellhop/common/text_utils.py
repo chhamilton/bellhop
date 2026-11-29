@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 
 LATIN_LIGATURE_TABLE = str.maketrans(
   {
@@ -25,13 +26,15 @@ LATIN_LIGATURE_TABLE = str.maketrans(
     "Þ": "Th",
     "’": "'",
     "‘": "'",
+    # Small-capital Latin letters used in Xtream badges without NFKD folding.
+    "ɪ": "i",
+    "ꜰ": "f",
+    "ꜱ": "s",
+    "ʏ": "y",
   }
 )
 
 _NON_ALNUM_COMPACT_RE = re.compile(r"[^a-z0-9]+")
-_CALLSIGN_STEM_RE = re.compile(
-  r"(?:[-_ ]?(?:FHD|UHD|DT|HD|TV|FM|CD|LP))+$", re.IGNORECASE
-)
 _CALLSIGN_EPG_SUFFIX_RE = re.compile(
   r"(?:[-_ ]?(?:DT|HD|TV|FM|CD|LP|CA|CAN|\d+))+$", re.IGNORECASE
 )
@@ -65,24 +68,28 @@ def compact_alnum(value: str) -> str:
   return _NON_ALNUM_COMPACT_RE.sub("", strip_accents(value).lower())
 
 
-def callsign_stem(
-  callsign: str | None,
-  *,
-  strip_country_and_digits: bool = False,
-) -> str:
-  """Strip broadcast HD/DT/TV suffixes from a station callsign."""
-  if not callsign:
-    return ""
-  up = callsign.strip().upper()
+def dedupe_casefold(items: Iterable[str]) -> list[str]:
+  """Deduplicate whitespace-normalized strings case-insensitively in order."""
+  seen: set[str] = set()
+  out: list[str] = []
+  for raw in items:
+    cleaned = " ".join(raw.split())
+    if not cleaned:
+      continue
+    key = cleaned.casefold()
+    if key not in seen:
+      seen.add(key)
+      out.append(cleaned)
+  return out
+
+
+def callsign_stem(callsign: str | None) -> str:
+  """Strip broadcast HD/DT/TV/country/digit suffixes from a station callsign."""
+  up = (callsign or "").strip().upper()
   if not up:
     return ""
-  pattern = (
-    _CALLSIGN_EPG_SUFFIX_RE if strip_country_and_digits else _CALLSIGN_STEM_RE
-  )
-  stemmed = pattern.sub("", up).strip("-_ ")
-  if strip_country_and_digits:
-    return stemmed if len(stemmed) >= 3 else up
-  return stemmed or up
+  stemmed = _CALLSIGN_EPG_SUFFIX_RE.sub("", up).strip("-_ ")
+  return stemmed if len(stemmed) >= 3 else up
 
 
 def is_offline_placeholder_url(url: str) -> bool:

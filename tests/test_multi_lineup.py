@@ -28,13 +28,22 @@ from bellhop.common.dial import (
 )
 from bellhop.common.http_utils import redact_url_secrets
 from bellhop.config import (
+  AppConfig,
   ConfigManager,
+  LineupConfig,
+  StateConfig,
+  ValidationConfig,
   load_config,
 )
 from bellhop.epg.db import EPG_DB_SCHEMA_VERSION, EpgDatabase
 from bellhop.epg.models import (
   ProgramItem,
   compute_multi_guide_fingerprint,
+)
+from bellhop.pipeline.lineup_loader import CableLineup
+from bellhop.pipeline.mapping_state import (
+  merge_lineups_unique_channels,
+  reconcile_rough_mapping,
 )
 from bellhop.pipeline.matcher import ChannelMatcher
 from bellhop.pipeline.models import (
@@ -50,6 +59,7 @@ from bellhop.pipeline.providers import (
 from bellhop.pipeline.runner import PipelineRunner, PipelineRunOptions
 from bellhop.pipeline.validator import StreamValidator
 from bellhop.serve import UnifiedServeServer
+from bellhop.xtream.client import XtreamAccountInfo, XtreamCatalog
 from tests.conftest import TEST_PASSWORD_HASH, await_until
 from tests.fake_xtream_server import (
   FakeProgram,
@@ -285,9 +295,9 @@ async def test_sd_provider_subchannel_collision_and_multi_lineup_fetching(
       return web.json_response(
         {
           "metadata": {
-            "lineup": "Satellite US",
+            "lineup": "USA-DITV500-X",
             "transport": "Satellite",
-            "location": "Metro",
+            "location": "",
           },
           "map": [
             {"stationID": "5001", "channel": "206"},
@@ -363,20 +373,6 @@ async def test_sd_provider_collapses_same_dial_sd_hd_simulcast_and_skips_barker(
     path = request.path
     if path == "/20141201/token":
       return web.json_response({"code": 0, "token": "mock-sd-tok"})
-    if path == "/20141201/lineups":
-      return web.json_response(
-        {
-          "code": 0,
-          "lineups": [
-            {
-              "lineup": "USA-DITV500-X",
-              "name": "Satellite US",
-              "transport": "Satellite",
-              "location": "Metro",
-            }
-          ],
-        }
-      )
     if path == "/20141201/lineups/USA-DITV500-X":
       return web.json_response(
         {
@@ -1483,3 +1479,212 @@ pipeline:
           assert "/up_alice/up_alice_pw/8206.ts" in r_redir.headers["Location"]
     finally:
       await srv.stop()
+
+
+def test_multi_lineup_independent_matching_and_consensus_overlap(
+  tmp_path: Path,
+) -> None:
+  """Verify 2-stage per-lineup matching, overlap reuse, & self-exclusion fix."""
+  cfg = AppConfig(
+    project_root=tmp_path,
+    state=StateConfig(state_dir=tmp_path / "state"),
+    validation=ValidationConfig(max_candidates_per_channel=5),
+    lineup=LineupConfig(lineup_id="LU-US"),
+  )
+
+  # 1 & 2 & 3 & 5 combined cleanly in multi-lineup catalogs:
+  # - US FX (14321) + CA FX Canada (71190) avoid cross-lineup starvation.
+  # - Shared Golf (14899) + separate Golf CA/US share US: GOLF CHANNEL HD.
+  # - Paramount US (2001) & CA (2002) converge on stream 902 across orders.
+  # - Shared TSN/TSN1 (`34313`) strips "tsn 1" while keeping "tsn 2".
+  # - Consensus across 3 lineups outvotes a noisy single-lineup alias.
+  lu_us = CableLineup(
+    lineup_id="LU-US",
+    provider="US Sat",
+    market="US",
+    postal_prefix="10001",
+    channels=[
+      LineupChannel(
+        chno=248,
+        channel_id="14321",
+        name="FX",
+        group="Entertainment",
+        callsign="FX",
+        language="en",
+        regions=["us"],
+        aliases=["FX"],
+      ),
+      LineupChannel(
+        chno=218,
+        channel_id="14899",
+        name="Golf Channel",
+        group="Sports",
+        callsign="GOLF",
+        language="en",
+        regions=["us"],
+        aliases=["Golf Channel"],
+      ),
+      LineupChannel(
+        chno=241,
+        channel_id="2001",
+        name="Paramount Network",
+        group="Entertainment",
+        callsign="PARUS",
+        language="en",
+        regions=["us"],
+        aliases=["Paramount Network"],
+      ),
+      LineupChannel(
+        chno=290,
+        channel_id="3001",
+        name="History",
+        group="Documentary",
+        callsign="HIST",
+        language="en",
+        regions=["us"],
+        aliases=["History", "History US"],
+      ),
+    ],
+  )
+  lu_ca = CableLineup(
+    lineup_id="LU-CA",
+    provider="CA Fiber",
+    market="Montréal, QC",
+    postal_prefix="H3B",
+    channels=[
+      LineupChannel(
+        chno=1285,
+        channel_id="71190",
+        name="FX Canada",
+        group="Entertainment",
+        callsign="FXC",
+        language="en",
+        regions=["ca"],
+        aliases=["FX Canada", "FX"],
+      ),
+      LineupChannel(
+        chno=1424,
+        channel_id="14899",
+        name="Golf Channel Canada",
+        group="Sports",
+        callsign="GOLF",
+        language="en",
+        regions=["ca"],
+        aliases=["Golf Channel", "Golf Channel Canada"],
+      ),
+      LineupChannel(
+        chno=1295,
+        channel_id="2002",
+        name="Paramount Network",
+        group="Entertainment",
+        callsign="PARCA",
+        language="en",
+        regions=["ca"],
+        aliases=["Paramount Network"],
+      ),
+      LineupChannel(
+        chno=1380,
+        channel_id="34313",
+        name="TSN",
+        group="Sports",
+        callsign="TSN",
+        language="en",
+        regions=["ca"],
+        aliases=["TSN", "TSN1"],
+        exclude=["tsn 1", "tsn 2"],
+      ),
+      LineupChannel(
+        chno=1401,
+        channel_id="34313",
+        name="TSN1",
+        group="Sports",
+        callsign="TSN1",
+        language="en",
+        regions=["ca"],
+        aliases=["TSN1", "TSN 1"],
+        exclude=["tsn 1", "tsn 2"],
+      ),
+      LineupChannel(
+        chno=1510,
+        channel_id="3001",
+        name="History",
+        group="Documentary",
+        callsign="HIST",
+        language="en",
+        regions=["ca"],
+        aliases=["History", "History Canada"],
+      ),
+    ],
+  )
+  lu_uk = CableLineup(
+    lineup_id="LU-THIRD",
+    provider="Third Cable",
+    market="Toronto, ON",
+    postal_prefix="M5V",
+    channels=[
+      LineupChannel(
+        chno=510,
+        channel_id="3001",
+        name="History",
+        group="Documentary",
+        callsign="HIST",
+        language="en",
+        regions=["ca"],
+        aliases=["History", "H2 History"],
+      ),
+    ],
+  )
+
+  catalog = XtreamCatalog(
+    account=XtreamAccountInfo(username="u"),
+    categories={},
+    streams=[
+      XtreamStream(stream_id=801, name="US: FX HD"),
+      XtreamStream(stream_id=802, name="CA EN: FX HD"),
+      XtreamStream(stream_id=810, name="US: GOLF CHANNEL HD"),
+      XtreamStream(stream_id=811, name="FR: GOLF+ HD"),
+      # 902 has native EPG exact for LU-US PARUS (#1 at ~128) and scores ~72
+      # on LU-CA PARCA; 903 RAW scores ~73 on LU-CA, overtaken by 902 at ~75.5
+      # via Stage-2 overlap (+3.5 from LU-US).
+      XtreamStream(
+        stream_id=902,
+        name="US: PARAMOUNT NETWORK HD",
+        epg_channel_id="PARUS.us",
+      ),
+      XtreamStream(stream_id=903, name="US: PARAMOUNT NETWORK RAW"),
+      XtreamStream(stream_id=920, name="CA EN: TSN 1 HD"),
+      XtreamStream(stream_id=921, name="CA EN: TSN 2 HD"),
+      # Consensus: 930 present in 3 lineups; 931 noisy H2 only on LU-THIRD
+      XtreamStream(stream_id=930, name="US: HISTORY HD"),
+      XtreamStream(stream_id=931, name="US: H2 HISTORY FHD"),
+    ],
+  )
+
+  merged_ca = {c.channel_id: c for c in merge_lineups_unique_channels([lu_ca])}
+  assert "tsn 1" not in [e.lower() for e in merged_ca["34313"].exclude]
+  assert "tsn 2" in [e.lower() for e in merged_ca["34313"].exclude]
+
+  doc_ab = reconcile_rough_mapping(None, [lu_us, lu_ca, lu_uk], catalog, cfg)
+  doc_ba = reconcile_rough_mapping(None, [lu_uk, lu_ca, lu_us], catalog, cfg)
+
+  assert doc_ab.channels["14321"].preferred_stream_id == 801
+  assert doc_ab.channels["71190"].preferred_stream_id == 802
+  assert doc_ab.channels["14899"].preferred_stream_id == 810
+  assert doc_ab.channels["2001"].preferred_stream_id == 902
+  assert doc_ab.channels["2002"].preferred_stream_id == 902
+  assert doc_ab.channels["34313"].preferred_stream_id == 920
+  assert doc_ab.channels["3001"].preferred_stream_id == 930
+
+  # Permutation invariance across lineup ordering
+  assert set(doc_ab.channels) == set(doc_ba.channels)
+  for cid in doc_ab.channels:
+    assert (
+      doc_ab.channels[cid].preferred_stream_id
+      == doc_ba.channels[cid].preferred_stream_id
+    )
+    assert [c.stream_id for c in doc_ab.channels[cid].candidates] == [
+      c.stream_id for c in doc_ba.channels[cid].candidates
+    ]
+    assert [c.score for c in doc_ab.channels[cid].candidates] == [
+      c.score for c in doc_ba.channels[cid].candidates
+    ]
