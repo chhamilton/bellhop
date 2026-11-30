@@ -100,6 +100,14 @@ def _sanitize_header_text(value: str, *, field_name: str) -> str:
   return value.strip()
 
 
+def _validate_email_field(raw: str, *, field_name: str) -> str:
+  cleaned = _sanitize_header_text(raw, field_name=field_name)
+  try:
+    return validate_email(cleaned, account_id=field_name)
+  except ValueError as exc:
+    raise MailerConfigError(str(exc)) from exc
+
+
 @dataclass(slots=True)
 class SmtpConfig:
   """Outbound SMTP transport and Google Workspace App Password settings."""
@@ -112,12 +120,33 @@ class SmtpConfig:
   password: str = ""
   from_name: str = "Bellhop"
   from_address: str = ""
+  send_as: str = ""
   timeout_sec: float = DEFAULT_SMTP_TIMEOUT_SEC
 
   @property
+  def effective_envelope_address(self) -> str:
+    """Return SMTP `MAIL FROM` envelope sender address."""
+    explicit = self.from_address.strip()
+    if explicit:
+      return explicit
+    user = self.username.strip()
+    if user:
+      try:
+        validate_email(user, account_id="email.username")
+        return user
+      except ValueError:
+        pass
+    alias = self.send_as.strip()
+    if alias:
+      return alias
+    return user
+
+  @property
   def effective_from_address(self) -> str:
-    """Return explicit `from_address` or fall back to SMTP `username`."""
-    return self.from_address.strip() or self.username.strip()
+    """Return `From:` header address (`send_as`, `from_address`, or login)."""
+    return (
+      self.send_as.strip() or self.from_address.strip() or self.username.strip()
+    )
 
   @property
   def effective_password(self) -> str:
@@ -135,6 +164,33 @@ class SmtpConfig:
     return bool(
       self.enabled and self.smtp_host.strip() and self.effective_from_address
     )
+
+  def resolve_senders(self) -> tuple[str, str]:
+    """Validate and return normalized `(envelope_from, header_from)`."""
+    raw_explicit = _sanitize_header_text(
+      self.from_address, field_name="email.from_address"
+    )
+    explicit = (
+      _validate_email_field(raw_explicit, field_name="email.from_address")
+      if raw_explicit
+      else ""
+    )
+    raw_alias = _sanitize_header_text(self.send_as, field_name="email.send_as")
+    alias = (
+      _validate_email_field(raw_alias, field_name="email.send_as")
+      if raw_alias
+      else ""
+    )
+    raw_env = explicit or self.effective_envelope_address
+    if not raw_env:
+      raise MailerConfigError(
+        "Configure `email.from_address` or `email.send_as` in config.yaml, "
+        "or `email.username` in credentials.yaml."
+      )
+    envelope_from = explicit or _validate_email_field(
+      raw_env, field_name="email.from_address"
+    )
+    return envelope_from, (alias or envelope_from)
 
   def validate(self, *, require_enabled: bool = True) -> None:
     """Validate SMTP host, port, TLS mode, sender email, and credentials."""
@@ -181,18 +237,7 @@ class SmtpConfig:
         "credentials.yaml (or leave both empty for unauthenticated local relay)."
       )
 
-    raw_from = _sanitize_header_text(
-      self.effective_from_address, field_name="email.from_address"
-    )
-    if not raw_from:
-      raise MailerConfigError(
-        "Configure `email.from_address` in config.yaml or `email.username` "
-        "in credentials.yaml."
-      )
-    try:
-      validate_email(raw_from, account_id="email.from_address")
-    except ValueError as exc:
-      raise MailerConfigError(str(exc)) from exc
+    self.resolve_senders()
 
     if mode == "none" and self.has_credentials and not _is_loopback_host(host):
       raise MailerConfigError(
@@ -211,6 +256,7 @@ class SmtpVerifyResult:
   authenticated_user: str
   from_address: str
   noop_code: int
+  envelope_from: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -224,6 +270,7 @@ class SentEmailResult:
   smtp_host: str
   smtp_port: int
   tls_mode: str
+  envelope_from: str = ""
 
 
 class EmailSenderProtocol(Protocol):
@@ -249,15 +296,10 @@ def build_email_message(
   html_body: str | None = None,
 ) -> EmailMessage:
   """Construct a validated MIME `EmailMessage` (plain text + optional HTML)."""
-  clean_from_raw = _sanitize_header_text(
+  clean_from = _validate_email_field(
     from_address, field_name="email.from_address"
   )
-  clean_to_raw = _sanitize_header_text(to_address, field_name="to_address")
-  try:
-    clean_from = validate_email(clean_from_raw, account_id="email.from_address")
-    clean_to = validate_email(clean_to_raw, account_id="to_address")
-  except ValueError as exc:
-    raise MailerConfigError(str(exc)) from exc
+  clean_to = _validate_email_field(to_address, field_name="to_address")
 
   clean_subject = _sanitize_header_text(subject, field_name="subject")
   if not clean_subject:
@@ -300,7 +342,11 @@ class _SmtpClientProtocol(Protocol):
 
   def noop(self) -> tuple[int, bytes]: ...
 
-  def send_message(self, msg: EmailMessage) -> dict[str, tuple[int, bytes]]: ...
+  def send_message(
+    self,
+    msg: EmailMessage,
+    from_addr: str | None = None,
+  ) -> dict[str, tuple[int, bytes]]: ...
 
   def quit(self) -> tuple[int, bytes]: ...
 
@@ -409,13 +455,15 @@ class SmtpMailer:
     finally:
       self._close_quietly(client)
 
+    envelope_from, header_from = self.config.resolve_senders()
     return SmtpVerifyResult(
       smtp_host=self.config.smtp_host.strip(),
       smtp_port=int(self.config.smtp_port),
       tls_mode=self.config.tls_mode.strip().lower(),
       authenticated_user=self.config.username.strip(),
-      from_address=self.config.effective_from_address,
+      from_address=header_from,
       noop_code=int(noop_code),
+      envelope_from=envelope_from,
     )
 
   async def verify(self) -> SmtpVerifyResult:
@@ -432,8 +480,9 @@ class SmtpMailer:
   ) -> SentEmailResult:
     """Send an email synchronously via configured SMTP transport."""
     self.config.validate(require_enabled=True)
+    envelope_from, header_from = self.config.resolve_senders()
     msg = build_email_message(
-      from_address=self.config.effective_from_address,
+      from_address=header_from,
       from_name=self.config.from_name,
       to_address=to_address,
       subject=subject,
@@ -442,7 +491,7 @@ class SmtpMailer:
     )
     client = self._open_and_authenticate_sync()
     try:
-      refused = client.send_message(msg)
+      refused = client.send_message(msg, from_addr=envelope_from)
       if refused:
         raise MailerError(
           f"SMTP server refused recipient(s): {', '.join(sorted(refused))}"
@@ -464,6 +513,7 @@ class SmtpMailer:
       smtp_host=self.config.smtp_host.strip(),
       smtp_port=int(self.config.smtp_port),
       tls_mode=self.config.tls_mode.strip().lower(),
+      envelope_from=envelope_from,
     )
 
   async def send(

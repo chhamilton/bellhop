@@ -463,7 +463,8 @@ class AppConfig:
         "username": self.email.username,
         "password": _mask(self.email.password, redact_secrets),
         "from_name": self.email.from_name,
-        "from_address": self.email.effective_from_address,
+        "from_address": self.email.effective_envelope_address,
+        "send_as": self.email.send_as.strip(),
         "timeout_sec": self.email.timeout_sec,
       },
     }

@@ -1,6 +1,6 @@
 # Full Engineering Handoff & Workspace State (Bellhop)
 
-Last updated: `2026-11-29`
+Last updated: `2026-11-30`
 
 ## 1. Executive Summary
 **Bellhop** provides a stateful, config-driven multi-lineup Python IPTV pipeline (`bellhop run`), a unified Web Guide + Passthrough Xtream Codes server (`bellhop serve`), and Alpine Docker packaging (`Dockerfile`, `docker-compose.example.yml`), with a bundled sample YAML lineup (`CAN-BELLFIBE-MTL-X`) and **Schedules Direct / Gracenote** + **YAML** backends supporting multiple simultaneous North American TV lineups and broadcast subchannels (`1_000_000 + major * 100 + minor`).
@@ -31,7 +31,7 @@ Last updated: `2026-11-29`
 - **Unified Bellhop Server (`bellhop serve` / `UnifiedServeServer`):**
   - Co-hosts `WebGuideApp` (`/`, `/login`, `/reset-password`, `/static/*`, `/api/*`) and `XtreamPassthroughServer` (`/player_api.php`, `/player.php`, `/panel_api.php`, `/get.php`, `/playlist.m3u*`, `/xmltv.php`, `/epg.xml`, `/live/<u/>/<p>/<id>[.<ext>]`) on `0.0.0.0:8080` (or separate ports when `xtream_server.port` is overridden), loading settings via mtime-cached `ConfigManager` strictly from `config.yaml` + `credentials.yaml`.
   - **Dual Lineup Choosers:** Web Guide exposes a topbar `<select id="lineup-select">` (`ui.lineup` in `localStorage["bellhop.settings"]`, `?lineup=` lineup projection selector) alongside lineup-independent `/api/stream/<channel_id>.ts`, `/api/hls/<channel_id>/index.m3u8`, and `/api/epg/<channel_id>` endpoints with station-scoped HLS segment tokens (`(account_id, channel_id)`); Xtream API exposes per-account `<select>` persistence via `POST /api/account/lineup` (`accounts.<id>.lineup_id` in `credentials.yaml`) routing `/player_api.php`, `/get.php`, `/xmltv.php`, and `/live/*` independently per account.
-  - Mandatory multi-account email + `scrypt` Web Guide login (`accounts:` required in `credentials.yaml`; auto-hashes plaintext `web_password` and generates 8-char `[a-z0-9]` `xtream_*` credentials in place; startup rejects duplicate emails/usernames), per-account isolated `TunerSessionManager` & HLS state, dynamic `session_secret.key` stat-based invalidation, IPv6 `/64`-aware `LoginRateLimiter` (`429`), strict CSP (`form-action 'self'`), CSRF protection (`Sec-Fetch-Site`, `Origin`/`Referer`, `web_server.public_base_urls` allowlist), two-tab **Account & Player Setup** drawer, generic stdlib SMTP `SmtpMailer` (`bellhop test-email [--dry-run]`), and optional rate-limited single-use `15`-minute email password reset.
+  - Mandatory multi-account email + `scrypt` Web Guide login (`accounts:` required in `credentials.yaml`; auto-hashes plaintext `web_password` and generates 8-char `[a-z0-9]` `xtream_*` credentials in place; startup rejects duplicate emails/usernames), per-account isolated `TunerSessionManager` & HLS state, dynamic `session_secret.key` stat-based invalidation, IPv6 `/64`-aware `LoginRateLimiter` (`429`), strict CSP (`form-action 'self'`), CSRF protection (`Sec-Fetch-Site`, `Origin`/`Referer`, `web_server.public_base_urls` allowlist), two-tab **Account & Player Setup** drawer, generic stdlib SMTP `SmtpMailer` (with optional `email.send_as` for Google Workspace Group / alias `From:` headers, `bellhop test-email [--dry-run]`), and optional rate-limited single-use `15`-minute email password reset.
 
 ---
 

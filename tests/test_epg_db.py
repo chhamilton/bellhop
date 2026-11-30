@@ -613,7 +613,7 @@ def test_unique_slot_epg_ids_and_xmltv_rich_tag_roundtrip(
   # Verify SQLite v4 removes `lineup_channels` and `idx_guide_cid_start`
   # handles single-channel and window scans without `SCAN` or `TEMP B-TREE`.
   assert EPG_DB_SCHEMA_VERSION == 4
-  with sqlite3.connect(db.db_path) as raw_conn:
+  with contextlib.closing(sqlite3.connect(db.db_path)) as raw_conn:
     tables = {
       str(r[0])
       for r in raw_conn.execute(

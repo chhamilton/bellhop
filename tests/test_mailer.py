@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import email
 import smtplib
@@ -210,6 +211,7 @@ class _FakeTlsSmtpClient:
   fail_noop: bool = False
   fail_send: bool = False
   refused: dict[str, tuple[int, bytes]] = field(default_factory=dict)
+  last_from_addr: str | None = None
 
   def ehlo(self) -> tuple[int, bytes]:
     self.events.append("ehlo")
@@ -236,7 +238,12 @@ class _FakeTlsSmtpClient:
       raise smtplib.SMTPServerDisconnected("boom")
     return self.noop_code, b"pong"
 
-  def send_message(self, msg: EmailMessage) -> dict[str, tuple[int, bytes]]:
+  def send_message(
+    self,
+    msg: EmailMessage,
+    from_addr: str | None = None,
+  ) -> dict[str, tuple[int, bytes]]:
+    self.last_from_addr = from_addr
     self.events.append(f"send:{msg['To']}")
     if self.fail_send:
       raise OSError("broken pipe")
@@ -299,14 +306,31 @@ def test_normalize_smtp_password_and_config_validation(tmp_path: Path) -> None:
       password="p",
     ),
     SmtpConfig(
+      enabled=True,
+      smtp_port=cast(int, "bad"),
+      username="a@example.com",
+      password="p",
+    ),
+    SmtpConfig(
       enabled=True, tls_mode="bogus", username="a@example.com", password="p"
     ),
     SmtpConfig(
       enabled=True, timeout_sec=0, username="a@example.com", password="p"
     ),
+    SmtpConfig(
+      enabled=True,
+      timeout_sec=cast(float, "bad"),
+      username="a@example.com",
+      password="p",
+    ),
     SmtpConfig(enabled=True, username="a@example.com", password=""),
     SmtpConfig(enabled=True, username="", from_address=""),
     SmtpConfig(enabled=True, from_address="not_an_email"),
+    SmtpConfig(enabled=True, username="a@example.com", send_as="not_an_email"),
+    SmtpConfig(
+      enabled=True, username="a@example.com", send_as="bad\r\n@example.com"
+    ),
+    SmtpConfig(enabled=True, username="apikey", password="p"),
     SmtpConfig(
       enabled=True,
       smtp_host="smtp.example.com",
@@ -318,19 +342,51 @@ def test_normalize_smtp_password_and_config_validation(tmp_path: Path) -> None:
     with pytest.raises(MailerConfigError):
       bad_cfg.validate(require_enabled=True)
 
-  # `none` is allowed for loopback relays even with credentials.
-  loopback_ok = SmtpConfig(
+  # Non-email relay usernames (`apikey`) fall back to `send_as` for envelope.
+  relay_alias_ok = SmtpConfig(
     enabled=True,
-    smtp_host="127.0.0.1",
-    smtp_port=2525,
-    tls_mode="none",
-    username="mailer@example.com",
-    password="pw",
+    smtp_host="smtp.example.com",
+    smtp_port=587,
+    tls_mode="starttls",
+    username="apikey",
+    password="secret",
+    send_as="group@example.com",
   )
-  assert loopback_ok.is_configured is True
-  loopback_ok.validate(require_enabled=True)
+  assert relay_alias_ok.is_configured is True
+  assert relay_alias_ok.effective_envelope_address == "group@example.com"
+  assert relay_alias_ok.effective_from_address == "group@example.com"
+  relay_alias_ok.validate(require_enabled=True)
 
-  # Config loading supports `app_password` alias and redacts `to_dict`.
+  # Explicit `from_address` overrides envelope while `send_as` sets `From:`.
+  explicit_env_alias = SmtpConfig(
+    enabled=True,
+    smtp_host="smtp.example.com",
+    smtp_port=587,
+    tls_mode="starttls",
+    username="apikey",
+    password="secret",
+    from_address="bounce@example.com",
+    send_as="group@example.com",
+  )
+  assert explicit_env_alias.resolve_senders() == (
+    "bounce@example.com",
+    "group@example.com",
+  )
+
+  # `none` is allowed for loopback hosts even with credentials.
+  for loop_host in ("127.0.0.1", "[::1]", "localhost"):
+    loopback_ok = SmtpConfig(
+      enabled=True,
+      smtp_host=loop_host,
+      smtp_port=2525,
+      tls_mode="none",
+      username="mailer@example.com",
+      password="pw",
+    )
+    assert loopback_ok.is_configured is True
+    loopback_ok.validate(require_enabled=True)
+
+  # Config loading supports `app_password`, `send_as`, and redacts `to_dict`.
   creds = tmp_path / "credentials.yaml"
   creds.write_text(
     """\
@@ -356,15 +412,20 @@ email:
   smtp_port: {DEFAULT_SMTP_PORT}
   tls_mode: "starttls"
   from_name: "Bellhop Mailer"
+  send_as: "bellhop-group@example.com"
 """,
     encoding="utf-8",
   )
   loaded = load_config(cfg_path)
   assert loaded.email.enabled is True
   assert loaded.email.effective_password == "abcdefghijklmnop"
-  assert loaded.email.effective_from_address == "bellhop@example.com"
+  assert loaded.email.effective_envelope_address == "bellhop@example.com"
+  assert loaded.email.effective_from_address == "bellhop-group@example.com"
+  assert loaded.email.send_as == "bellhop-group@example.com"
   redacted = loaded.to_dict(redact_secrets=True)
   assert redacted["email"]["password"] == "***"
+  assert redacted["email"]["from_address"] == "bellhop@example.com"
+  assert redacted["email"]["send_as"] == "bellhop-group@example.com"
   assert loaded.to_dict(redact_secrets=False)["email"]["password"] == (
     "abcd efgh ijkl mnop"
   )
@@ -595,6 +656,8 @@ def test_smtp_mailer_starttls_and_ssl_handshake_paths() -> None:
     tls_mode="ssl",
     username="workspace@example.com",
     password="abcd efgh ijkl mnop",
+    from_name="Bellhop",
+    send_as="group@example.com",
   )
   res = SmtpMailer(
     cfg_ssl,
@@ -605,6 +668,9 @@ def test_smtp_mailer_starttls_and_ssl_handshake_paths() -> None:
     text_body="Works",
   )
   assert res.tls_mode == "ssl"
+  assert res.from_header == "Bellhop <group@example.com>"
+  assert res.envelope_from == "workspace@example.com"
+  assert fake_ssl.last_from_addr == "workspace@example.com"
   assert fake_ssl.events == [
     "ehlo",
     "login:workspace@example.com:abcdefghijklmnop",
@@ -676,3 +742,102 @@ email:
     encoding="utf-8",
   )
   assert cli_main(["test-email", "--dry-run", "-c", str(cfg_disabled)]) == 2
+
+
+@pytest.mark.asyncio
+async def test_smtp_mailer_send_as_group_with_workspace_user_asp(
+  tmp_path: Path,
+) -> None:
+  creds = tmp_path / "credentials.yaml"
+  creds.write_text(
+    """\
+accounts:
+  admin:
+    email: "admin@workspace.example"
+    web_password: "secret_web_password"
+    upstream_username: "up_u"
+    upstream_password: "up_p"
+email:
+  username: "human@workspace.example"
+  password: "abcd efgh ijkl mnop"
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+
+  with MockSmtpServer(
+    expected_user="Human@Workspace.Example",
+    expected_password="abcd efgh ijkl mnop",
+  ) as smtp:
+    cfg = SmtpConfig(
+      enabled=True,
+      smtp_host="127.0.0.1",
+      smtp_port=smtp.port,
+      tls_mode="none",
+      username="Human@Workspace.Example",
+      password="abcd efgh ijkl mnop",
+      from_name="Bellhop",
+      send_as="Bellhop@Workspace.Example",
+    )
+    mailer = SmtpMailer(cfg)
+
+    verified = await mailer.verify()
+    assert verified.authenticated_user == "Human@Workspace.Example"
+    assert verified.envelope_from == "human@workspace.example"
+    assert verified.from_address == "bellhop@workspace.example"
+
+    sent = await mailer.send(
+      to_address="viewer@workspace.example",
+      subject="Group Send-As Test",
+      text_body="Hello from group",
+    )
+    assert sent.envelope_from == "human@workspace.example"
+    assert sent.from_header == "Bellhop <bellhop@workspace.example>"
+    assert len(smtp.state.messages) == 1
+    captured = smtp.state.messages[0]
+    assert captured.mail_from == "human@workspace.example"
+    assert captured.rcpt_to == ["viewer@workspace.example"]
+    parsed = email.message_from_bytes(captured.raw_data)
+    assert parsed["From"] == "Bellhop <bellhop@workspace.example>"
+    assert parsed["Sender"] is None
+    assert "@workspace.example>" in str(parsed["Message-ID"])
+
+  with MockSmtpServer(
+    expected_user="human@workspace.example",
+    expected_password="abcd efgh ijkl mnop",
+  ) as cli_smtp:
+    cfg_path.write_text(
+      f"""\
+credentials_file: "{creds}"
+email:
+  enabled: true
+  smtp_host: "127.0.0.1"
+  smtp_port: {cli_smtp.port}
+  tls_mode: "none"
+  from_name: "Bellhop"
+  send_as: "bellhop@workspace.example"
+""",
+      encoding="utf-8",
+    )
+    assert (
+      await asyncio.to_thread(
+        cli_main, ["test-email", "--dry-run", "-c", str(cfg_path)]
+      )
+      == 0
+    )
+    assert cli_smtp.state.noop_count == 1
+    assert (
+      await asyncio.to_thread(
+        cli_main,
+        ["test-email", "viewer@workspace.example", "-c", str(cfg_path)],
+      )
+      == 0
+    )
+    assert len(cli_smtp.state.messages) == 1
+    cli_captured = cli_smtp.state.messages[0]
+    assert cli_captured.mail_from == "human@workspace.example"
+    cli_parsed = email.message_from_bytes(cli_captured.raw_data)
+    assert cli_parsed["From"] == "Bellhop <bellhop@workspace.example>"
+    raw_text = cli_captured.raw_data.decode("utf-8")
+    assert "Envelope From: human@workspace.example" in raw_text
+    assert "From: bellhop@workspace.example" in raw_text

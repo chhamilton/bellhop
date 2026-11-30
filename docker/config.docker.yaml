@@ -95,4 +95,5 @@ email:
   tls_mode: "starttls"
   from_name: "Bellhop"
   from_address: ""
+  send_as: ""
   timeout_sec: 15.0

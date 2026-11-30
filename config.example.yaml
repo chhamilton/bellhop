@@ -135,6 +135,9 @@ email:
   # "starttls" (port 587), "ssl" (port 465), or "none" (loopback relay only)
   tls_mode: "starttls"
   from_name: "Bellhop"
-  # Defaults to `email.username` from credentials.yaml when empty
+  # Envelope sender (MAIL FROM); defaults to `email.username` from credentials.yaml when empty
   from_address: ""
+  # Optional MIME `From:` alias / Google Group address (e.g. "bellhop@example.com")
+  # when authenticating with a workspace user account's App Password
+  send_as: ""
   timeout_sec: 15.0

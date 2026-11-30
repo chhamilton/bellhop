@@ -37,6 +37,7 @@ docker-data/
 
 # Dev/agent files & tests (not needed in runtime image)
 .agents/
+external/
 tests/
 AGENTS.md
 GEMINI.md

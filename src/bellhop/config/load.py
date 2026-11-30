@@ -617,6 +617,7 @@ def _build_email_cfg(
     password=pw,
     from_name=from_name,
     from_address=_first_str(email_raw.get("from_address")),
+    send_as=_first_str(email_raw.get("send_as")),
     timeout_sec=float(email_raw.get("timeout_sec", DEFAULT_SMTP_TIMEOUT_SEC)),
   )
   if cfg.smtp_port < 1 or cfg.smtp_port > 65535:

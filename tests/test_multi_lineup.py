@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import time
@@ -1012,7 +1013,7 @@ def test_epg_db_multi_lineup_station_dedup_and_chno_isolation(
   )
 
   assert EPG_DB_SCHEMA_VERSION == 4
-  with sqlite3.connect(db_path) as conn:
+  with contextlib.closing(sqlite3.connect(db_path)) as conn:
     tables = {
       str(r[0])
       for r in conn.execute(

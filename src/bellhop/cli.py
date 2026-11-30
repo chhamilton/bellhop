@@ -885,11 +885,18 @@ async def _execute_cli_test_email(args: argparse.Namespace) -> int:
     verified = await mailer.verify()
     if not args.quiet:
       auth_label = verified.authenticated_user or "(unauthenticated)"
+      env_line = (
+        f"[bold]Envelope From:[/bold] {verified.envelope_from}\n"
+        if verified.envelope_from
+        and verified.envelope_from != verified.from_address
+        else ""
+      )
       console.print(
         Panel.fit(
           f"[bold]SMTP Server:[/bold]   {verified.smtp_host}:{verified.smtp_port}\n"
           f"[bold]TLS Mode:[/bold]      {verified.tls_mode}\n"
           f"[bold]Auth Username:[/bold] {auth_label}\n"
+          f"{env_line}"
           f"[bold]Sender (From):[/bold] {verified.from_address}\n"
           f"[bold green]Result:[/bold green]        TLS + SMTP AUTH + NOOP ({verified.noop_code}) succeeded (no email sent)",
           title="Bellhop — Outbound Email Verification (`bellhop test-email --dry-run`)",
@@ -906,19 +913,30 @@ async def _execute_cli_test_email(args: argparse.Namespace) -> int:
       "No recipient email specified and no accounts configured."
     )
 
+  envelope_addr, from_addr = cfg.email.resolve_senders()
+  env_differs = envelope_addr != from_addr
+  env_text_line = f"Envelope From: {envelope_addr}\n" if env_differs else ""
+  env_html_line = (
+    f"<strong>Envelope From:</strong> {html.escape(envelope_addr)}<br>"
+    if env_differs
+    else ""
+  )
+
   subject = "Bellhop — Outbound Email Test"
   text_body = (
     "This is a test message from your Bellhop server confirming that "
     "outbound SMTP email delivery is working.\n\n"
     f"SMTP Host: {cfg.email.smtp_host}:{cfg.email.smtp_port} ({cfg.email.tls_mode})\n"
-    f"From: {cfg.email.effective_from_address}\n"
+    f"{env_text_line}"
+    f"From: {from_addr}\n"
   )
   html_body = (
     "<p>This is a test message from your <strong>Bellhop</strong> server "
     "confirming that outbound SMTP email delivery is working.</p>"
     f"<p><strong>SMTP Host:</strong> {html.escape(cfg.email.smtp_host)}:"
     f"{cfg.email.smtp_port} ({html.escape(cfg.email.tls_mode)})<br>"
-    f"<strong>From:</strong> {html.escape(cfg.email.effective_from_address)}</p>"
+    f"{env_html_line}"
+    f"<strong>From:</strong> {html.escape(from_addr)}</p>"
   )
   sent = await mailer.send(
     to_address=recipient,
@@ -927,13 +945,19 @@ async def _execute_cli_test_email(args: argparse.Namespace) -> int:
     html_body=html_body,
   )
   if not args.quiet:
+    sent_env_line = (
+      f"[bold]Envelope From:[/bold] {sent.envelope_from}\n"
+      if env_differs
+      else ""
+    )
     console.print(
       Panel.fit(
-        f"[bold]Recipient:[/bold]   {sent.to_address}\n"
-        f"[bold]From:[/bold]        {sent.from_header}\n"
-        f"[bold]SMTP Server:[/bold] {sent.smtp_host}:{sent.smtp_port}\n"
-        f"[bold]TLS Mode:[/bold]    {sent.tls_mode}\n"
-        f"[bold]Message-ID:[/bold]  {sent.message_id}",
+        f"[bold]Recipient:[/bold]     {sent.to_address}\n"
+        f"[bold]From:[/bold]          {sent.from_header}\n"
+        f"{sent_env_line}"
+        f"[bold]SMTP Server:[/bold]   {sent.smtp_host}:{sent.smtp_port}\n"
+        f"[bold]TLS Mode:[/bold]      {sent.tls_mode}\n"
+        f"[bold]Message-ID:[/bold]    {sent.message_id}",
         title="Bellhop — Outbound Test Email Sent (`bellhop test-email`)",
         border_style="green",
       )
