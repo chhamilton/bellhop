@@ -39,7 +39,7 @@ from bellhop.pipeline.matcher_vocab import (
   strip_quality_tokens,
   tokenize_channel_name,
 )
-from bellhop.pipeline.models import LineupChannel
+from bellhop.pipeline.models import LineupChannel, PipelineProgressCallback
 
 TRAILING_NOISE_RE = re.compile(
   r"(?:\bChannel\s+\d+\b|\bNational\s+Schedule\b|\bNetwork\s+Feed\b"
@@ -926,6 +926,7 @@ def normalize_provider_slots(
   excluded_channels: set[int] | None = None,
   pair_sd_hd: bool = True,
   iptv_org_index: IptvOrgIndex | None = None,
+  on_progress: PipelineProgressCallback | None = None,
 ) -> list[LineupChannel]:
   """Convert raw provider slots into paired `LineupChannel` objects."""
   excluded = excluded_channels or set()
@@ -1107,6 +1108,8 @@ def normalize_provider_slots(
     iptv_org_index=iptv_org_index,
     market=market,
     country=primary_country,
+    on_progress=on_progress,
+    label=provider_name or lineup_id,
   )
 
   # Infer automatic sibling exclusions (e.g., "RDS" excludes "2" and "info" if

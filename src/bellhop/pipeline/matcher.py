@@ -5,7 +5,7 @@ from __future__ import annotations
 import difflib
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
@@ -750,6 +750,7 @@ class ChannelMatcher:
     *,
     pinned_streams: Mapping[str | int, int] | None = None,
     min_score: float = 45.0,
+    on_progress: Callable[[int, int], None] | None = None,
   ) -> None:
     self.pinned_streams: dict[str | int, int] = dict(pinned_streams or {})
     self.min_score = min_score
@@ -762,7 +763,17 @@ class ChannelMatcher:
       defaultdict(list)
     )
 
-    for stream in streams:
+    stream_list = list(streams)
+    total_streams = len(stream_list)
+    step = max(1, total_streams // 20) if total_streams else 1
+    if on_progress is not None and total_streams > 0:
+      on_progress(0, total_streams)
+
+    for s_idx, stream in enumerate(stream_list, start=1):
+      if (
+        on_progress is not None and s_idx % step == 0 and s_idx < total_streams
+      ):
+        on_progress(s_idx, total_streams)
       self._streams_by_id[stream.stream_id] = stream
       prep = _prepare_stream(stream)
       if prep is None:
@@ -783,6 +794,9 @@ class ChannelMatcher:
         self._typo_buckets[(vocab_tok[0], len(vocab_tok))].append(
           (vocab_tok, idxs)
         )
+
+    if on_progress is not None and total_streams > 0:
+      on_progress(total_streams, total_streams)
 
   def with_pins(
     self, pinned_streams: Mapping[str | int, int] | None = None
@@ -805,14 +819,20 @@ class ChannelMatcher:
     *,
     max_candidates: int = 10,
     invalid_stream_ids_by_channel: Mapping[str | int, set[int]] | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
   ) -> list[MappedChannel]:
     """Multipass matcher: strong brands claim streams before fuzzy pass."""
     channel_list = list(channels)
     pool_limit = max(max_candidates * 2, 20)
-    raw_by_cid: dict[str, list[MatchCandidate]] = {
-      ch.channel_id: self.find_candidates(ch, limit=pool_limit)
-      for ch in channel_list
-    }
+    raw_by_cid: dict[str, list[MatchCandidate]] = {}
+    total_channels = len(channel_list)
+    step = max(1, min(20, total_channels // 20)) if total_channels else 1
+    for c_idx, ch in enumerate(channel_list, start=1):
+      raw_by_cid[ch.channel_id] = self.find_candidates(ch, limit=pool_limit)
+      if on_progress is not None and (
+        c_idx % step == 0 or c_idx == total_channels
+      ):
+        on_progress(c_idx, total_channels, ch.name)
     group_by_cid: dict[str, str] = {
       ch.channel_id: _station_group_key(ch) for ch in channel_list
     }

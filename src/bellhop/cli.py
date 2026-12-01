@@ -9,10 +9,14 @@ import html
 import os
 import signal
 import sys
-from dataclasses import replace
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
+from types import TracebackType
 
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.progress import (
   BarColumn,
@@ -22,8 +26,9 @@ from rich.progress import (
   TaskID,
   TextColumn,
   TimeElapsedColumn,
+  TimeRemainingColumn,
 )
-from rich.table import Table
+from rich.table import Column, Table
 
 from bellhop.common.api_contracts import EpgStatusDict
 from bellhop.common.http_utils import build_access_urls, redact_url_secrets
@@ -43,7 +48,11 @@ from bellhop.pipeline.lineup_retriever import (
   LineupRetrieverError,
 )
 from bellhop.pipeline.mapping_state import MappingDocument
-from bellhop.pipeline.models import MappedChannel
+from bellhop.pipeline.models import (
+  MappedChannel,
+  PipelineProgressCallback,
+  PipelineProgressEvent,
+)
 from bellhop.pipeline.playlist import resolve_group_display_map
 from bellhop.pipeline.runner import (
   PipelineConfigError,
@@ -59,6 +68,215 @@ from bellhop.serve import UnifiedServeServer
 from bellhop.xtream.client import XtreamError
 
 console = Console()
+
+_STAGE_LABELS: dict[str, str] = {
+  "lineup": "Lineup",
+  "group": "Group",
+  "catalog": "Catalog",
+  "match": "Match",
+  "validate": "Validate",
+  "export": "Export",
+}
+
+
+def _format_duration(seconds: float) -> str:
+  total_sec = max(0, int(seconds))
+  hours, rem = divmod(total_sec, 3600)
+  mins, secs = divmod(rem, 60)
+  if hours > 0:
+    return f"{hours}:{mins:02d}:{secs:02d}"
+  return f"{mins:02d}:{secs:02d}"
+
+
+@dataclass(slots=True)
+class _NonTtyTaskState:
+  started_at: float
+  last_log_at: float
+  last_log_completed: int
+  last_detail: str
+
+
+class _CliPipelineProgress:
+  """Render live pipeline progress for both interactive TTY & log streams."""
+
+  def __init__(
+    self,
+    target_console: Console,
+    *,
+    enabled: bool = True,
+    log_interval_sec: float = 15.0,
+    clock: Callable[[], float] = time.monotonic,
+  ) -> None:
+    self._console = target_console
+    self._enabled = enabled
+    self._log_interval_sec = max(0.0, log_interval_sec)
+    self._clock = clock
+    self._run_started_at = clock()
+    self._progress: Progress | None = None
+    self._tty_tasks: dict[tuple[str, str], TaskID] = {}
+    self._non_tty_tasks: dict[tuple[str, str], _NonTtyTaskState] = {}
+
+  @property
+  def callback(self) -> PipelineProgressCallback | None:
+    return self._handle_event if self._enabled else None
+
+  def __enter__(self) -> _CliPipelineProgress:
+    self._run_started_at = self._clock()
+    if self._enabled and self._console.is_terminal:
+      self._progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[bold cyan]{task.fields[stage]:<8}[/bold cyan]"),
+        TextColumn(
+          "[progress.description]{task.description}",
+          table_column=Column(ratio=1, no_wrap=True, overflow="ellipsis"),
+        ),
+        BarColumn(bar_width=16),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        console=self._console,
+        transient=False,
+        expand=True,
+      )
+      self._progress.__enter__()
+    return self
+
+  def __exit__(
+    self,
+    exc_type: type[BaseException] | None,
+    exc_val: BaseException | None,
+    exc_tb: TracebackType | None,
+  ) -> None:
+    if self._progress is not None:
+      self._progress.__exit__(exc_type, exc_val, exc_tb)
+      self._progress = None
+
+  def _handle_event(self, event: PipelineProgressEvent) -> None:
+    if not self._enabled:
+      return
+    if self._progress is not None:
+      self._update_tty(event)
+    else:
+      self._emit_non_tty(event)
+
+  def _update_tty(self, event: PipelineProgressEvent) -> None:
+    assert self._progress is not None
+    key = (event.stage, event.message)
+    msg_esc = escape_markup(event.message)
+    desc = (
+      f"{msg_esc} — {escape_markup(event.detail)}" if event.detail else msg_esc
+    )
+    task_id = self._tty_tasks.get(key)
+    if task_id is None:
+      init_total = (
+        1 if (event.finished and event.total is None) else event.total
+      )
+      init_completed = (
+        1
+        if (event.finished and event.total is None)
+        else (event.completed or 0)
+      )
+      stage_lbl = _STAGE_LABELS.get(event.stage, event.stage.title())
+      task_id = self._progress.add_task(
+        desc,
+        total=init_total,
+        completed=init_completed,
+        stage=stage_lbl,
+      )
+      self._tty_tasks[key] = task_id
+      if event.finished and init_total == 0:
+        self._progress.stop_task(task_id)
+      return
+
+    if event.finished and event.total is None:
+      self._progress.update(task_id, description=desc, total=1, completed=1)
+    elif event.total is not None:
+      done_val = (
+        event.completed
+        if event.completed is not None
+        else (event.total if event.finished else None)
+      )
+      self._progress.update(
+        task_id,
+        description=desc,
+        total=event.total,
+        completed=done_val,
+      )
+      if event.finished and event.total == 0:
+        self._progress.stop_task(task_id)
+    else:
+      self._progress.update(task_id, description=desc)
+
+  def _emit_non_tty(self, event: PipelineProgressEvent) -> None:
+    now = self._clock()
+    key = (event.stage, event.message)
+    state = self._non_tty_tasks.get(key)
+    if state is None:
+      state = _NonTtyTaskState(
+        started_at=now,
+        last_log_at=now,
+        last_log_completed=event.completed or 0,
+        last_detail=event.detail,
+      )
+      self._non_tty_tasks[key] = state
+      should_emit = True
+    elif event.finished:
+      should_emit = True
+    elif (
+      event.completed is not None
+      and event.total is not None
+      and event.total > 0
+    ):
+      step = (
+        min(20, max(1, event.total // 10))
+        if event.stage == "validate"
+        else max(1, event.total // 10)
+      )
+      interval_due = (now - state.last_log_at) >= self._log_interval_sec
+      milestone_due = (
+        event.completed > state.last_log_completed
+        and (event.completed - state.last_log_completed) >= step
+        and (now - state.last_log_at) >= 1.0
+      )
+      should_emit = interval_due or milestone_due
+    elif event.completed is None:
+      should_emit = event.detail != state.last_detail
+    else:
+      should_emit = False
+
+    if not should_emit:
+      return
+
+    state.last_log_at = now
+    if event.completed is not None:
+      state.last_log_completed = event.completed
+    state.last_detail = event.detail
+
+    run_elapsed = max(0.0, now - self._run_started_at)
+    task_elapsed = max(0.0, now - state.started_at)
+    count_part = ""
+    if event.completed is not None and event.total is not None:
+      if event.total > 0:
+        pct = int((event.completed * 100) // event.total)
+        eta_str = ""
+        if 0 < event.completed < event.total and task_elapsed >= 2.0:
+          eta_sec = (
+            task_elapsed * (event.total - event.completed) / event.completed
+          )
+          eta_str = f", ETA {_format_duration(eta_sec)}"
+        count_part = f" {event.completed}/{event.total} ({pct}%{eta_str})"
+      else:
+        count_part = " 0/0"
+
+    detail_part = f" — {event.detail}" if event.detail else ""
+    line = (
+      f"[{_format_duration(run_elapsed)}] {event.stage}: "
+      f"{event.message}{count_part}{detail_part}"
+    )
+    self._console.print(line, markup=False, highlight=False)
+    flush_fn = getattr(self._console.file, "flush", None)
+    if callable(flush_fn):
+      flush_fn()
 
 
 def _print_lineup_panel(
@@ -759,38 +977,10 @@ async def _execute_cli_run(args: argparse.Namespace) -> int:
 
     runner = PipelineRunner(cfg)
 
-    if not args.quiet and "validate" in active_phases and not opts.dry_run:
-      with Progress(
-        SpinnerColumn(),
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(),
-        MofNCompleteColumn(),
-        TimeElapsedColumn(),
-        console=console,
-      ) as progress:
-        val_task_id: TaskID | None = None
-
-        def _on_val_done(mapped: MappedChannel, _done: int, total: int) -> None:
-          nonlocal val_task_id
-          if val_task_id is None:
-            val_task_id = progress.add_task(
-              "Validating candidate slots", total=total
-            )
-          status_icon = (
-            "[green]OK[/green]" if mapped.selected else "[red]FAIL[/red]"
-          )
-          progress.update(
-            val_task_id,
-            total=total,
-            advance=1,
-            description=f"[{mapped.channel.chno}] {mapped.channel.name[:28]} {status_icon}",
-          )
-
-        result: PipelineRunResult = await runner.run(
-          opts, on_validation_progress=_on_val_done
-        )
-    else:
-      result = await runner.run(opts)
+    with _CliPipelineProgress(console, enabled=not args.quiet) as progress_ui:
+      result: PipelineRunResult = await runner.run(
+        opts, on_progress=progress_ui.callback
+      )
 
     if args.quiet:
       return 0

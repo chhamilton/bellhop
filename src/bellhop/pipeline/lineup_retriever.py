@@ -53,7 +53,10 @@ from bellhop.pipeline.lineup_loader import (
   DEFAULT_BELL_FIBE_MTL_LINEUP_ID,
   CableLineup,
 )
-from bellhop.pipeline.models import LineupChannel
+from bellhop.pipeline.models import (
+  LineupChannel,
+  PipelineProgressCallback,
+)
 from bellhop.pipeline.providers import (
   LineupBackendError,
   LineupProvider,
@@ -297,6 +300,7 @@ async def retrieve_cable_lineup(
   dry_run: bool = False,
   providers: list[LineupProvider] | None = None,
   iptv_org_client: IptvOrgClient | None = None,
+  on_progress: PipelineProgressCallback | None = None,
 ) -> LineupRetrievalResult:
   """Retrieve target cable lineup on a monthly cadence (default 30 days).
 
@@ -395,6 +399,8 @@ async def retrieve_cable_lineup(
           iptv_org_index=iptv_org_index,
           market=re_grouped.market,
           country=country_hint,
+          on_progress=on_progress,
+          label=re_grouped.provider or parsed_id.raw_id,
         )
         populate_sibling_exclusions(re_grouped.channels)
         re_grouped.metadata["iptv_org_enriched"] = True
@@ -432,6 +438,7 @@ async def retrieve_cable_lineup(
       postal_code=config.lineup.postal_code,
       excluded_channels=None,
       iptv_org_index=iptv_org_index,
+      on_progress=on_progress,
     )
   except LineupBackendError as exc:
     raise LineupRetrieverError(str(exc)) from exc

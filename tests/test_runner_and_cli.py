@@ -438,14 +438,25 @@ pipeline:
     encoding="utf-8",
   )
 
-  # 1. Non-quiet `--dry-run` renders Phase 1–5 panels without writing files
+  # 1. Non-quiet `--dry-run` renders progress lines & Phase 1–5 panels without
+  #    writing files
   assert cli_main(["run", "-c", str(cfg_path), "--dry-run"]) == 0
   dry_out = buf.getvalue()
+  assert "lineup: Retrieving lineups" in dry_out
+  assert "catalog: Fetching IPTV catalog" in dry_out
+  assert "match: Indexing catalog streams" in dry_out
+  assert "match: Matching channels" in dry_out
   assert "Phase (1) — Lineup Retrieval" in dry_out
   assert "Phase (2) — IPTV Catalog Fetch" in dry_out
   assert "Phase (3) — Rough Channel Matcher" in dry_out
   assert "Dry-Run Mode" in dry_out
   assert "Bell Fibe TV (Montréal, QC)" in dry_out
+
+  # 1b. `--quiet` suppresses both progress output and summary panels
+  buf.truncate(0)
+  buf.seek(0)
+  assert cli_main(["run", "-c", str(cfg_path), "--dry-run", "--quiet"]) == 0
+  assert buf.getvalue() == ""
 
   # 2. Non-quiet `--skip validate --force-refresh epg` emits full SD+HD
   #    coverage, report, Xtream bundle & EPG sync panels
@@ -466,6 +477,7 @@ pipeline:
     == 0
   )
   export_out = buf.getvalue()
+  assert "export: Exporting bundles & EPG" in export_out
   assert "Phase (5) — Lineup Coverage & Diagnostics" in export_out
   assert "full SD + HD dial" in export_out
   assert "Phase (5) — Official Xtream JSON & EPG Export" in export_out
@@ -596,3 +608,490 @@ pipeline:
   split_banner = buf.getvalue()
   assert "Disabled (`web_server.enabled: false`)" in split_banner
   assert "1 account(s)" in split_banner
+
+
+@pytest.mark.asyncio
+async def test_pipeline_progress_events_for_grouping_matching_and_validation(
+  tmp_path: Path,
+) -> None:
+  """Verify grouping, indexing/matching, & validation emit accurate progress."""
+  import aiohttp
+
+  from bellhop.pipeline.dial_grouping import assign_dial_contiguous_groups
+  from bellhop.pipeline.lineup_loader import CableLineup
+  from bellhop.pipeline.mapping_state import (
+    MappingDocument,
+    reconcile_rough_mapping,
+    validate_mapping_candidates,
+  )
+  from bellhop.pipeline.matcher import ChannelMatcher
+  from bellhop.pipeline.models import (
+    LineupChannel,
+    PipelineProgressEvent,
+    ProbeResult,
+    XtreamStream,
+  )
+  from bellhop.pipeline.validator import StreamValidator
+  from bellhop.xtream.client import XtreamAccountInfo, XtreamCatalog
+
+  # 1. Grouping progress preserves exact segment output while emitting monotonic
+  #    enrich + DP milestones through completion.
+  sample_specs = [
+    (1108, "RDS", "fr"),
+    (1110, "TSN", "en"),
+    (1500, "CNN", "en"),
+    (1502, "CP24", "en"),
+    (1552, "YTV", "en"),
+    (1555, "Télétoon", "fr"),
+  ]
+  chs_plain = [
+    LineupChannel(chno=chno, name=name, group="General", language=lang)
+    for chno, name, lang in sample_specs
+  ]
+  chs_prog = [
+    LineupChannel(chno=chno, name=name, group="General", language=lang)
+    for chno, name, lang in sample_specs
+  ]
+  assign_dial_contiguous_groups(chs_plain, market="Montreal, QC", country="CAN")
+  group_events: list[PipelineProgressEvent] = []
+  assign_dial_contiguous_groups(
+    chs_prog,
+    market="Montreal, QC",
+    country="CAN",
+    on_progress=group_events.append,
+    label="Sample TV",
+  )
+  assert [c.group for c in chs_prog] == [c.group for c in chs_plain]
+  assert group_events[0].stage == "group"
+  assert group_events[0].completed == 0
+  assert group_events[0].total == len(sample_specs)
+  assert group_events[0].message == "Grouping Sample TV"
+  assert any("enriching" in ev.detail for ev in group_events)
+  assert any("segmenting" in ev.detail for ev in group_events)
+  grp_completed = [
+    ev.completed for ev in group_events if ev.completed is not None
+  ]
+  assert grp_completed == sorted(grp_completed)
+  assert group_events[-1].finished is True
+  assert group_events[-1].completed == len(sample_specs)
+
+  # 2. Indexing & matching emit monotonic progress in single and multi modes.
+  streams = [
+    XtreamStream(stream_id=101, name="CA FR: RDS FHD", epg_channel_id="RDS.ca"),
+    XtreamStream(
+      stream_id=102, name="CA EN: TSN1 FHD", epg_channel_id="TSN1.ca"
+    ),
+    XtreamStream(stream_id=103, name="US: CNN FHD", epg_channel_id="CNN.us"),
+  ]
+  idx_steps: list[tuple[int, int]] = []
+  matcher = ChannelMatcher(
+    streams, on_progress=lambda d, t: idx_steps.append((d, t))
+  )
+  assert idx_steps[0] == (0, 3)
+  assert idx_steps[-1] == (3, 3)
+  assert [d for d, _ in idx_steps] == sorted(d for d, _ in idx_steps)
+
+  creds = tmp_path / "creds.yaml"
+  creds.write_text(
+    f"""\
+accounts:
+  alice:
+    email: "alice@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    xtream_username: "alicex01"
+    xtream_password: "alicep01"
+    upstream_username: "alice"
+    upstream_password: "secret"
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "cfg.yaml"
+  cfg_path.write_text(
+    f"""\
+credentials_file: "{creds}"
+paths:
+  state_dir: "{tmp_path / "state"}"
+  cache_dir: "{tmp_path / "cache"}"
+  report_path: "{tmp_path / "output" / "report.json"}"
+  xtream_output_dir: "{tmp_path / "output" / "xtream"}"
+upstream_xtream:
+  server_url: "http://panel.example"
+""",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path)
+  catalog = XtreamCatalog(
+    account=XtreamAccountInfo(username="alice", status="Active"),
+    categories={},
+    streams=streams,
+  )
+
+  lu_a = CableLineup(
+    provider="Lineup A",
+    market="Montreal",
+    postal_prefix="H3B",
+    lineup_id="CAN-A-X",
+    channels=[
+      LineupChannel(
+        chno=1108,
+        name="RDS",
+        group="Sports",
+        language="fr",
+        gracenote_station_id="58592",
+        aliases=["RDS"],
+      ),
+      LineupChannel(
+        chno=1500,
+        name="CNN",
+        group="News",
+        language="en",
+        gracenote_station_id="58646",
+        aliases=["CNN"],
+      ),
+    ],
+  )
+  lu_b = CableLineup(
+    provider="Lineup B",
+    market="Toronto",
+    postal_prefix="M5V",
+    lineup_id="CAN-B-X",
+    channels=[
+      LineupChannel(
+        chno=500,
+        name="CNN",
+        group="News",
+        language="en",
+        gracenote_station_id="58646",
+        aliases=["CNN"],
+      ),
+      LineupChannel(
+        chno=401,
+        name="TSN1",
+        group="Sports",
+        language="en",
+        gracenote_station_id="58600",
+        aliases=["TSN1"],
+      ),
+    ],
+  )
+
+  single_events: list[PipelineProgressEvent] = []
+  reconcile_rough_mapping(
+    None,
+    lu_a,
+    catalog,
+    cfg,
+    matcher=matcher,
+    on_progress=single_events.append,
+  )
+  assert single_events[0].stage == "match"
+  assert single_events[0].completed == 0
+  assert single_events[-1].finished is True
+  assert single_events[-1].completed == single_events[-1].total == 2
+
+  multi_events: list[PipelineProgressEvent] = []
+  doc = reconcile_rough_mapping(
+    None,
+    [lu_a, lu_b],
+    catalog,
+    cfg,
+    matcher=matcher,
+    on_progress=multi_events.append,
+  )
+  assert multi_events[0].completed == 0
+  assert multi_events[0].total == 4
+  m_vals = [ev.completed for ev in multi_events if ev.completed is not None]
+  assert m_vals == sorted(m_vals)
+  assert multi_events[-1].finished is True
+  assert multi_events[-1].completed == 4
+  assert "3/3 matched" in multi_events[-1].detail
+
+  # 3. Validation emits start, probing, OK/OK(lang)/FAIL results, & finishes.
+  class _StubValidator(StreamValidator):
+    async def probe_stream(
+      self,
+      stream: XtreamStream,
+      client: aiohttp.ClientSession,
+      *,
+      allow_audio_only: bool = False,
+    ) -> ProbeResult:
+      _ = client, allow_audio_only
+      if stream.stream_id == 101:
+        pr = ProbeResult(
+          stream_id=101,
+          url="http://panel.example/101.ts",
+          ok=True,
+          audio_languages=["en"],
+        )
+      elif stream.stream_id == 102:
+        pr = ProbeResult(
+          stream_id=102, url="http://panel.example/102.ts", ok=False
+        )
+      else:
+        pr = ProbeResult(
+          stream_id=103,
+          url="http://panel.example/103.ts",
+          ok=True,
+          audio_languages=["en"],
+        )
+      self._probe_cache[stream.stream_id] = pr
+      return pr
+
+  stub_val = _StubValidator(cfg)
+  val_events: list[PipelineProgressEvent] = []
+  done_calls: list[tuple[str, int, int]] = []
+  await validate_mapping_candidates(
+    doc,
+    [lu_a, lu_b],
+    cfg,
+    validator=stub_val,
+    on_progress=val_events.append,
+    on_channel_done=lambda m, d, t: done_calls.append((m.channel.name, d, t)),
+  )
+  assert val_events[0].stage == "validate"
+  assert val_events[0].completed == 0
+  assert val_events[0].total == 3
+  assert any("probing [" in ev.detail for ev in val_events)
+  assert any("OK(lang)" in ev.detail for ev in val_events)
+  assert any("FAIL" in ev.detail for ev in val_events)
+  assert val_events[-1].finished is True
+  assert val_events[-1].completed == 3
+  assert len(done_calls) == 3
+
+  # Empty validation batch (when only_changed skips already validated channels)
+  doc_all_valid = MappingDocument(
+    channels={
+      cid: doc.channels[cid]
+      for cid in ("58592", "58646")
+      if cid in doc.channels
+    }
+  )
+  empty_events: list[PipelineProgressEvent] = []
+  assert (
+    await validate_mapping_candidates(
+      doc_all_valid,
+      [lu_a, lu_b],
+      cfg,
+      only_changed=True,
+      validator=stub_val,
+      on_progress=empty_events.append,
+    )
+    == 0
+  )
+  assert len(empty_events) == 1
+  assert empty_events[0].finished is True
+  assert empty_events[0].total == 0
+
+
+def test_cli_pipeline_progress_tty_non_tty_throttling_and_quiet() -> None:
+  """Verify `_CliPipelineProgress` across non-TTY, TTY, and quiet modes."""
+  import io
+
+  from rich.console import Console
+
+  from bellhop.cli import _CliPipelineProgress, _format_duration
+  from bellhop.pipeline.models import PipelineProgressEvent
+
+  assert _format_duration(3665.0) == "1:01:05"
+
+  class _FlushTrackingBuffer(io.StringIO):
+    def __init__(self) -> None:
+      super().__init__()
+      self.flush_count = 0
+
+    def flush(self) -> None:
+      self.flush_count += 1
+      super().flush()
+
+  now = [100.0]
+
+  def _fake_clock() -> float:
+    return now[0]
+
+  # Case A: Non-TTY log stream throttling, ETA, heartbeat, & immediate flush
+  non_tty_buf = _FlushTrackingBuffer()
+  non_tty_console = Console(
+    file=non_tty_buf, width=120, force_terminal=False, color_system=None
+  )
+  with _CliPipelineProgress(
+    non_tty_console, enabled=True, log_interval_sec=15.0, clock=_fake_clock
+  ) as ui:
+    assert ui.callback is not None
+    # Start event always prints and flushes immediately
+    ui.callback(
+      PipelineProgressEvent(
+        stage="validate",
+        message="Validating streams",
+        completed=0,
+        total=100,
+        detail="concurrency=1",
+      )
+    )
+    flushes_after_start = non_tty_buf.flush_count
+    assert flushes_after_start >= 1
+    assert "0/100 (0%)" in non_tty_buf.getvalue()
+
+    # Rapid updates inside 1s & <15s are throttled
+    now[0] += 0.3
+    ui.callback(
+      PipelineProgressEvent(
+        stage="validate",
+        message="Validating streams",
+        completed=10,
+        total=100,
+        detail="fast spike",
+      )
+    )
+    assert non_tty_buf.flush_count == flushes_after_start
+
+    # Heartbeat after 15.0s prints slow channel progress + ETA
+    now[0] = 115.0
+    ui.callback(
+      PipelineProgressEvent(
+        stage="validate",
+        message="Validating streams",
+        completed=2,
+        total=100,
+        detail="[1108] RDS OK",
+      )
+    )
+    flushes_after_hb = non_tty_buf.flush_count
+    assert flushes_after_hb > flushes_after_start
+    assert "2/100 (2%, ETA 12:15)" in non_tty_buf.getvalue()
+
+    # Milestone step (+10 and >=1s elapsed) triggers another line with ETA
+    now[0] = 116.5
+    ui.callback(
+      PipelineProgressEvent(
+        stage="validate",
+        message="Validating streams",
+        completed=12,
+        total=100,
+        detail="milestone",
+      )
+    )
+    flushes_after_ms = non_tty_buf.flush_count
+    assert flushes_after_ms > flushes_after_hb
+    assert "12/100 (12%, ETA" in non_tty_buf.getvalue()
+
+    # Final completion event always prints without ETA
+    now[0] = 200.0
+    ui.callback(
+      PipelineProgressEvent(
+        stage="validate",
+        message="Validating streams",
+        completed=100,
+        total=100,
+        detail="done",
+        finished=True,
+      )
+    )
+    flushes_after_done = non_tty_buf.flush_count
+    assert flushes_after_done > flushes_after_ms
+    last_line = non_tty_buf.getvalue().strip().splitlines()[-1]
+    assert "100/100 (100%)" in last_line
+    assert "ETA" not in last_line
+
+    # Indeterminate task logs initial, detail change, and final 1/1 completion
+    ui.callback(
+      PipelineProgressEvent(
+        stage="catalog",
+        message="Fetching IPTV catalog",
+        detail="player_api.php",
+      )
+    )
+    flushes_cat_1 = non_tty_buf.flush_count
+    assert flushes_cat_1 > flushes_after_done
+    ui.callback(
+      PipelineProgressEvent(
+        stage="catalog",
+        message="Fetching IPTV catalog",
+        detail="player_api.php",
+      )
+    )
+    assert non_tty_buf.flush_count == flushes_cat_1
+    ui.callback(
+      PipelineProgressEvent(
+        stage="catalog",
+        message="Fetching IPTV catalog",
+        detail="receiving JSON",
+      )
+    )
+    flushes_cat_2 = non_tty_buf.flush_count
+    assert flushes_cat_2 > flushes_cat_1
+    ui.callback(
+      PipelineProgressEvent(
+        stage="catalog",
+        message="Fetching IPTV catalog",
+        completed=1,
+        total=1,
+        detail="100 streams (live)",
+        finished=True,
+      )
+    )
+    assert non_tty_buf.flush_count > flushes_cat_2
+
+  # Case B: Interactive TTY Rich Progress (bracket escaping, indeterminate, 0/0)
+  tty_buf = io.StringIO()
+  tty_console = Console(
+    file=tty_buf, width=100, force_terminal=True, color_system=None
+  )
+  with _CliPipelineProgress(tty_console, enabled=True, clock=_fake_clock) as ui:
+    assert ui.callback is not None
+    ui.callback(
+      PipelineProgressEvent(
+        stage="catalog",
+        message="Fetching IPTV catalog",
+        detail="[CHARTER] downloading",
+      )
+    )
+    ui.callback(
+      PipelineProgressEvent(
+        stage="catalog",
+        message="Fetching IPTV catalog",
+        detail="done",
+        finished=True,
+      )
+    )
+    ui.callback(
+      PipelineProgressEvent(
+        stage="validate",
+        message="Validating streams",
+        completed=0,
+        total=0,
+        detail="all channels already validated",
+        finished=True,
+      )
+    )
+    ui.callback(
+      PipelineProgressEvent(
+        stage="match",
+        message="Matching channels",
+        completed=0,
+        total=5,
+        detail="[1108] RDS",
+      )
+    )
+    ui.callback(
+      PipelineProgressEvent(
+        stage="match",
+        message="Matching channels",
+        completed=5,
+        total=5,
+        detail="5/5 matched",
+        finished=True,
+      )
+    )
+  tty_out = tty_buf.getvalue()
+  assert "Catalog" in tty_out
+  assert "Match" in tty_out
+
+  # Case C: Quiet mode (`enabled=False`) is a complete no-op
+  quiet_buf = _FlushTrackingBuffer()
+  quiet_console = Console(
+    file=quiet_buf, width=100, force_terminal=False, color_system=None
+  )
+  with _CliPipelineProgress(quiet_console, enabled=False) as quiet_ui:
+    assert quiet_ui.callback is None
+  assert quiet_buf.getvalue() == ""
+  assert quiet_buf.flush_count == 0

@@ -52,7 +52,7 @@ Serialized JSON Layouts
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, TypedDict
 
@@ -339,3 +339,18 @@ class MappedChannel:
   probe: ProbeResult | None = None
   candidates: list[MatchCandidate] = field(default_factory=list)
   probes_attempted: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineProgressEvent:
+  """Structured progress update emitted across pipeline stages."""
+
+  stage: str
+  message: str
+  completed: int | None = None
+  total: int | None = None
+  detail: str = ""
+  finished: bool = False
+
+
+PipelineProgressCallback = Callable[[PipelineProgressEvent], None]

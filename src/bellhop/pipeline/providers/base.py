@@ -9,6 +9,7 @@ from bellhop.pipeline.lineup_loader import CableLineup
 
 if TYPE_CHECKING:
   from bellhop.pipeline.iptv_org import IptvOrgIndex
+  from bellhop.pipeline.models import PipelineProgressCallback
 
 
 class LineupBackendError(RuntimeError):
@@ -32,5 +33,6 @@ class LineupProvider(ABC):
     postal_code: str = "",
     excluded_channels: set[int] | None = None,
     iptv_org_index: IptvOrgIndex | None = None,
+    on_progress: PipelineProgressCallback | None = None,
   ) -> CableLineup:
     """Retrieve and normalize a full channel lineup for `lineup_id`."""

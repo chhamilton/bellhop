@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from bellhop.common.dial import dial_major, dial_sort_key
@@ -23,7 +23,11 @@ from bellhop.pipeline.iptv_org import (
   normalize_country_iso2,
 )
 from bellhop.pipeline.matcher_vocab import PAREN_CITY_RE
-from bellhop.pipeline.models import LineupChannel
+from bellhop.pipeline.models import (
+  LineupChannel,
+  PipelineProgressCallback,
+  PipelineProgressEvent,
+)
 
 MACRO_GENRE_MAP: dict[str, str] = {
   "news": "News & Info",
@@ -270,13 +274,18 @@ def build_channel_leaves_and_enrich(
   iptv_org_index: IptvOrgIndex | None = None,
   market: str = "",
   country: str = "CAN",
+  on_step: Callable[[int, int, str], None] | None = None,
 ) -> list[ChannelTaxonomyLeaf]:
   """Enrich `LineupChannel` via `iptv-org` and build taxonomy leaves."""
   iso2_country = normalize_country_iso2(country)
   market_city_norm = compact_alnum(market.split(",", 1)[0])
   leaves: list[ChannelTaxonomyLeaf] = []
+  total_ch = len(channels)
+  step = max(1, min(25, total_ch // 20)) if total_ch else 1
 
-  for ch in channels:
+  for idx, ch in enumerate(channels, start=1):
+    if on_step is not None and (idx % step == 0 or idx == total_ch):
+      on_step(idx, total_ch, ch.name)
     low_name = ch.name.strip().lower()
     if low_name == "on demand television":
       leaves.append(ChannelTaxonomyLeaf(ch.chno, ch.name, None, None, None))
@@ -577,6 +586,8 @@ def _build_leaf_ic_tables(
 def _solve_dial_mdl_dp(
   leaves: Sequence[ChannelTaxonomyLeaf],
   tables: _DialIcTables,
+  *,
+  on_step: Callable[[int, int], None] | None = None,
 ) -> tuple[list[int], dict[tuple[int, int], tuple[str, str]]]:
   n = len(leaves)
   header_cost_bits = 1.65 * math.log2(n + 1)
@@ -589,6 +600,7 @@ def _solve_dial_mdl_dp(
   dp[0] = 0.0
   num_langs = len(tables.all_lang_nodes)
   num_genres = len(tables.all_genre_nodes)
+  step = max(1, min(25, n // 20)) if n else 1
 
   for j in range(1, n + 1):
     min_i = max(0, j - max_len)
@@ -659,6 +671,9 @@ def _solve_dial_mdl_dp(
         prev[j] = i
         seg_meta[(i, j)] = (best_l, best_g)
 
+    if on_step is not None and (j % step == 0 or j == n):
+      on_step(j, n)
+
   return prev, seg_meta
 
 
@@ -724,12 +739,14 @@ def _merge_and_label_dial_segments(
 
 def segment_dial_channels(
   leaves: Sequence[ChannelTaxonomyLeaf],
+  *,
+  on_step: Callable[[int, int], None] | None = None,
 ) -> list[DialSegment]:
   """Partition sorted `leaves` into contiguous `(Language x Genre)` groups."""
   if not leaves:
     return []
   tables = _build_leaf_ic_tables(leaves)
-  prev, seg_meta = _solve_dial_mdl_dp(leaves, tables)
+  prev, seg_meta = _solve_dial_mdl_dp(leaves, tables, on_step=on_step)
   return _merge_and_label_dial_segments(
     leaves, prev, seg_meta, default_lang=tables.default_lang
   )
@@ -741,19 +758,75 @@ def assign_dial_contiguous_groups(
   iptv_org_index: IptvOrgIndex | None = None,
   market: str = "",
   country: str = "CAN",
+  on_progress: PipelineProgressCallback | None = None,
+  label: str = "",
 ) -> list[DialSegment]:
   """Sort channels by dial number, enrich, and assign MDL dial groups."""
   if not channels:
     return []
   channels.sort(key=lambda c: dial_sort_key(c.chno, c.channel_number))
+  n = len(channels)
+  enrich_end = n // 2
+  dp_span = n - enrich_end
+  msg = f"Grouping {label}" if label else "Grouping channels"
+
+  def _on_enrich(done: int, total: int, ch_name: str) -> None:
+    if on_progress is not None:
+      on_progress(
+        PipelineProgressEvent(
+          stage="group",
+          message=msg,
+          completed=(done * enrich_end) // total if total else 0,
+          total=n,
+          detail=f"enriching {done}/{total} ({ch_name[:20]})",
+        )
+      )
+
+  def _on_dp(done: int, total: int) -> None:
+    if on_progress is not None:
+      on_progress(
+        PipelineProgressEvent(
+          stage="group",
+          message=msg,
+          completed=enrich_end + ((done * dp_span) // total if total else 0),
+          total=n,
+          detail=f"segmenting {done}/{total}",
+        )
+      )
+
+  if on_progress is not None:
+    on_progress(
+      PipelineProgressEvent(
+        stage="group",
+        message=msg,
+        completed=0,
+        total=n,
+        detail=f"enriching 0/{n}",
+      )
+    )
   leaves = build_channel_leaves_and_enrich(
     channels,
     iptv_org_index=iptv_org_index,
     market=market,
     country=country,
+    on_step=_on_enrich if on_progress is not None else None,
   )
-  segments = segment_dial_channels(leaves)
+  segments = segment_dial_channels(
+    leaves,
+    on_step=_on_dp if on_progress is not None else None,
+  )
   for seg in segments:
     for idx in range(seg.start_idx, seg.end_idx):
       channels[idx].group = seg.group_title
+  if on_progress is not None:
+    on_progress(
+      PipelineProgressEvent(
+        stage="group",
+        message=msg,
+        completed=n,
+        total=n,
+        detail=f"{len(segments)} groups",
+        finished=True,
+      )
+    )
   return segments

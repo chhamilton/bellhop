@@ -40,7 +40,12 @@ from bellhop.pipeline.mapping_state import (
   validate_mapping_candidates,
 )
 from bellhop.pipeline.matcher import ChannelMatcher
-from bellhop.pipeline.models import MappedChannel, ProbeResult
+from bellhop.pipeline.models import (
+  MappedChannel,
+  PipelineProgressCallback,
+  PipelineProgressEvent,
+  ProbeResult,
+)
 from bellhop.pipeline.playlist import write_report
 from bellhop.pipeline.providers import (
   LineupProvider,
@@ -291,6 +296,7 @@ class PipelineRunner:
     options: PipelineRunOptions | None = None,
     *,
     on_validation_progress: ProgressCallback | None = None,
+    on_progress: PipelineProgressCallback | None = None,
   ) -> PipelineRunResult:
     opts = options or PipelineRunOptions()
     active_phases, skipped_phases = resolve_active_phases(
@@ -371,8 +377,30 @@ class PipelineRunner:
         else None
       )
 
-      for key in lineup_keys:
+      if on_progress is not None:
+        on_progress(
+          PipelineProgressEvent(
+            stage="lineup",
+            message="Retrieving lineups",
+            completed=0,
+            total=len(lineup_keys),
+            detail="preparing",
+          )
+        )
+
+      for idx, key in enumerate(lineup_keys):
         lu_cfg = self.config.for_lineup(key)
+        if on_progress is not None:
+          lu_lbl = lu_cfg.lineup.label or key
+          on_progress(
+            PipelineProgressEvent(
+              stage="lineup",
+              message="Retrieving lineups",
+              completed=idx,
+              total=len(lineup_keys),
+              detail=f"{lu_lbl} ({lu_cfg.lineup.lineup_id})",
+            )
+          )
         providers: list[LineupProvider] = []
         if shared_sd is not None:
           providers.append(shared_sd)
@@ -385,21 +413,54 @@ class PipelineRunner:
           dry_run=opts.dry_run,
           providers=providers,
           iptv_org_client=shared_iptv_org,
+          on_progress=on_progress,
         )
         items[key].lineup = lu_res.lineup
         if "lineup" in active_phases:
           items[key].lineup_result = lu_res
+
+      if on_progress is not None:
+        on_progress(
+          PipelineProgressEvent(
+            stage="lineup",
+            message="Retrieving lineups",
+            completed=len(lineup_keys),
+            total=len(lineup_keys),
+            detail=f"{len(lineup_keys)} lineup(s) ready",
+            finished=True,
+          )
+        )
 
     # Phase (2): IPTV Catalog Fetch (fetched once across all lineups)
     if needs_catalog:
       force_cat = ("catalog" in active_phases) and (
         "catalog" in opts.force_refresh
       )
+      if on_progress is not None:
+        on_progress(
+          PipelineProgressEvent(
+            stage="catalog",
+            message="Fetching IPTV catalog",
+            detail="player_api.php",
+          )
+        )
       catalog_res = await fetch_daily_iptv_catalog(
         self.config,
         force_refresh=force_cat,
         dry_run=opts.dry_run,
       )
+      if on_progress is not None:
+        src_note = "cached" if catalog_res.from_cache else "live"
+        on_progress(
+          PipelineProgressEvent(
+            stage="catalog",
+            message="Fetching IPTV catalog",
+            completed=1,
+            total=1,
+            detail=f"{len(catalog_res.catalog.streams):,} streams ({src_note})",
+            finished=True,
+          )
+        )
 
     # Phase (3): Global Station-Keyed Channel Matcher & shared probe cache
     probes_path = self.config.resolve_path(self.config.stream_probes_path())
@@ -463,7 +524,27 @@ class PipelineRunner:
                 ch.sd_chno
               ]
 
-      base_matcher = ChannelMatcher(catalog_res.catalog.streams)
+      def _on_index_progress(done: int, total: int) -> None:
+        if on_progress is not None:
+          on_progress(
+            PipelineProgressEvent(
+              stage="match",
+              message="Indexing catalog streams",
+              completed=done,
+              total=total,
+              detail=(
+                f"{done:,}/{total:,} streams"
+                if done < total
+                else f"{total:,} streams indexed"
+              ),
+              finished=(done >= total),
+            )
+          )
+
+      base_matcher = ChannelMatcher(
+        catalog_res.catalog.streams,
+        on_progress=_on_index_progress if on_progress is not None else None,
+      )
       global_doc = reconcile_rough_mapping(
         existing_doc,
         all_lineups,
@@ -473,6 +554,7 @@ class PipelineRunner:
         shared_validation=shared_validation,
         extra_pins=extra_pins,
         reprobe_all=opts.reprobe_all,
+        on_progress=on_progress,
       )
       for sid, val in collect_slot_validation_history(
         global_doc.channels
@@ -563,6 +645,7 @@ class PipelineRunner:
             account=account,
             only_changed=only_changed,
             on_channel_done=on_validation_progress,
+            on_progress=on_progress,
             validator=active_validator,
             checkpoint_path=global_mpath,
           )
@@ -584,6 +667,17 @@ class PipelineRunner:
             save_stream_probe_cache(
               shared_probes, probes_path, redact_secret=probe_secret
             )
+        elif on_progress is not None:
+          on_progress(
+            PipelineProgressEvent(
+              stage="validate",
+              message="Validating streams",
+              completed=0,
+              total=0,
+              detail="all channels already validated",
+              finished=True,
+            )
+          )
 
     for key in lineup_keys:
       item = items[key]
@@ -615,9 +709,36 @@ class PipelineRunner:
           with contextlib.suppress(OSError):
             stale_file.unlink(missing_ok=True)
 
+      explicit_epg = ("epg" in opts.force_refresh) or any(
+        tok.strip().lower() == "epg"
+        for item_tok in (opts.phases or [])
+        for tok in item_tok.split(",")
+      )
+      has_sd_epg = any(
+        bool(
+          lu_cfg.lineup.schedules_direct.username.strip()
+          and lu_cfg.lineup.schedules_direct.password.strip()
+        )
+        for lu_cfg in (self.config.for_lineup(k) for k in lineup_keys)
+      )
+      will_sync_epg = validation_skipped_reason is None and (
+        explicit_epg or (self.config.epg.verify and has_sd_epg)
+      )
+      export_total = len(lineup_keys) + (1 if will_sync_epg else 0)
+
       for idx, key in enumerate(lineup_keys):
         lu_cfg = self.config.for_lineup(key)
         item = items[key]
+        if on_progress is not None:
+          on_progress(
+            PipelineProgressEvent(
+              stage="export",
+              message="Exporting bundles & EPG",
+              completed=idx,
+              total=export_total,
+              detail=item.label or key,
+            )
+          )
         assert item.lineup is not None and item.mapping_doc is not None
         any_validated = any(
           sl.preferred_source == "validated"
@@ -650,21 +771,17 @@ class PipelineRunner:
           verify_epg=(should_verify_epg and idx == 0),
         )
 
-      explicit_epg = ("epg" in opts.force_refresh) or any(
-        tok.strip().lower() == "epg"
-        for item_tok in (opts.phases or [])
-        for tok in item_tok.split(",")
-      )
-      has_sd_epg = any(
-        bool(
-          lu_cfg.lineup.schedules_direct.username.strip()
-          and lu_cfg.lineup.schedules_direct.password.strip()
-        )
-        for lu_cfg in (self.config.for_lineup(k) for k in lineup_keys)
-      )
-      if validation_skipped_reason is None and (
-        explicit_epg or (self.config.epg.verify and has_sd_epg)
-      ):
+      if will_sync_epg:
+        if on_progress is not None:
+          on_progress(
+            PipelineProgressEvent(
+              stage="export",
+              message="Exporting bundles & EPG",
+              completed=len(lineup_keys),
+              total=export_total,
+              detail="syncing SQLite EPG cache",
+            )
+          )
         refresher = build_epg_refresher_from_config(self.config)
         await asyncio.to_thread(refresher.hydrate_from_cache)
         epg_sync_status = await refresher.refresh_now(
@@ -672,6 +789,30 @@ class PipelineRunner:
           reason="force_refresh" if explicit_epg else "pipeline",
         )
         await refresher.stop()
+
+      if on_progress is not None:
+        if epg_sync_status is not None and epg_sync_status["state"] == "ok":
+          exp_detail = (
+            f"{len(lineup_keys)} lineup bundle(s), "
+            f"{epg_sync_status['program_count']:,} EPG listings"
+          )
+        elif epg_sync_status is not None:
+          exp_detail = (
+            epg_sync_status["last_error"]
+            or f"{len(lineup_keys)} lineup bundle(s)"
+          )
+        else:
+          exp_detail = f"{len(lineup_keys)} lineup bundle(s)"
+        on_progress(
+          PipelineProgressEvent(
+            stage="export",
+            message="Exporting bundles & EPG",
+            completed=export_total,
+            total=export_total,
+            detail=exp_detail,
+            finished=True,
+          )
+        )
 
     primary = items[default_key]
     finished_iso = datetime.now(timezone.utc).isoformat()

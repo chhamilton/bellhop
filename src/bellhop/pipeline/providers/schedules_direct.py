@@ -30,6 +30,7 @@ from bellhop.pipeline.lineup_loader import CableLineup
 
 if TYPE_CHECKING:
   from bellhop.pipeline.iptv_org import IptvOrgIndex
+  from bellhop.pipeline.models import PipelineProgressCallback
 from bellhop.pipeline.providers.base import (
   LineupBackendError,
   LineupProvider,
@@ -226,6 +227,7 @@ class SchedulesDirectLineupProvider(LineupProvider):
     postal_code: str = "",
     excluded_channels: set[int] | None = None,
     iptv_org_index: IptvOrgIndex | None = None,
+    on_progress: PipelineProgressCallback | None = None,
   ) -> CableLineup:
     canonical_id = clean_sd_lineup_id(lineup_id)
     if not canonical_id:
@@ -373,6 +375,7 @@ class SchedulesDirectLineupProvider(LineupProvider):
       excluded_channels=excluded_channels,
       pair_sd_hd=True,
       iptv_org_index=iptv_org_index,
+      on_progress=on_progress,
     )
 
     postal_prefix = (

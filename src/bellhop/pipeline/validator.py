@@ -399,6 +399,7 @@ class StreamValidator:
     mappings: list[MappedChannel],
     *,
     on_channel_done: ProgressCallback | None = None,
+    on_channel_start: ProgressCallback | None = None,
   ) -> list[MappedChannel]:
     """Validate ranked candidates per channel, stopping on first winner."""
     timeout = aiohttp.ClientTimeout(
@@ -423,6 +424,8 @@ class StreamValidator:
             mapped = queue.get_nowait()
           except asyncio.QueueEmpty:
             return
+          if on_channel_start is not None:
+            on_channel_start(mapped, completed, total)
           try:
             await self._validate_single_channel(mapped, client)
           finally:

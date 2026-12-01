@@ -81,6 +81,8 @@ from bellhop.pipeline.models import (
   LineupChannel,
   MappedChannel,
   MatchCandidate,
+  PipelineProgressCallback,
+  PipelineProgressEvent,
   ProbeResult,
   XtreamAccountInfo,
   XtreamStream,
@@ -671,6 +673,7 @@ def _match_multi_lineup_consensus(
   invalid_by_cid: Mapping[str | int, set[int]],
   prior_validation: Mapping[int, tuple[str, ProbeResult | None]],
   max_cands: int,
+  on_progress: PipelineProgressCallback | None = None,
 ) -> dict[str, list[MatchCandidate]]:
   """Match each lineup independently, then combine with consensus ranking."""
   stage1_pool = max(max_cands * 2, 12)
@@ -693,8 +696,23 @@ def _match_multi_lineup_consensus(
     for lu in lineups_seq
   )
 
-  for lu_idx, (_, lu) in enumerate(indexed_lineups):
-    lu_channels = merge_lineups_unique_channels([lu])
+  lu_channel_pairs = [
+    (lu, merge_lineups_unique_channels([lu])) for _, lu in indexed_lineups
+  ]
+  total_stage1 = sum(len(chs) for _, chs in lu_channel_pairs)
+  if on_progress is not None and total_stage1 > 0:
+    on_progress(
+      PipelineProgressEvent(
+        stage="match",
+        message="Matching channels",
+        completed=0,
+        total=total_stage1,
+        detail=f"{len(lu_channel_pairs)} lineups",
+      )
+    )
+
+  offset = 0
+  for lu_idx, (lu, lu_channels) in enumerate(lu_channel_pairs):
     lu_pins = _resolve_effective_pins(
       [lu],
       config,
@@ -709,11 +727,34 @@ def _match_multi_lineup_consensus(
       check_audio_language=config.validation.check_audio_language,
     )
     lu_matcher = base_matcher.with_pins(lu_pins)
+    lu_label = lu.provider or lu.lineup_id
+
+    def _on_lu_match(
+      done: int,
+      _lu_tot: int,
+      ch_name: str,
+      *,
+      _off: int = offset,
+      _lbl: str = lu_label,
+    ) -> None:
+      if on_progress is not None:
+        on_progress(
+          PipelineProgressEvent(
+            stage="match",
+            message="Matching channels",
+            completed=_off + done,
+            total=total_stage1,
+            detail=f"{_lbl}: {ch_name[:22]}",
+          )
+        )
+
     lu_mapped = lu_matcher.match_lineup(
       lu_channels,
       max_candidates=stage1_pool,
       invalid_stream_ids_by_channel=lu_invalid,
+      on_progress=_on_lu_match if on_progress is not None else None,
     )
+    offset += len(lu_channels)
     for mc_row in lu_mapped:
       cid = mc_row.channel.channel_id
       cid_bucket = per_cid_cands[cid]
@@ -892,6 +933,7 @@ def reconcile_rough_mapping(
   shared_validation: Mapping[int, tuple[str, ProbeResult | None]] | None = None,
   extra_pins: Mapping[str | int, int] | None = None,
   reprobe_all: bool = False,
+  on_progress: PipelineProgressCallback | None = None,
 ) -> MappingDocument:
   """Phase (3): Reconcile global channel mapping against unique stations.
 
@@ -980,14 +1022,48 @@ def reconcile_rough_mapping(
     check_audio_language=config.validation.check_audio_language,
   )
 
+  last_match_total = len(unique_channels)
+
+  def _track_match_progress(event: PipelineProgressEvent) -> None:
+    nonlocal last_match_total
+    if event.total is not None:
+      last_match_total = event.total
+    if on_progress is not None:
+      on_progress(event)
+
   if len(lineups_seq) <= 1:
     active_matcher = base_matcher.with_pins(effective_pins)
+    n_unique = len(unique_channels)
+    if on_progress is not None and n_unique > 0:
+      on_progress(
+        PipelineProgressEvent(
+          stage="match",
+          message="Matching channels",
+          completed=0,
+          total=n_unique,
+          detail=primary_lu.provider or primary_lu.lineup_id,
+        )
+      )
+
+    def _on_single_match(done: int, total: int, ch_name: str) -> None:
+      if on_progress is not None:
+        on_progress(
+          PipelineProgressEvent(
+            stage="match",
+            message="Matching channels",
+            completed=done,
+            total=total,
+            detail=ch_name[:28],
+          )
+        )
+
     multipass_by_cid = {
       mc_row.channel.channel_id: mc_row.candidates
       for mc_row in active_matcher.match_lineup(
         unique_channels,
         max_candidates=max_cands,
         invalid_stream_ids_by_channel=invalid_by_cid,
+        on_progress=_on_single_match if on_progress is not None else None,
       )
     }
   else:
@@ -1003,6 +1079,7 @@ def reconcile_rough_mapping(
       invalid_by_cid=invalid_by_cid,
       prior_validation=prior_validation,
       max_cands=max_cands,
+      on_progress=_track_match_progress if on_progress is not None else None,
     )
 
   pipe_acct = config.pipeline_account
@@ -1137,6 +1214,20 @@ def reconcile_rough_mapping(
     last_summary=summary,
   )
   summary.unique_candidate_streams = len(doc.unique_candidate_stream_ids())
+  if on_progress is not None:
+    on_progress(
+      PipelineProgressEvent(
+        stage="match",
+        message="Matching channels",
+        completed=last_match_total,
+        total=last_match_total,
+        detail=(
+          f"{summary.matched_slots}/{summary.total_lineup_slots} matched, "
+          f"{summary.unique_candidate_streams:,} unique candidates"
+        ),
+        finished=True,
+      )
+    )
   return doc
 
 
@@ -1370,6 +1461,7 @@ async def validate_mapping_candidates(
   *,
   only_changed: bool = False,
   on_channel_done: ProgressCallback | None = None,
+  on_progress: PipelineProgressCallback | None = None,
   validator: StreamValidator | None = None,
   checkpoint_path: Path | None = None,
   redact_secret: str = "",
@@ -1437,13 +1529,57 @@ async def validate_mapping_candidates(
     slot_by_cid[cid] = slot
 
   if not mappings_to_probe:
+    if on_progress is not None:
+      on_progress(
+        PipelineProgressEvent(
+          stage="validate",
+          message="Validating streams",
+          completed=0,
+          total=0,
+          detail="no channels to probe",
+          finished=True,
+        )
+      )
     return 0
 
   probe_cache = active_validator._probe_cache
+  total_to_probe = len(mappings_to_probe)
+  ok_count = 0
+  fail_count = 0
+
+  if on_progress is not None:
+    on_progress(
+      PipelineProgressEvent(
+        stage="validate",
+        message="Validating streams",
+        completed=0,
+        total=total_to_probe,
+        detail=f"concurrency={active_validator.concurrency}",
+      )
+    )
+
+  def _wrapped_start(
+    mapped: MappedChannel, done_count: int, total_count: int
+  ) -> None:
+    if on_progress is not None:
+      on_progress(
+        PipelineProgressEvent(
+          stage="validate",
+          message="Validating streams",
+          completed=done_count,
+          total=total_count,
+          detail=(
+            f"probing [{mapped.channel.channel_number}] "
+            f"{mapped.channel.name[:24]} "
+            f"(ok={ok_count} fail={fail_count} probes={len(probe_cache)})"
+          ),
+        )
+      )
 
   def _wrapped_done(
     mapped: MappedChannel, done_count: int, total_count: int
   ) -> None:
+    nonlocal ok_count, fail_count
     sl = slot_by_cid.get(mapped.channel.channel_id)
     if sl is not None:
       _sync_slot_validation(
@@ -1459,11 +1595,42 @@ async def validate_mapping_candidates(
     ):
       doc.updated_at = datetime.now(timezone.utc).isoformat()
       save_mapping_document(doc, checkpoint_path, redact_secret=redact_secret)
+    if mapped.selected is not None:
+      ok_count += 1
+    else:
+      fail_count += 1
+    if on_progress is not None:
+      if (
+        mapped.selected is not None
+        and mapped.probe is not None
+        and mapped.probe.audio_language_mismatch
+      ):
+        status = "OK(lang)"
+      elif mapped.selected is not None:
+        status = "OK"
+      else:
+        status = "FAIL"
+      on_progress(
+        PipelineProgressEvent(
+          stage="validate",
+          message="Validating streams",
+          completed=done_count,
+          total=total_count,
+          detail=(
+            f"[{mapped.channel.channel_number}] {mapped.channel.name[:24]} "
+            f"{status} (ok={ok_count} fail={fail_count} "
+            f"probes={len(probe_cache)})"
+          ),
+          finished=(done_count >= total_count),
+        )
+      )
     if on_channel_done is not None:
       on_channel_done(mapped, done_count, total_count)
 
   await active_validator.validate_mappings(
-    mappings_to_probe, on_channel_done=_wrapped_done
+    mappings_to_probe,
+    on_channel_done=_wrapped_done,
+    on_channel_start=_wrapped_start if on_progress is not None else None,
   )
 
   # Final sync pass across all probed channels

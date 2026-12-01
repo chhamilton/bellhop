@@ -14,6 +14,7 @@ from bellhop.pipeline.lineup_loader import (
 
 if TYPE_CHECKING:
   from bellhop.pipeline.iptv_org import IptvOrgIndex
+  from bellhop.pipeline.models import PipelineProgressCallback
 from bellhop.pipeline.providers.base import (
   LineupBackendError,
   LineupProvider,
@@ -54,8 +55,9 @@ class YamlLineupProvider(LineupProvider):
     postal_code: str = "",
     excluded_channels: set[int] | None = None,
     iptv_org_index: IptvOrgIndex | None = None,
+    on_progress: PipelineProgressCallback | None = None,
   ) -> CableLineup:
-    _ = iptv_org_index
+    _ = iptv_org_index, on_progress
     if not self.yaml_path.is_file():
       raise LineupBackendError(f"Lineup YAML file not found: {self.yaml_path}")
     raw_id = lineup_id.strip()
