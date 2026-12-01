@@ -76,7 +76,13 @@ def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
   assert "pip install --no-cache-dir --no-deps ." in dockerfile
   for pkg in ("tzdata", "su-exec", "ffmpeg", "ca-certificates"):
     assert pkg in dockerfile
-  for mount in ("/config", "/data/state", "/data/cache", "/data/output"):
+  for mount in (
+    "/config",
+    "/data/state",
+    "/data/cache",
+    "/data/output",
+    "/data/logs",
+  ):
     assert mount in dockerfile
   assert "ENV TZ=UTC" in dockerfile
   assert "PUID=1000" in dockerfile
@@ -159,6 +165,7 @@ def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
     "BELLHOP_STATE_DIR",
     "BELLHOP_CACHE_DIR",
     "BELLHOP_OUTPUT_DIR",
+    "BELLHOP_LOG_DIR",
     "BELLHOP_CONFIG",
   ):
     assert key in env_map, f"Missing {key} in docker-compose.example.yml"
@@ -176,7 +183,13 @@ def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
     )
 
   volumes = svc["volumes"]
-  for target in (":/config", ":/data/state", ":/data/cache", ":/data/output"):
+  for target in (
+    ":/config",
+    ":/data/state",
+    ":/data/cache",
+    ":/data/output",
+    ":/data/logs",
+  ):
     assert any(target in str(v) for v in volumes), (
       f"Missing {target} mount in docker-compose.example.yml"
     )
@@ -226,6 +239,7 @@ def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
   assert str(cfg.state.state_dir) == "/data/state"
   assert str(cfg.xtream.cache_dir) == "/data/cache"
   assert str(cfg.output.xtream_dir) == "/data/output/xtream"
+  assert str(cfg.log_dir) == "/data/logs"
 
 
 def test_requirements_lock_and_vendored_player_provenance() -> None:
@@ -331,6 +345,7 @@ async def test_container_entrypoint_end_to_end_pipeline_and_serve(
     state_dir = tmp_path / "data" / "state"
     cache_dir = tmp_path / "data" / "cache"
     output_dir = tmp_path / "data" / "output"
+    log_dir = tmp_path / "logs"
     port = _pick_free_port()
 
     # Build a minimal container-layout default config template for entrypoint
@@ -377,6 +392,7 @@ channels:
         f'"{output_dir / "lineup_report.json"}"',
       )
       .replace('"/data/output/xtream"', f'"{output_dir / "xtream"}"')
+      .replace('"/data/logs"', f'"{log_dir}"')
       .replace(
         '"http://provider.example:8080"',
         f'"{fake_xtream.base_url}"',
@@ -415,6 +431,7 @@ accounts:
         "BELLHOP_STATE_DIR": str(state_dir),
         "BELLHOP_CACHE_DIR": str(cache_dir),
         "BELLHOP_OUTPUT_DIR": str(output_dir),
+        "BELLHOP_LOG_DIR": str(log_dir),
         "BELLHOP_CONFIG": str(cfg_dir / "config.yaml"),
         "BELLHOP_DEFAULT_CONFIG": str(default_tpl),
         "BELLHOP_DEFAULT_CREDENTIALS": str(default_creds_tpl),
@@ -440,6 +457,7 @@ accounts:
     )
     assert (cfg_dir / "config.yaml").is_file()
     assert (cfg_dir / "credentials.yaml").is_file()
+    assert log_dir.is_dir()
     assert "e2e_web_password" not in (cfg_dir / "credentials.yaml").read_text(
       encoding="utf-8"
     )
@@ -463,7 +481,7 @@ accounts:
     async with TestHttpClient(
       base_url=base_url, follow_redirects=False, timeout=5.0
     ) as client:
-      # Poll the exact Docker HEALTHCHECK endpoint until ready.
+      # Poll `/api/auth/status` until the HTTP server is ready.
       ready = False
       for _ in range(50):
         try:
@@ -636,7 +654,8 @@ async def test_docker_image_build_and_container_e2e(tmp_path: Path) -> None:
   state_dir = tmp_path / "state"
   cache_dir = tmp_path / "cache"
   output_dir = tmp_path / "output"
-  for d in (cfg_dir, state_dir, cache_dir, output_dir):
+  log_dir = tmp_path / "logs"
+  for d in (cfg_dir, state_dir, cache_dir, output_dir, log_dir):
     d.mkdir(parents=True, exist_ok=True)
 
   host_port = _pick_free_port()
@@ -669,6 +688,8 @@ async def test_docker_image_build_and_container_e2e(tmp_path: Path) -> None:
         f"{cache_dir}:/data/cache",
         "-v",
         f"{output_dir}:/data/output",
+        "-v",
+        f"{log_dir}:/data/logs",
         image_tag,
       ],
       capture_output=True,
@@ -684,12 +705,13 @@ async def test_docker_image_build_and_container_e2e(tmp_path: Path) -> None:
       follow_redirects=False,
       timeout=10.0,
     ) as init_client:
-      # 1. Wait for Docker HEALTHCHECK endpoint (/api/auth/status).
+      # 1. Wait for `/api/auth/status` & `/health` HTTP readiness.
       ready = False
       for _ in range(60):
         try:
           r = await init_client.get("/api/auth/status")
           if r.status_code == 200 and r.json()["auth_required"] is True:
+            assert (await init_client.get("/health")).status_code == 200
             ready = True
             break
         except UPSTREAM_ERRORS:
@@ -794,6 +816,7 @@ accounts:
           "/data/state",
           "/data/cache",
           "/data/output",
+          "/data/logs",
         ],
         capture_output=True,
         text=True,
@@ -802,6 +825,7 @@ accounts:
       )
       assert perm_check.returncode == 0
       assert perm_check.stdout.strip().splitlines() == [
+        "700",
         "700",
         "700",
         "700",
@@ -1021,6 +1045,7 @@ def test_docker_entrypoint_and_shim_reject_root_and_unsafe_tz(
     "BELLHOP_STATE_DIR": str(tmp_path / "state"),
     "BELLHOP_CACHE_DIR": str(tmp_path / "cache"),
     "BELLHOP_OUTPUT_DIR": str(tmp_path / "out"),
+    "BELLHOP_LOG_DIR": str(tmp_path / "logs"),
     "BELLHOP_DEFAULT_CONFIG": str(tmp_path / "missing_default.yaml"),
   }
 

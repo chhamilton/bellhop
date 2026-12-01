@@ -10,6 +10,7 @@ from bellhop.common.accounts import (
   hash_web_password,
   verify_web_password,
 )
+from bellhop.common.logging_utils import LoggingConfig
 from bellhop.common.mailer import (
   DEFAULT_SMTP_HOST,
   DEFAULT_SMTP_PORT,
@@ -60,6 +61,7 @@ __all__ = [
   "EpgConfig",
   "IptvOrgConfig",
   "LineupConfig",
+  "LoggingConfig",
   "OutputConfig",
   "SchedulesDirectConfig",
   "ServeConfig",

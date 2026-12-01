@@ -80,6 +80,7 @@ from bellhop.common.http_utils import (
 from bellhop.common.http_utils import (
   resolve_bind_host as _resolve_bind_host,
 )
+from bellhop.common.logging_utils import emit_audit_event
 from bellhop.common.mailer import EmailSenderProtocol
 from bellhop.common.text_utils import is_offline_placeholder_url
 from bellhop.epg.constants import EPG_RECENT_FLOOR_SEC
@@ -142,11 +143,6 @@ _REQ_ACCOUNT_KEY: web.RequestKey[UserAccount] = web.RequestKey(
 _REQ_COOKIE_ROTATED_KEY: web.RequestKey[bool] = web.RequestKey(
   "bellhop_cookie_rotated", bool
 )
-
-
-def _redact_upstream_text(text: str, *, secret: str = "") -> str:
-  """Mask upstream credentials in logged error strings."""
-  return redact_url_secrets(text, secret=secret)
 
 
 def _to_hls_url(direct_source: str) -> str:
@@ -663,9 +659,16 @@ class WebGuideApp:
     )
     return self._client
 
+  def resolve_client_ip(self, request: web.Request) -> str:
+    return resolve_request_client_ip(
+      request,
+      trust_proxy_headers=self.trust_proxy_headers,
+      trusted_networks=self._trusted_proxy_networks,
+    )
+
   def build_app(self) -> web.Application:
     """Return a standalone `aiohttp` application serving only the Web Guide."""
-    app = create_web_app()
+    app = create_web_app(client_ip_resolver=self.resolve_client_ip)
     self.add_routes(app)
     return app
 
@@ -1135,11 +1138,7 @@ class WebGuideApp:
         status=HTTPStatus.FORBIDDEN,
       )
     is_json = "application/json" in request.content_type.lower()
-    client_ip = resolve_request_client_ip(
-      request,
-      trust_proxy_headers=self.trust_proxy_headers,
-      trusted_networks=self._trusted_proxy_networks,
-    )
+    client_ip = self.resolve_client_ip(request)
     body = await request.read()
     email = ""
     password = ""
@@ -1166,6 +1165,12 @@ class WebGuideApp:
 
     retry_after = self.login_limiter.check(client_ip)
     if retry_after > 0:
+      emit_audit_event(
+        outcome="fail",
+        event="auth_throttled",
+        surface="web_login",
+        ip=client_ip,
+      )
       retry_hdr = {"Retry-After": str(retry_after)}
       msg = f"Too many failed sign-in attempts. Retry in {retry_after}s."
       if is_json:
@@ -1188,6 +1193,12 @@ class WebGuideApp:
     acct = await asyncio.to_thread(self.auth.authenticate, email, password)
     if acct is None:
       self.login_limiter.record_failure(client_ip)
+      emit_audit_event(
+        outcome="fail",
+        event="auth_failed",
+        surface="web_login",
+        ip=client_ip,
+      )
       if is_json:
         return json_response(
           {"authenticated": False, "error": "Invalid email or password"},
@@ -1204,6 +1215,13 @@ class WebGuideApp:
       )
 
     self.login_limiter.record_success(client_ip)
+    emit_audit_event(
+      outcome="ok",
+      event="auth_ok",
+      surface="web_login",
+      ip=client_ip,
+      account_id=acct.account_id,
+    )
 
     token, session = self.auth.create_session_token(acct)
     set_cookie = {
@@ -1235,6 +1253,14 @@ class WebGuideApp:
     self.auth.revoke_session_from_headers(
       request.headers, now_ts=int(self._clock())
     )
+    if session is not None:
+      emit_audit_event(
+        outcome="ok",
+        event="logout",
+        surface="web_logout",
+        ip=self.resolve_client_ip(request),
+        account_id=session.account_id,
+      )
     client_id = request.query.get("client", "").strip() or None
     if client_id and session is not None:
       await self.tuner_for(session.account_id).release_all(client_id=client_id)
@@ -1268,14 +1294,16 @@ class WebGuideApp:
         {"error": "`email` must be a string."}, status=HTTPStatus.BAD_REQUEST
       )
 
-    client_ip = resolve_request_client_ip(
-      request,
-      trust_proxy_headers=self.trust_proxy_headers,
-      trusted_networks=self._trusted_proxy_networks,
-    )
+    client_ip = self.resolve_client_ip(request)
     now_mono = float(self._clock())
     retry_after = self.reset_request_limiter.check(client_ip, now=now_mono)
     if retry_after > 0:
+      emit_audit_event(
+        outcome="fail",
+        event="reset_throttled",
+        surface="web_forgot_password",
+        ip=client_ip,
+      )
       return json_response(
         {
           "error": (
@@ -1312,6 +1340,13 @@ class WebGuideApp:
     else:
       self.auth.run_dummy_reset_token_work()
 
+    emit_audit_event(
+      outcome="ok",
+      event="reset_requested",
+      surface="web_forgot_password",
+      ip=client_ip,
+      account_id=acct.account_id if acct is not None else "",
+    )
     res_payload: ForgotPasswordResponseDict = {
       "ok": True,
       "message": GENERIC_PASSWORD_RESET_MESSAGE,
@@ -1343,14 +1378,16 @@ class WebGuideApp:
         status=HTTPStatus.BAD_REQUEST,
       )
 
-    client_ip = resolve_request_client_ip(
-      request,
-      trust_proxy_headers=self.trust_proxy_headers,
-      trusted_networks=self._trusted_proxy_networks,
-    )
+    client_ip = self.resolve_client_ip(request)
     rst_scope = "rst"
     retry_after = self.login_limiter.check(client_ip, scope=rst_scope)
     if retry_after > 0:
+      emit_audit_event(
+        outcome="fail",
+        event="auth_throttled",
+        surface="web_reset",
+        ip=client_ip,
+      )
       return json_response(
         {
           "error": (
@@ -1366,6 +1403,12 @@ class WebGuideApp:
     info = self.auth.verify_password_reset_token(clean_token, now_ts=now_ts)
     if info is None or info.jti in self._inflight_reset_jtis:
       self.login_limiter.record_failure(client_ip, scope=rst_scope)
+      emit_audit_event(
+        outcome="fail",
+        event="reset_invalid_token",
+        surface="web_reset",
+        ip=client_ip,
+      )
       return json_response(
         {"error": "This password reset link is invalid or has expired."},
         status=HTTPStatus.BAD_REQUEST,
@@ -1391,6 +1434,13 @@ class WebGuideApp:
       info, raw_token=clean_token, now_ts=now_ts
     )
     self.login_limiter.record_success(client_ip, scope=rst_scope)
+    emit_audit_event(
+      outcome="ok",
+      event="password_reset",
+      surface="web_reset",
+      ip=client_ip,
+      account_id=updated.account_id,
+    )
     self.auth.revoke_session_from_headers(request.headers, now_ts=now_ts)
     new_session_tok, new_session = self.auth.create_session_token(
       updated, now_ts=now_ts
@@ -1510,14 +1560,17 @@ class WebGuideApp:
       )
 
     session, _account = self._require_request_context(request)
-    client_ip = resolve_request_client_ip(
-      request,
-      trust_proxy_headers=self.trust_proxy_headers,
-      trusted_networks=self._trusted_proxy_networks,
-    )
+    client_ip = self.resolve_client_ip(request)
     pwd_scope = f"pwd:{session.account_id}"
     retry_after = self.login_limiter.check(client_ip, scope=pwd_scope)
     if retry_after > 0:
+      emit_audit_event(
+        outcome="fail",
+        event="auth_throttled",
+        surface="web_password",
+        ip=client_ip,
+        account_id=session.account_id,
+      )
       return json_response(
         {
           "error": (
@@ -1534,11 +1587,25 @@ class WebGuideApp:
       )
     except PermissionError as exc:
       self.login_limiter.record_failure(client_ip, scope=pwd_scope)
+      emit_audit_event(
+        outcome="fail",
+        event="password_mismatch",
+        surface="web_password",
+        ip=client_ip,
+        account_id=session.account_id,
+      )
       return json_response({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
     except (ValueError, KeyError) as exc:
       return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
 
     self.login_limiter.record_success(client_ip, scope=pwd_scope)
+    emit_audit_event(
+      outcome="ok",
+      event="password_changed",
+      surface="web_password",
+      ip=client_ip,
+      account_id=updated.account_id,
+    )
     now_ts = int(self._clock())
     self.auth.revoke_session_from_headers(request.headers, now_ts=now_ts)
     new_tok, _ = self.auth.create_session_token(updated, now_ts=now_ts)
@@ -1586,6 +1653,13 @@ class WebGuideApp:
       )
     except (ValueError, KeyError) as exc:
       return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+    emit_audit_event(
+      outcome="ok",
+      event="stream_creds_rotated",
+      surface="web_account",
+      ip=self.resolve_client_ip(request),
+      account_id=updated.account_id,
+    )
     return json_response(await self._account_info_payload(request, updated))
 
   async def _handle_account_lineup(
@@ -2124,7 +2198,7 @@ class WebGuideApp:
           logger.debug(
             "MPEG-TS candidate failed on ch %s: %s",
             ch.channel_id,
-            _redact_upstream_text(str(exc), secret=account.upstream_password),
+            redact_url_secrets(str(exc), secret=account.upstream_password),
           )
           last_err = "Upstream connection failed"
           if response is not None:
@@ -2256,7 +2330,7 @@ class WebGuideApp:
           logger.debug(
             "HLS candidate failed on ch %s: %s",
             ch.channel_id,
-            _redact_upstream_text(str(exc), secret=account.upstream_password),
+            redact_url_secrets(str(exc), secret=account.upstream_password),
           )
           last_err = "HLS upstream connection failed"
           continue
@@ -2405,7 +2479,7 @@ class WebGuideApp:
       logger.debug(
         "HLS segment error on ch %s: %s",
         ch.channel_id,
-        _redact_upstream_text(str(exc), secret=account.upstream_password),
+        redact_url_secrets(str(exc), secret=account.upstream_password),
       )
       if response is not None:
         return response

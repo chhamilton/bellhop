@@ -75,6 +75,7 @@ from bellhop.common.http_utils import (
   resolve_request_client_ip,
   start_site,
 )
+from bellhop.common.logging_utils import emit_audit_event
 from bellhop.common.text_utils import sanitize_single_line_text
 from bellhop.epg.models import DEFAULT_LINEUP_KEY
 
@@ -532,9 +533,17 @@ class XtreamPassthroughServer:
   def bound_port(self) -> int:
     return self.port
 
+  def resolve_client_ip(self, request: web.Request) -> str:
+    """Resolve effective client IP honoring configured reverse-proxy trust."""
+    return resolve_request_client_ip(
+      request,
+      trust_proxy_headers=self.trust_proxy_headers,
+      trusted_networks=self._trusted_proxy_networks,
+    )
+
   def build_app(self) -> web.Application:
     """Return a standalone `aiohttp` application serving only the Xtream API."""
-    app = create_web_app()
+    app = create_web_app(client_ip_resolver=self.resolve_client_ip)
     self.add_routes(app, include_health=True)
     return app
 
@@ -616,15 +625,18 @@ class XtreamPassthroughServer:
     passwd: str,
     *,
     json_fail: bool = False,
+    audit_success: bool = False,
   ) -> tuple[UserAccount | None, web.Response | None]:
     """Authorize caller, returning `(account, None)` or `(None, error_resp)`."""
-    client_ip = resolve_request_client_ip(
-      request,
-      trust_proxy_headers=self.trust_proxy_headers,
-      trusted_networks=self._trusted_proxy_networks,
-    )
+    client_ip = self.resolve_client_ip(request)
     retry_after = self.login_limiter.check(client_ip)
     if retry_after > 0:
+      emit_audit_event(
+        outcome="fail",
+        event="auth_throttled",
+        surface="xtream",
+        ip=client_ip,
+      )
       hdrs = {"Retry-After": str(retry_after)}
       if json_fail:
         return None, json_response(
@@ -642,10 +654,24 @@ class XtreamPassthroughServer:
     if acct is None:
       if self.auth_configured:
         self.login_limiter.record_failure(client_ip)
+        emit_audit_event(
+          outcome="fail",
+          event="auth_failed",
+          surface="xtream",
+          ip=client_ip,
+        )
       if json_fail:
         return None, json_response({"user_info": {"auth": 0}})
       return None, self._unauthorized()
     self.login_limiter.record_success(client_ip)
+    if audit_success:
+      emit_audit_event(
+        outcome="ok",
+        event="auth_ok",
+        surface="xtream",
+        ip=client_ip,
+        account_id=acct.account_id,
+      )
     return acct, None
 
   def _resolve_advertised_host_port(
@@ -839,11 +865,13 @@ class XtreamPassthroughServer:
     self, request: web.Request
   ) -> web.StreamResponse:
     params = await self._params(request)
+    action = params.get("action", "").strip().lower()
     acct, denied = self._verify_request_auth(
       request,
       params.get("username", ""),
       params.get("password", ""),
       json_fail=True,
+      audit_success=not action,
     )
     if denied is not None:
       return denied
@@ -851,7 +879,6 @@ class XtreamPassthroughServer:
 
     lkey = self.store.resolve_lineup_key(acct.lineup_id)
     snap = await self.store.async_get_snapshot(lineup_key=lkey)
-    action = params.get("action", "").strip().lower()
 
     if action == "get_live_categories":
       return json_response([c.to_dict() for c in snap.categories])
@@ -908,6 +935,7 @@ class XtreamPassthroughServer:
       params.get("username", ""),
       params.get("password", ""),
       json_fail=True,
+      audit_success=not params.get("action", "").strip(),
     )
     if denied is not None:
       return denied

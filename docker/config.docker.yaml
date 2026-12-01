@@ -6,12 +6,14 @@
 #   /data/state   -> lineup & catalog snapshots and channel_mapping.json
 #   /data/cache   -> SQLite EPG store (epg.sqlite3), sd_token.json, & session_secret.key
 #   /data/output  -> lineup_report.json and xtream/*.json
+#   /data/logs    -> optional error.log, access.log, and audit.log (for fail2ban/logrotate)
 
 credentials_file: "/config/credentials.yaml"
 
 paths:
   cache_dir: "/data/cache"
   state_dir: "/data/state"
+  log_dir: "/data/logs"
   mapping_path: "/data/state/channel_mapping.json"
   lineup_file: "/app/data/lineups/bell_fibe_montreal.yaml"
   report_path: "/data/output/lineup_report.json"
@@ -97,3 +99,11 @@ email:
   from_address: ""
   send_as: ""
   timeout_sec: 15.0
+
+logging:
+  level: "info"
+  access_verbosity: "normal"
+  audit_verbosity: "failures"
+  error: "stderr"
+  access: "none"
+  audit: "stderr"

@@ -28,6 +28,7 @@ from bellhop.common.http_utils import (
   normalize_public_base_urls,
   parse_trusted_proxy_networks,
 )
+from bellhop.common.logging_utils import LoggingConfig
 from bellhop.common.mailer import (
   DEFAULT_SMTP_HOST,
   DEFAULT_SMTP_PORT,
@@ -633,6 +634,39 @@ def _build_email_cfg(
   return cfg
 
 
+def _build_logging_cfg(logging_raw: Mapping[str, Any]) -> LoggingConfig:
+  def _dest_val(key: str, default: str) -> str:
+    if key not in logging_raw:
+      return default
+    raw_val = logging_raw.get(key)
+    if raw_val is None:
+      return "none"
+    if isinstance(raw_val, bool):
+      if not raw_val:
+        return "none"
+      raise ValueError(
+        f"`logging.{key}` must be 'stderr', 'stdout', 'none', 'file', "
+        "or a file path (got boolean true)."
+      )
+    cleaned = str(raw_val).strip()
+    return cleaned or "none"
+
+  cfg = LoggingConfig(
+    level=_first_str(logging_raw.get("level"), default="info").lower(),
+    access_verbosity=_first_str(
+      logging_raw.get("access_verbosity"), default="normal"
+    ).lower(),
+    audit_verbosity=_first_str(
+      logging_raw.get("audit_verbosity"), default="failures"
+    ).lower(),
+    error=_dest_val("error", "stderr"),
+    access=_dest_val("access", "none"),
+    audit=_dest_val("audit", "stderr"),
+  )
+  cfg.validate()
+  return cfg
+
+
 def build_config_from_raw_dict(
   pre_raw: Mapping[str, Any],
   *,
@@ -662,6 +696,13 @@ def build_config_from_raw_dict(
   xt_raw = _subdict(raw, "upstream_xtream")
   xt_srv_raw = _subdict(raw, "xtream_server")
   email_raw = _subdict(raw, "email")
+  if (
+    "logging" in raw
+    and raw["logging"] is not None
+    and not isinstance(raw["logging"], Mapping)
+  ):
+    raise ValueError("`logging` section in config.yaml must be a mapping.")
+  logging_raw = _subdict(raw, "logging")
   pipe_raw = _subdict(raw, "pipeline")
   lu_raw = _subdict(pipe_raw, "lineup")
   shared_sd_raw = _subdict(pipe_raw, "schedules_direct")
@@ -751,6 +792,7 @@ def build_config_from_raw_dict(
 
   serve = _build_serve_cfg(web_srv_raw, xt_srv_raw)
   email = _build_email_cfg(email_raw, email_creds)
+  logging_cfg = _build_logging_cfg(logging_raw)
 
   raw_global_pins = pipe_raw.get("pinned_streams") or {}
   if not isinstance(raw_global_pins, Mapping):
@@ -811,6 +853,7 @@ def build_config_from_raw_dict(
     xmltv_file=Path(str(epg_xml_raw)) if epg_xml_raw else None,
   )
 
+  log_dir_path = Path(_first_str(paths_raw.get("log_dir"), default="logs"))
   output = OutputConfig(
     report_path=Path(
       _first_str(
@@ -842,6 +885,8 @@ def build_config_from_raw_dict(
     output=output,
     serve=serve,
     email=email,
+    log_dir=log_dir_path,
+    logging=logging_cfg,
   )
 
 

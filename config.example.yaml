@@ -7,6 +7,7 @@ credentials_file: "credentials.yaml"
 paths:
   cache_dir: "cache"
   state_dir: "state"
+  log_dir: "logs"
   mapping_path: "state/channel_mapping.json"
   # Bundled sample YAML definition used when pipeline.lineup.backend="yaml" (or auto with CAN-BELLFIBE-MTL-X)
   lineup_file: "data/lineups/bell_fibe_montreal.yaml"
@@ -141,3 +142,17 @@ email:
   # when authenticating with a workspace user account's App Password
   send_as: ""
   timeout_sec: 15.0
+
+logging:
+  # Application/daemon error log verbosity: "debug", "info", "warning", or "error"
+  # (Overridable per run via CLI `-q`/`--quiet`, `-v`/`-vv`, or `--log-level`)
+  level: "info"
+  # HTTP access log verbosity: "errors" (4xx/5xx), "normal" (skip /health), or "verbose"
+  access_verbosity: "normal"
+  # Security audit verbosity: "failures" (auth fails & password/cred changes) or "all"
+  audit_verbosity: "failures"
+  # Stream destinations: "stderr", "stdout", "none", "file" (<log_dir>/<stream>.log),
+  # or an explicit path. File destinations support `WatchedFileHandler` + `SIGHUP` logrotate.
+  error: "stderr"
+  access: "none"
+  audit: "stderr"

@@ -30,13 +30,15 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from math import ceil
 from typing import Any, Protocol
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, unquote_plus, urljoin, urlsplit
 
 import aiohttp
 import aiohttp.abc
 import aiohttp.resolver
 from aiohttp import web
 from yarl import URL
+
+from bellhop.common.logging_utils import ACCESS_LOGGER_NAME, canonicalize_log_ip
 
 __all__ = [
   "DEFAULT_CLIENT_MAX_SIZE",
@@ -78,6 +80,7 @@ __all__ = [
 ]
 
 logger = logging.getLogger("bellhop.common.http")
+_access_logger = logging.getLogger(ACCESS_LOGGER_NAME)
 
 IpAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IpNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -132,7 +135,11 @@ UPSTREAM_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 _Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
+_IpResolver = Callable[[web.Request], str]
 _MAX_BODY_KEY: web.AppKey[int] = web.AppKey("max_body_bytes", int)
+_CLIENT_IP_RESOLVER_KEY: web.AppKey[_IpResolver | None] = web.AppKey(
+  "client_ip_resolver"
+)
 
 
 class ClientSessionFactory(Protocol):
@@ -232,8 +239,10 @@ def validate_upstream_url(
     )
   host_low = _normalize_upstream_host(url.host)
   eff_port = url.port or (443 if url.scheme == "https" else 80)
-  if not host_low:
-    raise UpstreamTargetBlockedError("Blocked empty upstream hostname")
+  if not host_low or "%" in host_low:
+    raise UpstreamTargetBlockedError(
+      "Blocked invalid or empty upstream hostname"
+    )
   if ":" not in host_low and _looks_like_noncanonical_ipv4(host_low):
     raise UpstreamTargetBlockedError(
       f"Blocked non-canonical IPv4 upstream host: {host_low}"
@@ -679,13 +688,21 @@ def match_public_base_url(
 # -----------------------------------------------------------------------------
 # Trusted reverse-proxy client IP resolution (`X-Forwarded-For` / `X-Real-IP`)
 # -----------------------------------------------------------------------------
+_IPV6_ZONE_RE = re.compile(r"[A-Za-z0-9_.-]{1,32}")
+
+
 def _parse_ip_addr(raw: str | None) -> IpAddress | None:
-  """Parse an IPv4/IPv6 address, unwrapping `::ffff:x.x.x.x`."""
+  """Parse an IPv4/IPv6 address, stripping valid zone IDs & `::ffff:`."""
   if not raw:
     return None
   cleaned = raw.strip()
   if not cleaned:
     return None
+  head, sep, scope = cleaned.partition("%")
+  if sep:
+    if ":" not in head or not _IPV6_ZONE_RE.fullmatch(scope):
+      return None
+    cleaned = head
   try:
     addr = ipaddress.ip_address(cleaned)
   except ValueError:
@@ -866,14 +883,93 @@ def redirect_response(
 # -----------------------------------------------------------------------------
 # Application factory & site startup
 # -----------------------------------------------------------------------------
-_STREAM_CRED_PATH_RE = re.compile(
-  r"^/(?:(?:live|movie|series|timeshift)/)?([^/]+)/([^/]+)/(\d+(?:\.[A-Za-z0-9]+)?)$"
+_UNSAFE_HTTP_LOG_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
+_LOG_WHITESPACE_QUOTE_RE = re.compile(r'[\s"]+')
+_STREAM_CRED_KIND_PATH_RE = re.compile(
+  r"^/+(live|movie|series|timeshift)/+([^/]+)/+([^/]+)(?:/(.*))?$",
+  re.IGNORECASE,
 )
+_STREAM_CRED_SHORT_PATH_RE = re.compile(
+  r"^/+(?!(?:api|static|live|movie|series|timeshift)(?:/|$))"
+  r"([^/]+)/+([^/]+)(/.*)$",
+  re.IGNORECASE,
+)
+_SECRET_QUERY_KEYS: frozenset[str] = frozenset(
+  {
+    "password",
+    "passwd",
+    "pass",
+    "pwd",
+    "token",
+    "access_token",
+    "reset_token",
+    "api_key",
+    "apikey",
+    "key",
+    "secret",
+    "sig",
+    "signature",
+    "auth",
+    "u",
+  }
+)
+_NESTED_URL_QUERY_KEYS: frozenset[str] = frozenset({"next", "redirect", "url"})
 
 
 def _redact_request_path(path: str) -> str:
   """Mask embedded credentials inside `/live/<user>/<pass>/<id>` paths."""
-  return _STREAM_CRED_PATH_RE.sub(r"/live/\1/***/\3", path)
+  path_only = _UNSAFE_HTTP_LOG_RE.sub("", path).partition("?")[0]
+  cleaned = _LOG_WHITESPACE_QUOTE_RE.sub("_", path_only)
+  kind_m = _STREAM_CRED_KIND_PATH_RE.match(cleaned)
+  if kind_m is not None:
+    kind, user, _pw, tail = kind_m.groups()
+    return (
+      f"/{kind}/{user}/***/{tail}"
+      if tail is not None
+      else f"/{kind}/{user}/***"
+    )
+  short_m = _STREAM_CRED_SHORT_PATH_RE.match(cleaned)
+  if short_m is not None:
+    user, _pw, tail = short_m.groups()
+    return f"/{user}/***{tail}"
+  return cleaned
+
+
+def _redact_query_string(query: str) -> str:
+  """Mask credential & nested-URL query params while sanitizing framing."""
+  cleaned = _LOG_WHITESPACE_QUOTE_RE.sub(
+    "_", _UNSAFE_HTTP_LOG_RE.sub("", query)
+  )
+  parts = re.split(r"([&;])", cleaned)
+  out: list[str] = []
+  for part in parts:
+    if part in {"&", ";"} or "=" not in part:
+      out.append(part)
+      continue
+    k, v = part.split("=", 1)
+    norm_k = unquote_plus(k).strip().lower()
+    if norm_k in _SECRET_QUERY_KEYS:
+      out.append(f"{k}=***")
+    elif norm_k in _NESTED_URL_QUERY_KEYS and v:
+      decoded_v = unquote_plus(v)
+      n_path, n_sep, n_query = decoded_v.partition("?")
+      if "://" in n_path:
+        redacted_nested = redact_url_secrets(decoded_v)
+      else:
+        safe_np = _redact_request_path(n_path)
+        safe_nq = _redact_query_string(n_query) if n_sep else ""
+        redacted_nested = f"{safe_np}?{safe_nq}" if n_sep else safe_np
+      out.append(f"{k}={quote(redacted_nested, safe='/:*')}")
+    else:
+      out.append(part)
+  return "".join(out)
+
+
+def _sanitize_user_agent(ua: str) -> str:
+  cleaned = _UNSAFE_HTTP_LOG_RE.sub("", ua).replace('"', "'").strip()
+  if not cleaned:
+    return "-"
+  return cleaned[:160]
 
 
 @web.middleware
@@ -893,7 +989,7 @@ async def _preflight_and_error_middleware(
   except web.HTTPException as exc:
     if exc.status < 400:
       raise
-    safe_path = _redact_request_path(request.path)
+    safe_path = _redact_request_path(request.url.raw_path)
     message = (
       f"Not found: {safe_path}"
       if exc.status == HTTPStatus.NOT_FOUND
@@ -905,8 +1001,8 @@ async def _preflight_and_error_middleware(
   except Exception as exc:
     logger.exception(
       "Unhandled HTTP server error on %s: %s",
-      _redact_request_path(request.path),
-      exc,
+      _redact_request_path(request.url.raw_path),
+      redact_url_secrets(str(exc)),
     )
     return json_response(
       {"error": "Internal server error"},
@@ -922,8 +1018,76 @@ async def _add_security_headers(
   response.headers.setdefault("Referrer-Policy", "no-referrer")
 
 
+class _BellhopAccessLogger(aiohttp.abc.AbstractAccessLogger):
+  """Redacting `AbstractAccessLogger` capturing final status & byte counts."""
+
+  @property
+  def enabled(self) -> bool:
+    return not self.logger.disabled
+
+  def log(
+    self,
+    request: web.BaseRequest,
+    response: web.StreamResponse,
+    time: float,
+  ) -> None:
+    status = int(response.status)
+    raw_url_path = request.url.raw_path
+    if status >= 400:
+      rec_level = logging.WARNING
+    elif raw_url_path in {"/health", "/api/health"}:
+      rec_level = logging.DEBUG
+    else:
+      rec_level = logging.INFO
+    if not self.logger.isEnabledFor(rec_level):
+      return
+
+    raw_ip: str | None
+    if isinstance(request, web.Request):
+      resolver = request.app.get(_CLIENT_IP_RESOLVER_KEY)
+      raw_ip = (
+        resolver(request)
+        if resolver is not None
+        else resolve_request_client_ip(request)
+      )
+    else:
+      raw_ip = request.remote
+    client_ip = canonicalize_log_ip(raw_ip)
+
+    target = _redact_request_path(raw_url_path)
+    if self.logger.isEnabledFor(logging.DEBUG):
+      raw_q = request.url.raw_query_string
+      if raw_q:
+        target = f"{target}?{_redact_query_string(raw_q)}"
+    if (
+      status in {HTTPStatus.NO_CONTENT, HTTPStatus.NOT_MODIFIED}
+      or request.method == "HEAD"
+    ):
+      body_len = 0
+    elif response.content_length is not None:
+      body_len = response.content_length
+    else:
+      body_len = response.body_length or request.writer.output_size
+    ver = request.version
+    self.logger.log(
+      rec_level,
+      '%s "%s %s HTTP/%d.%d" %d %d %.1fms "%s"',
+      client_ip,
+      request.method,
+      target,
+      ver.major,
+      ver.minor,
+      status,
+      body_len,
+      time * 1000.0,
+      _sanitize_user_agent(request.headers.get("User-Agent", "")),
+    )
+
+
 def create_web_app(
-  *, client_max_size: int = DEFAULT_CLIENT_MAX_SIZE
+  *,
+  client_max_size: int = DEFAULT_CLIENT_MAX_SIZE,
+  client_ip_resolver: _IpResolver | None = None,
 ) -> web.Application:
   """Create an `aiohttp` application with Bellhop's shared middleware."""
   app = web.Application(
@@ -931,6 +1095,7 @@ def create_web_app(
     middlewares=[_preflight_and_error_middleware],
   )
   app[_MAX_BODY_KEY] = client_max_size
+  app[_CLIENT_IP_RESOLVER_KEY] = client_ip_resolver
   app.on_response_prepare.append(_add_security_headers)
   return app
 
@@ -939,7 +1104,15 @@ async def start_site(
   app: web.Application, host: str, port: int
 ) -> tuple[web.AppRunner, int]:
   """Start serving `app` on `host:port`, returning the runner and bound port."""
-  runner = web.AppRunner(app, access_log=None, handle_signals=False)
+  if _MAX_BODY_KEY in app:
+    runner = web.AppRunner(
+      app,
+      access_log=_access_logger,
+      access_log_class=_BellhopAccessLogger,
+      handle_signals=False,
+    )
+  else:
+    runner = web.AppRunner(app, access_log=None, handle_signals=False)
   await runner.setup()
   site = web.TCPSite(runner, host=host, port=port)
   await site.start()
@@ -1052,7 +1225,9 @@ _SHORTHAND_STREAM_SECRET_RE = re.compile(
   re.IGNORECASE,
 )
 _QUERY_SECRET_RE = re.compile(
-  r"((?:password|passwd|pass|token)=)([^&\s'\"\\]+)",
+  r"(^|[?&;\s'\"\\])((?:password|passwd|pass|pwd|token|access_token|"
+  r"reset_token|api_key|apikey|key|secret|sig|signature|auth|u)=)"
+  r"([^&\s'\"\\;]+)",
   re.IGNORECASE,
 )
 _AUTH_USERINFO_RE = re.compile(r"(://[^:/@\s'\"\\]+:)([^@\s'\"\\]+)(@)")
@@ -1071,7 +1246,10 @@ def redact_url_secrets(text: str, *, secret: str = "") -> str:
   masked = _STREAM_PATH_SECRET_RE.sub(r"\1***\3", text)
   masked = _SHORTHAND_STREAM_SECRET_RE.sub(r"\1\2***\4", masked)
   masked = _AUTH_USERINFO_RE.sub(r"\1***\3", masked)
-  masked = _QUERY_SECRET_RE.sub(r"\1***", masked)
+  masked = _QUERY_SECRET_RE.sub(r"\1\2***", masked)
   if secret:
     masked = masked.replace(secret, "***")
+    encoded_secret = quote(secret, safe="")
+    if encoded_secret and encoded_secret != secret:
+      masked = masked.replace(encoded_secret, "***")
   return masked

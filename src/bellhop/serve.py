@@ -368,7 +368,12 @@ class UnifiedServeServer:
   def _build_listener_app(
     self, *, serve_web: bool, serve_xtream: bool
   ) -> web.Application:
-    app = create_web_app()
+    ip_resolver = (
+      self.web_app.resolve_client_ip
+      if (serve_web and self.web_app is not None)
+      else self.xtream_app.resolve_client_ip
+    )
+    app = create_web_app(client_ip_resolver=ip_resolver)
     app.router.add_get(
       "/health",
       self._make_health_handler(serve_web=serve_web, serve_xtream=serve_xtream),
@@ -400,6 +405,11 @@ class UnifiedServeServer:
       self.web_port = bound
       self.xtream_port = bound
       self.xtream_app.port = bound
+      logger.info(
+        "Bellhop server listening on %s:%d (Web Guide + Xtream API).",
+        self.web_bind_host,
+        bound,
+      )
     else:
       if self.web_enabled:
         web_only = self._build_listener_app(serve_web=True, serve_xtream=False)
@@ -409,6 +419,9 @@ class UnifiedServeServer:
         self._runners.append(web_runner)
         self._web_bound_port = web_bound
         self.web_port = web_bound
+        logger.info(
+          "Bellhop Web Guide listening on %s:%d.", self.web_bind_host, web_bound
+        )
 
       if self.xtream_enabled:
         xt_only = self._build_listener_app(serve_web=False, serve_xtream=True)
@@ -419,6 +432,11 @@ class UnifiedServeServer:
         self._xtream_bound_port = xt_bound
         self.xtream_port = xt_bound
         self.xtream_app.port = xt_bound
+        logger.info(
+          "Bellhop Xtream API listening on %s:%d.",
+          self.xtream_bind_host,
+          xt_bound,
+        )
 
     return self
 
@@ -433,6 +451,8 @@ class UnifiedServeServer:
       await self.web_app.shutdown()
     elif self.epg_refresher is not None:
       await self.epg_refresher.stop()
+    if runners:
+      logger.info("Bellhop server stopped.")
 
   async def serve_forever(self) -> None:
     await self.start()

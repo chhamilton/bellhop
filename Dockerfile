@@ -43,7 +43,7 @@ COPY --from=frontend-builder /build/src/bellhop/web/static/*.js ./src/bellhop/we
 RUN umask 022 \
   && pip install --no-cache-dir -r requirements.lock \
   && pip install --no-cache-dir --no-deps . \
-  && mkdir -p /usr/local/libexec /config /data/state /data/cache /data/output/xtream \
+  && mkdir -p /usr/local/libexec /config /data/state /data/cache /data/output/xtream /data/logs \
   && mv /usr/local/bin/bellhop /usr/local/libexec/bellhop \
   && cp /app/docker/bellhop-shim.sh /usr/local/bin/bellhop \
   && chmod -R go-w /app \
@@ -56,6 +56,7 @@ ENV TZ=UTC \
     BELLHOP_STATE_DIR=/data/state \
     BELLHOP_CACHE_DIR=/data/cache \
     BELLHOP_OUTPUT_DIR=/data/output \
+    BELLHOP_LOG_DIR=/data/logs \
     BELLHOP_CONFIG=/config/config.yaml \
     BELLHOP_DEFAULT_CONFIG=/app/docker/config.docker.yaml \
     BELLHOP_DEFAULT_CREDENTIALS=/app/docker/credentials.docker.yaml \
@@ -63,7 +64,7 @@ ENV TZ=UTC \
 
 EXPOSE 8080
 
-VOLUME ["/config", "/data/state", "/data/cache", "/data/output"]
+VOLUME ["/config", "/data/state", "/data/cache", "/data/output", "/data/logs"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD python3 -c "import os, urllib.request; from bellhop.config import load_config; cp = os.environ.get('BELLHOP_CONFIG', '/config/config.yaml'); c = load_config(cp, persist_credential_updates=False) if os.path.isfile(cp) else None; p = (c.serve.web_port if c.serve.web.enabled else c.serve.xtream_port) if c else int(os.environ.get('BELLHOP_PORT', '8080') or '8080'); urllib.request.urlopen(f'http://127.0.0.1:{p}/health', timeout=3)" || exit 1

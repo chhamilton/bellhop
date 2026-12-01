@@ -59,6 +59,8 @@ Executed by `PipelineRunner` (`src/bellhop/pipeline/runner.py`) and driven exclu
 - **Multi-Account Passthrough Xtream Codes API (`src/bellhop/xtream/server.py`):**
   - Supports `/player_api.php`, `/player.php`, `/panel_api.php`, on-demand `/get.php` (`m3u` & `m3u_plus`, `ts` & `hls`/`m3u8`, `category_id` filters, preserving fractional `tvg-chno`), `/playlist.m3u`, `/playlist.m3u8`, local SQLite-backed `get_short_epg` / `get_simple_data_table` & lineup-isolated chunked `/xmltv.php` (`302` upstream fallback only if SQLite is empty), and HTTP `302` upstream redirects for `/live/<user>/<pass>/<id>[.<ext>]` routed independently per account to each user's configured `lineup_id` and `upstream_username` / `upstream_password`.
   - **Security Note on Passthrough Redirects:** While `/player_api.php` and exported JSON strips `direct_source` credentials, `302` passthrough redirects on `/live/...` necessarily include that account's upstream provider URL and credentials in the HTTP `Location` header returned to authenticated Xtream clients so video streams directly from the provider without double-proxying. Use dedicated per-account `xtream_username`/`xtream_password` credentials on trusted LANs/VPNs, or use the Web TV Guide for fully server-proxied playback.
+- **Structured 3-Stream Logging, `logrotate` & `fail2ban` ([logging_utils.py](src/bellhop/common/logging_utils.py), [contrib/](contrib/)):**
+  - Configures independent `error`, `access`, and `audit` streams (`stderr`, `stdout`, `none`, `file`, or custom path) in `config.yaml` with runtime `-q`, `-v`/`-vv`, and `--log-level` CLI overrides, credential/query redaction across access and error logs, symlink/FIFO-safe `0600`/`0700` `WatchedFileHandler` files with zero-downtime `SIGHUP` descriptor reopening, and ready-to-adapt templates in [contrib/logrotate/bellhop](contrib/logrotate/bellhop) and [contrib/fail2ban/](contrib/fail2ban/).
 - **Domain Subpackage Layering (`src/bellhop/*`):**
   - `src/bellhop/` is structured into 6 acyclic domain layers (`common`, `config`, `epg`, `pipeline`, `xtream`, `web`) enforced on every test run by `test_bellhop_domain_layer_boundaries`.
 
@@ -68,7 +70,7 @@ Executed by `PipelineRunner` (`src/bellhop/pipeline/runner.py`) and driven exclu
 
 All settings live strictly in `config.yaml` and `credentials.yaml` (see [config.example.yaml](config.example.yaml) and [credentials.example.yaml](credentials.example.yaml)):
 
-- **`config.yaml`:** `credentials_file`, `paths` (`cache_dir`, `state_dir`, `mapping_path`, `lineup_file`, `report_path`, `xtream_output_dir`, `seed_json`, `xmltv_file`), `web_server` (`host`, `port`, `settle_ms`, `session_ttl_hours`, `public_base_urls` multi-host allowlist, reverse-proxy trust), `xtream_server`, `upstream_xtream` (`server_url`, `stream_format`, timeouts/TTL), `pipeline` (single `lineup` or named `lineups` + `default_lineup`, `matching`, `validation`, `epg`), and optional `email` (`enabled`, `smtp_host`, `smtp_port`, `tls_mode`, `from_name`, `from_address`, `send_as`, `timeout_sec`).
+- **`config.yaml`:** `credentials_file`, `paths` (`cache_dir`, `state_dir`, `log_dir`, `mapping_path`, `lineup_file`, `report_path`, `xtream_output_dir`, `seed_json`, `xmltv_file`), `web_server` (`host`, `port`, `settle_ms`, `session_ttl_hours`, `public_base_urls` multi-host allowlist, reverse-proxy trust), `xtream_server`, `upstream_xtream` (`server_url`, `stream_format`, timeouts/TTL), `pipeline` (single `lineup` or named `lineups` + `default_lineup`, `matching`, `validation`, `epg`), `logging` (`level`, `access_verbosity`, `audit_verbosity`, `error`, `access`, `audit`), and optional `email` (`enabled`, `smtp_host`, `smtp_port`, `tls_mode`, `from_name`, `from_address`, `send_as`, `timeout_sec`).
 - **`credentials.yaml`:** `accounts:` (each entry defines `email`, `web_password` or auto-hashed `scrypt$` `web_password_hash`, `xtream_username`/`xtream_password`, `upstream_username`/`upstream_password`, optional `lineup_id`, and optional `pipeline: true`), optional `schedules_direct` (`username`, `password`, `auto_add_lineup`), and optional `email` (`username`, `password` / Google App Password).
 
 ---
@@ -114,6 +116,7 @@ bellhop run --force-refresh catalog,epg
 bellhop run --reset-mapping --skip validate
 
 # Start unified Bellhop Web Guide + Passthrough Xtream Codes API server:
+# (Optional verbosity overrides across subcommands: -q/--quiet, -v/-vv, or --log-level {debug,info,warning,error})
 bellhop serve
 
 # Verify outbound SMTP TLS + App Password auth without sending mail:
@@ -150,6 +153,7 @@ docker compose exec bellhop bellhop run --skip validate
 | `/data/state` | Monthly lineup snapshots, daily catalog snapshots, global station-keyed `channel_mapping.json` (v2), and shared `stream_probes.json` |
 | `/data/cache` | Embedded WAL SQLite v4 EPG store (`epg.sqlite3`), SD token (`sd_token.json`), `iptv_org/` metadata cache, persistent session signing key (`session_secret.key`), and revocations (`session_revoked.json`) |
 | `/data/output` | Per-lineup diagnostics reports (`reports/<key>.json`) and exported `xtream/<key>/*.json` bundles |
+| `/data/logs` | Optional file-backed `error.log`, `access.log`, and `audit.log` streams (`0600`, `SIGHUP` / `WatchedFileHandler` logrotate-ready; see [contrib/logrotate/bellhop](contrib/logrotate/bellhop) and [contrib/fail2ban/](contrib/fail2ban/)) |
 
 - **`TZ`** (default `UTC`, e.g. `America/New_York` or `America/Toronto`): Configures container timezone via Alpine `tzdata`.
 - **`PUID` / `PGID`** (default `1000` / `1000`): Maps non-root process execution and volume ownership via `su-exec` (both at container boot and automatically on `docker compose exec bellhop bellhop ...` commands).

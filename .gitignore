@@ -49,6 +49,7 @@ docker-compose.override.yml
 /cache/
 /state/
 /output/
+/logs/
 /docker-data/
 *.m3u
 *.m3u8
@@ -61,6 +62,8 @@ docker-compose.override.yml
 *.tgz
 *.zip
 *.log
+*.log.*
+*.log-*
 .idea/
 .vscode/
 *.swp

@@ -1,0 +1,25 @@
+# Bellhop logrotate configuration
+# Copy to `/etc/logrotate.d/bellhop` and adjust the log path / `su` & `create`
+# UID:GID (or user/group names) to match `PUID` / `PGID` in `.env` for Docker.
+#
+# Bellhop writes files with `WatchedFileHandler` and handles `SIGHUP` in
+# `bellhop serve`, so rotated logs reopen cleanly with `0600` permissions
+# without `copytruncate`.
+
+/srv/bellhop/docker-data/logs/*.log {
+    daily
+    rotate 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    su 1000 1000
+    create 0600 1000 1000
+    sharedscripts
+    postrotate
+        # Docker deployment (PID 1 is `bellhop serve` via `entrypoint.sh`):
+        docker kill -s HUP bellhop >/dev/null 2>&1 || true
+        # Bare-metal / systemd deployment alternative:
+        # systemctl kill -s HUP bellhop.service >/dev/null 2>&1 || true
+    endscript
+}

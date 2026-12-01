@@ -23,11 +23,12 @@ services:
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
 
-      # Internal mount points (matching volumes below)
+      # Container entrypoint mount points (must match volumes below & paths.* in config.yaml)
       BELLHOP_CONFIG_DIR: /config
       BELLHOP_STATE_DIR: /data/state
       BELLHOP_CACHE_DIR: /data/cache
       BELLHOP_OUTPUT_DIR: /data/output
+      BELLHOP_LOG_DIR: /data/logs
       BELLHOP_CONFIG: /config/config.yaml
     ports:
       - "${BELLHOP_PORT:-8080}:8080"
@@ -40,6 +41,8 @@ services:
       - ./docker-data/cache:/data/cache
       # Lineup diagnostics report & exported Xtream JSON bundle
       - ./docker-data/output:/data/output
+      # Optional rotated log directory for error/access/audit logs (fail2ban)
+      - ./docker-data/logs:/data/logs
     healthcheck:
       test:
         [

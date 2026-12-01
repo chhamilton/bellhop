@@ -8,6 +8,7 @@ CONFIG_DIR="${BELLHOP_CONFIG_DIR:-/config}"
 STATE_DIR="${BELLHOP_STATE_DIR:-/data/state}"
 CACHE_DIR="${BELLHOP_CACHE_DIR:-/data/cache}"
 OUTPUT_DIR="${BELLHOP_OUTPUT_DIR:-/data/output}"
+LOG_DIR="${BELLHOP_LOG_DIR:-/data/logs}"
 CONFIG_FILE="${BELLHOP_CONFIG:-${CONFIG_DIR}/config.yaml}"
 CREDENTIALS_FILE="$(dirname "${CONFIG_FILE}")/credentials.yaml"
 DEFAULT_CONFIG="${BELLHOP_DEFAULT_CONFIG:-/app/docker/config.docker.yaml}"
@@ -21,21 +22,22 @@ mkdir -p \
   "${STATE_DIR}" \
   "${CACHE_DIR}" \
   "${OUTPUT_DIR}" \
-  "${OUTPUT_DIR}/xtream"
-for dir in "${CONFIG_DIR}" "${STATE_DIR}" "${CACHE_DIR}" "${OUTPUT_DIR}" "${OUTPUT_DIR}/xtream"; do
-  chmod 700 "${dir}" 2>/dev/null || true
+  "${OUTPUT_DIR}/xtream" \
+  "${LOG_DIR}"
+for dir in "${CONFIG_DIR}" "${STATE_DIR}" "${CACHE_DIR}" "${OUTPUT_DIR}" "${OUTPUT_DIR}/xtream" "${LOG_DIR}"; do
+  [ -L "${dir}" ] || chmod 700 "${dir}" 2>/dev/null || true
 done
 
 # Seed container-ready config.yaml & credentials.yaml on first boot if missing.
 if [ ! -f "${CONFIG_FILE}" ] && [ -f "${DEFAULT_CONFIG}" ]; then
   echo "[bellhop] Seeding default configuration at ${CONFIG_FILE}"
   cp "${DEFAULT_CONFIG}" "${CONFIG_FILE}"
-  chmod 600 "${CONFIG_FILE}" 2>/dev/null || true
+  [ -L "${CONFIG_FILE}" ] || chmod 600 "${CONFIG_FILE}" 2>/dev/null || true
 fi
 if [ ! -f "${CREDENTIALS_FILE}" ] && [ -f "${DEFAULT_CREDENTIALS}" ]; then
   echo "[bellhop] Seeding default credentials at ${CREDENTIALS_FILE}"
   cp "${DEFAULT_CREDENTIALS}" "${CREDENTIALS_FILE}"
-  chmod 600 "${CREDENTIALS_FILE}" 2>/dev/null || true
+  [ -L "${CREDENTIALS_FILE}" ] || chmod 600 "${CREDENTIALS_FILE}" 2>/dev/null || true
 fi
 
 # Default to `bellhop serve` when no command arguments are passed.
@@ -98,7 +100,7 @@ if [ "$(id -u)" -eq 0 ]; then
   if [ -d /data ] && [ ! -L /data ]; then
     chown -h "${PUID}:${PGID}" /data 2>/dev/null || true
   fi
-  for dir in "${CONFIG_DIR}" "${STATE_DIR}" "${CACHE_DIR}" "${OUTPUT_DIR}"; do
+  for dir in "${CONFIG_DIR}" "${STATE_DIR}" "${CACHE_DIR}" "${OUTPUT_DIR}" "${LOG_DIR}"; do
     find -P "${dir}" ! -type l \( ! -user "${USER_NAME}" -o ! -group "${GROUP_NAME}" \) \
       -exec chown -h "${PUID}:${PGID}" {} + 2>/dev/null || true
   done

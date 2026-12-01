@@ -14,4 +14,4 @@ If opening this workspace in a fresh container or machine where `.venv` is missi
 ```bash
 ./.agents/scripts/bootstrap.sh
 ```
-Note: `credentials.yaml`, `config.yaml`, `state/`, `cache/`, and `output/` are gitignored. If transferring via Git only (rather than copying the full directory), copy `credentials.yaml` and `config.yaml` (and optionally `state/` + `output/`) alongside the repository, or regenerate `state/` and `output/` via `.venv/bin/bellhop run --skip validate`.
+Note: `credentials.yaml`, `config.yaml`, `state/`, `cache/`, `output/`, and `logs/` are gitignored. If transferring via Git only (rather than copying the full directory), copy `credentials.yaml` and `config.yaml` (and optionally `state/` + `output/`) alongside the repository, or regenerate `state/` and `output/` via `.venv/bin/bellhop run --skip validate`.

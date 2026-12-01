@@ -35,6 +35,8 @@ def ensure_private_dir(path: Path) -> Path:
       raise OSError(f"Refusing to traverse broken symlink directory: {cur}")
     missing.append(cur)
     cur = cur.parent
+  if cur.is_symlink():
+    raise OSError(f"Refusing to traverse symlink directory: {cur}")
   for directory in reversed(missing):
     directory.mkdir(exist_ok=True, mode=PRIVATE_DIR_MODE)
     with contextlib.suppress(OSError):

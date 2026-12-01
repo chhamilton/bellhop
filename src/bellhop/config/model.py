@@ -14,6 +14,7 @@ from bellhop.common.accounts import (
 )
 from bellhop.common.export_bundle import LineupBundleSpec
 from bellhop.common.http_utils import DEFAULT_TRUSTED_PROXY_IPS
+from bellhop.common.logging_utils import LoggingConfig
 from bellhop.common.mailer import SmtpConfig
 
 DEFAULT_BELL_FIBE_MTL_LINEUP_ID = "CAN-BELLFIBE-MTL-X"
@@ -201,6 +202,8 @@ class AppConfig:
   output: OutputConfig = field(default_factory=OutputConfig)
   serve: ServeConfig = field(default_factory=ServeConfig)
   email: EmailConfig = field(default_factory=EmailConfig)
+  log_dir: Path = Path("logs")
+  logging: LoggingConfig = field(default_factory=LoggingConfig)
 
   def __post_init__(self) -> None:
     if self.cache_dir == Path("cache") and self.xtream.cache_dir != Path(
@@ -466,5 +469,14 @@ class AppConfig:
         "from_address": self.email.effective_envelope_address,
         "send_as": self.email.send_as.strip(),
         "timeout_sec": self.email.timeout_sec,
+      },
+      "logging": {
+        "log_dir": str(self.log_dir),
+        "level": self.logging.level,
+        "access_verbosity": self.logging.access_verbosity,
+        "audit_verbosity": self.logging.audit_verbosity,
+        "error": self.logging.error,
+        "access": self.logging.access,
+        "audit": self.logging.audit,
       },
     }

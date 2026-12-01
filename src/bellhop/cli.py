@@ -6,10 +6,10 @@ import argparse
 import asyncio
 import contextlib
 import html
-import logging
 import os
 import signal
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from rich.console import Console
@@ -27,6 +27,13 @@ from rich.table import Table
 
 from bellhop.common.api_contracts import EpgStatusDict
 from bellhop.common.http_utils import build_access_urls, redact_url_secrets
+from bellhop.common.logging_utils import (
+  VALID_LOG_LEVELS,
+  BellhopLogManager,
+  LoggingConfig,
+  LogStreamName,
+  setup_logging,
+)
 from bellhop.common.mailer import MailerConfigError, MailerError, SmtpMailer
 from bellhop.config import AppConfig, ConfigManager, load_config
 from bellhop.pipeline.catalog_fetcher import CatalogFetchResult
@@ -343,6 +350,80 @@ def _print_xtream_panel(
   )
 
 
+def _add_verbosity_args(
+  parser: argparse.ArgumentParser, *, quiet_help: str
+) -> None:
+  verbosity = parser.add_mutually_exclusive_group()
+  verbosity.add_argument(
+    "-q",
+    "--quiet",
+    action="store_true",
+    help=quiet_help,
+  )
+  verbosity.add_argument(
+    "-v",
+    "--verbose",
+    action="count",
+    default=0,
+    help=(
+      "Increase logging verbosity (`-v` debug + full access/audit; "
+      "`-vv` includes third-party internals)."
+    ),
+  )
+  parser.add_argument(
+    "--log-level",
+    choices=VALID_LOG_LEVELS,
+    type=str.lower,
+    default=None,
+    help="Override `logging.level` from config.yaml for this invocation.",
+  )
+
+
+def _resolve_effective_logging(
+  cfg: AppConfig, args: argparse.Namespace
+) -> tuple[LoggingConfig, bool]:
+  quiet = bool(getattr(args, "quiet", False))
+  verbose_count = 0 if quiet else int(getattr(args, "verbose", 0) or 0)
+  explicit_level = getattr(args, "log_level", None)
+  level = (
+    str(explicit_level).lower()
+    if explicit_level
+    else (
+      "error" if quiet else ("debug" if verbose_count else cfg.logging.level)
+    )
+  )
+  eff = replace(
+    cfg.logging,
+    level=level,
+    access_verbosity=(
+      "verbose" if verbose_count else cfg.logging.access_verbosity
+    ),
+    audit_verbosity="all" if verbose_count else cfg.logging.audit_verbosity,
+  )
+  return eff, (verbose_count >= 2)
+
+
+def _configure_cli_logging(
+  cfg: AppConfig, args: argparse.Namespace
+) -> BellhopLogManager:
+  eff_cfg, third_party_debug = _resolve_effective_logging(cfg, args)
+  return setup_logging(
+    eff_cfg,
+    log_dir=cfg.log_dir,
+    project_root=cfg.project_root,
+    third_party_debug=third_party_debug,
+  )
+
+
+def _format_logging_summary(cfg: AppConfig, eff_log: LoggingConfig) -> str:
+  streams: tuple[LogStreamName, ...] = ("error", "access", "audit")
+  parts = [
+    f"{name}={eff_log.resolve_destination(name, log_dir=cfg.log_dir, project_root=cfg.project_root)}"
+    for name in streams
+  ]
+  return f"level={eff_log.level} ({', '.join(parts)})"
+
+
 def _add_run_execution_args(parser: argparse.ArgumentParser) -> None:
   parser.add_argument(
     "-c",
@@ -396,18 +477,9 @@ def _add_run_execution_args(parser: argparse.ArgumentParser) -> None:
     action="store_true",
     help="In `match` phase, ignore existing channel_mapping.json and rebuild from scratch.",
   )
-  verbosity = parser.add_mutually_exclusive_group()
-  verbosity.add_argument(
-    "-q",
-    "--quiet",
-    action="store_true",
-    help="Quiet output (suppress summary panels; ideal for unattended scheduled runs).",
-  )
-  verbosity.add_argument(
-    "-v",
-    "--verbose",
-    action="store_true",
-    help="Enable verbose debug logging.",
+  _add_verbosity_args(
+    parser,
+    quiet_help="Quiet output (suppress summary panels; ideal for unattended scheduled runs).",
   )
 
 
@@ -440,18 +512,9 @@ def build_parser() -> argparse.ArgumentParser:
     default=None,
     help="Path to declarative YAML config file (defaults to ./config.yaml).",
   )
-  serve_verbosity = p_serve.add_mutually_exclusive_group()
-  serve_verbosity.add_argument(
-    "-q",
-    "--quiet",
-    action="store_true",
-    help="Quiet output (suppress startup banner).",
-  )
-  serve_verbosity.add_argument(
-    "-v",
-    "--verbose",
-    action="store_true",
-    help="Enable verbose debug logging.",
+  _add_verbosity_args(
+    p_serve,
+    quiet_help="Quiet output (suppress startup banner and non-error console logs).",
   )
 
   p_email = subparsers.add_parser(
@@ -482,301 +545,338 @@ def build_parser() -> argparse.ArgumentParser:
       "sending an email."
     ),
   )
-  email_verbosity = p_email.add_mutually_exclusive_group()
-  email_verbosity.add_argument(
-    "-q",
-    "--quiet",
-    action="store_true",
-    help="Quiet output (exit code only).",
-  )
-  email_verbosity.add_argument(
-    "-v",
-    "--verbose",
-    action="store_true",
-    help="Enable verbose debug logging.",
+  _add_verbosity_args(
+    p_email,
+    quiet_help="Quiet output (exit code only).",
   )
 
   return parser
 
 
 async def _execute_cli_serve(args: argparse.Namespace) -> int:
-  log_level = (
-    logging.DEBUG
-    if args.verbose
-    else (logging.ERROR if args.quiet else logging.WARNING)
-  )
-  logging.basicConfig(
-    level=log_level, format="%(levelname)s %(name)s: %(message)s", force=True
-  )
-  if not args.quiet and not args.verbose:
-    for log_name in (
-      "bellhop.epg",
-      "bellhop.web.store",
-      "bellhop.serve",
-    ):
-      logging.getLogger(log_name).setLevel(logging.INFO)
-
   cfg_mgr = ConfigManager(args.config)
   cfg = cfg_mgr.get()
-  server = UnifiedServeServer.from_config(cfg, config_manager=cfg_mgr)
+  with _configure_cli_logging(cfg, args) as log_mgr:
+    loop = asyncio.get_running_loop()
+    log_mgr.install_sighup_handler(loop)
+    server = UnifiedServeServer.from_config(cfg, config_manager=cfg_mgr)
 
-  # Validate pipeline outputs & hydrate persistent disk EPG cache before banner
-  if (
-    server.web_enabled or server.xtream_enabled
-  ) and server.epg_refresher is not None:
-    await asyncio.to_thread(server.epg_refresher.hydrate_from_cache)
-  xt_snap = server.xtream_app.store.get_snapshot()
+    # Validate pipeline outputs & hydrate persistent disk EPG cache
+    if (
+      server.web_enabled or server.xtream_enabled
+    ) and server.epg_refresher is not None:
+      await asyncio.to_thread(server.epg_refresher.hydrate_from_cache)
+    xt_snap = server.xtream_app.store.get_snapshot()
 
-  if not args.quiet:
-    url_lines = ""
-    if server.shared_listener:
-      urls = build_access_urls(
-        server.web_bind_host,
-        server.web_port,
-        protocol=server.server_protocol,
-      )
-      url_lines += f"[bold green]Server URL:[/bold green]         [underline]{urls[0]}[/underline]\n"
-      for extra_url in urls[1:]:
-        url_lines += f"[bold]Local URL:[/bold]          [underline]{extra_url}[/underline]\n"
-      url_lines += (
-        f"[bold]Bind Address:[/bold]       {server.web_bind_host}:{server.web_port} "
-        f"(shared Web Guide + Xtream API)\n"
-      )
-    else:
-      if server.web_enabled:
-        web_urls = build_access_urls(
+    if not args.quiet:
+      url_lines = ""
+      if server.shared_listener:
+        urls = build_access_urls(
           server.web_bind_host,
           server.web_port,
           protocol=server.server_protocol,
         )
+        url_lines += f"[bold green]Server URL:[/bold green]         [underline]{urls[0]}[/underline]\n"
+        for extra_url in urls[1:]:
+          url_lines += f"[bold]Local URL:[/bold]          [underline]{extra_url}[/underline]\n"
         url_lines += (
-          f"[bold green]Web Guide URL:[/bold green]      [underline]{web_urls[0]}[/underline] "
-          f"(bind {server.web_bind_host}:{server.web_port})\n"
+          f"[bold]Bind Address:[/bold]       {server.web_bind_host}:{server.web_port} "
+          f"(shared Web Guide + Xtream API)\n"
         )
-      if server.xtream_enabled:
-        xt_urls = build_access_urls(
-          server.xtream_bind_host,
-          server.xtream_port,
-          protocol=server.server_protocol,
-        )
-        url_lines += (
-          f"[bold green]Xtream API URL:[/bold green]     [underline]{xt_urls[0]}[/underline] "
-          f"(bind {server.xtream_bind_host}:{server.xtream_port})\n"
-        )
-
-    cfg_label = str(cfg.config_file) if cfg.config_file else "(defaults)"
-
-    acct_count = len(cfg.accounts)
-    acct_preview = ", ".join(acct.email for acct in cfg.accounts[:3])
-    if acct_count > 3:
-      acct_preview = f"{acct_preview}, +{acct_count - 3} more"
-
-    if not server.web_enabled:
-      web_label = "[yellow]Disabled[/yellow] (`web_server.enabled: false`)"
-    else:
-      web_label = (
-        f"[bold green]Enabled[/bold green] "
-        f"({acct_count} account(s): [cyan]{acct_preview}[/cyan]; "
-        f"session TTL={cfg.serve.web.session_ttl_hours:g}h; "
-        f"settle={cfg.serve.web.settle_ms}ms)"
-      )
-
-    if not server.xtream_enabled:
-      xtream_label = (
-        "[yellow]Disabled[/yellow] (`xtream_server.enabled: false`)"
-      )
-    elif server.xtream_auth_configured:
-      xtream_label = (
-        f"[bold green]Enabled[/bold green] "
-        f"({acct_count} account(s); /player_api.php, /get.php, /xmltv.php, /live/*)"
-      )
-    else:
-      xtream_label = (
-        "[yellow]Auth Disabled[/yellow] "
-        "(configure accounts in credentials.yaml)"
-      )
-
-    epg_lines = ""
-    if server.web_enabled or server.xtream_enabled:
-      epg_ref = server.epg_refresher
-      if epg_ref is not None and epg_ref.is_configured:
-        epg_st = epg_ref.status_dict()
-        total_progs = epg_st["program_count"]
-        active_progs = epg_st["active_program_count"]
-        will_refresh, reason = epg_ref.needs_refresh()
-        src_mode = (
-          "Schedules Direct + XMLTV"
-          if epg_ref.sd_enabled
-          else "Dynamic passthrough"
-        )
-        epg_label = (
-          f"{src_mode} (TTL {cfg.epg.refresh_hours:g}h; fetching: {reason})"
-          if will_refresh
-          else f"{src_mode} (TTL {cfg.epg.refresh_hours:g}h; cache fresh)"
-        )
-        epg_cache_label = str(epg_ref.db.db_path)
       else:
-        total_progs, active_progs = 0, 0
-        epg_label = "Not configured"
-        epg_cache_label = "(none)"
-      epg_lines = (
-        f"[bold]EPG Guide Items:[/bold]    [cyan]{active_progs:,}[/cyan] active / "
-        f"[cyan]{total_progs:,}[/cyan] cached ({epg_label})\n"
-        f"[bold]EPG Database:[/bold]       {epg_cache_label}\n"
+        if server.web_enabled:
+          web_urls = build_access_urls(
+            server.web_bind_host,
+            server.web_port,
+            protocol=server.server_protocol,
+          )
+          url_lines += (
+            f"[bold green]Web Guide URL:[/bold green]      [underline]{web_urls[0]}[/underline] "
+            f"(bind {server.web_bind_host}:{server.web_port})\n"
+          )
+        if server.xtream_enabled:
+          xt_urls = build_access_urls(
+            server.xtream_bind_host,
+            server.xtream_port,
+            protocol=server.server_protocol,
+          )
+          url_lines += (
+            f"[bold green]Xtream API URL:[/bold green]     [underline]{xt_urls[0]}[/underline] "
+            f"(bind {server.xtream_bind_host}:{server.xtream_port})\n"
+          )
+
+      cfg_label = str(cfg.config_file) if cfg.config_file else "(defaults)"
+
+      acct_count = len(cfg.accounts)
+      acct_preview = ", ".join(acct.email for acct in cfg.accounts[:3])
+      if acct_count > 3:
+        acct_preview = f"{acct_preview}, +{acct_count - 3} more"
+
+      if not server.web_enabled:
+        web_label = "[yellow]Disabled[/yellow] (`web_server.enabled: false`)"
+      else:
+        web_label = (
+          f"[bold green]Enabled[/bold green] "
+          f"({acct_count} account(s): [cyan]{acct_preview}[/cyan]; "
+          f"session TTL={cfg.serve.web.session_ttl_hours:g}h; "
+          f"settle={cfg.serve.web.settle_ms}ms)"
+        )
+
+      if not server.xtream_enabled:
+        xtream_label = (
+          "[yellow]Disabled[/yellow] (`xtream_server.enabled: false`)"
+        )
+      elif server.xtream_auth_configured:
+        xtream_label = (
+          f"[bold green]Enabled[/bold green] "
+          f"({acct_count} account(s); /player_api.php, /get.php, /xmltv.php, /live/*)"
+        )
+      else:
+        xtream_label = (
+          "[yellow]Auth Disabled[/yellow] "
+          "(configure accounts in credentials.yaml)"
+        )
+
+      epg_lines = ""
+      if server.web_enabled or server.xtream_enabled:
+        epg_ref = server.epg_refresher
+        if epg_ref is not None and epg_ref.is_configured:
+          epg_st = epg_ref.status_dict()
+          total_progs = epg_st["program_count"]
+          active_progs = epg_st["active_program_count"]
+          will_refresh, reason = epg_ref.needs_refresh()
+          src_mode = (
+            "Schedules Direct + XMLTV"
+            if epg_ref.sd_enabled
+            else "Dynamic passthrough"
+          )
+          epg_label = (
+            f"{src_mode} (TTL {cfg.epg.refresh_hours:g}h; fetching: {reason})"
+            if will_refresh
+            else f"{src_mode} (TTL {cfg.epg.refresh_hours:g}h; cache fresh)"
+          )
+          epg_cache_label = str(epg_ref.db.db_path)
+        else:
+          total_progs, active_progs = 0, 0
+          epg_label = "Not configured"
+          epg_cache_label = "(none)"
+        epg_lines = (
+          f"[bold]EPG Guide Items:[/bold]    [cyan]{active_progs:,}[/cyan] active / "
+          f"[cyan]{total_progs:,}[/cyan] cached ({epg_label})\n"
+          f"[bold]EPG Database:[/bold]       {epg_cache_label}\n"
+        )
+
+      if cfg.email.enabled:
+        email_label = (
+          f"[bold green]Enabled[/bold green] "
+          f"({cfg.email.smtp_host}:{cfg.email.smtp_port} [{cfg.email.tls_mode}], "
+          f"from {cfg.email.effective_from_address})"
+        )
+      else:
+        email_label = "[yellow]Disabled[/yellow] (`email.enabled: false`)"
+
+      lineup_summary_line = (
+        f"{xt_snap.provider} — {xt_snap.market} [{xt_snap.lineup_id}]"
+      )
+      if len(cfg.lineups) > 1:
+        names = ", ".join(
+          f"{k} ({lu.lineup_id}{' *' if k == cfg.default_lineup else ''})"
+          for k, lu in cfg.lineups.items()
+        )
+        lineup_summary_line = f"{len(cfg.lineups)} lineups configured: {names}"
+
+      console.print(
+        Panel.fit(
+          f"{url_lines}"
+          f"[bold]Config File:[/bold]        {cfg_label}\n"
+          f"[bold]Lineup:[/bold]             {lineup_summary_line}\n"
+          f"[bold]Channels Loaded:[/bold]    [cyan]{len(xt_snap.streams)}[/cyan] channels across "
+          f"[cyan]{len(xt_snap.categories)}[/cyan] lineup categories\n"
+          f"[bold]Web Guide UI:[/bold]       {web_label}\n"
+          f"[bold]Xtream Codes API:[/bold]   {xtream_label}\n"
+          f"[bold]Outbound Email:[/bold]     {email_label}\n"
+          f"[bold]Logging:[/bold]            {_format_logging_summary(cfg, log_mgr.config)}\n"
+          f"{epg_lines}"
+          f"[bold]Playlist Source:[/bold]    {server.xtream_app.store.xtream_dir} (auto hot-reloads)",
+          title="Bellhop — Unified Web Guide & Xtream API Server (`bellhop serve`)",
+          border_style="cyan",
+        )
       )
 
-    if cfg.email.enabled:
-      email_label = (
-        f"[bold green]Enabled[/bold green] "
-        f"({cfg.email.smtp_host}:{cfg.email.smtp_port} [{cfg.email.tls_mode}], "
-        f"from {cfg.email.effective_from_address})"
-      )
-    else:
-      email_label = "[yellow]Disabled[/yellow] (`email.enabled: false`)"
+    # Handle SIGTERM gracefully (`docker stop`); SIGHUP stays armed above.
+    serve_task = asyncio.create_task(server.serve_forever())
 
-    lineup_summary_line = (
-      f"{xt_snap.provider} — {xt_snap.market} [{xt_snap.lineup_id}]"
-    )
-    if len(cfg.lineups) > 1:
-      names = ", ".join(
-        f"{k} ({lu.lineup_id}{' *' if k == cfg.default_lineup else ''})"
-        for k, lu in cfg.lineups.items()
-      )
-      lineup_summary_line = f"{len(cfg.lineups)} lineups configured: {names}"
+    def _on_sigterm() -> None:
+      if not serve_task.done():
+        serve_task.cancel()
 
-    console.print(
-      Panel.fit(
-        f"{url_lines}"
-        f"[bold]Config File:[/bold]        {cfg_label}\n"
-        f"[bold]Lineup:[/bold]             {lineup_summary_line}\n"
-        f"[bold]Channels Loaded:[/bold]    [cyan]{len(xt_snap.streams)}[/cyan] channels across "
-        f"[cyan]{len(xt_snap.categories)}[/cyan] lineup categories\n"
-        f"[bold]Web Guide UI:[/bold]       {web_label}\n"
-        f"[bold]Xtream Codes API:[/bold]   {xtream_label}\n"
-        f"[bold]Outbound Email:[/bold]     {email_label}\n"
-        f"{epg_lines}"
-        f"[bold]Playlist Source:[/bold]    {server.xtream_app.store.xtream_dir} (auto hot-reloads)",
-        title="Bellhop — Unified Web Guide & Xtream API Server (`bellhop serve`)",
-        border_style="cyan",
-      )
-    )
-
-  # Handle SIGTERM gracefully (e.g., `docker stop`) so active tuner slots close
-  # cleanly.
-  loop = asyncio.get_running_loop()
-  serve_task = asyncio.create_task(server.serve_forever())
-
-  def _on_sigterm() -> None:
-    if not serve_task.done():
-      serve_task.cancel()
-
-  with contextlib.suppress(NotImplementedError):
-    loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
-
-  try:
-    await serve_task
-  except asyncio.CancelledError:
-    pass
-  finally:
     with contextlib.suppress(NotImplementedError):
-      loop.remove_signal_handler(signal.SIGTERM)
-  return 0
+      loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+
+    try:
+      await serve_task
+    except asyncio.CancelledError:
+      pass
+    finally:
+      with contextlib.suppress(NotImplementedError):
+        loop.remove_signal_handler(signal.SIGTERM)
+    return 0
 
 
 async def _execute_cli_run(args: argparse.Namespace) -> int:
-  log_level = (
-    logging.DEBUG
-    if args.verbose
-    else (logging.ERROR if args.quiet else logging.WARNING)
-  )
-  logging.basicConfig(
-    level=log_level, format="%(levelname)s %(name)s: %(message)s", force=True
-  )
-
   cfg = load_config(args.config)
-  phases = parse_phase_tokens(args.phases)
-  skip_phases = parse_phase_tokens(args.skip_phases)
-  refresh_targets = parse_refresh_targets(args.force_refresh)
-  if args.phases and any(
-    tok.strip().lower() == "epg"
-    for item in args.phases
-    for tok in item.split(",")
-  ):
-    refresh_targets.add("epg")
+  with _configure_cli_logging(cfg, args):
+    phases = parse_phase_tokens(args.phases)
+    skip_phases = parse_phase_tokens(args.skip_phases)
+    refresh_targets = parse_refresh_targets(args.force_refresh)
+    if args.phases and any(
+      tok.strip().lower() == "epg"
+      for item in args.phases
+      for tok in item.split(",")
+    ):
+      refresh_targets.add("epg")
 
-  opts = PipelineRunOptions(
-    phases=phases,
-    skip_phases=skip_phases,
-    dry_run=bool(args.dry_run),
-    force_refresh=refresh_targets,
-    reprobe_all=bool(args.reprobe_all),
-    reset_mapping=bool(args.reset_mapping),
-  )
+    opts = PipelineRunOptions(
+      phases=phases,
+      skip_phases=skip_phases,
+      dry_run=bool(args.dry_run),
+      force_refresh=refresh_targets,
+      reprobe_all=bool(args.reprobe_all),
+      reset_mapping=bool(args.reset_mapping),
+    )
 
-  active_phases, _skipped = resolve_active_phases(
-    cfg,
-    include_phases=opts.phases or None,
-    skip_phases=opts.skip_phases or None,
-  )
-  if not active_phases:
-    if not args.quiet:
-      console.print(
-        "[yellow]No active phases selected after applying --phase / --skip.[/yellow]"
-      )
-    return 0
+    active_phases, _skipped = resolve_active_phases(
+      cfg,
+      include_phases=opts.phases or None,
+      skip_phases=opts.skip_phases or None,
+    )
+    if not active_phases:
+      if not args.quiet:
+        console.print(
+          "[yellow]No active phases selected after applying --phase / --skip.[/yellow]"
+        )
+      return 0
 
-  runner = PipelineRunner(cfg)
+    runner = PipelineRunner(cfg)
 
-  if not args.quiet and "validate" in active_phases and not opts.dry_run:
-    with Progress(
-      SpinnerColumn(),
-      TextColumn("[progress.description]{task.description}"),
-      BarColumn(),
-      MofNCompleteColumn(),
-      TimeElapsedColumn(),
-      console=console,
-    ) as progress:
-      val_task_id: TaskID | None = None
+    if not args.quiet and "validate" in active_phases and not opts.dry_run:
+      with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+      ) as progress:
+        val_task_id: TaskID | None = None
 
-      def _on_val_done(mapped: MappedChannel, _done: int, total: int) -> None:
-        nonlocal val_task_id
-        if val_task_id is None:
-          val_task_id = progress.add_task(
-            "Validating candidate slots", total=total
+        def _on_val_done(mapped: MappedChannel, _done: int, total: int) -> None:
+          nonlocal val_task_id
+          if val_task_id is None:
+            val_task_id = progress.add_task(
+              "Validating candidate slots", total=total
+            )
+          status_icon = (
+            "[green]OK[/green]" if mapped.selected else "[red]FAIL[/red]"
           )
-        status_icon = (
-          "[green]OK[/green]" if mapped.selected else "[red]FAIL[/red]"
+          progress.update(
+            val_task_id,
+            total=total,
+            advance=1,
+            description=f"[{mapped.channel.chno}] {mapped.channel.name[:28]} {status_icon}",
+          )
+
+        result: PipelineRunResult = await runner.run(
+          opts, on_validation_progress=_on_val_done
         )
-        progress.update(
-          val_task_id,
-          total=total,
-          advance=1,
-          description=f"[{mapped.channel.chno}] {mapped.channel.name[:28]} {status_icon}",
+    else:
+      result = await runner.run(opts)
+
+    if args.quiet:
+      return 0
+
+    if len(result.lineup_runs) > 1:
+      run_items = list(result.lineup_runs.values())
+      if (
+        result.catalog_result is not None
+        and "catalog" in result.executed_phases
+      ):
+        _print_catalog_panel(result.catalog_result, cfg, dry_run=result.dry_run)
+      if (
+        result.mapping_doc is not None
+        and result.mapping_path is not None
+        and "match" in result.executed_phases
+      ):
+        _print_mapping_panel(
+          result.mapping_doc, result.mapping_path, saved=result.mapping_saved
+        )
+      if result.mapping_doc is not None and (
+        "validate" in result.executed_phases
+        or result.validation_skipped_reason is not None
+      ):
+        only_changed = (
+          False if opts.reprobe_all else cfg.validation.only_changed
+        )
+        _print_validation_panel(
+          result.mapping_doc,
+          result.validation_probed_streams,
+          result.validation_would_probe_slots,
+          dry_run=result.dry_run,
+          only_changed=only_changed,
+          skipped_reason=result.validation_skipped_reason,
         )
 
-      result: PipelineRunResult = await runner.run(
-        opts, on_validation_progress=_on_val_done
-      )
-  else:
-    result = await runner.run(opts)
+      for idx, item in enumerate(run_items):
+        lu_cfg = cfg.for_lineup(item.key)
+        console.rule(
+          f"[bold cyan]Lineup: {item.label or item.key} [{item.key}][/bold cyan]"
+        )
+        if (
+          item.lineup_result is not None and "lineup" in result.executed_phases
+        ):
+          _print_lineup_panel(
+            item.lineup_result, lu_cfg, dry_run=result.dry_run
+          )
+        if item.lineup is not None and (
+          "export" in result.executed_phases
+          or (result.dry_run and "match" in result.executed_phases)
+        ):
+          _print_coverage_summary(
+            item.lineup,
+            item.mappings,
+            item.report_path,
+            lu_cfg,
+            dry_run=result.dry_run,
+          )
+        if (
+          item.xtream_result is not None and "export" in result.executed_phases
+        ):
+          is_last = idx == len(run_items) - 1
+          _print_xtream_panel(
+            item.xtream_result,
+            epg_sync_status=result.epg_sync_status if is_last else None,
+          )
+      return 0
 
-  if args.quiet:
-    return 0
+    if result.lineup_result is not None and "lineup" in result.executed_phases:
+      _print_lineup_panel(result.lineup_result, cfg, dry_run=result.dry_run)
 
-  if len(result.lineup_runs) > 1:
-    run_items = list(result.lineup_runs.values())
     if (
       result.catalog_result is not None and "catalog" in result.executed_phases
     ):
       _print_catalog_panel(result.catalog_result, cfg, dry_run=result.dry_run)
+
     if (
       result.mapping_doc is not None
       and result.mapping_path is not None
       and "match" in result.executed_phases
     ):
       _print_mapping_panel(
-        result.mapping_doc, result.mapping_path, saved=result.mapping_saved
+        result.mapping_doc,
+        result.mapping_path,
+        saved=result.mapping_saved,
       )
+
     if result.mapping_doc is not None and (
       "validate" in result.executed_phases
       or result.validation_skipped_reason is not None
@@ -791,178 +891,113 @@ async def _execute_cli_run(args: argparse.Namespace) -> int:
         skipped_reason=result.validation_skipped_reason,
       )
 
-    for idx, item in enumerate(run_items):
-      lu_cfg = cfg.for_lineup(item.key)
-      console.rule(
-        f"[bold cyan]Lineup: {item.label or item.key} [{item.key}][/bold cyan]"
+    if result.lineup is not None and (
+      "export" in result.executed_phases
+      or (result.dry_run and "match" in result.executed_phases)
+    ):
+      _print_coverage_summary(
+        result.lineup,
+        result.mappings,
+        result.report_path,
+        cfg,
+        dry_run=result.dry_run,
       )
-      if item.lineup_result is not None and "lineup" in result.executed_phases:
-        _print_lineup_panel(item.lineup_result, lu_cfg, dry_run=result.dry_run)
-      if item.lineup is not None and (
-        "export" in result.executed_phases
-        or (result.dry_run and "match" in result.executed_phases)
-      ):
-        _print_coverage_summary(
-          item.lineup,
-          item.mappings,
-          item.report_path,
-          lu_cfg,
-          dry_run=result.dry_run,
-        )
-      if item.xtream_result is not None and "export" in result.executed_phases:
-        is_last = idx == len(run_items) - 1
-        _print_xtream_panel(
-          item.xtream_result,
-          epg_sync_status=result.epg_sync_status if is_last else None,
-        )
+
+    if result.xtream_result is not None and "export" in result.executed_phases:
+      _print_xtream_panel(
+        result.xtream_result, epg_sync_status=result.epg_sync_status
+      )
+
     return 0
-
-  if result.lineup_result is not None and "lineup" in result.executed_phases:
-    _print_lineup_panel(result.lineup_result, cfg, dry_run=result.dry_run)
-
-  if result.catalog_result is not None and "catalog" in result.executed_phases:
-    _print_catalog_panel(result.catalog_result, cfg, dry_run=result.dry_run)
-
-  if (
-    result.mapping_doc is not None
-    and result.mapping_path is not None
-    and "match" in result.executed_phases
-  ):
-    _print_mapping_panel(
-      result.mapping_doc,
-      result.mapping_path,
-      saved=result.mapping_saved,
-    )
-
-  if result.mapping_doc is not None and (
-    "validate" in result.executed_phases
-    or result.validation_skipped_reason is not None
-  ):
-    only_changed = False if opts.reprobe_all else cfg.validation.only_changed
-    _print_validation_panel(
-      result.mapping_doc,
-      result.validation_probed_streams,
-      result.validation_would_probe_slots,
-      dry_run=result.dry_run,
-      only_changed=only_changed,
-      skipped_reason=result.validation_skipped_reason,
-    )
-
-  if result.lineup is not None and (
-    "export" in result.executed_phases
-    or (result.dry_run and "match" in result.executed_phases)
-  ):
-    _print_coverage_summary(
-      result.lineup,
-      result.mappings,
-      result.report_path,
-      cfg,
-      dry_run=result.dry_run,
-    )
-
-  if result.xtream_result is not None and "export" in result.executed_phases:
-    _print_xtream_panel(
-      result.xtream_result, epg_sync_status=result.epg_sync_status
-    )
-
-  return 0
 
 
 async def _execute_cli_test_email(args: argparse.Namespace) -> int:
-  log_level = (
-    logging.DEBUG
-    if args.verbose
-    else (logging.ERROR if args.quiet else logging.WARNING)
-  )
-  logging.basicConfig(
-    level=log_level, format="%(levelname)s %(name)s: %(message)s", force=True
-  )
-
   cfg = load_config(args.config)
-  mailer = SmtpMailer(cfg.email)
+  with _configure_cli_logging(cfg, args):
+    mailer = SmtpMailer(cfg.email)
 
-  if args.dry_run:
-    verified = await mailer.verify()
+    if args.dry_run:
+      verified = await mailer.verify()
+      if not args.quiet:
+        auth_label = verified.authenticated_user or "(unauthenticated)"
+        env_line = (
+          f"[bold]Envelope From:[/bold] {verified.envelope_from}\n"
+          if verified.envelope_from
+          and verified.envelope_from != verified.from_address
+          else ""
+        )
+        console.print(
+          Panel.fit(
+            f"[bold]SMTP Server:[/bold]   {verified.smtp_host}:{verified.smtp_port}\n"
+            f"[bold]TLS Mode:[/bold]      {verified.tls_mode}\n"
+            f"[bold]Auth Username:[/bold] {auth_label}\n"
+            f"{env_line}"
+            f"[bold]Sender (From):[/bold] {verified.from_address}\n"
+            f"[bold green]Result:[/bold green]        TLS + SMTP AUTH + NOOP ({verified.noop_code}) succeeded (no email sent)",
+            title="Bellhop — Outbound Email Verification (`bellhop test-email --dry-run`)",
+            border_style="green",
+          )
+        )
+      return 0
+
+    recipient = (args.recipient or "").strip() or (
+      cfg.accounts[0].email if cfg.accounts else ""
+    )
+    if not recipient:
+      raise MailerConfigError(
+        "No recipient email specified and no accounts configured."
+      )
+
+    envelope_addr, from_addr = cfg.email.resolve_senders()
+    env_differs = envelope_addr != from_addr
+    env_text_line = f"Envelope From: {envelope_addr}\n" if env_differs else ""
+    env_html_line = (
+      f"<strong>Envelope From:</strong> {html.escape(envelope_addr)}<br>"
+      if env_differs
+      else ""
+    )
+
+    subject = "Bellhop — Outbound Email Test"
+    text_body = (
+      "This is a test message from your Bellhop server confirming that "
+      "outbound SMTP email delivery is working.\n\n"
+      f"SMTP Host: {cfg.email.smtp_host}:{cfg.email.smtp_port} ({cfg.email.tls_mode})\n"
+      f"{env_text_line}"
+      f"From: {from_addr}\n"
+    )
+    html_body = (
+      "<p>This is a test message from your <strong>Bellhop</strong> server "
+      "confirming that outbound SMTP email delivery is working.</p>"
+      f"<p><strong>SMTP Host:</strong> {html.escape(cfg.email.smtp_host)}:"
+      f"{cfg.email.smtp_port} ({html.escape(cfg.email.tls_mode)})<br>"
+      f"{env_html_line}"
+      f"<strong>From:</strong> {html.escape(from_addr)}</p>"
+    )
+    sent = await mailer.send(
+      to_address=recipient,
+      subject=subject,
+      text_body=text_body,
+      html_body=html_body,
+    )
     if not args.quiet:
-      auth_label = verified.authenticated_user or "(unauthenticated)"
-      env_line = (
-        f"[bold]Envelope From:[/bold] {verified.envelope_from}\n"
-        if verified.envelope_from
-        and verified.envelope_from != verified.from_address
+      sent_env_line = (
+        f"[bold]Envelope From:[/bold] {sent.envelope_from}\n"
+        if env_differs
         else ""
       )
       console.print(
         Panel.fit(
-          f"[bold]SMTP Server:[/bold]   {verified.smtp_host}:{verified.smtp_port}\n"
-          f"[bold]TLS Mode:[/bold]      {verified.tls_mode}\n"
-          f"[bold]Auth Username:[/bold] {auth_label}\n"
-          f"{env_line}"
-          f"[bold]Sender (From):[/bold] {verified.from_address}\n"
-          f"[bold green]Result:[/bold green]        TLS + SMTP AUTH + NOOP ({verified.noop_code}) succeeded (no email sent)",
-          title="Bellhop — Outbound Email Verification (`bellhop test-email --dry-run`)",
+          f"[bold]Recipient:[/bold]     {sent.to_address}\n"
+          f"[bold]From:[/bold]          {sent.from_header}\n"
+          f"{sent_env_line}"
+          f"[bold]SMTP Server:[/bold]   {sent.smtp_host}:{sent.smtp_port}\n"
+          f"[bold]TLS Mode:[/bold]      {sent.tls_mode}\n"
+          f"[bold]Message-ID:[/bold]    {sent.message_id}",
+          title="Bellhop — Outbound Test Email Sent (`bellhop test-email`)",
           border_style="green",
         )
       )
     return 0
-
-  recipient = (args.recipient or "").strip() or (
-    cfg.accounts[0].email if cfg.accounts else ""
-  )
-  if not recipient:
-    raise MailerConfigError(
-      "No recipient email specified and no accounts configured."
-    )
-
-  envelope_addr, from_addr = cfg.email.resolve_senders()
-  env_differs = envelope_addr != from_addr
-  env_text_line = f"Envelope From: {envelope_addr}\n" if env_differs else ""
-  env_html_line = (
-    f"<strong>Envelope From:</strong> {html.escape(envelope_addr)}<br>"
-    if env_differs
-    else ""
-  )
-
-  subject = "Bellhop — Outbound Email Test"
-  text_body = (
-    "This is a test message from your Bellhop server confirming that "
-    "outbound SMTP email delivery is working.\n\n"
-    f"SMTP Host: {cfg.email.smtp_host}:{cfg.email.smtp_port} ({cfg.email.tls_mode})\n"
-    f"{env_text_line}"
-    f"From: {from_addr}\n"
-  )
-  html_body = (
-    "<p>This is a test message from your <strong>Bellhop</strong> server "
-    "confirming that outbound SMTP email delivery is working.</p>"
-    f"<p><strong>SMTP Host:</strong> {html.escape(cfg.email.smtp_host)}:"
-    f"{cfg.email.smtp_port} ({html.escape(cfg.email.tls_mode)})<br>"
-    f"{env_html_line}"
-    f"<strong>From:</strong> {html.escape(from_addr)}</p>"
-  )
-  sent = await mailer.send(
-    to_address=recipient,
-    subject=subject,
-    text_body=text_body,
-    html_body=html_body,
-  )
-  if not args.quiet:
-    sent_env_line = (
-      f"[bold]Envelope From:[/bold] {sent.envelope_from}\n"
-      if env_differs
-      else ""
-    )
-    console.print(
-      Panel.fit(
-        f"[bold]Recipient:[/bold]     {sent.to_address}\n"
-        f"[bold]From:[/bold]          {sent.from_header}\n"
-        f"{sent_env_line}"
-        f"[bold]SMTP Server:[/bold]   {sent.smtp_host}:{sent.smtp_port}\n"
-        f"[bold]TLS Mode:[/bold]      {sent.tls_mode}\n"
-        f"[bold]Message-ID:[/bold]    {sent.message_id}",
-        title="Bellhop — Outbound Test Email Sent (`bellhop test-email`)",
-        border_style="green",
-      )
-    )
-  return 0
 
 
 def main(argv: list[str] | None = None) -> int:

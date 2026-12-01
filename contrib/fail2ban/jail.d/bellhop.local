@@ -1,0 +1,27 @@
+# Bellhop Fail2ban jail configuration
+# Copy to `/etc/fail2ban/jail.d/bellhop.local` and adjust `logpath`, `port`,
+# `banaction`, and `chain` / `action` for how clients reach Bellhop.
+
+[bellhop]
+enabled = true
+backend = auto
+usedns = no
+filter = bellhop
+logpath = /srv/bellhop/docker-data/logs/audit.log
+maxretry = 8
+findtime = 10m
+bantime = 1h
+
+# Deployment options:
+# 1. Host reverse proxy (Caddy/nginx/Traefik) on 80/443 with `web_server.trust_proxy_headers: true`:
+port = http,https
+
+# 2. Direct Docker `-p 8080:8080` without a host proxy (match internal container port 8080
+#    after DNAT; uncomment below & set `banaction = iptables-multiport` on nftables distros):
+# banaction = iptables-multiport
+# port = 8080
+# chain = DOCKER-USER
+
+# 3. Behind Cloudflare Proxy / Tunnel (set `web_server.trust_proxy_headers: true` and
+#    `web_server.trusted_proxy_ips` in config.yaml so `audit.log` captures client IPs):
+# action = cloudflare
