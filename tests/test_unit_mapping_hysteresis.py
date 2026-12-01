@@ -283,8 +283,8 @@ def test_mapping_summary_roundtrip_west_merge_probe_redaction_and_pin_cleanup(
   corrupt_probe_probe.write_text("{bad json", encoding="utf-8")
   assert load_stream_probe_cache(corrupt_probe_probe) == {}
 
-  # v1 `"slots"` sharing canonical `channel_id` keep strongest status + pins
-  merged_v1 = MappingDocument.from_dict(
+  # Legacy v1 `"slots"` payloads without `"channels"` are ignored.
+  legacy_v1_only = MappingDocument.from_dict(
     {
       "schema_version": 1,
       "slots": {
@@ -293,37 +293,16 @@ def test_mapping_summary_roundtrip_west_merge_probe_redaction_and_pin_cleanup(
           "name": "TSN",
           "group": "Sports",
           "tvg_id": "TSN.ca",
-          "pinned_stream_id": 41,
           "preferred_stream_id": 41,
           "preferred_source": "rough_match",
           "candidates": [
             {"stream_id": 41, "name": "CA: TSN SD", "score": 80.0}
           ],
         },
-        "1108": {
-          "chno": 1108,
-          "sd_chno": 108,
-          "name": "TSN HD",
-          "group": "Sports",
-          "tvg_id": "TSN.ca",
-          "preferred_stream_id": 42,
-          "preferred_source": "validated",
-          "candidates": [
-            {
-              "stream_id": 42,
-              "name": "CA: TSN FHD",
-              "score": 95.0,
-              "validation_status": "valid",
-            }
-          ],
-        },
       },
     }
   )
-  assert len(merged_v1.channels) == 1
-  tsn_slot = next(iter(merged_v1.channels.values()))
-  assert tsn_slot.pinned_stream_id == 41
-  assert tsn_slot.preferred_stream_id == 42
+  assert legacy_v1_only.channels == {}
 
   # 4. Per-lineup pin isolation + clearing removed zombie pins from YAML
   ch_lu1 = LineupChannel(

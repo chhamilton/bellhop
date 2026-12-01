@@ -26,15 +26,18 @@ from bellhop.pipeline.lineup_loader import (
   is_bell_fibe_lineup,
 )
 from bellhop.pipeline.matcher_vocab import (
+  BENIGN_QUALIFIER_TOKENS,
   CA_METRO_MARKERS,
   CALLSIGN_ROOT_RE,
-  INITIALISM_SKIP_WORDS,
-  LETTER_DIGIT_RE,
+  METRO_CITY_TOKENS,
   OTA_CALLSIGN_RE,
   PAREN_CITY_RE,
   US_METRO_MARKERS,
   US_OTA_CALLSIGN_RE,
   US_OTA_VIRTUAL_DIGIT_RE,
+  extract_initialism_forms,
+  strip_quality_tokens,
+  tokenize_channel_name,
 )
 from bellhop.pipeline.models import LineupChannel
 
@@ -93,7 +96,7 @@ COUNTRY_PARENS = frozenset(
 )
 
 _DESCRIPTOR_PAREN_TOKENS = frozenset(
-  {
+  [
     "north",
     "south",
     "latin",
@@ -184,14 +187,14 @@ _DESCRIPTOR_PAREN_TOKENS = frozenset(
     "detroit",
     "seattle",
     "boston",
-  }
+  ]
 )
 
 _COUNTRY_SUFFIX_RE = re.compile(
   r"\s+(?:Canada|USA|U\.S\.A\.|US)$", re.IGNORECASE
 )
 _GENERIC_SINGLE_BRAND_TOKENS = frozenset(
-  {
+  [
     "tv",
     "news",
     "sports",
@@ -211,7 +214,7 @@ _GENERIC_SINGLE_BRAND_TOKENS = frozenset(
     "action",
     "family",
     "kids",
-  }
+  ]
 )
 _BRAND_SYNONYMS: dict[str, tuple[str, ...]] = {
   "ms now": ("MSNBC",),
@@ -224,20 +227,6 @@ _BRAND_SYNONYMS: dict[str, tuple[str, ...]] = {
     "Canal de l'Assemblee",
   ),
 }
-
-INITIALISM_END_NOUNS = frozenset(
-  {
-    "network",
-    "television",
-    "channel",
-    "broadcasting",
-    "legislature",
-    "parliament",
-    "corporation",
-    "entertainment",
-    "movies",
-  }
-)
 
 FRENCH_KEYWORDS = frozenset(
   {
@@ -589,7 +578,7 @@ def _clean_station_title(
         if compact_alnum(display) == compact_alnum(cs_stem_for_net):
           display = f"{short_net} ({cs_stem_for_net})"
           aliases.append(f"{short_net} {cs_stem_for_net}")
-  aliases.extend(_extract_initialisms(display))
+  aliases.extend(extract_initialism_forms(display))
   if callsign and callsign.strip():
     cs_clean = callsign.strip()
     cs_base, cs_root, cs_dir_trimmed, _ = _extract_callsign_variants(
@@ -631,64 +620,6 @@ def _clean_station_title(
         aliases.append(cs_var)
 
   return display, dedupe_casefold(aliases), is_hd
-
-
-def _extract_initialisms(title: str) -> list[str]:
-  """Derive multi-word initialisms from non-acronym channel titles."""
-  folded = strip_accents(title)
-  words = [
-    w
-    for w in re.findall(r"[A-Za-z0-9]+", folded)
-    if w.lower() not in INITIALISM_SKIP_WORDS
-    and w.lower() not in {"east", "west", "pacific", "atlantic"}
-  ]
-  out: list[str] = []
-  has_existing_acronym = (not folded.isupper()) and any(
-    len(w) >= 2 and w.isupper() for w in words
-  )
-  last_two_low = [w.lower() for w in words[-2:]] if len(words) >= 2 else []
-  if not has_existing_acronym:
-    if (
-      3 <= len(words) <= 6
-      and all(w[0].isalpha() for w in words)
-      and words[-1].lower() in INITIALISM_END_NOUNS
-      and last_two_low != ["cable", "network"]
-    ):
-      acronym = "".join(w[0] for w in words).upper()
-      if 3 <= len(acronym) <= 5:
-        out.append(acronym)
-      # If trailing word is "Television", also emit `<Stem>TV` (e.g.
-      # "Home & Garden Television" -> "HGTV", "New Tang Dynasty" -> "NTDTV").
-      if words[-1].lower() == "television" and 2 <= len(words) - 1 <= 4:
-        stem_acr = "".join(w[0] for w in words[:-1]).upper()
-        if len(stem_acr) >= 3:
-          out.append(stem_acr)
-        out.append(f"{stem_acr}TV")
-    elif (
-      len(words) == 2
-      and all(w[0].isalpha() for w in words)
-      and words[1].lower() == "television"
-      and len(words[0]) >= 4
-    ):
-      out.append(f"{words[0][0].upper()}TV")
-
-    if len(words) >= 4 and words[-1].lower() in {
-      "info",
-      "plus",
-      "extra",
-      "xtra",
-      "1",
-      "2",
-      "3",
-      "4",
-      "network",
-    }:
-      head = words[:-1]
-      if 3 <= len(head) <= 5 and all(w[0].isalpha() for w in head):
-        head_acr = "".join(w[0] for w in head).upper()
-        out.append(f"{head_acr} {words[-1]}")
-
-  return out
 
 
 _PRESERVED_ISO_LANGS = frozenset(
@@ -854,6 +785,18 @@ def _build_callsign_metro_map() -> dict[str, tuple[str, ...]]:
 _CALLSIGN_METRO_REGIONS = _build_callsign_metro_map()
 
 
+_STATE_REGION_MAP: dict[str, tuple[str, ...]] = {
+  "QC": ("qc",),
+  "ON": ("on",),
+  "BC": ("bc", "west"),
+  "AB": ("ab", "west"),
+  "NY": ("ny",),
+  "VT": ("burlington", "vt"),
+  "CA": ("us_ca", "west"),
+  "IL": ("il",),
+}
+
+
 def _infer_regions(
   display_name: str,
   country: str,
@@ -907,97 +850,52 @@ def _infer_regions(
       if is_usa and re.match(r"^K[A-Z]{3}\d*$", cs_root.upper()):
         explicit_metro = True
 
-  # 2. Headend postal-code & market inference (when channel isn't an
-  #    out-of-market feed)
+  # 2. Headend postal-code & market inference
   if not explicit_metro:
+    state_token = (
+      market_norm.rsplit(",", 1)[-1].strip().upper()
+      if "," in market_norm
+      else ""
+    )
+    for needle, implied in _EXPLICIT_NAME_METROS:
+      if needle in market_norm:
+        _append_unique(regions, *implied)
+    if state_token in _STATE_REGION_MAP and (state_token != "CA" or is_usa):
+      _append_unique(regions, *_STATE_REGION_MAP[state_token])
+
     if is_canada:
       fsa_first = (
         postal_clean[:1] if postal_clean and postal_clean[0].isalpha() else ""
       )
       if fsa_first in _CA_FSA_REGION_MAP:
         _append_unique(regions, *_CA_FSA_REGION_MAP[fsa_first])
-      if postal_clean[:2] in {"K1", "K2"} or "ottawa" in market_norm:
+      if postal_clean[:2] in {"K1", "K2"}:
         _append_unique(regions, "ottawa", "on")
-      if "montreal" in market_norm:
-        _append_unique(regions, "montreal", "qc")
-      elif "toronto" in market_norm:
-        _append_unique(regions, "toronto", "on")
-      elif "vancouver" in market_norm:
-        _append_unique(regions, "vancouver", "bc", "west")
-      elif "calgary" in market_norm:
-        _append_unique(regions, "calgary", "ab", "west")
-      elif "edmonton" in market_norm:
-        _append_unique(regions, "edmonton", "ab", "west")
-      elif "winnipeg" in market_norm:
-        _append_unique(regions, "winnipeg", "mb")
-      elif "halifax" in market_norm:
-        _append_unique(regions, "halifax", "atlantic")
-
-      state_token = (
-        market_norm.rsplit(",", 1)[-1].strip().upper()
-        if "," in market_norm
-        else ""
-      )
-      if state_token == "QC":
-        _append_unique(regions, "qc")
-      elif state_token == "ON":
-        _append_unique(regions, "on")
-      elif state_token == "BC":
-        _append_unique(regions, "bc", "west")
-      elif state_token == "AB":
-        _append_unique(regions, "ab", "west")
     elif is_usa:
       zip3 = (
         postal_clean[:3]
         if len(postal_clean) >= 5 and postal_clean[:5].isdigit()
         else ""
       )
-      state_token = (
-        market_norm.rsplit(",", 1)[-1].strip().upper()
-        if "," in market_norm
-        else ""
-      )
-      if (
-        "burlington" in market_norm
-        or "plattsburgh" in market_norm
-        or "vermont" in market_norm
-        or state_token == "VT"
-        or zip3
-        in {
-          "050",
-          "051",
-          "052",
-          "053",
-          "054",
-          "056",
-          "057",
-          "058",
-          "059",
-          "129",
-        }
-      ):
+      if any(
+        k in market_norm for k in ("burlington", "plattsburgh", "vermont")
+      ) or (zip3.isdigit() and (50 <= int(zip3) <= 59 or zip3 == "129")):
         _append_unique(regions, "burlington", "vt")
-      elif (
-        "new york" in market_norm
-        or "manhattan" in market_norm
-        or zip3 in {"100", "101", "102", "103", "104", "110", "111", "112"}
-      ):
+      elif "manhattan" in market_norm or zip3 in {
+        "100",
+        "101",
+        "102",
+        "103",
+        "104",
+        "110",
+        "111",
+        "112",
+      }:
         _append_unique(regions, "newyork", "ny")
-      elif "los angeles" in market_norm or (
-        zip3.isdigit() and 900 <= int(zip3) <= 918
-      ):
+      elif zip3.isdigit() and 900 <= int(zip3) <= 918:
         _append_unique(regions, "losangeles", "us_ca", "west")
-      elif "chicago" in market_norm or zip3 in {"606", "607", "608"}:
+      elif zip3 in {"606", "607", "608"}:
         _append_unique(regions, "chicago", "il")
-
-      if state_token == "NY":
-        _append_unique(regions, "ny")
-      elif state_token == "VT":
-        _append_unique(regions, "vt")
-      elif state_token == "CA":
-        _append_unique(regions, "us_ca", "west")
-      elif state_token == "IL":
-        _append_unique(regions, "il")
 
       if state_token in _US_WEST_STATE_CODES or (
         zip3.isdigit() and int(zip3) >= 800
@@ -1158,8 +1056,9 @@ def normalize_provider_slots(
       ):
         continue
       if p.is_hd and p.base_identity_key in unpaired_sd_by_key:
-        sd_match = unpaired_sd_by_key.pop(p.base_identity_key)
-        if sd_match.slot.chno != p.slot.chno:
+        sd_match = unpaired_sd_by_key[p.base_identity_key]
+        if sd_match.slot.chno < p.slot.chno:
+          unpaired_sd_by_key.pop(p.base_identity_key)
           consumed_sd_chnos.add(sd_match.slot.chno)
           sd_for_hd[p.slot.chno] = sd_match.slot.chno
 
@@ -1218,17 +1117,8 @@ def normalize_provider_slots(
 
 
 def _split_alnum_tokens(text: str) -> tuple[str, ...]:
-  raw_toks = re.findall(r"[a-z0-9]+", strip_accents(text).lower())
-  out: list[str] = []
-  for tok in raw_toks:
-    m = LETTER_DIGIT_RE.match(tok)
-    if m:
-      out.append(m.group(1))
-      out.append(m.group(2))
-    else:
-      out.append(tok)
   return tuple(
-    t for t in out if t not in {"hd", "fhd", "sd", "4k", "uhd", "dt"}
+    strip_quality_tokens(tokenize_channel_name(text, split_alnum=True))
   )
 
 
@@ -1243,29 +1133,11 @@ def populate_sibling_exclusions(channels: list[LineupChannel]) -> None:
         phrases.add(toks)
     per_channel_phrases.append((ch, phrases))
 
-  ignorable_suffix_starts = {
-    "ca",
-    "us",
-    "east",
-    "west",
-    "pacific",
-    "montreal",
-    "quebec",
-    "toronto",
-    "ontario",
-    "ottawa",
-    "vancouver",
-    "bc",
-    "calgary",
-    "edmonton",
-    "alberta",
-    "winnipeg",
-    "halifax",
-    "atlantic",
-    "canada",
-    "tv",
-    "channel",
-  }
+  ignorable_suffix_starts = (
+    BENIGN_QUALIFIER_TOKENS
+    | METRO_CITY_TOKENS
+    | {"west", "pacific", "ontario", "alberta", "bc", "atlantic"}
+  )
 
   by_prefix: dict[
     tuple[str, ...], list[tuple[LineupChannel, tuple[str, ...]]]

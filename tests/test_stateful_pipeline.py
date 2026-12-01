@@ -30,6 +30,7 @@ from bellhop.pipeline.lineup_retriever import (
   retrieve_cable_lineup,
 )
 from bellhop.pipeline.mapping_state import (
+  ChannelMappingSlot,
   MappingDocument,
   mapping_document_to_mapped_channels,
   reconcile_rough_mapping,
@@ -50,6 +51,10 @@ from tests.http_mock import MockHttpServer
 
 def _ts_payload(packets: int = 50) -> bytes:
   return (bytes([0x47, 0x40, 0x00, 0x10]) + b"\xff" * 184) * packets
+
+
+def _slot_by_chno(doc: MappingDocument, chno: int) -> ChannelMappingSlot:
+  return next(sl for sl in doc.channels.values() if sl.chno == chno)
 
 
 @pytest.mark.asyncio
@@ -350,7 +355,7 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
   )
   assert doc1.last_summary.was_empty_initial_run is True
   assert doc1.last_summary.new_slots == 3
-  assert doc1.slots[1108].preferred_stream_id == 10
+  assert _slot_by_chno(doc1, 1108).preferred_stream_id == 10
 
   # Run 2: identical catalog & lineup -> all 3 unchanged
   doc2 = reconcile_rough_mapping(doc1, lineup_v1, cat_day1, cfg)
@@ -423,12 +428,12 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
 
   doc3 = reconcile_rough_mapping(doc2, lineup_v2, cat_day2, cfg)
   assert doc3.last_summary.removed_lineup_chnos == [1201]
-  assert doc3.slots[1108].change_status == "upgraded"
-  assert doc3.slots[1108].preferred_stream_id == 11
-  assert doc3.slots[1402].change_status == "replaced_missing"
-  assert doc3.slots[1402].preferred_stream_id == 31
-  assert doc3.slots[1115].change_status == "new"
-  assert doc3.slots[1115].preferred_stream_id == 40
+  assert _slot_by_chno(doc3, 1108).change_status == "upgraded"
+  assert _slot_by_chno(doc3, 1108).preferred_stream_id == 11
+  assert _slot_by_chno(doc3, 1402).change_status == "replaced_missing"
+  assert _slot_by_chno(doc3, 1402).preferred_stream_id == 31
+  assert _slot_by_chno(doc3, 1115).change_status == "new"
+  assert _slot_by_chno(doc3, 1115).preferred_stream_id == 40
 
 
 @pytest.mark.asyncio
@@ -522,8 +527,8 @@ async def test_candidate_only_validation_and_native_epg_m3u8(
     )
     assert count == 2
     assert len(probed_urls) == 2
-    assert doc.slots[1101].preferred_stream_id == 902
-    assert doc.slots[1101].preferred_source == "validated"
+    assert _slot_by_chno(doc, 1101).preferred_stream_id == 902
+    assert _slot_by_chno(doc, 1101).preferred_source == "validated"
 
     # Re-reconcile on next day with no changes + run
     # validate_mapping_candidates(only_changed=True):

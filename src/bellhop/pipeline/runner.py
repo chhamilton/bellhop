@@ -29,7 +29,6 @@ from bellhop.pipeline.lineup_retriever import (
 )
 from bellhop.pipeline.mapping_state import (
   MappingDocument,
-  _prefer_stronger_slot,
   collect_slot_validation_history,
   extract_probes_from_mapping,
   load_mapping_document,
@@ -405,7 +404,6 @@ class PipelineRunner:
     # Phase (3): Global Station-Keyed Channel Matcher & shared probe cache
     probes_path = self.config.resolve_path(self.config.stream_probes_path())
     shared_probes: dict[int, ProbeResult] = load_stream_probe_cache(probes_path)
-    legacy_dir = self.config.legacy_mappings_dir()
     all_lineups: list[CableLineup] = []
     for k in lineup_keys:
       lu_obj = items[k].lineup
@@ -437,30 +435,6 @@ class PipelineRunner:
           if global_mpath.is_file()
           else MappingDocument.empty(lineup_id=default_lu_id)
         )
-        # Migrate legacy per-lineup `state/mappings/*.json` history once.
-        if legacy_dir.is_dir():
-          needs_channel_merge = (
-            not global_mpath.is_file() or existing_doc.schema_version < 2
-          )
-          for leg_path in sorted(legacy_dir.glob("*.json")):
-            pre_doc = load_mapping_document(leg_path)
-            for sid, val in collect_slot_validation_history(
-              pre_doc.channels
-            ).items():
-              if not opts.reprobe_all or val[0] == "valid":
-                shared_validation.setdefault(sid, val)
-              if val[1] is not None and (
-                not opts.reprobe_all or val[0] == "valid"
-              ):
-                shared_probes.setdefault(sid, val[1])
-            if needs_channel_merge:
-              for cid, sl in pre_doc.channels.items():
-                if cid in existing_doc.channels:
-                  existing_doc.channels[cid] = _prefer_stronger_slot(
-                    existing_doc.channels[cid], sl
-                  )
-                else:
-                  existing_doc.channels[cid] = sl
         for sid, val in collect_slot_validation_history(
           existing_doc.channels
         ).items():
@@ -519,17 +493,6 @@ class PipelineRunner:
         global_doc = load_mapping_document(
           global_mpath, lineup_id=default_lu_id
         )
-      elif legacy_dir.is_dir() and any(legacy_dir.glob("*.json")):
-        global_doc = MappingDocument.empty(lineup_id=default_lu_id)
-        for leg_path in sorted(legacy_dir.glob("*.json")):
-          leg_doc = load_mapping_document(leg_path)
-          for cid, sl in leg_doc.channels.items():
-            if cid in global_doc.channels:
-              global_doc.channels[cid] = _prefer_stronger_slot(
-                global_doc.channels[cid], sl
-              )
-            else:
-              global_doc.channels[cid] = sl
       else:
         raise FileNotFoundError(
           f"Channel mapping state file not found at {global_mpath}. "

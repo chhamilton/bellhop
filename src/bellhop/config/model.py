@@ -266,10 +266,6 @@ class AppConfig:
     _ = key
     return self.resolve_path(self.state.mapping_path)
 
-  def legacy_mappings_dir(self) -> Path:
-    """Return legacy per-lineup `state/mappings/` directory for migration."""
-    return self.resolve_path(self.state.state_dir) / "mappings"
-
   def stream_probes_path(self) -> Path:
     """Return shared intrinsic probe cache path (`state/stream_probes.json`)."""
     return self.resolve_path(self.state.state_dir) / "stream_probes.json"

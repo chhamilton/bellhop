@@ -219,6 +219,8 @@ class MatchCandidate:
   reasons: list[str] = field(default_factory=list)
   quality_tier: str = "unknown"
   has_native_epg: bool = False
+  is_rebrand: bool = False
+  is_high_confidence: bool = False
 
 
 @dataclass(slots=True)

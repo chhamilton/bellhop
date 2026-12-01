@@ -72,10 +72,10 @@ from bellhop.pipeline.lineup_loader import (
   DEFAULT_BELL_FIBE_MTL_LINEUP_ID,
   CableLineup,
 )
-from bellhop.pipeline.matcher import (
-  ChannelMatcher,
-  _strip_quality_tokens,
-  _tokenize_raw,
+from bellhop.pipeline.matcher import ChannelMatcher
+from bellhop.pipeline.matcher_vocab import (
+  strip_quality_tokens,
+  tokenize_channel_name,
 )
 from bellhop.pipeline.models import (
   LineupChannel,
@@ -156,6 +156,7 @@ class CandidateRecord:
       reasons=list(self.reasons),
       quality_tier=self.quality_tier,
       has_native_epg=self.has_native_epg,
+      is_rebrand=_is_legacy_alias_cand(self),
     )
 
   def to_dict(self, *, redact_secret: str = "") -> dict[str, Any]:
@@ -378,34 +379,6 @@ class MappingUpdateSummary:
     )
 
 
-_SOURCE_RANK: dict[str, int] = {
-  "pinned": 3,
-  "validated": 2,
-  "rough_match": 1,
-  "none": 0,
-}
-
-
-def _slot_strength(sl: ChannelMappingSlot) -> tuple[int, float, int]:
-  top_score = sl.candidates[0].score if sl.candidates else 0.0
-  return (
-    _SOURCE_RANK.get(sl.preferred_source, 0),
-    top_score,
-    -sl.chno,
-  )
-
-
-def _prefer_stronger_slot(
-  a: ChannelMappingSlot, b: ChannelMappingSlot
-) -> ChannelMappingSlot:
-  winner = b if _slot_strength(b) > _slot_strength(a) else a
-  if winner is b and a.pinned_stream_id and not b.pinned_stream_id:
-    return replace(b, pinned_stream_id=a.pinned_stream_id)
-  if winner is a and b.pinned_stream_id and not a.pinned_stream_id:
-    return replace(a, pinned_stream_id=b.pinned_stream_id)
-  return winner
-
-
 @dataclass(slots=True)
 class MappingDocument:
   """Persistent channel mapping keyed by canonical `channel_id`."""
@@ -420,11 +393,6 @@ class MappingDocument:
     default_factory=MappingUpdateSummary
   )
   schema_version: int = MAPPING_SCHEMA_VERSION
-
-  @property
-  def slots(self) -> dict[int, ChannelMappingSlot]:
-    """Compatibility index of channels keyed by representative `chno`."""
-    return {sl.chno: sl for sl in self.channels.values() if sl.chno > 0}
 
   @classmethod
   def empty(
@@ -469,7 +437,7 @@ class MappingDocument:
   def from_dict(cls, data: dict[str, Any]) -> MappingDocument:
     channels_raw = data.get("channels")
     channels: dict[str, ChannelMappingSlot] = {}
-    raw_ver = int(data.get("schema_version") or 1)
+    raw_ver = int(data.get("schema_version") or MAPPING_SCHEMA_VERSION)
     if isinstance(channels_raw, Mapping):
       for raw_cid, raw_val in channels_raw.items():
         if not isinstance(raw_val, dict):
@@ -477,22 +445,8 @@ class MappingDocument:
         slot = ChannelMappingSlot.from_dict(raw_val)
         cid = str(raw_cid).strip() or slot.channel_id
         slot.channel_id = cid
-        if cid in channels:
-          channels[cid] = _prefer_stronger_slot(channels[cid], slot)
-        else:
+        if cid not in channels:
           channels[cid] = slot
-    else:
-      slots_raw = data.get("slots") or {}
-      if isinstance(slots_raw, Mapping):
-        for raw_val in slots_raw.values():
-          if not isinstance(raw_val, dict):
-            continue
-          slot = ChannelMappingSlot.from_dict(raw_val)
-          cid = slot.channel_id
-          if cid in channels:
-            channels[cid] = _prefer_stronger_slot(channels[cid], slot)
-          else:
-            channels[cid] = slot
 
     return cls(
       lineup_id=str(data.get("lineup_id") or DEFAULT_BELL_FIBE_MTL_LINEUP_ID),
@@ -616,7 +570,7 @@ def _sanitize_channel_exclusions(ch: LineupChannel) -> LineupChannel:
   if not ch.exclude:
     return ch
   own_phrases = {
-    tuple(_strip_quality_tokens(_tokenize_raw(s)))
+    tuple(strip_quality_tokens(tokenize_channel_name(s)))
     for s in (ch.name, ch.callsign or "", *ch.aliases)
     if s and s.strip()
   }
@@ -624,7 +578,7 @@ def _sanitize_channel_exclusions(ch: LineupChannel) -> LineupChannel:
   clean_ex = [
     ex
     for ex in ch.exclude
-    if tuple(_strip_quality_tokens(_tokenize_raw(ex))) not in own_phrases
+    if tuple(strip_quality_tokens(tokenize_channel_name(ex))) not in own_phrases
   ]
   if len(clean_ex) == len(ch.exclude):
     return ch
@@ -704,9 +658,6 @@ def _resolve_effective_pins(
   return pins
 
 
-_LineupKey = tuple[str, str, str, str, tuple[str, ...]]
-
-
 def _match_multi_lineup_consensus(
   *,
   base_matcher: ChannelMatcher,
@@ -721,16 +672,14 @@ def _match_multi_lineup_consensus(
   prior_validation: Mapping[int, tuple[str, ProbeResult | None]],
   max_cands: int,
 ) -> dict[str, list[MatchCandidate]]:
-  """Match each lineup independently, then apply consensus & overlap ranking."""
-  top_margin = 5.0
+  """Match each lineup independently, then combine with consensus ranking."""
   stage1_pool = max(max_cands * 2, 12)
   # Map `(channel_id, stream_id)` -> `(scores_by_lineup, best_candidate)`
   per_cid_cands: dict[
-    str, dict[int, tuple[dict[_LineupKey, float], MatchCandidate]]
+    str, dict[int, tuple[dict[int, float], MatchCandidate]]
   ] = defaultdict(dict)
-  top_lineups_by_sid: dict[int, set[_LineupKey]] = defaultdict(set)
 
-  indexed_lineups: list[tuple[_LineupKey, CableLineup]] = [
+  indexed_lineups = sorted(
     (
       (
         lu.lineup_id.strip().lower(),
@@ -742,25 +691,9 @@ def _match_multi_lineup_consensus(
       lu,
     )
     for lu in lineups_seq
-  ]
-  # Sort deterministically so tie-breaking never depends on input lineup order.
-  indexed_lineups.sort(key=lambda item: item[0])
+  )
 
-  seen_lu_keys: dict[_LineupKey, int] = {}
-  for raw_key, lu in indexed_lineups:
-    dup_n = seen_lu_keys.get(raw_key, 0)
-    seen_lu_keys[raw_key] = dup_n + 1
-    lu_key = (
-      raw_key
-      if dup_n == 0
-      else (
-        f"{raw_key[0]}#{dup_n}",
-        raw_key[1],
-        raw_key[2],
-        raw_key[3],
-        raw_key[4],
-      )
-    )
+  for lu_idx, (_, lu) in enumerate(indexed_lineups):
     lu_channels = merge_lineups_unique_channels([lu])
     lu_pins = _resolve_effective_pins(
       [lu],
@@ -783,23 +716,17 @@ def _match_multi_lineup_consensus(
     )
     for mc_row in lu_mapped:
       cid = mc_row.channel.channel_id
-      cands = mc_row.candidates
-      if not cands:
-        continue
-      top_score = cands[0].score
       cid_bucket = per_cid_cands[cid]
-      for cand in cands:
+      for cand in mc_row.candidates:
         sid = cand.stream.stream_id
-        if cand.score >= top_score - top_margin or cand.score >= 1000.0:
-          top_lineups_by_sid[sid].add(lu_key)
         existing_entry = cid_bucket.get(sid)
         if existing_entry is None:
-          cid_bucket[sid] = ({lu_key: cand.score}, cand)
+          cid_bucket[sid] = ({lu_idx: cand.score}, cand)
         else:
           lu_scores, best_mc = existing_entry
-          prev_best = lu_scores.get(lu_key)
+          prev_best = lu_scores.get(lu_idx)
           if prev_best is None or cand.score > prev_best:
-            lu_scores[lu_key] = cand.score
+            lu_scores[lu_idx] = cand.score
           if (cand.score, cand.has_native_epg) > (
             best_mc.score,
             best_mc.has_native_epg,
@@ -815,46 +742,48 @@ def _match_multi_lineup_consensus(
       continue
     cid_invalid = invalid_by_cid.get(cid, set())
     pinned_sid = effective_pins.get(cid)
-    merged_cands: list[MatchCandidate] = []
+    ranked_rows: list[
+      tuple[tuple[bool, bool, bool, float, bool, int], MatchCandidate]
+    ] = []
     for sid, (lu_scores, best_mc) in entries.items():
-      if sid in cid_invalid and sid != pinned_sid:
-        continue
       max_lu_score = max(lu_scores.values())
       reasons = list(best_mc.reasons)
       if max_lu_score >= 1000.0 or sid == pinned_sid:
         combined_score = max_lu_score
       else:
         consensus_bonus = 4.0 * (len(lu_scores) - 1)
-        other_lu_count = len(
-          top_lineups_by_sid.get(sid, set()) - set(lu_scores.keys())
-        )
-        overlap_bonus = 3.5 * min(other_lu_count, 2)
         valid_bonus = (
           2.5
           if prior_validation.get(sid, ("", None))[0] == "valid"
-          and "legacy_alias" not in reasons
+          and not best_mc.is_rebrand
           else 0.0
         )
-        combined_score = round(
-          max_lu_score + consensus_bonus + overlap_bonus + valid_bonus, 4
-        )
+        combined_score = round(max_lu_score + consensus_bonus + valid_bonus, 4)
         if consensus_bonus > 0:
           reasons.append(f"consensus:{len(lu_scores)}lu")
-        if overlap_bonus > 0:
-          reasons.append(f"overlap:{other_lu_count}lu")
-      merged_cands.append(
-        MatchCandidate(
-          stream=best_mc.stream,
-          score=combined_score,
-          reasons=reasons,
-          quality_tier=best_mc.quality_tier,
-          has_native_epg=best_mc.has_native_epg,
+      ranked_rows.append(
+        (
+          (
+            sid != pinned_sid,
+            sid in globally_invalid_ids,
+            sid in cid_invalid,
+            -combined_score,
+            not best_mc.has_native_epg,
+            sid,
+          ),
+          MatchCandidate(
+            stream=best_mc.stream,
+            score=combined_score,
+            reasons=reasons,
+            quality_tier=best_mc.quality_tier,
+            has_native_epg=best_mc.has_native_epg,
+            is_rebrand=best_mc.is_rebrand,
+            is_high_confidence=best_mc.is_high_confidence,
+          ),
         )
       )
-    merged_cands.sort(
-      key=lambda c: (-c.score, not c.has_native_epg, c.stream.stream_id)
-    )
-    combined_by_cid[cid] = merged_cands[:max_cands]
+    ranked_rows.sort(key=lambda item: item[0])
+    combined_by_cid[cid] = [mc for _, mc in ranked_rows[:max_cands]]
   return combined_by_cid
 
 
@@ -1560,16 +1489,8 @@ def mapping_document_to_mapped_channels(
 ) -> list[MappedChannel]:
   """Phase (5) bridge: project global `MappingDocument` onto lineup slots."""
   out: list[MappedChannel] = []
-  allow_chno_fallback = doc.schema_version < 2 and (
-    not doc.lineup_id or doc.lineup_id == lineup.lineup_id
-  )
-  by_chno_fallback: dict[int, ChannelMappingSlot] | None = None
   for ch in lineup.channels:
     slot = doc.channels.get(ch.channel_id)
-    if slot is None and allow_chno_fallback:
-      if by_chno_fallback is None:
-        by_chno_fallback = doc.slots
-      slot = by_chno_fallback.get(ch.chno)
     if slot is None:
       out.append(MappedChannel(channel=ch))
       continue

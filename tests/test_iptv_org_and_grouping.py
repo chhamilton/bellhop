@@ -669,7 +669,7 @@ def test_2d_language_genre_mdl_segmentation_across_bilingual_intl_and_french_maj
   assert fr_by_no[601].group == "English — Sports (601–603)"
 
 
-def test_latin_accent_ligature_folding_and_corpus_idf_fuzzy_matching() -> None:
+def test_latin_accent_ligature_folding_and_iptv_org_stem_matching() -> None:
   assert strip_accents("Télé-Québec Français") == "Tele-Quebec Francais"
   assert strip_accents("Cœur & Sœur Æon") == "Coeur & Soeur Aeon"
   assert strip_accents("Straße Øresund Łódź") == "Strasse Oresund Lodz"
@@ -718,8 +718,7 @@ def test_latin_accent_ligature_folding_and_corpus_idf_fuzzy_matching() -> None:
         "country": "CA",
         "categories": ["sports"],
       },
-      # Extra background stations so generic words ("channel", "tv") naturally
-      # carry lower IDF
+      # Extra background stations sharing generic "Channel TV" suffixes
       *[
         {
           "id": f"Generic{i}.ca",
@@ -756,7 +755,7 @@ def test_latin_accent_ligature_folding_and_corpus_idf_fuzzy_matching() -> None:
     ],
   )
 
-  # 1. Domestic CA fuzzy match ("National Geographic") beats foreign FR exact
+  # 1. Domestic CA stem match ("National Geographic") beats foreign FR exact
   #    ("National Geographic Channel")!
   natgeo_hit = idx.lookup("National Geographic Channel", country="CA")
   assert natgeo_hit is not None
@@ -1064,3 +1063,101 @@ def test_iptv_org_locode_chains_canonical_us_and_overflow_subgenres() -> None:
   by_no = {c.chno: c for c in normed}
   assert by_no[101].name == "ICI Radio-Canada Télé (Montreal)"
   assert "League & Overflows" in by_no[401].group
+
+
+def test_iptv_org_multiplex_callsign_disambiguation_and_mynet() -> None:
+  """Disambiguate shared OTA multiplex callsigns & map MyNet stations."""
+  idx = IptvOrgIndex.from_json_payloads(
+    channels_raw=[
+      {
+        "id": "NBC.us",
+        "name": "NBC",
+        "country": "US",
+        "categories": ["general"],
+      },
+      {
+        "id": "MeTV.us",
+        "name": "MeTV",
+        "country": "US",
+        "categories": ["classic"],
+      },
+      {
+        "id": "MNT.us",
+        "name": "MyNetworkTV",
+        "country": "US",
+        "categories": ["general"],
+      },
+      {
+        "id": "Oxygen.us",
+        "name": "Oxygen True Crime",
+        "country": "US",
+        "categories": ["entertainment"],
+      },
+    ],
+    feeds_raw=[
+      {
+        "channel": "NBC.us",
+        "id": "WPTZ-DT1",
+        "name": "WPTZ",
+        "is_main": False,
+        "broadcast_area": ["c/US"],
+        "languages": ["eng"],
+      },
+      {
+        "channel": "MeTV.us",
+        "id": "WPTZ-DT3",
+        "name": "WPTZ",
+        "is_main": False,
+        "broadcast_area": ["c/US"],
+        "languages": ["eng"],
+      },
+      {
+        "channel": "Oxygen.us",
+        "id": "WYCI-DT2",
+        "name": "WYCI",
+        "is_main": False,
+        "broadcast_area": ["c/US"],
+        "languages": ["eng"],
+      },
+    ],
+  )
+  wptz_primary = idx.lookup("NBC (WPTZ)", callsign="WPTZ", country="US")
+  assert (
+    wptz_primary is not None and wptz_primary.channel.channel_id == "NBC.us"
+  )
+
+  wptz_bare = idx.lookup("WPTZ", callsign="WPTZ", country="US")
+  assert wptz_bare is not None and wptz_bare.channel.channel_id == "NBC.us"
+
+  mynet_hit = idx.lookup(
+    "MyNet (WYCI)", callsign="WYCI", aliases=["MyNet"], country="US"
+  )
+  assert mynet_hit is not None and mynet_hit.channel.channel_id == "MNT.us"
+
+  # Without MNT.us, distinct brand "MyNet (WYCI)" must NOT bind to Oxygen.us.
+  idx_no_mnt = IptvOrgIndex.from_json_payloads(
+    channels_raw=[
+      {
+        "id": "Oxygen.us",
+        "name": "Oxygen True Crime",
+        "country": "US",
+        "categories": ["entertainment"],
+      },
+    ],
+    feeds_raw=[
+      {
+        "channel": "Oxygen.us",
+        "id": "WYCI-DT2",
+        "name": "WYCI",
+        "is_main": False,
+        "broadcast_area": ["c/US"],
+        "languages": ["eng"],
+      },
+    ],
+  )
+  assert (
+    idx_no_mnt.lookup(
+      "MyNet (WYCI)", callsign="WYCI", aliases=["MyNet"], country="US"
+    )
+    is None
+  )

@@ -17,6 +17,7 @@ from bellhop.config import (
 )
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.mapping_state import (
+  ChannelMappingSlot,
   MappingDocument,
   load_mapping_document,
   reconcile_rough_mapping,
@@ -41,6 +42,10 @@ from tests.http_mock import MockHttpServer
 def _make_mpegts_payload(packets: int = 55) -> bytes:
   pkt = bytes([0x47, 0x40, 0x00, 0x10]) + (b"\xff" * 184)
   return pkt * packets
+
+
+def _slot_by_chno(doc: MappingDocument, chno: int) -> ChannelMappingSlot:
+  return next(sl for sl in doc.channels.values() if sl.chno == chno)
 
 
 def _write_fake_ffprobe_and_ffmpeg(bin_dir: Path) -> tuple[str, str]:
@@ -276,9 +281,9 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
   # Phase (3) initial rough mapping: #4001 and #5001 win initially by FHD + EPG
   # score
   doc1 = reconcile_rough_mapping(None, lineup, catalog, cfg)
-  assert doc1.slots[1143].preferred_stream_id == 4001
-  assert doc1.slots[1140].preferred_stream_id == 5001
-  assert doc1.slots[1651].preferred_stream_id == 5001
+  assert _slot_by_chno(doc1, 1143).preferred_stream_id == 4001
+  assert _slot_by_chno(doc1, 1140).preferred_stream_id == 5001
+  assert _slot_by_chno(doc1, 1651).preferred_stream_id == 5001
 
   mapping_path = tmp_path / "state" / "channel_mapping.json"
 
@@ -299,7 +304,7 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
     )
 
   # 1. Slot 1143 rejected pure-black #4001 and promoted #4002!
-  slot_1143 = doc1.slots[1143]
+  slot_1143 = _slot_by_chno(doc1, 1143)
   assert slot_1143.preferred_stream_id == 4002
   cand_4001 = next(c for c in slot_1143.candidates if c.stream_id == 4001)
   assert cand_4001.validation_status == "invalid"
@@ -310,7 +315,7 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
 
   # 2. French Slot 1140 demoted English-audio #5001 behind verified French
   #    #5002!
-  slot_1140 = doc1.slots[1140]
+  slot_1140 = _slot_by_chno(doc1, 1140)
   assert slot_1140.preferred_stream_id == 5002
   assert slot_1140.candidates[0].stream_id == 5002
   cand_5001_fr = next(c for c in slot_1140.candidates if c.stream_id == 5001)
@@ -322,7 +327,7 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
 
   # 3. English Slot 1651 ACCEPTED the exact same stream #5001 (en == en, no
   #    mismatch)!
-  slot_1651 = doc1.slots[1651]
+  slot_1651 = _slot_by_chno(doc1, 1651)
   assert slot_1651.preferred_stream_id == 5001
   cand_5001_en = next(c for c in slot_1651.candidates if c.stream_id == 5001)
   assert cand_5001_en.validation_status == "valid"
@@ -332,13 +337,14 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
   assert cand_5001_en.probe.audio_languages == ["en"]
 
   # 4. Slot 1120 accepted untagged ("und") #6001 as neutral
-  assert doc1.slots[1120].preferred_stream_id == 6001
-  assert doc1.slots[1120].candidates[0].probe is not None
-  assert doc1.slots[1120].candidates[0].probe.audio_languages == []
+  slot_1120 = _slot_by_chno(doc1, 1120)
+  assert slot_1120.preferred_stream_id == 6001
+  assert slot_1120.candidates[0].probe is not None
+  assert slot_1120.candidates[0].probe.audio_languages == []
 
   # 5. Slot 146 probed #7002 (HTTP 502) and fell back to working #7001 as last
   #    resort!
-  slot_146 = doc1.slots[146]
+  slot_146 = _slot_by_chno(doc1, 146)
   assert slot_146.preferred_stream_id == 7001
   assert "audio language mismatch" in slot_146.change_detail
   cand_7002 = next(c for c in slot_146.candidates if c.stream_id == 7002)
@@ -371,49 +377,45 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
   )
   doc2 = reconcile_rough_mapping(reloaded, lineup, catalog_day2, cfg)
 
-  assert doc2.slots[1143].preferred_stream_id == 4002
-  assert doc2.slots[1140].preferred_stream_id == 5002
-  assert doc2.slots[1651].preferred_stream_id == 5001
+  doc2_1140 = _slot_by_chno(doc2, 1140)
+  doc2_146 = _slot_by_chno(doc2, 146)
+  assert _slot_by_chno(doc2, 1143).preferred_stream_id == 4002
+  assert doc2_1140.preferred_stream_id == 5002
+  assert _slot_by_chno(doc2, 1651).preferred_stream_id == 5001
 
   # Slot 146 keeps working #7001 active while queuing unvalidated #7003 at index
   # 0!
-  assert doc2.slots[146].preferred_stream_id == 7001
-  assert doc2.slots[146].change_status == "upgraded_pending_validation"
-  assert doc2.slots[146].candidates[0].stream_id == 7003
+  assert doc2_146.preferred_stream_id == 7001
+  assert doc2_146.change_status == "upgraded_pending_validation"
+  assert doc2_146.candidates[0].stream_id == 7003
 
-  c5002_day2 = next(
-    c for c in doc2.slots[1140].candidates if c.stream_id == 5002
-  )
+  c5002_day2 = next(c for c in doc2_1140.candidates if c.stream_id == 5002)
   assert "audio_lang_verified:fr" in c5002_day2.reasons
 
   c5001_en_day2 = next(
-    c for c in doc2.slots[1651].candidates if c.stream_id == 5001
+    c for c in _slot_by_chno(doc2, 1651).candidates if c.stream_id == 5001
   )
   assert c5001_en_day2.validation_status == "valid"
   assert c5001_en_day2.probe is not None
   assert c5001_en_day2.probe.audio_language_mismatch is False
   assert "audio_lang_verified:en" in c5001_en_day2.reasons
 
-  c5001_fr_day2 = next(
-    c for c in doc2.slots[1140].candidates if c.stream_id == 5001
-  )
+  c5001_fr_day2 = next(c for c in doc2_1140.candidates if c.stream_id == 5001)
   assert c5001_fr_day2.validation_status == "valid"
   assert c5001_fr_day2.probe is not None
   assert c5001_fr_day2.probe.audio_language_mismatch is True
-  assert doc2.slots[1140].candidates[0].stream_id == 5002
+  assert doc2_1140.candidates[0].stream_id == 5002
   assert any(
     r.startswith("audio_lang_mismatch:") for r in c5001_fr_day2.reasons
   )
 
   # Unclaimed #7001 on 146 also retains its demoted language-mismatch state
   # behind #7003
-  c7001_fr_day2 = next(
-    c for c in doc2.slots[146].candidates if c.stream_id == 7001
-  )
+  c7001_fr_day2 = next(c for c in doc2_146.candidates if c.stream_id == 7001)
   assert c7001_fr_day2.validation_status == "valid"
   assert c7001_fr_day2.probe is not None
   assert c7001_fr_day2.probe.audio_language_mismatch is True
-  assert doc2.slots[146].candidates[0].stream_id == 7003
+  assert doc2_146.candidates[0].stream_id == 7003
   assert any(
     r.startswith("audio_lang_mismatch:") for r in c7001_fr_day2.reasons
   )

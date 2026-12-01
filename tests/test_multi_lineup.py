@@ -552,9 +552,6 @@ pipeline:
   assert cfg.mapping_path_for("alpha") == (
     cfg.resolve_path(cfg.state.state_dir) / "channel_mapping.json"
   )
-  assert cfg.legacy_mappings_dir() == (
-    cfg.resolve_path(cfg.state.state_dir) / "mappings"
-  )
   assert cfg.report_path_for("beta") == (
     cfg.resolve_path(cfg.output.report_path).parent / "reports" / "beta.json"
   )
@@ -660,10 +657,10 @@ pipeline:
 
 
 @pytest.mark.asyncio
-async def test_multi_lineup_pipeline_runner_migration_shared_probes_and_bundles(
+async def test_multi_lineup_pipeline_runner_v2_shared_probes_and_bundles(
   tmp_path: Path,
 ) -> None:
-  """Migrate legacy mapping, deduplicate probes across lineups, export all."""
+  """Preserve v2 global mapping, deduplicate probes, and export bundles."""
   seed_catalog = tmp_path / "seed.json"
   seed_catalog.write_text(
     json.dumps(
@@ -735,17 +732,18 @@ channels:
     encoding="utf-8",
   )
 
-  legacy_path = tmp_path / "state" / "channel_mapping.json"
-  legacy_v1_payload = {
-    "schema_version": 1,
+  map_path = tmp_path / "state" / "channel_mapping.json"
+  v2_payload = {
+    "schema_version": 2,
     "lineup_id": "CAN-0000001-X",
     "provider": "Alpha Cable",
     "market": "Montreal",
     "created_at": "2026-11-27T00:00:00+00:00",
     "updated_at": "2026-11-27T00:00:00+00:00",
-    "slots": {
-      "1108": {
+    "channels": {
+      "id-shared.ca": {
         "chno": 1108,
+        "channel_id": "id-shared.ca",
         "name": "Shared Sports Network",
         "group": "Sports",
         "language": "en",
@@ -765,49 +763,35 @@ channels:
             "score": 1000.0,
           }
         ],
-      }
+      },
+      "id-subnews.us": {
+        "chno": 1020601,
+        "channel_id": "id-subnews.us",
+        "channel_number": "206.1",
+        "name": "Subchannel News",
+        "group": "News",
+        "language": "en",
+        "tvg_id": "SUBNEWS.us",
+        "preferred_stream_id": 7002,
+        "preferred_source": "validated",
+        "candidates": [
+          {
+            "stream_id": 7002,
+            "name": "US: Subchannel News",
+            "validation_status": "valid",
+            "score": 950.0,
+          }
+        ],
+      },
     },
     "last_summary": {
       "was_empty_initial_run": False,
-      "total_lineup_slots": 1,
-      "matched_slots": 1,
+      "total_lineup_slots": 2,
+      "matched_slots": 2,
     },
   }
-  legacy_path.parent.mkdir(parents=True, exist_ok=True)
-  legacy_path.write_text(json.dumps(legacy_v1_payload), encoding="utf-8")
-
-  # Legacy per-lineup `state/mappings/*.json` history also merges into v2.
-  legacy_per_lineup = tmp_path / "state" / "mappings" / "beta_old.json"
-  legacy_per_lineup.parent.mkdir(parents=True, exist_ok=True)
-  legacy_per_lineup.write_text(
-    json.dumps(
-      {
-        "schema_version": 1,
-        "lineup_id": "USA-DITV500-X",
-        "slots": {
-          "1020601": {
-            "chno": 1020601,
-            "channel_number": "206.1",
-            "name": "Subchannel News",
-            "group": "News",
-            "language": "en",
-            "tvg_id": "SUBNEWS.us",
-            "preferred_stream_id": 7002,
-            "preferred_source": "validated",
-            "candidates": [
-              {
-                "stream_id": 7002,
-                "name": "US: Subchannel News",
-                "validation_status": "valid",
-                "score": 950.0,
-              }
-            ],
-          }
-        },
-      }
-    ),
-    encoding="utf-8",
-  )
+  map_path.parent.mkdir(parents=True, exist_ok=True)
+  map_path.write_text(json.dumps(v2_payload), encoding="utf-8")
 
   creds_path = tmp_path / "credentials.yaml"
   creds_path.write_text(
@@ -1645,8 +1629,7 @@ def test_multi_lineup_independent_matching_and_consensus_overlap(
       XtreamStream(stream_id=810, name="US: GOLF CHANNEL HD"),
       XtreamStream(stream_id=811, name="FR: GOLF+ HD"),
       # 902 has native EPG exact for LU-US PARUS (#1 at ~128) and scores ~72
-      # on LU-CA PARCA; 903 RAW scores ~73 on LU-CA, overtaken by 902 at ~75.5
-      # via Stage-2 overlap (+3.5 from LU-US).
+      # on LU-CA PARCA, behind native EPG + HD boost over 903 RAW.
       XtreamStream(
         stream_id=902,
         name="US: PARAMOUNT NETWORK HD",
@@ -1689,3 +1672,139 @@ def test_multi_lineup_independent_matching_and_consensus_overlap(
     assert [c.score for c in doc_ab.channels[cid].candidates] == [
       c.score for c in doc_ba.channels[cid].candidates
     ]
+
+
+def test_multi_lineup_preserves_audio_language_mismatch_fallback(
+  tmp_path: Path,
+) -> None:
+  """Keep ok=True audio-mismatch streams in multi-lineup candidates."""
+  cfg = AppConfig(
+    project_root=tmp_path,
+    state=StateConfig(state_dir=tmp_path / "state"),
+    validation=ValidationConfig(
+      max_candidates_per_channel=5,
+      check_audio_language=True,
+    ),
+    lineup=LineupConfig(lineup_id="LU-QC"),
+  )
+  lu_qc = CableLineup(
+    lineup_id="LU-QC",
+    provider="Provider QC",
+    market="Montreal",
+    postal_prefix="H3B",
+    channels=[
+      LineupChannel(
+        chno=146,
+        channel_id="id-tq",
+        name="Télé-Québec",
+        group="General",
+        language="fr",
+        regions=["qc", "ca"],
+        aliases=["Télé-Québec", "Tele-Quebec"],
+      ),
+      LineupChannel(
+        chno=147,
+        channel_id="id-rdi",
+        name="ICI RDI",
+        group="News",
+        language="fr",
+        regions=["qc", "ca"],
+        aliases=["ICI RDI", "RDI"],
+      ),
+    ],
+  )
+  lu_on = CableLineup(
+    lineup_id="LU-ON",
+    provider="Provider ON",
+    market="Ottawa",
+    postal_prefix="K1A",
+    channels=[
+      LineupChannel(
+        chno=246,
+        channel_id="id-tq",
+        name="Télé-Québec",
+        group="General",
+        language="fr",
+        regions=["on", "ca"],
+        aliases=["Télé-Québec", "Tele-Quebec"],
+      ),
+      LineupChannel(
+        chno=247,
+        channel_id="id-rdi",
+        name="ICI RDI",
+        group="News",
+        language="fr",
+        regions=["on", "ca"],
+        aliases=["ICI RDI", "RDI"],
+      ),
+    ],
+  )
+  catalog = XtreamCatalog(
+    account=XtreamAccountInfo(username="u", max_connections=1),
+    categories={},
+    streams=[
+      XtreamStream(stream_id=950, name="CA FR: TELE QUEBEC"),
+      XtreamStream(stream_id=951, name="CA FR: ICI RDI HD"),
+      XtreamStream(stream_id=952, name="CA FR: ICI RDI"),
+      XtreamStream(stream_id=953, name="CA FR: ICI RDI FHD"),
+    ],
+  )
+  shared_validation = {
+    950: (
+      "valid",
+      ProbeResult(
+        stream_id=950,
+        url="http://example.invalid/950.ts",
+        ok=True,
+        audio_languages=["en"],
+      ),
+    ),
+    951: (
+      "valid",
+      ProbeResult(
+        stream_id=951,
+        url="http://example.invalid/951.ts",
+        ok=True,
+        audio_languages=["fr"],
+      ),
+    ),
+    952: (
+      "valid",
+      ProbeResult(
+        stream_id=952,
+        url="http://example.invalid/952.ts",
+        ok=True,
+        audio_languages=["en"],
+      ),
+    ),
+    953: (
+      "invalid",
+      ProbeResult(
+        stream_id=953,
+        url="http://example.invalid/953.ts",
+        ok=False,
+        error="HTTP 404",
+      ),
+    ),
+  }
+
+  doc = reconcile_rough_mapping(
+    None,
+    [lu_qc, lu_on],
+    catalog,
+    cfg,
+    shared_validation=shared_validation,
+  )
+
+  # Solo ok=True mismatch stream survives as last-resort working fallback.
+  tq_slot = doc.channels["id-tq"]
+  assert tq_slot.preferred_stream_id == 950
+  assert len(tq_slot.candidates) == 1
+  assert tq_slot.candidates[0].probe is not None
+  assert tq_slot.candidates[0].probe.ok is True
+  assert tq_slot.candidates[0].probe.audio_language_mismatch is True
+
+  # Order: fr-compatible (951) > ok=True mismatch (952) > dead (953).
+  rdi_slot = doc.channels["id-rdi"]
+  assert rdi_slot.preferred_stream_id == 951
+  assert [c.stream_id for c in rdi_slot.candidates] == [951, 952, 953]

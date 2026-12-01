@@ -11,13 +11,11 @@ XMLTV IDs, and alternate names for Phase (1) normalization and dial grouping.
 from __future__ import annotations
 
 import asyncio
-import difflib
 import hashlib
 import json
-import math
 import re
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -97,6 +95,53 @@ US_NETWORK_CANONICAL_IDS: dict[str, str] = {
   "PBS": "PBS.us",
   "CW": "TheCW.us",
   "THECW": "TheCW.us",
+  "MYNET": "MNT.us",
+  "MYNETWORK": "MNT.us",
+  "MYNETWORKTV": "MNT.us",
+}
+
+_PRIMARY_US_NETWORK_IDS: frozenset[str] = frozenset(
+  v.lower() for v in US_NETWORK_CANONICAL_IDS.values()
+)
+
+LOCODE_CITY_MAP: dict[str, str] = {
+  "ct/CAMTR": "Montreal",
+  "ct/CATOR": "Toronto",
+  "ct/CAVAN": "Vancouver",
+  "ct/CAOTT": "Ottawa",
+  "ct/CACAL": "Calgary",
+  "ct/CAEDM": "Edmonton",
+  "ct/CAWNP": "Winnipeg",
+  "ct/CAHAL": "Halifax",
+  "ct/CAMNT": "Moncton",
+  "ct/CAREG": "Regina",
+  "ct/CASAK": "Saskatoon",
+  "ct/CASJF": "St. John's",
+  "ct/CAQUE": "Quebec City",
+  "ct/CAGAT": "Gatineau",
+  "ct/CASBR": "Sherbrooke",
+  "ct/CASAG": "Saguenay",
+  "ct/CARIM": "Rimouski",
+  "ct/CATRR": "Trois-Rivieres",
+  "ct/CAKIN": "Kingston",
+  "ct/CAPBH": "Peterborough",
+  "ct/CASUD": "Sudbury",
+  "ct/CATHU": "Thunder Bay",
+  "ct/CAKWL": "Kelowna",
+  "ct/CAFRE": "Fredericton",
+  "ct/CACHA": "Charlottetown",
+  "ct/CAWND": "Windsor",
+  "ct/CALOD": "London",
+  "ct/CAKTC": "Kitchener",
+  "ct/CASJB": "Saint John",
+  "ct/USBTV": "Burlington",
+  "ct/USPLB": "Plattsburgh",
+  "ct/USNYC": "New York",
+  "ct/USLAX": "Los Angeles",
+  "ct/USCHI": "Chicago",
+  "ct/USSEA": "Seattle",
+  "ct/USDET": "Detroit",
+  "ct/USBOS": "Boston",
 }
 
 LANG_ISO3_QUALIFIER_TOKENS: dict[str, frozenset[str]] = {
@@ -119,7 +164,7 @@ COUNTRY_QUALIFIER_TOKENS: dict[str, frozenset[str]] = {
 }
 
 GENERIC_BROADCAST_TOKENS = frozenset(
-  {
+  [
     "channel",
     "network",
     "television",
@@ -131,11 +176,11 @@ GENERIC_BROADCAST_TOKENS = frozenset(
     "west",
     "pacific",
     "atlantic",
-  }
+  ]
 )
 
 IPTV_ORG_SPINOFF_TOKENS = frozenset(
-  {
+  [
     "plus",
     "extra",
     "xtra",
@@ -178,11 +223,16 @@ IPTV_ORG_SPINOFF_TOKENS = frozenset(
     "urdu",
     "turkish",
     "ukrainian",
-  }
+  ]
 )
 
 ALL_LANG_QUALIFIER_TOKENS: frozenset[str] = frozenset().union(
   *LANG_ISO3_QUALIFIER_TOKENS.values()
+)
+ALL_META_QUALIFIER_TOKENS: frozenset[str] = (
+  GENERIC_BROADCAST_TOKENS
+  | ALL_LANG_QUALIFIER_TOKENS
+  | frozenset().union(*COUNTRY_QUALIFIER_TOKENS.values())
 )
 
 
@@ -279,8 +329,23 @@ class HttpCacheEntry:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _IndexedForm:
+  compact: str
+  tokens: tuple[str, ...]
+  stem_compact: str
+  stem_tokens: tuple[str, ...]
+
+
+def _stem_tokens(
+  tokens: tuple[str, ...], drop_tokens: frozenset[str]
+) -> tuple[str, ...]:
+  stemmed = tuple(t for t in tokens if t not in drop_tokens)
+  return stemmed or tokens
+
+
 class IptvOrgIndex:
-  """In-memory lookup index built from `iptv-org` channels and feeds."""
+  """In-memory exact & stem lookup index built from `iptv-org`."""
 
   def __init__(self) -> None:
     self._by_id: dict[str, tuple[IptvOrgChannelInfo, bool]] = {}
@@ -288,11 +353,12 @@ class IptvOrgIndex:
       tuple[
         IptvOrgChannelInfo,
         bool,
-        tuple[tuple[str, tuple[str, ...]], ...],
+        frozenset[str],
+        tuple[_IndexedForm, ...],
       ]
     ] = []
-    self._token_postings: dict[str, list[int]] = defaultdict(list)
-    self._token_idf: dict[str, float] = {}
+    self._by_exact: dict[str, list[int]] = defaultdict(list)
+    self._by_stem: dict[str, list[int]] = defaultdict(list)
     self._active_country_keys: set[tuple[str, str]] = set()
     self._closed_unreplaced_country_keys: set[tuple[str, str]] = set()
     self._closed_unreplaced_ids: set[str] = set()
@@ -328,52 +394,35 @@ class IptvOrgIndex:
     """Construct `IptvOrgIndex` resolving `replaced_by` and closed stations."""
     idx = cls()
 
+    raw_by_id: dict[str, Mapping[str, Any]] = {}
+    for entry in channels_raw:
+      if not isinstance(entry, Mapping):
+        continue
+      cid = str(entry.get("id") or "").strip()
+      if cid:
+        raw_by_id[cid] = entry
+
     ota_feed_re = re.compile(r"^([CWK][A-Z]{2,4})(?:-?(?:DT|TV|HD))?(?:-?1)?$")
-    locode_cities = {
-      "ct/CAMTR": "Montreal",
-      "ct/CATOR": "Toronto",
-      "ct/CAVAN": "Vancouver",
-      "ct/CAOTT": "Ottawa",
-      "ct/CACAL": "Calgary",
-      "ct/CAEDM": "Edmonton",
-      "ct/CAWNP": "Winnipeg",
-      "ct/CAHAL": "Halifax",
-      "ct/CAMNT": "Moncton",
-      "ct/CAREG": "Regina",
-      "ct/CASAK": "Saskatoon",
-      "ct/CASJF": "St. John's",
-      "ct/CAQUE": "Quebec City",
-      "ct/CAGAT": "Gatineau",
-      "ct/CASBR": "Sherbrooke",
-      "ct/CASAG": "Saguenay",
-      "ct/CARIM": "Rimouski",
-      "ct/CATRR": "Trois-Rivieres",
-      "ct/CAKIN": "Kingston",
-      "ct/CAPBH": "Peterborough",
-      "ct/CASUD": "Sudbury",
-      "ct/CATHU": "Thunder Bay",
-      "ct/CAKWL": "Kelowna",
-      "ct/CAFRE": "Fredericton",
-      "ct/CACHA": "Charlottetown",
-      "ct/CAWND": "Windsor",
-      "ct/CALOD": "London",
-      "ct/CAKTC": "Kitchener",
-      "ct/CASJB": "Saint John",
-    }
     langs_by_id: dict[str, list[str]] = defaultdict(list)
     seen_main_lang_ids: set[str] = set()
-    feed_callsigns_by_id: dict[str, list[str]] = defaultdict(list)
+    raw_feed_callsigns: list[tuple[str, str]] = []
+    cids_by_callsign: dict[str, set[str]] = defaultdict(set)
+
     for feed in feeds_raw:
       if not isinstance(feed, Mapping):
         continue
       cid = str(feed.get("channel") or "").strip()
       if not cid:
         continue
+      raw_ch = raw_by_id.get(cid)
+      if raw_ch is not None and bool(raw_ch.get("is_nsfw")):
+        continue
+      is_live_channel = raw_ch is None or not raw_ch.get("closed")
       feed_city = ""
       raw_areas = feed.get("broadcast_area")
       if isinstance(raw_areas, list):
         for area in raw_areas:
-          mapped_city = locode_cities.get(str(area).strip())
+          mapped_city = LOCODE_CITY_MAP.get(str(area).strip())
           if mapped_city:
             feed_city = mapped_city
             break
@@ -382,10 +431,12 @@ class IptvOrgIndex:
         m_ota = ota_feed_re.match(fc)
         if m_ota:
           for cand_cs in (fc, m_ota.group(1)):
-            if cand_cs not in feed_callsigns_by_id[cid]:
-              feed_callsigns_by_id[cid].append(cand_cs)
             if feed_city:
               idx._feed_city_by_callsign.setdefault(cand_cs, feed_city)
+            if is_live_channel:
+              raw_feed_callsigns.append((cid, cand_cs))
+              cids_by_callsign[cand_cs].add(cid)
+
       raw_langs = feed.get("languages")
       if not isinstance(raw_langs, list):
         continue
@@ -396,23 +447,24 @@ class IptvOrgIndex:
         and clean_langs
       ):
         seen_main_lang_ids.add(cid)
-        merged = list(clean_langs)
-        for existing in langs_by_id[cid]:
-          if existing not in merged:
-            merged.append(existing)
-        langs_by_id[cid] = merged
-      else:
-        for lg in clean_langs:
-          if lg not in langs_by_id[cid]:
-            langs_by_id[cid].append(lg)
+        langs_by_id[cid] = list(
+          dict.fromkeys([*clean_langs, *langs_by_id[cid]])
+        )
+      elif clean_langs:
+        langs_by_id[cid] = list(
+          dict.fromkeys([*langs_by_id[cid], *clean_langs])
+        )
 
-    raw_by_id: dict[str, Mapping[str, Any]] = {}
-    for entry in channels_raw:
-      if not isinstance(entry, Mapping):
+    # Disambiguate shared ATSC multiplex callsigns (e.g. `WPTZ`, `WCAX`,
+    # `WVNY`): bind a shared callsign only when unique or targeting the primary
+    # US broadcast network (`NBC.us`, `CBS.us`, `ABC.us`, `Fox.us`, `MNT.us`).
+    feed_callsigns_by_id: dict[str, list[str]] = defaultdict(list)
+    for cid, cand_cs in raw_feed_callsigns:
+      owners = cids_by_callsign[cand_cs]
+      if len(owners) > 1 and cid.lower() not in _PRIMARY_US_NETWORK_IDS:
         continue
-      cid = str(entry.get("id") or "").strip()
-      if cid:
-        raw_by_id[cid] = entry
+      if cand_cs not in feed_callsigns_by_id[cid]:
+        feed_callsigns_by_id[cid].append(cand_cs)
 
     def _build_active_info(raw_ch: Mapping[str, Any]) -> IptvOrgChannelInfo:
       cid = str(raw_ch["id"]).strip()
@@ -449,54 +501,75 @@ class IptvOrgIndex:
 
     idx._station_count = len(active_info_by_id)
 
+    def _entry_meta_quals(info: IptvOrgChannelInfo) -> frozenset[str]:
+      quals: set[str] = set(
+        COUNTRY_QUALIFIER_TOKENS.get(info.country, frozenset())
+      )
+      if info.languages:
+        quals.update(
+          LANG_ISO3_QUALIFIER_TOKENS.get(info.languages[0], frozenset())
+        )
+      return frozenset(quals)
+
     def _extract_forms(
-      raw_ch: Mapping[str, Any], cid: str
-    ) -> list[tuple[str, tuple[str, ...]]]:
-      raw_labels: list[str] = [str(raw_ch.get("name") or "")]
+      raw_ch: Mapping[str, Any], cid: str, meta_quals: frozenset[str]
+    ) -> list[_IndexedForm]:
+      labels: list[str] = [str(raw_ch.get("name") or "")]
       raw_alts = raw_ch.get("alt_names")
       if isinstance(raw_alts, list):
-        for alt in raw_alts:
-          raw_labels.append(str(alt))
-      raw_labels.extend(feed_callsigns_by_id.get(cid, ()))
-      raw_labels.append(cid.split(".", 1)[0])
+        labels.extend(str(alt) for alt in raw_alts)
+      labels.extend(feed_callsigns_by_id.get(cid, ()))
+      labels.append(cid.split(".", 1)[0])
 
+      drop_tokens = GENERIC_BROADCAST_TOKENS | meta_quals
       seen_compact: set[str] = set()
-      forms: list[tuple[str, tuple[str, ...]]] = []
-      for label in raw_labels:
+      forms: list[_IndexedForm] = []
+      for label in labels:
         compact = compact_alnum(label)
         toks = tokenize_station_name(label)
         if compact and toks and compact not in seen_compact:
           seen_compact.add(compact)
-          forms.append((compact, toks))
+          stoks = _stem_tokens(toks, drop_tokens)
+          forms.append(
+            _IndexedForm(
+              compact=compact,
+              tokens=toks,
+              stem_compact="".join(stoks),
+              stem_tokens=stoks,
+            )
+          )
       return forms
-
-    df_counter: Counter[str] = Counter()
 
     def _register_entry(
       info: IptvOrgChannelInfo,
       was_replaced: bool,
-      forms: list[tuple[str, tuple[str, ...]]],
+      forms: list[_IndexedForm],
       index_country: str,
+      meta_quals: frozenset[str],
     ) -> None:
       entry_idx = len(idx._entries)
-      idx._entries.append((info, was_replaced, tuple(forms)))
-      entry_tokens: set[str] = set()
-      for compact, toks in forms:
+      idx._entries.append((info, was_replaced, meta_quals, tuple(forms)))
+      exact_keys: set[str] = set()
+      stem_keys: set[str] = set()
+      for form in forms:
         if not was_replaced:
-          idx._active_country_keys.add((index_country, compact))
-        entry_tokens.update(toks)
-      for tok in entry_tokens:
-        if len(tok) >= 2:
-          idx._token_postings[tok].append(entry_idx)
-          df_counter[tok] += 1
+          idx._active_country_keys.add((index_country, form.compact))
+        exact_keys.add(form.compact)
+        if len(form.stem_compact) >= 3:
+          stem_keys.add(form.stem_compact)
+      for ek in exact_keys:
+        idx._by_exact[ek].append(entry_idx)
+      for sk in stem_keys:
+        idx._by_stem[sk].append(entry_idx)
 
-    # 1. Index all active channels first so active records always rank ahead of
+    # 1. Index all active channels first so active records rank ahead of
     #    redirects
     for cid, info in active_info_by_id.items():
       raw_ch = raw_by_id[cid]
       idx._by_id[cid.lower()] = (info, False)
-      forms = _extract_forms(raw_ch, cid)
-      _register_entry(info, False, forms, info.country)
+      mquals = _entry_meta_quals(info)
+      forms = _extract_forms(raw_ch, cid, mquals)
+      _register_entry(info, False, forms, info.country, mquals)
 
     # 2. Process `closed` channels: follow `replaced_by` chains or mark
     #    permanently defunct
@@ -523,21 +596,18 @@ class IptvOrgIndex:
         cur = raw_by_id.get(rep_id)
 
       country = str(raw_ch.get("country") or "").strip().upper()
-      closed_forms = _extract_forms(raw_ch, cid)
 
       if resolved_target is not None:
+        mquals = _entry_meta_quals(resolved_target)
+        closed_forms = _extract_forms(raw_ch, cid, mquals)
         idx._by_id.setdefault(cid.lower(), (resolved_target, True))
-        _register_entry(resolved_target, True, closed_forms, country)
+        _register_entry(resolved_target, True, closed_forms, country, mquals)
       else:
+        closed_forms = _extract_forms(raw_ch, cid, frozenset())
         idx._closed_unreplaced_ids.add(cid.lower())
-        for compact, _ in closed_forms:
-          idx._closed_unreplaced_country_keys.add((country, compact))
+        for form in closed_forms:
+          idx._closed_unreplaced_country_keys.add((country, form.compact))
 
-    total_docs = max(len(idx._entries), 1)
-    idx._token_idf = {
-      tok: math.log(1.0 + total_docs / (1.0 + df))
-      for tok, df in df_counter.items()
-    }
     return idx
 
   def is_permanently_closed_alias(
@@ -589,71 +659,39 @@ class IptvOrgIndex:
       filtered.append(alias)
     return filtered or [primary_name]
 
-  def _token_weight(self, tok: str, default_idf: float) -> float:
-    if tok in GENERIC_BROADCAST_TOKENS:
-      return min(0.75, self._token_idf.get(tok, 0.75))
-    return self._token_idf.get(tok, default_idf)
-
-  def _text_similarity(
-    self,
-    q_compact: str,
-    q_tokens: tuple[str, ...],
-    c_compact: str,
-    c_tokens: tuple[str, ...],
+  @staticmethod
+  def _match_form_similarity(
+    q_comp: str,
+    q_toks: tuple[str, ...],
+    form: _IndexedForm,
     *,
-    meta_qualifiers: frozenset[str] = frozenset(),
+    meta_qualifiers: frozenset[str],
   ) -> float:
-    if q_compact == c_compact:
+    if q_comp == form.compact:
       return 1.0
-    q_nums = {t for t in q_tokens if t.isdigit()}
-    c_nums = {t for t in c_tokens if t.isdigit()}
+    q_nums = {t for t in q_toks if t.isdigit()}
+    c_nums = {t for t in form.tokens if t.isdigit()}
     if q_nums != c_nums:
       return 0.0
 
-    q_set_raw = set(q_tokens)
-    c_set = set(c_tokens)
+    q_set_raw = set(q_toks)
+    c_set = set(form.tokens)
     explicit_lang_toks = q_set_raw & ALL_LANG_QUALIFIER_TOKENS
     if explicit_lang_toks and not (
       explicit_lang_toks & (c_set | meta_qualifiers)
     ):
       return 0.0
 
-    # Query language/country qualifiers satisfied by station metadata (e.g.
-    # "Francais" -> languages=["fra"])
-    effective_q_tokens = tuple(
-      t for t in q_tokens if (t in c_tokens or t not in meta_qualifiers)
-    )
-    if not effective_q_tokens:
-      effective_q_tokens = q_tokens
-    eff_q_compact = "".join(effective_q_tokens)
-    if eff_q_compact == c_compact:
-      return 0.96
-
-    default_idf = math.log(1.0 + max(len(self._entries), 1))
-    q_set = set(effective_q_tokens)
-    if ((q_set - c_set) | (c_set - q_set)) & IPTV_ORG_SPINOFF_TOKENS:
+    q_stem = _stem_tokens(q_toks, GENERIC_BROADCAST_TOKENS | meta_qualifiers)
+    q_stem_comp = "".join(q_stem)
+    if q_stem_comp != form.stem_compact or len(form.stem_compact) < 3:
       return 0.0
-    q_weight = sum(self._token_weight(t, default_idf) for t in q_set)
-    c_weight = sum(self._token_weight(t, default_idf) for t in c_set)
-    overlap_weight = sum(
-      self._token_weight(t, default_idf) for t in (q_set & c_set)
-    )
-    token_dice = (
-      (2.0 * overlap_weight) / (q_weight + c_weight)
-      if (q_weight + c_weight) > 0.0
-      else 0.0
-    )
-    char_ratio = difflib.SequenceMatcher(None, eff_q_compact, c_compact).ratio()
-    if (
-      min(len(effective_q_tokens), len(c_tokens)) >= 2
-      and (q_set <= c_set or c_set <= q_set)
-      and bool((q_set & c_set) - GENERIC_BROADCAST_TOKENS)
-      and max(q_weight, c_weight) > 0.0
-      and (overlap_weight / max(q_weight, c_weight)) >= 0.45
-    ):
-      min_cov = overlap_weight / min(q_weight, c_weight)
-      return 0.55 * token_dice + 0.25 * min_cov + 0.20 * char_ratio
-    return 0.75 * token_dice + 0.25 * char_ratio
+
+    q_stem_set = set(q_stem)
+    c_stem_set = set(form.stem_tokens)
+    if (q_stem_set ^ c_stem_set) & IPTV_ORG_SPINOFF_TOKENS:
+      return 0.0
+    return 0.96
 
   def lookup(
     self,
@@ -664,7 +702,7 @@ class IptvOrgIndex:
     aliases: Sequence[str] = (),
     country: str = "CA",
   ) -> IptvOrgMatch | None:
-    """Fuzzy-match a lineup slot via accent-folded `iptv-org` IDF score."""
+    """Match a lineup slot via O(1) exact and symmetric-stem `iptv-org` keys."""
     if self.is_empty:
       return None
 
@@ -679,7 +717,8 @@ class IptvOrgIndex:
         )
 
     no_paren = PAREN_STRIP_RE.sub("", name).strip()
-    brand_upper = compact_alnum(no_paren).upper()
+    no_paren_comp = compact_alnum(no_paren)
+    brand_upper = no_paren_comp.upper()
     if brand_upper in US_NETWORK_CANONICAL_IDS:
       canon_id = US_NETWORK_CANONICAL_IDS[brand_upper].lower()
       if canon_id in self._by_id:
@@ -690,112 +729,111 @@ class IptvOrgIndex:
           similarity=1.0,
         )
 
-    probe_strings: list[str] = [name, no_paren, *aliases]
-    if callsign and callsign.strip():
-      probe_strings.append(callsign.strip())
+    no_paren_brand_toks = (
+      set(tokenize_station_name(no_paren)) - GENERIC_BROADCAST_TOKENS
+    )
+    cs_clean = callsign.strip() if callsign and callsign.strip() else ""
+    cs_comp = compact_alnum(cs_clean)
+    has_distinct_brand_title = bool(
+      no_paren_comp
+      and cs_comp
+      and no_paren_comp != cs_comp
+      and not cs_comp.startswith(no_paren_comp)
+    )
 
-    parsed_probes: list[tuple[str, tuple[str, ...]]] = []
+    probe_strings: list[tuple[str, bool]] = [
+      (name, False),
+      (no_paren, False),
+      *((a, False) for a in aliases),
+    ]
+    if cs_clean:
+      probe_strings.append((cs_clean, has_distinct_brand_title))
+
+    parsed_probes: list[tuple[str, tuple[str, ...], bool]] = []
     seen_probes: set[str] = set()
-    for raw_probe in probe_strings:
+    for raw_probe, is_cs_only in probe_strings:
       comp = compact_alnum(raw_probe)
       toks = tokenize_station_name(raw_probe)
       if len(comp) >= 3 and toks and comp not in seen_probes:
         seen_probes.add(comp)
-        parsed_probes.append((comp, toks))
+        parsed_probes.append((comp, toks, is_cs_only))
 
     if not parsed_probes:
       return None
 
     iso2 = normalize_country_iso2(country)
     pref_countries = NEIGHBOR_BROADCAST_COUNTRIES.get(iso2, (iso2, "US", "GB"))
-    country_bonus_map: dict[str, float] = {}
-    for rank, ctry in enumerate(pref_countries):
-      if rank == 0:
-        country_bonus_map[ctry] = 0.14
-      elif rank == 1:
-        country_bonus_map[ctry] = 0.08
-      else:
-        country_bonus_map[ctry] = 0.0
+    country_bonus_map: dict[str, float] = {
+      ctry: (0.14 if rank == 0 else 0.08 if rank == 1 else 0.0)
+      for rank, ctry in enumerate(pref_countries)
+    }
 
-    # Gather candidate entry indices from highest-IDF tokens across probe
-    # strings
     cand_entry_indices: set[int] = set()
-    max_posting_len = max(120, len(self._entries) // 25)
-    for _comp, toks in parsed_probes:
-      ranked_toks = sorted(
-        (t for t in toks if t in self._token_postings),
-        key=lambda t: self._token_idf.get(t, 0.0),
-        reverse=True,
-      )
-      for tok in ranked_toks[:2]:
-        postings = self._token_postings[tok]
-        if len(postings) <= max_posting_len:
-          cand_entry_indices.update(postings)
-        elif len(ranked_toks) >= 2:
-          other = self._token_postings[ranked_toks[1]]
-          cand_entry_indices.update(set(postings) & set(other))
-      if not ranked_toks and len(toks) == 1 and len(toks[0]) >= 5:
-        needle = toks[0]
-        first_ch = needle[0]
-        for vocab_tok, postings in self._token_postings.items():
-          if (
-            vocab_tok.startswith(first_ch)
-            and abs(len(vocab_tok) - len(needle)) <= 2
-            and len(postings) <= max_posting_len
-            and difflib.SequenceMatcher(None, needle, vocab_tok).ratio() >= 0.82
-          ):
-            cand_entry_indices.update(postings)
+    for comp, toks, _is_cs_only in parsed_probes:
+      if comp in self._by_exact:
+        cand_entry_indices.update(self._by_exact[comp])
+      if comp in self._by_stem:
+        cand_entry_indices.update(self._by_stem[comp])
+      gen_stem = "".join(_stem_tokens(toks, GENERIC_BROADCAST_TOKENS))
+      meta_stem = "".join(_stem_tokens(toks, ALL_META_QUALIFIER_TOKENS))
+      for key in (gen_stem, meta_stem):
+        if len(key) >= 3:
+          if key in self._by_exact:
+            cand_entry_indices.update(self._by_exact[key])
+          if key in self._by_stem:
+            cand_entry_indices.update(self._by_stem[key])
 
     best_score = -1.0
     best_sim = 0.0
     best_entry: tuple[IptvOrgChannelInfo, bool] | None = None
 
     for e_idx in cand_entry_indices:
-      info, was_replaced, forms = self._entries[e_idx]
-      meta_quals: set[str] = set(
-        COUNTRY_QUALIFIER_TOKENS.get(info.country, frozenset())
-      )
-      if info.languages:
-        meta_quals.update(
-          LANG_ISO3_QUALIFIER_TOKENS.get(info.languages[0], frozenset())
-        )
-      meta_frozenset = frozenset(meta_quals)
-
+      info, was_replaced, meta_quals, forms = self._entries[e_idx]
       max_sim = 0.0
       max_sim_q_len = 0
       max_sim_q_comp = ""
-      for q_comp, q_toks in parsed_probes:
-        for c_comp, c_toks in forms:
-          sim = self._text_similarity(
-            q_comp, q_toks, c_comp, c_toks, meta_qualifiers=meta_frozenset
+      max_sim_exact_toks = False
+      for q_comp, q_toks, is_cs_only in parsed_probes:
+        if is_cs_only and no_paren_brand_toks:
+          info_toks = set(
+            tokenize_station_name(f"{info.name} {' '.join(info.alt_names)}")
+          )
+          if not (no_paren_brand_toks & info_toks):
+            continue
+        for form in forms:
+          sim = self._match_form_similarity(
+            q_comp, q_toks, form, meta_qualifiers=meta_quals
           )
           if sim > max_sim or (sim == max_sim and len(q_comp) > max_sim_q_len):
             max_sim = sim
             max_sim_q_len = len(q_comp)
             max_sim_q_comp = q_comp
-            if max_sim >= 1.0 and max_sim_q_len >= 7:
+            max_sim_exact_toks = q_toks == form.tokens
+            if max_sim >= 1.0 and max_sim_q_len >= 8:
               break
-        if max_sim >= 1.0 and max_sim_q_len >= 7:
+        if max_sim >= 1.0 and max_sim_q_len >= 8:
           break
 
       if max_sim < 0.78:
         continue
-      # Foreign non-neighbor stations require near-exact full match (>= 0.96
-      # and >= 7 chars) so short acronyms ("TSN", "TELE", "GCN") do not collide.
+      # Foreign non-neighbor stations require near-exact match (>= 7 chars, or
+      # exact token boundaries when 7 chars) so short acronyms never collide.
       if info.country not in country_bonus_map and (
-        max_sim < 0.96 or max_sim_q_len < 7
+        max_sim < 0.96
+        or max_sim_q_len < 7
+        or (max_sim_q_len == 7 and not max_sim_exact_toks)
       ):
         continue
-      # Protect short channels with distinct callsigns (`Star`/`STARBL`)
-      # from closed rebrands or secondary `alt_names` (`Star!.ca`/`E!.ca`).
+      # Protect short channels with distinct callsigns (`Star`/`STARBL`) from
+      # closed rebrands or secondary `alt_names` (`Star!.ca`/`E!.ca`).
       if (
         max_sim_q_len <= 4
-        and callsign
+        and cs_comp
         and (was_replaced or compact_alnum(info.name) != max_sim_q_comp)
+        and len(cs_comp) >= 5
+        and cs_comp not in {form.compact for form in forms}
       ):
-        cs_comp = compact_alnum(callsign)
-        if len(cs_comp) >= 5 and cs_comp not in {c_comp for c_comp, _ in forms}:
-          continue
+        continue
 
       c_bonus = country_bonus_map.get(info.country, -0.05)
       cat_bonus = 0.02 if info.categories else 0.0

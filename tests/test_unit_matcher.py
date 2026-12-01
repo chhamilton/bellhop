@@ -132,7 +132,7 @@ def test_matcher_foreign_region_penalties_and_spinoff_isolation() -> None:
 def test_weighted_edit_distance_compounds_symbols_decades_and_multipass_claiming() -> (
   None
 ):
-  """Verify IDF edit distance and multipass station-group claiming."""
+  """Verify brand-stem typo matching, symbol folding, & multipass claiming."""
   streams = [
     XtreamStream(
       stream_id=101,
@@ -1007,3 +1007,108 @@ def test_matcher_kiro7_local_ota_and_legacy_rebrand_upgrade(
   assert mapped["ctv-1"][0] == 701
   assert 701 not in mapped["ctv-2"]
   assert mapped["ctv-2"][0] == 702
+
+
+def test_phase1_prefix_spinoff_conglomerate_and_initialism_guards() -> None:
+  """Verify Spanish/conglomerate/TV-One/MeTV/initialism matcher guards."""
+  streams = [
+    XtreamStream(stream_id=801, name="AT&T: CINEMÁX", category_name="ES"),
+    XtreamStream(
+      stream_id=802, name="US: CINEMAX SPANISH HD", category_name="ES"
+    ),
+    XtreamStream(stream_id=810, name="AT&T: RECORD NEWS", category_name="PT"),
+    XtreamStream(stream_id=820, name="UK: ONE HD", category_name="UK"),
+    XtreamStream(stream_id=821, name="US: BBC ONE", category_name="US"),
+    XtreamStream(stream_id=822, name="US: TV ONE HD", category_name="US"),
+    XtreamStream(stream_id=830, name="US: ASIA TV", category_name="CA"),
+    XtreamStream(stream_id=840, name="TV: METV", category_name="US"),
+    XtreamStream(
+      stream_id=850, name="US: NESN PLUS HD", category_name="SPORTS"
+    ),
+    XtreamStream(
+      stream_id=851, name="CA FR: RDS INFO HD", category_name="CA| FR"
+    ),
+  ]
+  matcher = ChannelMatcher(streams)
+
+  cinemax_es = LineupChannel(
+    chno=501,
+    name="Cinemax Spanish",
+    group="Movies",
+    language="es",
+    regions=["us"],
+    aliases=["Cinemax Spanish", "Cinemax"],
+  )
+  c_cands = matcher.find_candidates(cinemax_es)
+  assert [c.stream.stream_id for c in c_cands] == [802]
+
+  # Without a Spanish stream, AT&T Cinemax must NOT falsely match Cinemax ES.
+  assert ChannelMatcher([streams[0]]).find_candidates(cinemax_es) == []
+
+  record_intl = LineupChannel(
+    chno=502,
+    name="Record Internacional",
+    group="International",
+    language="pt",
+    regions=["us"],
+    aliases=["Record Internacional", "Record International"],
+  )
+  assert matcher.find_candidates(record_intl) == []
+
+  tv_one = LineupChannel(
+    chno=503,
+    name="TV One",
+    group="Entertainment",
+    language="en",
+    regions=["us"],
+    aliases=["TV One"],
+  )
+  assert [c.stream.stream_id for c in matcher.find_candidates(tv_one)] == [822]
+
+  prime_asia = LineupChannel(
+    chno=504,
+    name="Prime Asia TV",
+    group="International",
+    language="en",
+    regions=["ca", "us"],
+    aliases=["Prime Asia TV", "Prime Asia"],
+  )
+  assert matcher.find_candidates(prime_asia) == []
+
+  me_tv = LineupChannel(
+    chno=505,
+    name="Me TV Network",
+    group="Local & Networks",
+    language="en",
+    regions=["us"],
+    aliases=["Me TV Network", "MeTV"],
+  )
+  assert matcher.find_candidates(me_tv)[0].stream.stream_id == 840
+
+  nesn_plus = LineupChannel(
+    chno=506,
+    name="New England Sports Network Plus",
+    callsign="NESNP",
+    group="Sports",
+    language="en",
+    regions=["us"],
+    aliases=["New England Sports Network Plus", "NESN Plus"],
+  )
+  nesn_cands = matcher.find_candidates(nesn_plus)
+  assert nesn_cands and nesn_cands[0].stream.stream_id == 850
+  assert nesn_cands[0].is_rebrand is False
+  assert "legacy_alias" not in nesn_cands[0].reasons
+
+  rds_info = LineupChannel(
+    chno=507,
+    name="Réseau des Sports Info",
+    callsign="RDSI",
+    group="Sports",
+    language="fr",
+    regions=["qc", "ca"],
+    aliases=["Réseau des Sports Info", "RDS Info"],
+  )
+  rds_cands = matcher.find_candidates(rds_info)
+  assert rds_cands and rds_cands[0].stream.stream_id == 851
+  assert rds_cands[0].is_rebrand is False
+  assert "legacy_alias" not in rds_cands[0].reasons
