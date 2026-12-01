@@ -72,6 +72,19 @@ def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
   assert "COPY package.json package-lock.json tsconfig.json ./" in dockerfile
   assert "npm ci --no-audit --no-fund" in dockerfile
   assert "ARG INSTALL_FFMPEG=1" in dockerfile
+  assert "ARG BELLHOP_VERSION=unknown" in dockerfile
+  assert "ARG BELLHOP_REVISION=unknown" in dockerfile
+  assert "ARG BELLHOP_BUILD_DATE=unknown" in dockerfile
+  assert 'ARG BELLHOP_SOURCE=""' in dockerfile
+  assert "org.opencontainers.image.version" in dockerfile
+  assert "org.opencontainers.image.revision" in dockerfile
+  assert "org.opencontainers.image.created" in dockerfile
+  assert "org.opencontainers.image.source" in dockerfile
+  assert (
+    "COPY VERSION pyproject.toml requirements.lock README.md LICENSE NOTICE ./"
+    in dockerfile
+  )
+  assert "BELLHOP_BUILD_REVISION" in dockerfile
   assert "pip install --no-cache-dir -r requirements.lock" in dockerfile
   assert "pip install --no-cache-dir --no-deps ." in dockerfile
   for pkg in ("tzdata", "su-exec", "ffmpeg", "ca-certificates"):
@@ -94,6 +107,82 @@ def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
   )
   assert 'CMD ["bellhop", "serve"]' in dockerfile
   assert "bellhop-web" not in dockerfile
+
+  dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+  assert "scripts/" in dockerignore
+  assert ".docker-build.local" in dockerignore
+
+  version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+  build_script = REPO_ROOT / "scripts" / "docker-build.sh"
+  assert build_script.is_file()
+  assert os.access(build_script, os.X_OK), (
+    "scripts/docker-build.sh must be executable"
+  )
+  bash_bin = shutil.which("bash") or "bash"
+  syntax_res = subprocess.run(
+    [bash_bin, "-n", str(build_script)],
+    capture_output=True,
+    text=True,
+    check=False,
+  )
+  assert syntax_res.returncode == 0, syntax_res.stderr
+
+  help_res = subprocess.run(
+    [str(build_script), "--help"],
+    capture_output=True,
+    text=True,
+    check=False,
+  )
+  assert help_res.returncode == 0, help_res.stderr
+
+  dry_res = subprocess.run(
+    [
+      str(build_script),
+      "--dry-run",
+      "--image",
+      "exampleuser/bellhop",
+      "--allow-dirty",
+    ],
+    capture_output=True,
+    text=True,
+    check=False,
+  )
+  assert dry_res.returncode == 0, dry_res.stderr
+  assert f"exampleuser/bellhop:{version_text}" in dry_res.stdout
+  assert "exampleuser/bellhop:latest" in dry_res.stdout
+  if (REPO_ROOT / ".git").exists():
+    assert "exampleuser/bellhop:sha-" in dry_res.stdout
+
+  unscoped_push = subprocess.run(
+    [
+      str(build_script),
+      "--push",
+      "--dry-run",
+      "--image",
+      "bellhop",
+      "--allow-dirty",
+    ],
+    capture_output=True,
+    text=True,
+    check=False,
+  )
+  assert unscoped_push.returncode != 0
+
+  multiarch_no_push = subprocess.run(
+    [
+      str(build_script),
+      "--dry-run",
+      "--image",
+      "exampleuser/bellhop",
+      "--platform",
+      "linux/amd64,linux/arm64",
+      "--allow-dirty",
+    ],
+    capture_output=True,
+    text=True,
+    check=False,
+  )
+  assert multiarch_no_push.returncode != 0
 
   # Validate GitHub Actions CI workflow contracts.
   ci_workflow: dict[str, Any] = yaml.safe_load(

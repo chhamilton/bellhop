@@ -30,6 +30,7 @@ from rich.progress import (
 )
 from rich.table import Column, Table
 
+from bellhop import __version__
 from bellhop.common.api_contracts import EpgStatusDict
 from bellhop.common.http_utils import build_access_urls, redact_url_secrets
 from bellhop.common.logging_utils import (
@@ -701,6 +702,16 @@ def _add_run_execution_args(parser: argparse.ArgumentParser) -> None:
   )
 
 
+def _format_version_string() -> str:
+  rev = os.environ.get("BELLHOP_BUILD_REVISION", "").strip()
+  if rev and rev.lower() != "unknown":
+    dirty = rev.endswith("-dirty")
+    base = rev[: -len("-dirty")] if dirty else rev
+    short_rev = f"{base[:7]}-dirty" if dirty else base[:7]
+    return f"%(prog)s {__version__} ({short_rev})"
+  return f"%(prog)s {__version__}"
+
+
 def build_parser() -> argparse.ArgumentParser:
   """Build the `bellhop` (`run` / `serve` / `test-email`) CLI parser."""
   parser = argparse.ArgumentParser(
@@ -710,6 +721,12 @@ def build_parser() -> argparse.ArgumentParser:
       "All settings live in `config.yaml` and `credentials.yaml`; "
       "CLI flags control execution mode and phase selection."
     ),
+  )
+  parser.add_argument(
+    "-V",
+    "--version",
+    action="version",
+    version=_format_version_string(),
   )
   subparsers = parser.add_subparsers(dest="command", required=False)
 
@@ -1202,6 +1219,8 @@ def main(argv: list[str] | None = None) -> int:
     "test-email",
     "-h",
     "--help",
+    "-V",
+    "--version",
   }:
     raw_argv = ["run", *raw_argv]
 

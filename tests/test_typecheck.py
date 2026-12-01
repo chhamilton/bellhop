@@ -11,6 +11,9 @@ Covers:
 
 from __future__ import annotations
 
+import importlib
+import importlib.metadata
+import json
 import os
 import re
 import shutil
@@ -18,9 +21,11 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from bellhop import __version__, _resolve_version
 from bellhop.common.api_contracts import render_typescript_api_contracts
 from bellhop.common.file_utils import ensure_private_dir, write_private_text
 from bellhop.epg.db import EpgDatabase
@@ -185,6 +190,7 @@ def test_repository_and_private_permissions_hygiene(tmp_path: Path) -> None:
     Path(".agents/scripts/bootstrap.sh"),
     Path("docker/entrypoint.sh"),
     Path("docker/bellhop-shim.sh"),
+    Path("scripts/docker-build.sh"),
   }
   checked_trees = [
     REPO_ROOT / "src",
@@ -192,6 +198,7 @@ def test_repository_and_private_permissions_hygiene(tmp_path: Path) -> None:
     REPO_ROOT / "data",
     REPO_ROOT / "contrib",
     REPO_ROOT / "docker",
+    REPO_ROOT / "scripts",
     REPO_ROOT / ".agents",
   ]
   if (REPO_ROOT / ".github").exists():
@@ -370,3 +377,30 @@ def test_no_personal_setup_identifiers_in_tracked_files() -> None:
   assert leaks == [], (
     f"Personal setup identifiers found in tracked files: {leaks}"
   )
+
+
+def test_version_metadata_in_sync(tmp_path: Path) -> None:
+  """Keep VERSION, package metadata, pyproject.toml & package.json aligned."""
+  version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+  assert re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version_text), (
+    f"Invalid semver in VERSION: {version_text!r}"
+  )
+  assert __version__ == version_text
+  assert _resolve_version(tmp_path / "missing") == importlib.metadata.version(
+    "bellhop"
+  )
+  assert _resolve_version(tmp_path / "missing") == version_text
+
+  pkg_json: dict[str, Any] = json.loads(
+    (REPO_ROOT / "package.json").read_text(encoding="utf-8")
+  )
+  assert pkg_json["version"] == version_text
+
+  tomllib_mod = importlib.import_module("tomllib")
+  pyproject_data: dict[str, Any] = tomllib_mod.loads(
+    (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+  )
+  assert "version" in pyproject_data["project"]["dynamic"]
+  assert pyproject_data["tool"]["setuptools"]["dynamic"]["version"] == {
+    "file": ["VERSION"]
+  }

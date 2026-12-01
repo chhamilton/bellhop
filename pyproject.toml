@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bellhop"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Bellhop — Self-hosted live TV curator, EPG server, and browser TV guide."
 readme = "README.md"
 license = "Apache-2.0"
@@ -40,6 +40,9 @@ where = ["src"]
 [tool.setuptools.package-data]
 bellhop = ["py.typed"]
 "bellhop.web" = ["static/*", "static/vendor/*"]
+
+[tool.setuptools.dynamic]
+version = { file = ["VERSION"] }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

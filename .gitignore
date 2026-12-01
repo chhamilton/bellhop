@@ -32,6 +32,7 @@ npm-debug.log*
 .env
 .env.*
 !.env.example
+.docker-build.local
 config.yaml
 credentials.yaml
 *.yaml.tmp

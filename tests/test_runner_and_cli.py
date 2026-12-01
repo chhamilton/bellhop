@@ -1095,3 +1095,36 @@ def test_cli_pipeline_progress_tty_non_tty_throttling_and_quiet() -> None:
     assert quiet_ui.callback is None
   assert quiet_buf.getvalue() == ""
   assert quiet_buf.flush_count == 0
+
+
+def test_cli_version_flag(
+  monkeypatch: pytest.MonkeyPatch,
+  capsys: pytest.CaptureFixture[str],
+) -> None:
+  from bellhop import __version__
+
+  monkeypatch.delenv("BELLHOP_BUILD_REVISION", raising=False)
+  for flag in ("--version", "-V"):
+    with pytest.raises(SystemExit) as exc_info:
+      cli_main([flag])
+    assert exc_info.value.code == 0
+    assert capsys.readouterr().out.strip() == f"bellhop {__version__}"
+
+  monkeypatch.setenv(
+    "BELLHOP_BUILD_REVISION", "0123456789abcdef0123456789abcdef01234567"
+  )
+  with pytest.raises(SystemExit) as exc_info:
+    cli_main(["--version"])
+  assert exc_info.value.code == 0
+  assert capsys.readouterr().out.strip() == f"bellhop {__version__} (0123456)"
+
+  monkeypatch.setenv(
+    "BELLHOP_BUILD_REVISION",
+    "0123456789abcdef0123456789abcdef01234567-dirty",
+  )
+  with pytest.raises(SystemExit) as exc_info:
+    cli_main(["-V"])
+  assert exc_info.value.code == 0
+  assert (
+    capsys.readouterr().out.strip() == f"bellhop {__version__} (0123456-dirty)"
+  )

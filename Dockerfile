@@ -19,10 +19,18 @@ RUN umask 022 \
 FROM python:3.13-alpine AS runtime
 
 ARG INSTALL_FFMPEG=1
+ARG BELLHOP_VERSION=unknown
+ARG BELLHOP_REVISION=unknown
+ARG BELLHOP_BUILD_DATE=unknown
+ARG BELLHOP_SOURCE=""
 
 LABEL org.opencontainers.image.title="Bellhop" \
       org.opencontainers.image.description="Self-hosted live TV curator, EPG server, and browser TV guide" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${BELLHOP_VERSION}" \
+      org.opencontainers.image.revision="${BELLHOP_REVISION}" \
+      org.opencontainers.image.created="${BELLHOP_BUILD_DATE}" \
+      org.opencontainers.image.source="${BELLHOP_SOURCE}"
 
 # Install timezone database (for TZ), privilege drop helper (PUID/PGID),
 # CA certificates, and optional ffmpeg/ffprobe (`--build-arg INSTALL_FFMPEG=0` skips it).
@@ -34,7 +42,7 @@ RUN apk add --no-cache \
 
 WORKDIR /app
 
-COPY pyproject.toml requirements.lock README.md LICENSE NOTICE ./
+COPY VERSION pyproject.toml requirements.lock README.md LICENSE NOTICE ./
 COPY src ./src
 COPY data ./data
 COPY docker ./docker
@@ -60,6 +68,7 @@ ENV TZ=UTC \
     BELLHOP_CONFIG=/config/config.yaml \
     BELLHOP_DEFAULT_CONFIG=/app/docker/config.docker.yaml \
     BELLHOP_DEFAULT_CREDENTIALS=/app/docker/credentials.docker.yaml \
+    BELLHOP_BUILD_REVISION="${BELLHOP_REVISION}" \
     PYTHONUNBUFFERED=1
 
 EXPOSE 8080
