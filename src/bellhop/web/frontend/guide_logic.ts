@@ -105,18 +105,73 @@ export const qualityBadgeClass = (tier: string | null | undefined): string => {
   return "";
 };
 
+export const isValidTimezone = (tz: string | null | undefined): boolean => {
+  const trimmed = String(tz || "").trim();
+  if (!trimmed) return false;
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+export const resolveBrowserTimezone = (): string => {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const trimmed = typeof tz === "string" ? tz.trim() : "";
+    return isValidTimezone(trimmed) ? trimmed : "";
+  } catch {
+    return "";
+  }
+};
+
+export interface DisplayTimezoneOptions {
+  preferredTimezone?: string | null;
+  browserTimezone?: string | null;
+  fallbackTimezone?: string | null;
+}
+
+export const resolveDisplayTimezone = (
+  opts?: DisplayTimezoneOptions,
+): string => {
+  const browserTz =
+    opts?.browserTimezone !== undefined
+      ? opts.browserTimezone
+      : resolveBrowserTimezone();
+  const candidates = [
+    opts?.preferredTimezone,
+    browserTz,
+    opts?.fallbackTimezone,
+    "UTC",
+  ];
+  for (const candidate of candidates) {
+    const trimmed = String(candidate || "").trim();
+    if (trimmed && isValidTimezone(trimmed)) {
+      return trimmed;
+    }
+  }
+  return "UTC";
+};
+
 export const formatTime = (
   ts: number | null | undefined,
-  timezone: string,
+  timezone?: string,
 ): string => {
   if (!ts) return "";
   try {
-    return new Intl.DateTimeFormat("en-CA", {
+    const fmtOpts: Intl.DateTimeFormatOptions = {
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
-      timeZone: timezone,
-    }).format(new Date(ts * 1000));
+    };
+    const tz = String(timezone || "").trim();
+    if (tz) {
+      fmtOpts.timeZone = tz;
+    }
+    return new Intl.DateTimeFormat("en-CA", fmtOpts).format(
+      new Date(ts * 1000),
+    );
   } catch {
     const d = new Date(ts * 1000);
     return d.toTimeString().slice(0, 5);

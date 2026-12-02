@@ -26,6 +26,7 @@ from bellhop.common.file_utils import write_private_text
 from bellhop.common.http_utils import (
   DEFAULT_TRUSTED_PROXY_IPS,
   normalize_public_base_urls,
+  normalize_public_host,
   parse_trusted_proxy_networks,
 )
 from bellhop.common.logging_utils import LoggingConfig
@@ -567,7 +568,37 @@ def _build_serve_cfg(
     )
 
   xt_port_raw = xt_srv_raw.get("port")
+  pub_host_raw = _opt_str(xt_srv_raw.get("public_host"))
+  pub_host = normalize_public_host(pub_host_raw) if pub_host_raw else None
   pub_port_raw = xt_srv_raw.get("public_port")
+  pub_port: int | None
+  if pub_port_raw is not None:
+    if isinstance(pub_port_raw, bool):
+      raise ValueError("`xtream_server.public_port` must be an integer port.")
+    try:
+      pub_port = int(pub_port_raw)
+    except (TypeError, ValueError) as exc:
+      raise ValueError(
+        "`xtream_server.public_port` must be an integer port."
+      ) from exc
+    if not (1 <= pub_port <= 65535):
+      raise ValueError(
+        "`xtream_server.public_port` must be between 1 and 65535 "
+        f"(got {pub_port})."
+      )
+  else:
+    pub_port = None
+
+  server_protocol = _first_str(
+    xt_srv_raw.get("server_protocol"),
+    default="http",
+  ).lower()
+  if server_protocol not in {"http", "https"}:
+    raise ValueError(
+      "`xtream_server.server_protocol` must be 'http' or 'https' "
+      f"(got {server_protocol!r})."
+    )
+
   return ServeConfig(
     host=default_serve_host,
     port=default_serve_port,
@@ -585,12 +616,9 @@ def _build_serve_cfg(
       enabled=bool(xt_srv_raw.get("enabled", True)),
       host=_opt_str(xt_srv_raw.get("host")),
       port=int(xt_port_raw) if xt_port_raw is not None else None,
-      public_host=_opt_str(xt_srv_raw.get("public_host")),
-      public_port=int(pub_port_raw) if pub_port_raw is not None else None,
-      server_protocol=_first_str(
-        xt_srv_raw.get("server_protocol"),
-        default="http",
-      ).lower(),
+      public_host=pub_host,
+      public_port=pub_port,
+      server_protocol=server_protocol,
     ),
   )
 

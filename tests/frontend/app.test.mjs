@@ -944,3 +944,120 @@ test("app.js preserves subchannel ?ch=206.1 deep links and HD simulcast selectio
     }
   });
 });
+
+test("app.js defaults guide clock, cards, and timeline to browser timezone instead of server lineup timezone", async () => {
+  const origResolvedOptions = Intl.DateTimeFormat.prototype.resolvedOptions;
+  const runCase = async ({ browserTz, lineupTz, expectedRange, expectedActiveTz }) => {
+    Intl.DateTimeFormat.prototype.resolvedOptions = function () {
+      return { ...origResolvedOptions.call(this), timeZone: browserTz };
+    };
+    const harness = buildAppHarness({
+      fetchImpl: async (url) => {
+        if (url === "/api/auth/status") {
+          return { ok: true, status: 200, json: async () => ({ auth_required: true, authenticated: true }) };
+        }
+        if (url === "/api/account") {
+          return { ok: false, status: 404, json: async () => ({}) };
+        }
+        if (String(url).startsWith("/api/lineup")) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              server_timestamp: Math.floor(Date.now() / 1000),
+              active_lineup: "default",
+              available_lineups: [],
+              lineup: {
+                lineup_id: "CAN-BELLFIBE-MTL-X",
+                provider: "Bell Fibe",
+                market: "Metro",
+                timezone: lineupTz,
+                lineup_updated_at: 100,
+                total_channels: 1,
+                category_channels: 1,
+                filtered_channels: 1,
+              },
+              epg_status: { refreshing: false },
+              categories: [{ category_id: "1", category_name: "News", channel_count: 1 }],
+              channels: [
+                {
+                  channel_id: "100",
+                  chno: 1100,
+                  channel_number: "1100",
+                  sd_chno: 100,
+                  name: "News One",
+                  callsign: "NEWS",
+                  logo: "",
+                  category_id: "1",
+                  category_name: "News",
+                  language: "en",
+                  quality_tier: "hd",
+                  epg_channel_id: "news.ca",
+                  has_native_epg: false,
+                  stream_id: 100,
+                  stream_url: "/api/stream/100.ts",
+                  hls_url: "/api/hls/100/index.m3u8",
+                  now_playing: {
+                    title: "Midday Update",
+                    start_timestamp: 1704110400,
+                    stop_timestamp: 1704114000,
+                    progress_pct: 50,
+                  },
+                  up_next: null,
+                  schedule: [],
+                },
+              ],
+            }),
+          };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+
+    await harness.runWithGlobals(async () => {
+      const appHandle = initGuideApp();
+      try {
+        await flushMicrotasks();
+        await flushMicrotasks();
+        assert.equal(harness.els.liveClock.title, expectedActiveTz);
+        assert.ok(harness.els.cardsView.innerHTML.includes(expectedRange));
+        assert.ok(!harness.els.cardsView.innerHTML.includes("12:00–13:00"));
+
+        // Verify timeline ruler renders in expectedActiveTz as well.
+        await harness.els.viewGridBtn.dispatch("click");
+        const slotTs = Math.floor(Math.floor(Date.now() / 1000) / 1800) * 1800;
+        const expectedTick = new Intl.DateTimeFormat("en-CA", {
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: false,
+          timeZone: expectedActiveTz,
+        }).format(new Date(slotTs * 1000));
+        assert.ok(
+          harness.els.timelineHeader.innerHTML.includes(`<div class="tl-tick">${expectedTick}</div>`),
+        );
+      } finally {
+        appHandle.destroy();
+      }
+    });
+  };
+
+  try {
+    // 1. Browser reports America/Los_Angeles while server lineup reports UTC -> uses 04:00–05:00 PST
+    await runCase({
+      browserTz: "America/Los_Angeles",
+      lineupTz: "UTC",
+      expectedRange: "04:00–05:00",
+      expectedActiveTz: "America/Los_Angeles",
+    });
+
+    // 2. Browser reports empty timezone -> falls back to lineup.timezone (America/New_York -> 07:00–08:00 EST)
+    await runCase({
+      browserTz: "",
+      lineupTz: "America/New_York",
+      expectedRange: "07:00–08:00",
+      expectedActiveTz: "America/New_York",
+    });
+  } finally {
+    Intl.DateTimeFormat.prototype.resolvedOptions = origResolvedOptions;
+  }
+});

@@ -17,13 +17,17 @@ import {
   createLineupUpdatePoller,
   escapeHtml,
   formatChannelParam,
+  formatTime,
   groupChannelsByCategory,
   hasLineupUpdated,
+  isValidTimezone,
   makeInitials,
   parseChannelParam,
   parseUrlState,
   qualityBadgeClass,
   refreshScheduleWindows,
+  resolveBrowserTimezone,
+  resolveDisplayTimezone,
 } from "../../src/bellhop/web/static/guide_logic.js";
 
 test("escapeHtml, makeInitials, and qualityBadgeClass format safely", () => {
@@ -317,4 +321,50 @@ test("createLineupUpdatePoller checks lightweight timestamp and only reloads whe
 
   poller.stop();
   assert.equal(clearedTimerId, 42);
+});
+
+test("timezone helpers prefer browser timezone, honor override, and fall back safely", () => {
+  assert.equal(isValidTimezone("America/Los_Angeles"), true);
+  assert.equal(isValidTimezone("UTC"), true);
+  assert.equal(isValidTimezone(""), false);
+  assert.equal(isValidTimezone(null), false);
+  assert.equal(isValidTimezone("Not/A_Zone"), false);
+
+  assert.equal(typeof resolveBrowserTimezone(), "string");
+  assert.equal(
+    resolveDisplayTimezone({
+      browserTimezone: "America/Los_Angeles",
+      fallbackTimezone: "UTC",
+    }),
+    "America/Los_Angeles",
+  );
+  assert.equal(
+    resolveDisplayTimezone({
+      preferredTimezone: "Europe/Paris",
+      browserTimezone: "America/Los_Angeles",
+      fallbackTimezone: "UTC",
+    }),
+    "Europe/Paris",
+  );
+  assert.equal(
+    resolveDisplayTimezone({
+      preferredTimezone: "Not/A_Zone",
+      browserTimezone: "",
+      fallbackTimezone: "America/New_York",
+    }),
+    "America/New_York",
+  );
+  assert.equal(
+    resolveDisplayTimezone({
+      preferredTimezone: "",
+      browserTimezone: "Not/A_Zone",
+      fallbackTimezone: "",
+    }),
+    "UTC",
+  );
+
+  // 2024-01-01T12:00:00Z -> 12:00 UTC / 07:00 America/Toronto (EST)
+  assert.equal(formatTime(1704110400, "UTC"), "12:00");
+  assert.equal(formatTime(1704110400, "America/Toronto"), "07:00");
+  assert.match(formatTime(1704110400, ""), /^\d{2}:\d{2}$/);
 });

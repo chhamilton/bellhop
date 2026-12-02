@@ -17,6 +17,8 @@ import {
   matchesSecondaryFilters,
   parseUrlState,
   refreshScheduleWindows,
+  resolveBrowserTimezone,
+  resolveDisplayTimezone,
   resolveSelectedCategory,
 } from "./guide_logic.js";
 import { createPlayerController } from "./player.js";
@@ -53,16 +55,6 @@ interface AppState {
   epgPollTimer: number | null;
 }
 
-const resolveDefaultTimezone = (): string => {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  } catch {
-    return "UTC";
-  }
-};
-
-const DEFAULT_TIMEZONE = resolveDefaultTimezone();
-
 export interface GuideAppHandle {
   destroy: () => void;
 }
@@ -71,6 +63,15 @@ export const initGuideApp = (): GuideAppHandle => {
   const urlLineupParam =
     new URLSearchParams(window.location.search).get("lineup")?.trim() || "";
   const savedLineupPref = window.BellhopSettings?.getLineup?.() || "";
+  const browserTimezone = resolveBrowserTimezone();
+  const resolveActiveTimezone = (fallbackTz?: string | null): string => {
+    const savedTz = window.BellhopSettings?.get?.("ui.timezone", "");
+    return resolveDisplayTimezone({
+      preferredTimezone: typeof savedTz === "string" ? savedTz : "",
+      browserTimezone,
+      fallbackTimezone: fallbackTz,
+    });
+  };
   const state: AppState = {
     activeLineup: urlLineupParam || savedLineupPref,
     availableLineups: [],
@@ -86,7 +87,7 @@ export const initGuideApp = (): GuideAppHandle => {
     activeChannel: null,
     pendingChannel: null,
     streamMode: "mpegts",
-    timezone: DEFAULT_TIMEZONE,
+    timezone: resolveActiveTimezone(),
     timelineOffsetSec: 0,
     lineupUpdatedAt: null,
     epgStatus: null,
@@ -141,18 +142,25 @@ export const initGuideApp = (): GuideAppHandle => {
 
   const updateClock = (): void => {
     try {
-      elClock.textContent = new Intl.DateTimeFormat("en-CA", {
+      const clockOpts: Intl.DateTimeFormatOptions = {
         weekday: "short",
         hour: "2-digit",
         minute: "2-digit",
         hour12: false,
-        timeZone: state.timezone,
-      }).format(new Date());
+      };
+      if (state.timezone) {
+        clockOpts.timeZone = state.timezone;
+      }
+      elClock.textContent = new Intl.DateTimeFormat("en-CA", clockOpts).format(
+        new Date(),
+      );
+      elClock.title = state.timezone;
     } catch {
       elClock.textContent = new Date().toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
       });
+      elClock.title = state.timezone;
     }
   };
 
@@ -477,7 +485,7 @@ export const initGuideApp = (): GuideAppHandle => {
           ? state.lineupMeta.lineup_updated_at
           : null;
       state.epgStatus = data.epg_status || null;
-      state.timezone = state.lineupMeta.timezone || DEFAULT_TIMEZONE;
+      state.timezone = resolveActiveTimezone(state.lineupMeta.timezone);
       state.categories = data.categories || [];
       state.channels = data.channels || [];
 

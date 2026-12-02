@@ -47,7 +47,8 @@ xtream_server:
   enabled: true
   host: null
   port: null
-  # Optional public host/port advertised in Xtream `server_info` and Account & Player Setup UI
+  # Optional public host (bare hostname or IP without a scheme, e.g. "tv.example.com",
+  # NOT "https://tv.example.com") & port advertised in Xtream `server_info` and Account UI
   public_host: null
   public_port: null
   server_protocol: "http"

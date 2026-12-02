@@ -5,23 +5,23 @@
  * Timeline views, in-place 30s live progress updates, keyboard navigation,
  * the single-tuner video player (`player.ts`), and Settings (`settings.ts`).
  */
-import { DEFAULT_UPDATE_CHECK_INTERVAL_MS, buildUrlQueryString, computeCategorySummaries, createLineupUpdatePoller, escapeHtml, groupChannelsByCategory, matchesCategory, matchesSecondaryFilters, parseUrlState, refreshScheduleWindows, resolveSelectedCategory, } from "./guide_logic.js";
+import { DEFAULT_UPDATE_CHECK_INTERVAL_MS, buildUrlQueryString, computeCategorySummaries, createLineupUpdatePoller, escapeHtml, groupChannelsByCategory, matchesCategory, matchesSecondaryFilters, parseUrlState, refreshScheduleWindows, resolveBrowserTimezone, resolveDisplayTimezone, resolveSelectedCategory, } from "./guide_logic.js";
 import { createPlayerController } from "./player.js";
 import { renderCardsSectionsHtml, renderCategoriesHtml, renderTimelineViewDom, trapFocusInContainer, updateLiveProgressInPlace, } from "./render.js";
 import { createSettingsController } from "./settings.js";
 const PAGE_CLIENT_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-const resolveDefaultTimezone = () => {
-    try {
-        return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-    }
-    catch {
-        return "UTC";
-    }
-};
-const DEFAULT_TIMEZONE = resolveDefaultTimezone();
 export const initGuideApp = () => {
     const urlLineupParam = new URLSearchParams(window.location.search).get("lineup")?.trim() || "";
     const savedLineupPref = window.BellhopSettings?.getLineup?.() || "";
+    const browserTimezone = resolveBrowserTimezone();
+    const resolveActiveTimezone = (fallbackTz) => {
+        const savedTz = window.BellhopSettings?.get?.("ui.timezone", "");
+        return resolveDisplayTimezone({
+            preferredTimezone: typeof savedTz === "string" ? savedTz : "",
+            browserTimezone,
+            fallbackTimezone: fallbackTz,
+        });
+    };
     const state = {
         activeLineup: urlLineupParam || savedLineupPref,
         availableLineups: [],
@@ -37,7 +37,7 @@ export const initGuideApp = () => {
         activeChannel: null,
         pendingChannel: null,
         streamMode: "mpegts",
-        timezone: DEFAULT_TIMEZONE,
+        timezone: resolveActiveTimezone(),
         timelineOffsetSec: 0,
         lineupUpdatedAt: null,
         epgStatus: null,
@@ -77,19 +77,24 @@ export const initGuideApp = () => {
     const elOverlay = requireEl("player-overlay");
     const updateClock = () => {
         try {
-            elClock.textContent = new Intl.DateTimeFormat("en-CA", {
+            const clockOpts = {
                 weekday: "short",
                 hour: "2-digit",
                 minute: "2-digit",
                 hour12: false,
-                timeZone: state.timezone,
-            }).format(new Date());
+            };
+            if (state.timezone) {
+                clockOpts.timeZone = state.timezone;
+            }
+            elClock.textContent = new Intl.DateTimeFormat("en-CA", clockOpts).format(new Date());
+            elClock.title = state.timezone;
         }
         catch {
             elClock.textContent = new Date().toLocaleTimeString([], {
                 hour: "2-digit",
                 minute: "2-digit",
             });
+            elClock.title = state.timezone;
         }
     };
     const readStateFromUrl = () => {
@@ -355,7 +360,7 @@ export const initGuideApp = () => {
                     ? state.lineupMeta.lineup_updated_at
                     : null;
             state.epgStatus = data.epg_status || null;
-            state.timezone = state.lineupMeta.timezone || DEFAULT_TIMEZONE;
+            state.timezone = resolveActiveTimezone(state.lineupMeta.timezone);
             state.categories = data.categories || [];
             state.channels = data.channels || [];
             const resolvedCat = resolveSelectedCategory(state.selectedCategory, state.categories);

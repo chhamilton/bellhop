@@ -1244,6 +1244,9 @@ def main(argv: list[str] | None = None) -> int:
   except FileNotFoundError as exc:
     console.print(f"[bold red]File Not Found:[/bold red] {exc}")
     return 2
+  except ValueError as exc:
+    console.print(f"[bold red]Configuration Error:[/bold red] {exc}")
+    return 2
   except KeyboardInterrupt:
     console.print("\n[yellow]Interrupted by user.[/yellow]")
     return 130

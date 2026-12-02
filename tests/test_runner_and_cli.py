@@ -1128,3 +1128,46 @@ def test_cli_version_flag(
   assert (
     capsys.readouterr().out.strip() == f"bellhop {__version__} (0123456-dirty)"
   )
+
+
+def test_cli_exits_with_config_error_on_public_host_scheme(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  import io
+
+  from rich.console import Console
+
+  from bellhop import cli
+
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  admin:
+    email: "admin@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u"
+    upstream_password: "p"
+""",
+    encoding="utf-8",
+  )
+  bad_cfg = tmp_path / "config.yaml"
+  bad_cfg.write_text(
+    """\
+credentials_file: "credentials.yaml"
+xtream_server:
+  public_host: "https://tv.example.com"
+  server_protocol: "https"
+""",
+    encoding="utf-8",
+  )
+  buf = io.StringIO()
+  monkeypatch.setattr(
+    cli, "console", Console(file=buf, width=200, force_terminal=False)
+  )
+  rc = cli_main(["serve", "-c", str(bad_cfg)])
+  assert rc == 2
+  out = buf.getvalue()
+  assert "Configuration Error:" in out
+  assert "public_host" in out
+  assert "server_protocol" in out

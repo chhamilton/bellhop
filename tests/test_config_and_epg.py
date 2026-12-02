@@ -622,3 +622,53 @@ pipeline:
     bad_path.write_text(bad_yaml, encoding="utf-8")
     with pytest.raises(ValueError):
       load_config(bad_path, persist_credential_updates=False)
+
+
+def test_xtream_server_public_host_and_port_validation(
+  tmp_path: Path,
+) -> None:
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  admin:
+    email: "admin@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u"
+    upstream_password: "p"
+""",
+    encoding="utf-8",
+  )
+
+  good_cfg = tmp_path / "good_xtream.yaml"
+  good_cfg.write_text(
+    """\
+credentials_file: "credentials.yaml"
+xtream_server:
+  public_host: "tv.example.com"
+  public_port: 443
+  server_protocol: "https"
+""",
+    encoding="utf-8",
+  )
+  loaded = load_config(good_cfg, persist_credential_updates=False)
+  assert loaded.serve.xtream.public_host == "tv.example.com"
+  assert loaded.serve.xtream.public_port == 443
+  assert loaded.serve.xtream.server_protocol == "https"
+
+  for bad_xtream_block in (
+    '  public_host: "https://tv.example.com"\n  server_protocol: "https"\n',
+    '  public_host: "tv.example.com:8443"\n',
+    '  server_protocol: "ftp"\n',
+    "  public_port: 0\n",
+    "  public_port: 70000\n",
+    "  public_port: true\n",
+    '  public_port: "not-an-int"\n',
+  ):
+    bad_cfg = tmp_path / "bad_xtream.yaml"
+    bad_cfg.write_text(
+      f'credentials_file: "credentials.yaml"\nxtream_server:\n{bad_xtream_block}',
+      encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+      load_config(bad_cfg, persist_credential_updates=False)

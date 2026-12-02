@@ -147,7 +147,7 @@ docker compose exec bellhop bellhop run --skip validate
 
 ### Local Docker Image Builds & Publishing
 
-The canonical package version (`0.1.0`) is stored in [VERSION](VERSION), consumed dynamically by [pyproject.toml](pyproject.toml), surfaced by `bellhop --version`, and stamped into container OCI labels (`org.opencontainers.image.*`) via [Dockerfile](Dockerfile).
+The canonical package version is stored in [VERSION](VERSION), consumed dynamically by [pyproject.toml](pyproject.toml), surfaced by `bellhop --version`, and stamped into container OCI labels (`org.opencontainers.image.*`) via [Dockerfile](Dockerfile).
 
 Create a gitignored `.docker-build.local` (for example `BELLHOP_DOCKER_IMAGE=<dockerhub-user>/bellhop` and `BELLHOP_DOCKER_PLATFORMS=linux/amd64`) and use `./scripts/docker-build.sh`:
 

@@ -16,6 +16,8 @@ from bellhop.common.accounts import (
 from bellhop.common.http_utils import (
   DEFAULT_CLIENT_MAX_SIZE,
   build_access_urls,
+  format_advertised_base_url,
+  normalize_public_host,
   parse_trusted_proxy_networks,
   resolve_bind_host,
   resolve_client_ip,
@@ -1076,3 +1078,120 @@ async def test_url_redaction_and_ssrf_protection_controls() -> None:
           cli, "http://upstream.example/live/u/p/1.ts"
         ) as _resp:
           pytest.fail("Expected SSRF redirect to be blocked")
+
+
+def test_normalize_public_host_and_advertised_url_default_ports() -> None:
+  assert normalize_public_host("tv.example.com") == "tv.example.com"
+  assert normalize_public_host(" 192.0.2.10 ") == "192.0.2.10"
+  assert normalize_public_host("2001:db8::1") == "2001:db8::1"
+  assert normalize_public_host("[2001:db8::1]") == "2001:db8::1"
+
+  for bad_host in (
+    "",
+    "   ",
+    "tv.example.com\n",
+    "tv example.com",
+    "https://tv.example.com",
+    "http://tv.example.com",
+    "http:tv.example.com",
+    "tv.example.com:8443",
+    "[2001:db8::1]:8443",
+    "[2001:db8::1",
+    "[invalid-v6]",
+    "fe80::1%eth0",
+    "[fe80::1%eth0]",
+    "tv.example.com/path",
+    "user@tv.example.com",
+    "bad..example.com",
+  ):
+    with pytest.raises(ValueError):
+      normalize_public_host(bad_host)
+
+  assert (
+    format_advertised_base_url(
+      {},
+      bind_host="0.0.0.0",
+      bound_port=8080,
+      public_host="tv.example.com",
+      public_port=443,
+      server_protocol="https",
+    )
+    == "https://tv.example.com"
+  )
+  assert (
+    format_advertised_base_url(
+      {},
+      bind_host="0.0.0.0",
+      bound_port=8080,
+      public_host="tv.example.com",
+      public_port=None,
+      server_protocol="https",
+    )
+    == "https://tv.example.com"
+  )
+  assert (
+    format_advertised_base_url(
+      {},
+      bind_host="0.0.0.0",
+      bound_port=8080,
+      public_host="tv.example.com",
+      public_port=80,
+      server_protocol="http",
+    )
+    == "http://tv.example.com"
+  )
+  assert (
+    format_advertised_base_url(
+      {},
+      bind_host="0.0.0.0",
+      bound_port=8080,
+      public_host="tv.example.com",
+      public_port=8443,
+      server_protocol="https",
+    )
+    == "https://tv.example.com:8443"
+  )
+  assert (
+    format_advertised_base_url(
+      {},
+      bind_host="0.0.0.0",
+      bound_port=8080,
+      public_host="bellhop.lan",
+      public_port=None,
+      server_protocol="http",
+    )
+    == "http://bellhop.lan:8080"
+  )
+  assert (
+    format_advertised_base_url(
+      {},
+      bind_host="0.0.0.0",
+      bound_port=8080,
+      public_host="2001:db8::1",
+      public_port=443,
+      server_protocol="https",
+    )
+    == "https://[2001:db8::1]"
+  )
+  assert (
+    format_advertised_base_url(
+      {},
+      bind_host="0.0.0.0",
+      bound_port=8080,
+      public_host="2001:db8::1",
+      public_port=8443,
+      server_protocol="https",
+    )
+    == "https://[2001:db8::1]:8443"
+  )
+  assert (
+    format_advertised_base_url(
+      {"host": "tv.example.com"},
+      bind_host="0.0.0.0",
+      bound_port=8080,
+      public_host=None,
+      public_port=None,
+      server_protocol="https",
+    )
+    == "https://tv.example.com"
+  )

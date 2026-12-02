@@ -64,6 +64,7 @@ __all__ = [
   "match_public_base_url",
   "normalize_public_base_url",
   "normalize_public_base_urls",
+  "normalize_public_host",
   "open_upstream_url",
   "parse_origin_identity",
   "parse_trusted_proxy_networks",
@@ -495,6 +496,70 @@ def parse_validated_host_header(raw_host: str) -> tuple[str, int | None] | None:
   return host_part, port_num
 
 
+def normalize_public_host(raw: str) -> str:
+  """Validate and normalize `xtream_server.public_host` as a bare host."""
+  raw_str = str(raw or "")
+  if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str):
+    raise ValueError(
+      "`xtream_server.public_host` must not contain control characters."
+    )
+  cleaned = raw_str.strip()
+  if not cleaned:
+    raise ValueError("`xtream_server.public_host` must not be empty.")
+  if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in cleaned):
+    raise ValueError(
+      "`xtream_server.public_host` must not contain whitespace or control "
+      "characters."
+    )
+  if "://" in cleaned or cleaned.lower().startswith(("http:", "https:")):
+    raise ValueError(
+      "`xtream_server.public_host` must be a bare hostname or IP address "
+      f"without a URL scheme (e.g. 'tv.example.com', not {cleaned!r}); set "
+      "`xtream_server.server_protocol` instead."
+    )
+  if any(ch in cleaned for ch in "/\\@?#*"):
+    raise ValueError(
+      "`xtream_server.public_host` must be a bare hostname or IP address "
+      f"without path, userinfo, query, or fragment (got {cleaned!r})."
+    )
+  if cleaned.startswith("["):
+    if not cleaned.endswith("]"):
+      raise ValueError(
+        "`xtream_server.public_host` must not include a port (got "
+        f"{cleaned!r}); set `xtream_server.public_port` instead."
+      )
+    inner = cleaned[1:-1]
+    if not inner or "%" in inner:
+      raise ValueError(
+        f"Invalid IPv6 address in `xtream_server.public_host`: {cleaned!r}"
+      )
+    try:
+      ipaddress.IPv6Address(inner)
+    except ipaddress.AddressValueError as exc:
+      raise ValueError(
+        f"Invalid IPv6 address in `xtream_server.public_host`: {cleaned!r}"
+      ) from exc
+    return inner
+  if ":" in cleaned:
+    if "%" in cleaned:
+      raise ValueError(
+        f"Invalid IPv6 address in `xtream_server.public_host`: {cleaned!r}"
+      )
+    try:
+      ipaddress.IPv6Address(cleaned)
+    except ipaddress.AddressValueError as exc:
+      raise ValueError(
+        "`xtream_server.public_host` must not include a port (got "
+        f"{cleaned!r}); set `xtream_server.public_port` instead."
+      ) from exc
+    return cleaned
+  if ".." in cleaned or not _REGNAME_HOST_HDR_RE.fullmatch(cleaned):
+    raise ValueError(
+      f"Invalid hostname or IP address in `xtream_server.public_host`: {cleaned!r}"
+    )
+  return cleaned
+
+
 def resolve_advertised_host_port(
   headers: Mapping[str, str],
   *,
@@ -505,13 +570,18 @@ def resolve_advertised_host_port(
   server_protocol: str = "http",
 ) -> tuple[str, int]:
   """Resolve `(host, port)` to advertise in client-facing player URLs."""
+  proto = (server_protocol or "http").strip().lower() or "http"
   if public_host:
-    return public_host, (public_port or bound_port)
+    if public_port is not None:
+      return public_host, public_port
+    if proto == "https":
+      return public_host, 443
+    return public_host, bound_port
 
   parsed_host = parse_validated_host_header(headers.get("host") or "")
   if parsed_host is not None:
     h, p = parsed_host
-    default_port = 443 if server_protocol == "https" else 80
+    default_port = 443 if proto == "https" else 80
     return h, (public_port or p or default_port)
 
   fallback_host = (
@@ -532,17 +602,21 @@ def format_advertised_base_url(
   server_protocol: str = "http",
 ) -> str:
   """Format the scheme/host/port base URL for external IPTV players."""
+  proto = (server_protocol or "http").strip().lower() or "http"
   adv_host, adv_port = resolve_advertised_host_port(
     headers,
     bind_host=bind_host,
     bound_port=bound_port,
     public_host=public_host,
     public_port=public_port,
-    server_protocol=server_protocol,
+    server_protocol=proto,
   )
   host_clean = adv_host.strip("[]")
   host_fmt = f"[{host_clean}]" if ":" in host_clean else host_clean
-  return f"{server_protocol}://{host_fmt}:{adv_port}"
+  default_port = 443 if proto == "https" else 80
+  if adv_port == default_port:
+    return f"{proto}://{host_fmt}"
+  return f"{proto}://{host_fmt}:{adv_port}"
 
 
 def normalize_public_base_url(raw: str) -> str:
