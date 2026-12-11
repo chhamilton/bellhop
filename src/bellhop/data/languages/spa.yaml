@@ -1,0 +1,45 @@
+version: 1
+language: spa
+name: Spanish
+default_countries:
+  - ES
+  - MX
+  - AR
+  - CO
+  - CL
+  - PE
+  - VE
+  - EC
+  - UY
+  - PY
+  - BO
+  - DO
+  - PR
+  - CR
+  - PA
+  - GT
+  - HN
+  - SV
+  - NI
+  - CU
+default_regions:
+  - LATAM
+leading_articles:
+  - "el"
+  - "la"
+  - "los"
+  - "las"
+leading_media_nouns:
+  - "canal"
+  - "tele"
+trailing_media_nouns:
+  - "TV"
+  - "Televisión"
+  - "Television"
+  - "Canal"
+  - "Cadena"
+  - "Red"
+  - "Channel"
+  - "Network"
+  - "HDTV"
+  - "Cable"

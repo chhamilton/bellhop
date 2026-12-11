@@ -41,27 +41,37 @@ from bellhop.epg.models import (
   ProgramItem,
   compute_multi_guide_fingerprint,
 )
-from bellhop.pipeline.lineup_loader import CableLineup
-from bellhop.pipeline.mapping_state import (
-  merge_lineups_unique_channels,
-  reconcile_rough_mapping,
+from bellhop.pipeline.iptv_org import IptvOrgStore
+from bellhop.pipeline.lineup_loader import CableLineup, RawSdLineup
+from bellhop.pipeline.mapping_state import reconcile_two_sided_mapping
+from bellhop.pipeline.matching import (
+  SideACacheDocument,
+  SideACacheEntry,
+  SideBCacheDocument,
+  SideBCacheEntry,
+  ThreeBandMatcher,
+  project_raw_sd_lineup,
+  run_side_a_cached,
+  run_side_b_cached,
 )
-from bellhop.pipeline.matcher import ChannelMatcher
 from bellhop.pipeline.models import (
   LineupChannel,
   ProbeResult,
   XtreamStream,
 )
-from bellhop.pipeline.providers import (
-  RawProviderSlot,
-  SchedulesDirectLineupProvider,
-  normalize_provider_slots,
-)
+from bellhop.pipeline.providers import SchedulesDirectLineupProvider
 from bellhop.pipeline.runner import PipelineRunner, PipelineRunOptions
 from bellhop.pipeline.validator import StreamValidator
 from bellhop.serve import UnifiedServeServer
 from bellhop.xtream.client import XtreamAccountInfo, XtreamCatalog
-from tests.conftest import TEST_PASSWORD_HASH, await_until
+from tests.conftest import (
+  TEST_PASSWORD_HASH,
+  await_until,
+  make_mini_iptv_org_dir,
+  make_mock_sd_lineup_payload,
+  make_test_matcher,
+  write_mock_sd_snapshot,
+)
 from tests.fake_xtream_server import (
   FakeProgram,
   FakeStreamDef,
@@ -213,48 +223,118 @@ def test_subchannel_dial_encoding_sorting_and_normalizer_guards() -> None:
     1002,
   ]
 
-  raw_slots = [
-    RawProviderSlot(
-      chno=2,
-      channel_number="2",
-      raw_name="SRC Montreal",
-      callsign="CBFT",
-      station_id="20001",
-      language="fr",
-    ),
-    RawProviderSlot(
-      chno=602,
-      channel_number="602",
-      raw_name="SRC Montreal HD",
-      callsign="CBFTHD",
-      station_id="20002",
-      language="fr",
-    ),
-    RawProviderSlot(
-      chno=encode_subchannel_chno(206, 1),
-      channel_number="206.1",
-      raw_name="Weather Feed",
-      callsign="WX1",
-      station_id="20003",
-      language="en",
-    ),
-    RawProviderSlot(
-      chno=encode_subchannel_chno(206, 2),
-      channel_number="206.2",
-      raw_name="Weather Feed West",
-      callsign="WX2",
-      station_id="20004",
-      language="en",
-    ),
-  ]
-  channels = normalize_provider_slots(
-    raw_slots,
-    postal_code="H3B1A1",
-    market="Montreal",
-    provider_name="Cableco",
-    lineup_id="CAN-0000002-X",
-    pair_sd_hd=True,
+  # Test 602 + 2 SD/HD pairing & subchannel isolation via raw SD projection
+  # using Side A matching on 20001/20002 -> ICITeleMontreal.ca.
+  matcher = make_test_matcher(
+    raw_channels=[
+      {
+        "id": "ICITeleMontreal.ca",
+        "name": "SRC Montreal",
+        "country": "CA",
+        "categories": ["general"],
+      },
+      {
+        "id": "WeatherFeed.us",
+        "name": "Weather Feed",
+        "country": "US",
+        "categories": ["weather"],
+      },
+    ],
+    raw_feeds=[
+      {
+        "channel": "ICITeleMontreal.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["fra"],
+      },
+      {
+        "channel": "WeatherFeed.us",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/US"],
+        "languages": ["eng"],
+      },
+    ],
   )
+  raw_lu = RawSdLineup.from_payload(
+    "CAN-0000002-X",
+    {
+      "metadata": {
+        "lineup": "CAN-0000002-X",
+        "name": "Cableco",
+        "location": "Montreal",
+      },
+      "stations": [
+        {
+          "stationID": "20001",
+          "name": "SRC Montreal",
+          "callsign": "CBFT",
+          "broadcastLanguage": ["fr"],
+        },
+        {
+          "stationID": "20002",
+          "name": "SRC Montreal HD",
+          "callsign": "CBFTHD",
+          "broadcastLanguage": ["fr"],
+          "isHD": True,
+        },
+        {
+          "stationID": "20003",
+          "name": "Weather Feed",
+          "callsign": "WX1",
+          "broadcastLanguage": ["en"],
+        },
+        {
+          "stationID": "20004",
+          "name": "Weather Feed West",
+          "callsign": "WX2",
+          "broadcastLanguage": ["en"],
+        },
+      ],
+      "map": [
+        {"stationID": "20001", "channel": "2"},
+        {"stationID": "20002", "channel": "602"},
+        {"stationID": "20003", "channel": "206.1"},
+        {"stationID": "20004", "channel": "206.2"},
+      ],
+    },
+  )
+  sa = SideACacheDocument(
+    fingerprint="sa-sub",
+    iptv_org_revision=matcher.revision,
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      "20001": SideACacheEntry(
+        station_id="20001",
+        status="matched",
+        channel_id="ICITeleMontreal.ca",
+        feed_id="Main",
+      ),
+      "20002": SideACacheEntry(
+        station_id="20002",
+        status="matched",
+        channel_id="ICITeleMontreal.ca",
+        feed_id="Main",
+      ),
+      "20003": SideACacheEntry(
+        station_id="20003",
+        status="matched",
+        channel_id="WeatherFeed.us",
+        feed_id="Main",
+      ),
+      "20004": SideACacheEntry(
+        station_id="20004",
+        status="matched",
+        channel_id="WeatherFeed.us",
+        feed_id="Main",
+      ),
+    },
+  )
+  channels = project_raw_sd_lineup(raw_lu, side_a=sa, matcher=matcher).channels
   by_chno = {ch.chno: ch for ch in channels}
   assert 2 not in by_chno
   assert by_chno[602].sd_chno == 2
@@ -347,10 +427,18 @@ async def test_sd_provider_subchannel_collision_and_multi_lineup_fetching(
       base_url=f"{mock.base_url}/20141201",
       client=sd_client,
     )
-    lineup = await provider.retrieve_lineup(
+    raw_lu = await provider.fetch_raw_lineup(
       "USA-DITV500-X",
       postal_code="10001",
     )
+
+  matcher = ThreeBandMatcher.from_store(
+    IptvOrgStore(make_mini_iptv_org_dir(tmp_path / "iptv_sub"))
+  )
+  sa, _ = run_side_a_cached(
+    [raw_lu], matcher=matcher, cache_path=tmp_path / "sa_sub.json"
+  )
+  lineup = project_raw_sd_lineup(raw_lu, side_a=sa, matcher=matcher)
 
   by_sid = {ch.gracenote_station_id: ch for ch in lineup.channels}
   assert len(lineup.channels) == 4
@@ -430,10 +518,18 @@ async def test_sd_provider_collapses_same_dial_sd_hd_simulcast_and_skips_barker(
       base_url=f"{mock.base_url}/20141201",
       client=sd_client,
     )
-    lineup = await provider.retrieve_lineup(
+    raw_lu = await provider.fetch_raw_lineup(
       "USA-DITV500-X",
       postal_code="10001",
     )
+
+  matcher = ThreeBandMatcher.from_store(
+    IptvOrgStore(make_mini_iptv_org_dir(tmp_path / "iptv_sub"))
+  )
+  sa, _ = run_side_a_cached(
+    [raw_lu], matcher=matcher, cache_path=tmp_path / "sa_sub.json"
+  )
+  lineup = project_raw_sd_lineup(raw_lu, side_a=sa, matcher=matcher)
 
   # Same-dial SD+HD CNN pair collapses into a single HD whole-number channel.
   ch_202 = [ch for ch in lineup.channels if ch.channel_number.startswith("202")]
@@ -448,38 +544,31 @@ async def test_sd_provider_collapses_same_dial_sd_hd_simulcast_and_skips_barker(
   assert by_num["70.1"].gracenote_station_id == "10269"
 
   # Generic Gracenote barker/origination placeholder streams are disqualified.
-  matcher = ChannelMatcher(
-    [
-      XtreamStream(
-        stream_id=9901,
-        name="US: EPG Local Origination",
-        category_id="1",
-        category_name="US",
-      ),
-      XtreamStream(
-        stream_id=9902,
-        name="US: Local Barker Feed",
-        category_id="1",
-        category_name="US",
-      ),
-    ]
+  from bellhop.pipeline.matching.preprocessor import build_default_preprocessor
+
+  barker_streams = [
+    XtreamStream(
+      stream_id=9901,
+      name="US: EPG Local Origination",
+      category_id="1",
+      category_name="US",
+    ),
+    XtreamStream(
+      stream_id=9902,
+      name="US: Local Barker Feed",
+      category_id="1",
+      category_name="US",
+    ),
+  ]
+  prep = build_default_preprocessor(matcher.taxonomy)
+  assert all(
+    matcher.match(prep.parse(s.category_name, s.name)).status != "matched"
+    for s in barker_streams
   )
-  orig_slot = LineupChannel(
-    chno=277,
-    name="EPG Local Origination",
-    group="General",
-    language="en",
-    gracenote_station_id="27733",
+  sb_barker, _ = run_side_b_cached(
+    barker_streams, matcher=matcher, cache_path=tmp_path / "sb_barker.json"
   )
-  real_slot = LineupChannel(
-    chno=202,
-    name="Local Feed",
-    group="General",
-    language="en",
-    gracenote_station_id="58646",
-  )
-  assert matcher.find_candidates(orig_slot) == []
-  assert matcher.find_candidates(real_slot) == []
+  assert all(e.status != "matched" for e in sb_barker.entries.values())
 
 
 def test_multi_lineup_config_validation_and_account_lineup_persistence(
@@ -520,17 +609,13 @@ pipeline:
   lineups:
     alpha:
       label: "Cable Alpha"
-      backend: "schedules_direct"
       lineup_id: "CAN-0000001-X"
       postal_code: "H3B1A1"
-      numbering_mode: "both"
       collapse_sd_dupes: true
     beta:
       label: "Sat Beta"
-      backend: "schedules_direct"
       lineup_id: "USA-DITV500-X"
       postal_code: "10001"
-      numbering_mode: "hd"
       collapse_sd_dupes: true
       pinned_streams:
         "206.1": 9001
@@ -577,10 +662,11 @@ pipeline:
   with pytest.raises(ValueError):
     mgr.set_account_xtream_lineup("alice", "missing_lineup")
 
-  bad_tvg = tmp_path / "bad_tvg.yaml"
-  bad_tvg.write_text(
+  bad_strict_unknown = tmp_path / "bad_strict_unknown.yaml"
+  bad_strict_unknown.write_text(
     """\
 credentials_file: "credentials.yaml"
+strict: true
 pipeline:
   lineup:
     backend: "tvguide"
@@ -589,7 +675,7 @@ pipeline:
     encoding="utf-8",
   )
   with pytest.raises(ValueError):
-    load_config(bad_tvg, persist_credential_updates=False)
+    load_config(bad_strict_unknown, persist_credential_updates=False)
 
   bad_key = tmp_path / "bad_key.yaml"
   bad_key.write_text(
@@ -598,7 +684,6 @@ credentials_file: "credentials.yaml"
 pipeline:
   lineups:
     "../escape":
-      backend: "yaml"
       lineup_id: "CAN-0000001-X"
 """,
     encoding="utf-8",
@@ -614,7 +699,6 @@ pipeline:
   default_lineup: "nonexistent"
   lineups:
     alpha:
-      backend: "yaml"
       lineup_id: "CAN-0000001-X"
 """,
     encoding="utf-8",
@@ -645,7 +729,6 @@ pipeline:
   default_lineup: "beta"
   lineups:
     beta:
-      backend: "yaml"
       lineup_id: "USA-DITV500-X"
 """,
     encoding="utf-8",
@@ -682,54 +765,82 @@ async def test_multi_lineup_pipeline_runner_v2_shared_probes_and_bundles(
     encoding="utf-8",
   )
 
-  lu_alpha = tmp_path / "alpha.yaml"
-  lu_alpha.write_text(
-    """\
-lineup_id: CAN-0000001-X
-provider: Alpha Cable
-market: Montreal
-postal_prefix: H3B
-channels:
-  - chno: 1108
-    sd_chno: 108
-    name: Shared Sports Network
-    callsign: SHRD
-    tvg_id: SHARED.ca
-    group: Sports
-    language: en
-    regions: [ca]
-    aliases: [Shared Sports Network]
-""",
-    encoding="utf-8",
+  state_dir = tmp_path / "state"
+  write_mock_sd_snapshot(
+    state_dir,
+    make_mock_sd_lineup_payload(
+      lineup_id="CAN-0000001-X",
+      provider="Alpha Cable",
+      market="Montreal",
+      stations=[
+        {
+          "stationID": "id-shared.ca",
+          "name": "Shared Sports Network",
+          "callsign": "SHRD",
+          "broadcastLanguage": ["en"],
+        }
+      ],
+      channel_map=[{"stationID": "id-shared.ca", "channel": "1108"}],
+    ),
   )
-
-  lu_beta = tmp_path / "beta.yaml"
-  lu_beta.write_text(
-    """\
-lineup_id: USA-DITV500-X
-provider: Beta Satellite
-market: Metro
-postal_prefix: "10001"
-channels:
-  - chno: 608
-    name: Shared Sports Network
-    callsign: SHRD
-    tvg_id: SHARED.ca
-    group: Sports
-    language: en
-    regions: [ca, us]
-    aliases: [Shared Sports Network]
-  - chno: 1020601
-    channel_number: "206.1"
-    name: Subchannel News
-    callsign: SUBN
-    tvg_id: SUBNEWS.us
-    group: News
-    language: en
-    regions: [us]
-    aliases: [Subchannel News]
-""",
-    encoding="utf-8",
+  write_mock_sd_snapshot(
+    state_dir,
+    make_mock_sd_lineup_payload(
+      lineup_id="USA-DITV500-X",
+      provider="Beta Satellite",
+      market="Metro",
+      stations=[
+        {
+          "stationID": "id-shared.ca",
+          "name": "Shared Sports Network",
+          "callsign": "SHRD",
+          "broadcastLanguage": ["en"],
+        },
+        {
+          "stationID": "id-subnews.us",
+          "name": "Subchannel News",
+          "callsign": "SUBN",
+          "broadcastLanguage": ["en"],
+        },
+      ],
+      channel_map=[
+        {"stationID": "id-shared.ca", "channel": "608"},
+        {"stationID": "id-subnews.us", "channel": "206.1"},
+      ],
+    ),
+  )
+  iptv_store = IptvOrgStore(
+    make_mini_iptv_org_dir(
+      tmp_path / "iptv_v2",
+      extra_channels=[
+        {
+          "id": "SharedSports.ca",
+          "name": "Shared Sports Network",
+          "country": "CA",
+          "categories": ["sports"],
+        },
+        {
+          "id": "SubchannelNews.us",
+          "name": "Subchannel News",
+          "country": "US",
+          "categories": ["news"],
+        },
+      ],
+      extra_feeds=[
+        {
+          "channel": "SharedSports.ca",
+          "id": "Main",
+          "is_main": True,
+          "languages": ["eng"],
+        },
+        {
+          "channel": "SubchannelNews.us",
+          "id": "Main",
+          "is_main": True,
+          "languages": ["eng"],
+        },
+      ],
+    )
   )
 
   map_path = tmp_path / "state" / "channel_mapping.json"
@@ -827,24 +938,14 @@ pipeline:
   lineups:
     alpha:
       label: "Alpha Cable"
-      backend: "yaml"
       lineup_id: "CAN-0000001-X"
-      file: "{lu_alpha}"
-      numbering_mode: "hd"
       collapse_sd_dupes: true
       pinned_streams:
         1108: 7001
-      iptv_org:
-        enabled: false
     beta:
       label: "Beta Satellite"
-      backend: "yaml"
       lineup_id: "USA-DITV500-X"
-      file: "{lu_beta}"
-      numbering_mode: "hd"
       collapse_sd_dupes: true
-      iptv_org:
-        enabled: false
   epg:
     verify: false
 """,
@@ -853,7 +954,7 @@ pipeline:
 
   cfg = load_config(cfg_path, persist_credential_updates=False)
   validator = _CountingValidator(cfg)
-  runner = PipelineRunner(cfg, validator=validator)
+  runner = PipelineRunner(cfg, validator=validator, iptv_org_store=iptv_store)
   res = await runner.run(PipelineRunOptions(reprobe_all=True))
 
   assert set(res.lineup_runs.keys()) == {"alpha", "beta"}
@@ -1249,11 +1350,9 @@ pipeline:
   lineups:
     cable_a:
       label: "Cable A"
-      backend: "yaml"
       lineup_id: "CAN-0000001-X"
     sat_b:
       label: "Sat B"
-      backend: "yaml"
       lineup_id: "USA-DITV500-X"
   epg:
     verify: false
@@ -1466,23 +1565,94 @@ pipeline:
       await srv.stop()
 
 
+def _multi_lineup_test_matcher(tmp_path: Path, name: str) -> ThreeBandMatcher:
+  iptv_dir = make_mini_iptv_org_dir(
+    tmp_path / name,
+    extra_channels=[
+      {
+        "id": "FX.us",
+        "name": "FX",
+        "country": "US",
+        "categories": ["entertainment"],
+      },
+      {
+        "id": "FX.ca",
+        "name": "FX Canada",
+        "alt_names": ["FX"],
+        "country": "CA",
+        "categories": ["entertainment"],
+      },
+      {
+        "id": "GolfChannel.us",
+        "name": "Golf Channel",
+        "alt_names": ["Golf Channel Canada"],
+        "country": "US",
+        "categories": ["sports"],
+      },
+      {
+        "id": "ParamountNetwork.us",
+        "name": "Paramount Network",
+        "country": "US",
+        "categories": ["entertainment"],
+      },
+      {
+        "id": "History.us",
+        "name": "History",
+        "country": "US",
+        "categories": ["documentary"],
+      },
+      {
+        "id": "TeleQuebec.ca",
+        "name": "Télé-Québec",
+        "alt_names": ["Tele-Quebec"],
+        "country": "CA",
+        "categories": ["general"],
+      },
+    ],
+    extra_feeds=[
+      {"channel": "FX.us", "id": "Main", "is_main": True, "languages": ["eng"]},
+      {"channel": "FX.ca", "id": "Main", "is_main": True, "languages": ["eng"]},
+      {
+        "channel": "GolfChannel.us",
+        "id": "Main",
+        "is_main": True,
+        "languages": ["eng"],
+      },
+      {
+        "channel": "ParamountNetwork.us",
+        "id": "Main",
+        "is_main": True,
+        "languages": ["eng"],
+      },
+      {
+        "channel": "History.us",
+        "id": "Main",
+        "is_main": True,
+        "languages": ["eng"],
+      },
+      {
+        "channel": "TeleQuebec.ca",
+        "id": "Main",
+        "is_main": True,
+        "languages": ["fra"],
+      },
+    ],
+  )
+  return ThreeBandMatcher.from_store(IptvOrgStore(iptv_dir))
+
+
 def test_multi_lineup_independent_matching_and_consensus_overlap(
   tmp_path: Path,
 ) -> None:
-  """Verify 2-stage per-lineup matching, overlap reuse, & self-exclusion fix."""
+  """Verify two-sided multi-lineup join order-invariance and unique merge."""
   cfg = AppConfig(
     project_root=tmp_path,
     state=StateConfig(state_dir=tmp_path / "state"),
     validation=ValidationConfig(max_candidates_per_channel=5),
     lineup=LineupConfig(lineup_id="LU-US"),
   )
+  matcher = _multi_lineup_test_matcher(tmp_path, "iptv_cons")
 
-  # 1 & 2 & 3 & 5 combined cleanly in multi-lineup catalogs:
-  # - US FX (14321) + CA FX Canada (71190) avoid cross-lineup starvation.
-  # - Shared Golf (14899) + separate Golf CA/US share US: GOLF CHANNEL HD.
-  # - Paramount US (2001) & CA (2002) converge on stream 902 across orders.
-  # - Shared TSN/TSN1 (`34313`) strips "tsn 1" while keeping "tsn 2".
-  # - Consensus across 3 lineups outvotes a noisy single-lineup alias.
   lu_us = CableLineup(
     lineup_id="LU-US",
     provider="US Sat",
@@ -1492,42 +1662,38 @@ def test_multi_lineup_independent_matching_and_consensus_overlap(
       LineupChannel(
         chno=248,
         channel_id="14321",
+        gracenote_station_id="14321",
         name="FX",
         group="Entertainment",
         callsign="FX",
         language="en",
-        regions=["us"],
-        aliases=["FX"],
       ),
       LineupChannel(
         chno=218,
         channel_id="14899",
+        gracenote_station_id="14899",
         name="Golf Channel",
         group="Sports",
         callsign="GOLF",
         language="en",
-        regions=["us"],
-        aliases=["Golf Channel"],
       ),
       LineupChannel(
         chno=241,
         channel_id="2001",
+        gracenote_station_id="2001",
         name="Paramount Network",
         group="Entertainment",
         callsign="PARUS",
         language="en",
-        regions=["us"],
-        aliases=["Paramount Network"],
       ),
       LineupChannel(
         chno=290,
         channel_id="3001",
+        gracenote_station_id="3001",
         name="History",
         group="Documentary",
         callsign="HIST",
         language="en",
-        regions=["us"],
-        aliases=["History", "History US"],
       ),
     ],
   )
@@ -1540,64 +1706,47 @@ def test_multi_lineup_independent_matching_and_consensus_overlap(
       LineupChannel(
         chno=1285,
         channel_id="71190",
+        gracenote_station_id="71190",
         name="FX Canada",
         group="Entertainment",
         callsign="FXC",
         language="en",
-        regions=["ca"],
-        aliases=["FX Canada", "FX"],
       ),
       LineupChannel(
         chno=1424,
         channel_id="14899",
+        gracenote_station_id="14899",
         name="Golf Channel Canada",
         group="Sports",
         callsign="GOLF",
         language="en",
-        regions=["ca"],
-        aliases=["Golf Channel", "Golf Channel Canada"],
       ),
       LineupChannel(
         chno=1295,
         channel_id="2002",
+        gracenote_station_id="2002",
         name="Paramount Network",
         group="Entertainment",
         callsign="PARCA",
         language="en",
-        regions=["ca"],
-        aliases=["Paramount Network"],
-      ),
-      LineupChannel(
-        chno=1380,
-        channel_id="34313",
-        name="TSN",
-        group="Sports",
-        callsign="TSN",
-        language="en",
-        regions=["ca"],
-        aliases=["TSN", "TSN1"],
-        exclude=["tsn 1", "tsn 2"],
       ),
       LineupChannel(
         chno=1401,
         channel_id="34313",
+        gracenote_station_id="34313",
         name="TSN1",
         group="Sports",
         callsign="TSN1",
         language="en",
-        regions=["ca"],
-        aliases=["TSN1", "TSN 1"],
-        exclude=["tsn 1", "tsn 2"],
       ),
       LineupChannel(
         chno=1510,
         channel_id="3001",
+        gracenote_station_id="3001",
         name="History",
         group="Documentary",
         callsign="HIST",
         language="en",
-        regions=["ca"],
-        aliases=["History", "History Canada"],
       ),
     ],
   )
@@ -1610,12 +1759,11 @@ def test_multi_lineup_independent_matching_and_consensus_overlap(
       LineupChannel(
         chno=510,
         channel_id="3001",
+        gracenote_station_id="3001",
         name="History",
         group="Documentary",
         callsign="HIST",
         language="en",
-        regions=["ca"],
-        aliases=["History", "H2 History"],
       ),
     ],
   )
@@ -1624,32 +1772,98 @@ def test_multi_lineup_independent_matching_and_consensus_overlap(
     account=XtreamAccountInfo(username="u"),
     categories={},
     streams=[
-      XtreamStream(stream_id=801, name="US: FX HD"),
-      XtreamStream(stream_id=802, name="CA EN: FX HD"),
-      XtreamStream(stream_id=810, name="US: GOLF CHANNEL HD"),
-      XtreamStream(stream_id=811, name="FR: GOLF+ HD"),
-      # 902 has native EPG exact for LU-US PARUS (#1 at ~128) and scores ~72
-      # on LU-CA PARCA, behind native EPG + HD boost over 903 RAW.
+      XtreamStream(stream_id=801, name="US: FX HD", category_name="US"),
+      XtreamStream(
+        stream_id=802, name="CA EN: FX CANADA HD", category_name="CA"
+      ),
+      XtreamStream(
+        stream_id=810, name="US: GOLF CHANNEL HD", category_name="US"
+      ),
+      XtreamStream(stream_id=811, name="FR: GOLF+ HD", category_name="FR"),
       XtreamStream(
         stream_id=902,
         name="US: PARAMOUNT NETWORK HD",
+        category_name="US",
         epg_channel_id="PARUS.us",
       ),
-      XtreamStream(stream_id=903, name="US: PARAMOUNT NETWORK RAW"),
-      XtreamStream(stream_id=920, name="CA EN: TSN 1 HD"),
-      XtreamStream(stream_id=921, name="CA EN: TSN 2 HD"),
-      # Consensus: 930 present in 3 lineups; 931 noisy H2 only on LU-THIRD
-      XtreamStream(stream_id=930, name="US: HISTORY HD"),
-      XtreamStream(stream_id=931, name="US: H2 HISTORY FHD"),
+      XtreamStream(
+        stream_id=903, name="US: PARAMOUNT NETWORK RAW", category_name="US"
+      ),
+      XtreamStream(stream_id=920, name="CA EN: TSN 1 HD", category_name="CA"),
+      XtreamStream(stream_id=921, name="CA EN: TSN 2 HD", category_name="CA"),
+      XtreamStream(stream_id=930, name="US: HISTORY HD", category_name="US"),
+      XtreamStream(
+        stream_id=931, name="US: H2 HISTORY FHD", category_name="US"
+      ),
     ],
   )
 
-  merged_ca = {c.channel_id: c for c in merge_lineups_unique_channels([lu_ca])}
-  assert "tsn 1" not in [e.lower() for e in merged_ca["34313"].exclude]
-  assert "tsn 2" in [e.lower() for e in merged_ca["34313"].exclude]
+  side_a = SideACacheDocument(
+    fingerprint="sa-cons",
+    iptv_org_revision=matcher.revision,
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      "14321": SideACacheEntry(
+        station_id="14321", status="matched", channel_id="FX.us", feed_id="Main"
+      ),
+      "71190": SideACacheEntry(
+        station_id="71190", status="matched", channel_id="FX.ca", feed_id="Main"
+      ),
+      "14899": SideACacheEntry(
+        station_id="14899",
+        status="matched",
+        channel_id="GolfChannel.us",
+        feed_id="Main",
+      ),
+      "2001": SideACacheEntry(
+        station_id="2001",
+        status="matched",
+        channel_id="ParamountNetwork.us",
+        feed_id="Main",
+      ),
+      "2002": SideACacheEntry(
+        station_id="2002",
+        status="matched",
+        channel_id="ParamountNetwork.us",
+        feed_id="Main",
+      ),
+      "34313": SideACacheEntry(
+        station_id="34313",
+        status="matched",
+        channel_id="TSN1.ca",
+        feed_id="Main",
+      ),
+      "3001": SideACacheEntry(
+        station_id="3001",
+        status="matched",
+        channel_id="History.us",
+        feed_id="Main",
+      ),
+    },
+  )
+  side_b, _ = run_side_b_cached(
+    catalog.streams, matcher=matcher, cache_path=tmp_path / "sb_cons.json"
+  )
 
-  doc_ab = reconcile_rough_mapping(None, [lu_us, lu_ca, lu_uk], catalog, cfg)
-  doc_ba = reconcile_rough_mapping(None, [lu_uk, lu_ca, lu_us], catalog, cfg)
+  doc_ab = reconcile_two_sided_mapping(
+    None,
+    [lu_us, lu_ca, lu_uk],
+    catalog,
+    cfg,
+    side_a=side_a,
+    side_b=side_b,
+    matcher=matcher,
+  )
+  doc_ba = reconcile_two_sided_mapping(
+    None,
+    [lu_uk, lu_ca, lu_us],
+    catalog,
+    cfg,
+    side_a=side_a,
+    side_b=side_b,
+    matcher=matcher,
+  )
 
   assert doc_ab.channels["14321"].preferred_stream_id == 801
   assert doc_ab.channels["71190"].preferred_stream_id == 802
@@ -1687,6 +1901,7 @@ def test_multi_lineup_preserves_audio_language_mismatch_fallback(
     ),
     lineup=LineupConfig(lineup_id="LU-QC"),
   )
+  matcher = _multi_lineup_test_matcher(tmp_path, "iptv_aud")
   lu_qc = CableLineup(
     lineup_id="LU-QC",
     provider="Provider QC",
@@ -1696,20 +1911,18 @@ def test_multi_lineup_preserves_audio_language_mismatch_fallback(
       LineupChannel(
         chno=146,
         channel_id="id-tq",
+        gracenote_station_id="id-tq",
         name="Télé-Québec",
         group="General",
         language="fr",
-        regions=["qc", "ca"],
-        aliases=["Télé-Québec", "Tele-Quebec"],
       ),
       LineupChannel(
         chno=147,
         channel_id="id-rdi",
+        gracenote_station_id="id-rdi",
         name="ICI RDI",
         group="News",
         language="fr",
-        regions=["qc", "ca"],
-        aliases=["ICI RDI", "RDI"],
       ),
     ],
   )
@@ -1722,20 +1935,18 @@ def test_multi_lineup_preserves_audio_language_mismatch_fallback(
       LineupChannel(
         chno=246,
         channel_id="id-tq",
+        gracenote_station_id="id-tq",
         name="Télé-Québec",
         group="General",
         language="fr",
-        regions=["on", "ca"],
-        aliases=["Télé-Québec", "Tele-Quebec"],
       ),
       LineupChannel(
         chno=247,
         channel_id="id-rdi",
+        gracenote_station_id="id-rdi",
         name="ICI RDI",
         group="News",
         language="fr",
-        regions=["on", "ca"],
-        aliases=["ICI RDI", "RDI"],
       ),
     ],
   )
@@ -1788,11 +1999,74 @@ def test_multi_lineup_preserves_audio_language_mismatch_fallback(
     ),
   }
 
-  doc = reconcile_rough_mapping(
+  side_a = SideACacheDocument(
+    fingerprint="sa-aud",
+    iptv_org_revision=matcher.revision,
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      "id-tq": SideACacheEntry(
+        station_id="id-tq",
+        status="matched",
+        channel_id="TeleQuebec.ca",
+        feed_id="Main",
+      ),
+      "id-rdi": SideACacheEntry(
+        station_id="id-rdi",
+        status="matched",
+        channel_id="ICIRDI.ca",
+        feed_id="Main",
+      ),
+    },
+  )
+  side_b = SideBCacheDocument(
+    fingerprint="sb-aud",
+    iptv_org_revision=matcher.revision,
+    languages_digest="l1",
+    preprocess_digest="none",
+    overrides_digest="none",
+    entries={
+      ("", "CA FR: TELE QUEBEC"): SideBCacheEntry(
+        category_name="",
+        stream_name="CA FR: TELE QUEBEC",
+        status="matched",
+        channel_id="TeleQuebec.ca",
+        feed_id="Main",
+      ),
+      ("", "CA FR: ICI RDI HD"): SideBCacheEntry(
+        category_name="",
+        stream_name="CA FR: ICI RDI HD",
+        status="matched",
+        channel_id="ICIRDI.ca",
+        feed_id="Main",
+        tech_tags=("HD",),
+      ),
+      ("", "CA FR: ICI RDI"): SideBCacheEntry(
+        category_name="",
+        stream_name="CA FR: ICI RDI",
+        status="matched",
+        channel_id="ICIRDI.ca",
+        feed_id="Main",
+      ),
+      ("", "CA FR: ICI RDI FHD"): SideBCacheEntry(
+        category_name="",
+        stream_name="CA FR: ICI RDI FHD",
+        status="matched",
+        channel_id="ICIRDI.ca",
+        feed_id="Main",
+        tech_tags=("FHD",),
+      ),
+    },
+  )
+
+  doc = reconcile_two_sided_mapping(
     None,
     [lu_qc, lu_on],
     catalog,
     cfg,
+    side_a=side_a,
+    side_b=side_b,
+    matcher=matcher,
     shared_validation=shared_validation,
   )
 

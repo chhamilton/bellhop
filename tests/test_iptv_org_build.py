@@ -19,6 +19,8 @@ from bellhop.pipeline.iptv_org import (
   IptvOrgStore,
   clear_iptv_org_cache,
 )
+from bellhop.pipeline.matching import ThreeBandMatcher
+from bellhop.pipeline.matching.preprocessor import build_default_preprocessor
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BUILD_SCRIPT = REPO_ROOT / "third_party" / "iptv_org" / "build.py"
@@ -297,15 +299,15 @@ def test_real_pinned_iptv_org_bundle_and_local_patches() -> None:
     )
     assert len(rows) == manifest.counts[ds_name]
 
-  res = store.load_index(verify_manifest=True)
-  idx = res.index
-  assert idx.has_id("ICITelevision.ca")
-  assert idx.has_id("SpaceCityHomeNetwork.us")
-  assert idx.has_id("DisneyJr.be")
-  assert idx.has_id("NTV.ca")
-  assert not idx.has_id("NBALeaguePass750.us")
+  matcher = ThreeBandMatcher.from_store(store, verify_manifest=True)
+  assert matcher.has_id("ICITelevision.ca")
+  assert matcher.has_id("SpaceCityHomeNetwork.us")
+  assert matcher.has_id("DisneyJr.be")
+  assert matcher.has_id("NTV.ca")
+  assert not matcher.has_id("NBALeaguePass750.us")
   # Replaced closed channel resolves forward
-  rep = idx.lookup("Hallmark Drama", country="US")
-  assert rep is not None
-  assert rep.channel.channel_id == "HallmarkFamily.us"
-  assert rep.was_replaced is True
+  assert matcher.resolve_canonical("HallmarkDrama.us") == "HallmarkFamily.us"
+  prep = build_default_preprocessor(matcher.taxonomy)
+  rep = matcher.match(prep.parse("US", "Hallmark Drama"))
+  assert rep.status == "matched"
+  assert rep.channel_id == "HallmarkFamily.us"

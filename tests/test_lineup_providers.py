@@ -1,7 +1,4 @@
-"""Tests for the pluggable `LineupProvider` interface and backends.
-
-Covers `SchedulesDirectLineupProvider` and `YamlLineupProvider`.
-"""
+"""Tests for Schedules Direct provider, projection, and SD/HD pairing."""
 
 from __future__ import annotations
 
@@ -12,30 +9,47 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 
+from bellhop.common.text_utils import (
+  callsign_stem,
+  dedupe_casefold,
+  strip_accents,
+  strip_xml_illegal_chars,
+)
 from bellhop.config import (
   AppConfig,
   LineupConfig,
   SchedulesDirectConfig,
   StateConfig,
 )
-from bellhop.pipeline.iptv_org import IptvOrgIndex
+from bellhop.pipeline.iptv_org import IptvOrgStore
+from bellhop.pipeline.lineup_loader import RawSdLineup
 from bellhop.pipeline.lineup_retriever import (
+  GracenoteLineupId,
   LineupRetrieverError,
-  build_default_providers,
-  retrieve_cable_lineup,
-  select_lineup_provider,
+  build_default_provider,
+  retrieve_raw_lineup,
 )
-from bellhop.pipeline.matcher import ChannelMatcher
+from bellhop.pipeline.matching import (
+  SdLineupImporter,
+  SideACacheDocument,
+  ThreeBandMatcher,
+  apply_lineup_filters,
+  join_two_sided_candidates,
+  project_raw_sd_lineup,
+  run_side_a_cached,
+  run_side_b_cached,
+)
+from bellhop.pipeline.matching.two_sided import _raw_clean_simulcast_title
 from bellhop.pipeline.models import XtreamStream
 from bellhop.pipeline.providers import (
-  RawProviderSlot,
   SchedulesDirectLineupProvider,
-  YamlLineupProvider,
   hash_sd_password,
-  normalize_provider_slots,
 )
-from bellhop.pipeline.providers.schedules_direct import (
-  _sd_clean_simulcast_title,
+from tests.conftest import (
+  make_mini_iptv_org_dir,
+  make_mock_sd_lineup_payload,
+  make_test_matcher,
+  write_mock_sd_snapshot,
 )
 from tests.http_mock import MockHttpServer
 
@@ -120,59 +134,93 @@ async def test_schedules_direct_provider_discovery_pairing_and_matching(
       client=client,
     )
 
-    # Retrieve lineup via Phase (1) `retrieve_cable_lineup` + verify SD/HD
-    # pairing & monthly cache
+    # Retrieve raw lineup via Phase (1) `retrieve_raw_lineup` + verify
+    # post-Side-A SD/HD pairing & monthly cache
     cfg = AppConfig(
       project_root=tmp_path,
       lineup=LineupConfig(
-        backend="schedules_direct",
         lineup_id="CAN-0000001-X",
         postal_code="H3B",
       ),
       state=StateConfig(state_dir=Path("state")),
     )
-    res1 = await retrieve_cable_lineup(cfg, providers=[sd])
+    res1 = await retrieve_raw_lineup(cfg, provider=sd)
     assert res1.backend == "schedules_direct"
     assert not res1.from_cache
-    assert res1.lineup.provider == "Bell Fibe TV - Montreal (Digital)"
+    assert res1.raw_lineup.provider == "Bell Fibe TV - Montreal (Digital)"
+
+    iptv_dir = make_mini_iptv_org_dir(
+      tmp_path / "iptv_sd1",
+      extra_channels=[
+        {
+          "id": "RDS2.ca",
+          "name": "RDS2",
+          "alt_names": ["RDS 2", "RDS2 HD (Canada)"],
+          "country": "CA",
+          "categories": ["sports"],
+        }
+      ],
+      extra_feeds=[
+        {
+          "channel": "RDS2.ca",
+          "id": "Main",
+          "name": "Main",
+          "is_main": True,
+          "languages": ["fra"],
+        }
+      ],
+    )
+    matcher = ThreeBandMatcher.from_store(IptvOrgStore(iptv_dir))
+    sa, _ = run_side_a_cached(
+      [res1.raw_lineup], matcher=matcher, cache_path=tmp_path / "sa1.json"
+    )
+    lineup = project_raw_sd_lineup(res1.raw_lineup, side_a=sa, matcher=matcher)
+
     # 5 raw slots (101, 1101, 108, 1108, 1109) paired into 3 unique networks
     # (total_dial_positions=5)!
-    assert len(res1.lineup.channels) == 3
-    assert res1.lineup.total_dial_positions == 5
+    assert len(lineup.channels) == 3
+    assert lineup.total_dial_positions == 5
 
-    ch_by_no = {c.chno: c for c in res1.lineup.channels}
+    ch_by_no = {c.chno: c for c in lineup.channels}
     assert ch_by_no[1101].sd_chno == 101
     assert ch_by_no[1101].language == "fr"
     assert ch_by_no[1108].sd_chno == 108
     assert ch_by_no[1108].group == "Sports (1108–1109)"
-    # Automatic sibling exclusion inferred: RDS (1108) excludes "rds 2" so
-    # RDS2 never bleeds into RDS!
-    assert "rds 2" in ch_by_no[1108].exclude
 
     # Second call reuses monthly snapshot
-    res2 = await retrieve_cable_lineup(cfg, providers=[sd])
+    res2 = await retrieve_raw_lineup(cfg, provider=sd)
     assert res2.from_cache
 
-    # 4. Verify Phase (3) ChannelMatcher matches raw IPTV streams against
-    #    dynamic Gracenote channels
-    matcher = ChannelMatcher(
-      [
-        XtreamStream(
-          stream_id=1,
-          name="CA FR: ICI RADIO-CANADA MONTREAL FHD",
-          epg_channel_id="CBFT.ca",
-        ),
-        XtreamStream(
-          stream_id=2, name="CA FR: RDS 2 FHD", epg_channel_id="RDS2.ca"
-        ),
-        XtreamStream(
-          stream_id=3, name="CA FR: RDS FHD", epg_channel_id="RDS.ca"
-        ),
-      ]
+    # Verify two-sided matching maps raw IPTV streams cleanly against
+    # dynamic Gracenote channels without sibling cross-bleed.
+    raw_streams = [
+      XtreamStream(
+        stream_id=1,
+        name="CA FR: ICI RADIO-CANADA MONTREAL FHD",
+        epg_channel_id="CBFT.ca",
+      ),
+      XtreamStream(
+        stream_id=2, name="CA FR: RDS 2 FHD", epg_channel_id="RDS2.ca"
+      ),
+      XtreamStream(stream_id=3, name="CA FR: RDS FHD", epg_channel_id="RDS.ca"),
+    ]
+    sb, _ = run_side_b_cached(
+      raw_streams, matcher=matcher, cache_path=tmp_path / "sb1.json"
     )
-    assert matcher.find_candidates(ch_by_no[1101])[0].stream.stream_id == 1
-    assert matcher.find_candidates(ch_by_no[1108])[0].stream.stream_id == 3
-    assert matcher.find_candidates(ch_by_no[1109])[0].stream.stream_id == 2
+    joined = join_two_sided_candidates(
+      lineup.channels,
+      raw_streams,
+      side_a=sa,
+      side_b=sb,
+      matcher=matcher,
+      effective_pins={},
+      invalid_by_cid={},
+      globally_invalid_ids=set(),
+      prior_validation={},
+    )
+    assert joined[ch_by_no[1101].channel_id][0].stream.stream_id == 1
+    assert joined[ch_by_no[1108].channel_id][0].stream.stream_id == 3
+    assert joined[ch_by_no[1109].channel_id][0].stream.stream_id == 2
 
 
 @pytest.mark.asyncio
@@ -287,7 +335,6 @@ async def test_schedules_direct_provider_auth_reauth_auto_add_and_retrieval(
     cfg = AppConfig(
       project_root=tmp_path,
       lineup=LineupConfig(
-        backend="schedules_direct",
         lineup_id="CAN-0000002-X",
         postal_code="H3B 1A1",
         schedules_direct=SchedulesDirectConfig(
@@ -301,62 +348,40 @@ async def test_schedules_direct_provider_auth_reauth_auto_add_and_retrieval(
 
     # 1. Lineup retrieval re-authenticates expired token, auto-subscribes
     #    (`PUT /lineups/CAN-0000002-X`), and pairs 108 + 1108
-    res = await retrieve_cable_lineup(cfg, providers=[sd])
+    res = await retrieve_raw_lineup(cfg, provider=sd)
     assert state["token_calls"] == 1
     assert res.backend == "schedules_direct"
     assert state["added_lineup"] is True
-    assert len(res.lineup.channels) == 2
-    assert res.lineup.total_dial_positions == 3
-    rds_ch = next(c for c in res.lineup.channels if c.chno == 1108)
+    matcher = ThreeBandMatcher.from_store(
+      IptvOrgStore(make_mini_iptv_org_dir(tmp_path / "iptv_sd2"))
+    )
+    sa, _ = run_side_a_cached(
+      [res.raw_lineup], matcher=matcher, cache_path=tmp_path / "sa2.json"
+    )
+    lu = project_raw_sd_lineup(res.raw_lineup, side_a=sa, matcher=matcher)
+    assert len(lu.channels) == 2
+    assert lu.total_dial_positions == 3
+    rds_ch = next(c for c in lu.channels if c.chno == 1108)
     assert rds_ch.sd_chno == 108
     assert rds_ch.gracenote_station_id == "64201"
     assert rds_ch.language == "fr"
 
 
-def test_provider_selection_registry_routing(tmp_path: Path) -> None:
-  repo_yaml = (
-    Path(__file__).resolve().parents[1]
-    / "data"
-    / "lineups"
-    / "bell_fibe_montreal.yaml"
-  )
+def test_default_provider_construction_and_lineup_id_validation(
+  tmp_path: Path,
+) -> None:
   cfg = AppConfig(
     project_root=tmp_path,
     lineup=LineupConfig(
-      file=repo_yaml,
+      lineup_id="CAN-0000001-X",
       schedules_direct=SchedulesDirectConfig(username="u", password="p"),
     ),
   )
-  providers = build_default_providers(cfg)
-
+  assert isinstance(build_default_provider(cfg), SchedulesDirectLineupProvider)
+  assert hash_sd_password("secret")
   with pytest.raises(LineupRetrieverError):
-    select_lineup_provider(
-      "TVG-9100000001", backend_hint="auto", providers=providers
-    )
-  assert isinstance(
-    select_lineup_provider(
-      "CAN-0000001-X", backend_hint="auto", providers=providers
-    ),
-    SchedulesDirectLineupProvider,
-  )
-  assert isinstance(
-    select_lineup_provider(
-      "CAN-BELLFIBE-MTL-X", backend_hint="auto", providers=providers
-    ),
-    YamlLineupProvider,
-  )
-  assert isinstance(
-    select_lineup_provider(
-      "CAN-0000002-X", backend_hint="schedules_direct", providers=providers
-    ),
-    SchedulesDirectLineupProvider,
-  )
-  assert isinstance(
-    select_lineup_provider(
-      "SD:USA-NY10001-X", backend_hint="auto", providers=providers
-    ),
-    SchedulesDirectLineupProvider,
-  )
+    GracenoteLineupId.parse("TVG-9100000001")
+  assert GracenoteLineupId.parse("SD:USA-NY10001-X").raw_id == "USA-NY10001-X"
 
 
 @pytest.mark.asyncio
@@ -445,12 +470,12 @@ async def test_schedules_direct_real_world_pairing_and_ota_feed_enrichment(
       )
     return web.Response(status=404)
 
-  iptv_idx = IptvOrgIndex.from_json_payloads(
-    channels_raw=[
+  matcher = make_test_matcher(
+    raw_channels=[
       {
         "id": "IciRadioCanadaTele.ca",
         "name": "ICI Radio-Canada Télé",
-        "alt_names": ["ICI Télé"],
+        "alt_names": ["ICI Télé", "CBFT"],
         "country": "CA",
         "categories": ["general"],
       },
@@ -469,14 +494,31 @@ async def test_schedules_direct_real_world_pairing_and_ota_feed_enrichment(
         "categories": ["animation"],
       },
     ],
-    feeds_raw=[
+    raw_feeds=[
       {
         "channel": "IciRadioCanadaTele.ca",
         "id": "CBFTDT",
         "name": "CBFT-DT",
         "is_main": False,
+        "broadcast_area": ["c/CA"],
         "languages": ["fra"],
-      }
+      },
+      {
+        "channel": "TVASports.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["fra"],
+      },
+      {
+        "channel": "CartoonNetwork.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["eng"],
+      },
     ],
   )
 
@@ -488,17 +530,19 @@ async def test_schedules_direct_real_world_pairing_and_ota_feed_enrichment(
       token_cache_path=tmp_path / "sd_token.json",
       client=client,
     )
-    lu = await sd.retrieve_lineup(
-      "CAN-0000001-X", postal_code="H3B", iptv_org_index=iptv_idx
+    raw_lu = await sd.fetch_raw_lineup("CAN-0000001-X", postal_code="H3B")
+    assert raw_lu.provider == "Bell Fibe TV"
+    assert raw_lu.market == "Montréal (Cable)"
+    sa, _ = run_side_a_cached(
+      [raw_lu], matcher=matcher, cache_path=tmp_path / "sa_pair.json"
     )
-    assert lu.provider == "Bell Fibe TV"
-    assert lu.market == "Montréal (Cable)"
+    lu = project_raw_sd_lineup(raw_lu, side_a=sa, matcher=matcher)
     # All 3 SD/HD pairs (101+1101, 111+1111, 554+1554) cleanly collapsed into 3
     # unique networks!
     assert [c.chno for c in lu.channels] == [1101, 1111, 1554]
     by_no = {c.chno: c for c in lu.channels}
     assert by_no[1101].sd_chno == 101
-    assert by_no[1101].name == "ICI Radio-Canada Télé (CBFT)"
+    assert by_no[1101].name == "CBFT-DT"
     assert by_no[1101].tvg_id == "IciRadioCanadaTele.ca"
     assert by_no[1111].sd_chno == 111
     assert by_no[1554].sd_chno == 554
@@ -508,192 +552,234 @@ async def test_schedules_direct_real_world_pairing_and_ota_feed_enrichment(
 async def test_retrieve_cable_lineup_filters_excluded_channels_post_pairing_without_cache_poisoning(
   tmp_path: Path,
 ) -> None:
-  """Verify cached lineups store unfiltered slots & apply cfg exclusions."""
-  yam_path = tmp_path / "sample.yaml"
-  yam_path.write_text(
-    """\
-lineup_id: "CAN-0000099-X"
-provider: "Pair Provider"
-market: "Test"
-channels:
-  - chno: 101
-    name: "News SD"
-    callsign: "NEWS"
-    group: "News"
-    language: "en"
-  - chno: 1101
-    sd_chno: 101
-    name: "News HD"
-    callsign: "NEWSHD"
-    group: "News"
-    language: "en"
-  - chno: 901
-    name: "Music Lounge"
-    callsign: "MUS"
-    group: "Music & Audio"
-    language: "en"
-""",
-    encoding="utf-8",
+  """Verify cached snapshots stay unfiltered while post filters apply."""
+  state_dir = tmp_path / "state"
+  write_mock_sd_snapshot(
+    state_dir,
+    make_mock_sd_lineup_payload(
+      lineup_id="CAN-0000099-X",
+      provider="Pair Provider",
+      market="Test",
+      stations=[
+        {
+          "stationID": "101",
+          "name": "News SD",
+          "callsign": "NEWS",
+          "broadcastLanguage": ["en"],
+        },
+        {
+          "stationID": "1101",
+          "name": "News HD",
+          "callsign": "NEWSHD",
+          "broadcastLanguage": ["en"],
+          "isHD": True,
+        },
+        {
+          "stationID": "901",
+          "name": "Music Lounge",
+          "callsign": "MUS",
+          "broadcastLanguage": ["en"],
+        },
+      ],
+      channel_map=[
+        {"stationID": "101", "channel": "101"},
+        {"stationID": "1101", "channel": "1101"},
+        {"stationID": "901", "channel": "901"},
+      ],
+    ),
+  )
+  matcher = make_test_matcher(
+    raw_channels=[
+      {
+        "id": "News.ca",
+        "name": "News",
+        "alt_names": ["News SD", "News HD"],
+        "country": "CA",
+        "categories": ["news"],
+      },
+      {
+        "id": "MusicLounge.ca",
+        "name": "Music Lounge",
+        "country": "CA",
+        "categories": ["music"],
+      },
+    ],
+    raw_feeds=[
+      {
+        "channel": "News.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["eng"],
+      },
+      {
+        "channel": "MusicLounge.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["eng"],
+      },
+    ],
   )
 
-  # Run 1 caches unfiltered snapshot while returning filtered channels for cfg1.
+  # Run 1 reads snapshot & excludes paired SD/HD 101+1101 and music 901.
   cfg_excl_music = AppConfig(
     project_root=tmp_path,
-    state=StateConfig(state_dir=tmp_path / "state"),
+    state=StateConfig(state_dir=state_dir),
     lineup=LineupConfig(
-      backend="yaml",
       lineup_id="CAN-0000099-X",
-      file=yam_path,
-      numbering_mode="hd",
+      collapse_sd_dupes=True,
       exclude_audio=True,
       excluded_channels={101},
     ),
   )
-  res1 = await retrieve_cable_lineup(cfg_excl_music)
-  assert [c.chno for c in res1.lineup.channels] == []
+  res1 = await retrieve_raw_lineup(cfg_excl_music)
+  sa1, _ = run_side_a_cached(
+    [res1.raw_lineup], matcher=matcher, cache_path=state_dir / "sa1.json"
+  )
+  proj1 = project_raw_sd_lineup(res1.raw_lineup, side_a=sa1, matcher=matcher)
+  filtered1 = apply_lineup_filters(
+    proj1,
+    excluded_channels=cfg_excl_music.lineup.excluded_channels,
+    exclude_audio=cfg_excl_music.lineup.exclude_audio,
+  )
+  assert [c.chno for c in filtered1.channels] == []
 
-  # Run 2 reads the SAME unfiltered cache -> returns all 3 unfiltered slots.
+  # Run 2 reads the SAME unfiltered snapshot -> uncollapsed & unfiltered has all
+  # 3 channels; collapsing with excluded_channels={101} removes paired HD 1101.
   cfg_unfiltered = AppConfig(
     project_root=tmp_path,
-    state=StateConfig(state_dir=tmp_path / "state"),
+    state=StateConfig(state_dir=state_dir),
     lineup=LineupConfig(
-      backend="yaml",
       lineup_id="CAN-0000099-X",
-      file=yam_path,
-      numbering_mode="hd",
+      collapse_sd_dupes=False,
       exclude_audio=False,
       excluded_channels=set(),
     ),
   )
-  res2 = await retrieve_cable_lineup(cfg_unfiltered)
+  res2 = await retrieve_raw_lineup(cfg_unfiltered)
   assert res2.from_cache is True
-  assert sorted(c.chno for c in res2.lineup.channels) == [101, 901, 1101]
-
-  # Post-pairing `excluded_channels={101}` in `normalize_provider_slots` also
-  # excludes paired HD channel `1101` (`sd_chno=101`).
-  paired_excluded = normalize_provider_slots(
-    [
-      RawProviderSlot(chno=101, raw_name="News SD", callsign="NEWS"),
-      RawProviderSlot(chno=1101, raw_name="News HD", callsign="NEWSHD"),
-    ],
-    excluded_channels={101},
+  proj2 = project_raw_sd_lineup(res2.raw_lineup, side_a=sa1, matcher=matcher)
+  filtered2 = apply_lineup_filters(
+    proj2,
+    excluded_channels=cfg_unfiltered.lineup.excluded_channels,
+    exclude_audio=cfg_unfiltered.lineup.exclude_audio,
   )
-  assert paired_excluded == []
+  assert [(c.chno, c.sd_chno) for c in filtered2.channels] == [
+    (901, None),
+    (1101, 101),
+  ]
+
+  paired_excluded = apply_lineup_filters(
+    proj2,
+    excluded_channels={101},
+    exclude_audio=False,
+  )
+  assert [c.chno for c in paired_excluded.channels] == [901]
 
 
 def test_sd_simulcast_collapse_bounded_pairing_and_same_cid_exclusions() -> (
   None
 ):
-  """Verify same-dial collapse, bounded <2000 pairing, & same-cid exclusion."""
+  """Verify same-dial collapse, bounded <2000 pairing, & simulcast tokens."""
   # Same-dial SD/HD simulcast title normalization strips trailing wrapper nouns.
-  assert _sd_clean_simulcast_title("FYI HD") == _sd_clean_simulcast_title(
+  assert _raw_clean_simulcast_title("FYI HD") == _raw_clean_simulcast_title(
     "FYI Channel"
   )
 
-  # Pass 2 pairing stays `< 2000` so >= 2000 satellite mirrors don't pair <1000.
-  paired = normalize_provider_slots(
-    [
-      RawProviderSlot(chno=250, raw_name="Cineplex Action", callsign="CPACT"),
-      RawProviderSlot(
-        chno=4250, raw_name="Cineplex Action HD", callsign="CPACT"
-      ),
+  matcher = make_test_matcher(
+    raw_channels=[
+      {
+        "id": "CineplexAction.ca",
+        "name": "Cineplex Action",
+        "country": "CA",
+        "categories": ["movies"],
+      },
+      {
+        "id": "TSN.ca",
+        "name": "TSN",
+        "country": "CA",
+        "categories": ["sports"],
+      },
+    ],
+    raw_feeds=[
+      {
+        "channel": "CineplexAction.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["eng"],
+      },
+      {
+        "channel": "TSN.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["eng"],
+      },
     ],
   )
-  by_chno = {c.chno: c for c in paired}
+  empty_sa = SideACacheDocument(
+    fingerprint="",
+    iptv_org_revision="",
+    languages_digest="",
+    overrides_digest="",
+  )
+
+  # Pass 2 pairing stays `< 2000` so >= 2000 satellite mirrors don't pair <1000.
+  raw_bounded = RawSdLineup.from_payload(
+    "CAN-0000001-X",
+    make_mock_sd_lineup_payload(
+      stations=[
+        {"stationID": "250", "name": "Cineplex Action", "callsign": "CPACT"},
+        {
+          "stationID": "4250",
+          "name": "Cineplex Action HD",
+          "callsign": "CPACT",
+          "isHD": True,
+        },
+        {"stationID": "10", "name": "TSN", "callsign": "TSN"},
+        {
+          "stationID": "11",
+          "name": "TSN HD",
+          "callsign": "TSNHD",
+          "isHD": True,
+        },
+      ],
+      channel_map=[
+        {"stationID": "250", "channel": "250"},
+        {"stationID": "4250", "channel": "4250"},
+        {"stationID": "10", "channel": "101"},
+        {"stationID": "11", "channel": "101"},
+      ],
+    ),
+  )
+  lu = project_raw_sd_lineup(raw_bounded, side_a=empty_sa, matcher=matcher)
+  by_chno = {c.chno: c for c in lu.channels}
   assert 250 in by_chno and 4250 in by_chno
   assert by_chno[4250].sd_chno is None
-
-  # Dual-dial channels sharing the same `channel_id` (e.g. TSN 1380 + TSN1 1401)
-  # must not exclude each other's tokens.
-  slots = normalize_provider_slots(
-    [
-      RawProviderSlot(
-        chno=1380,
-        raw_name="TSN",
-        callsign="TSN",
-        station_id="34313",
-      ),
-      RawProviderSlot(
-        chno=1401,
-        raw_name="TSN1",
-        callsign="TSN1",
-        station_id="34313",
-      ),
-      RawProviderSlot(
-        chno=1402,
-        raw_name="TSN2",
-        callsign="TSN2",
-        station_id="34314",
-      ),
-    ],
-  )
-  by_no = {c.chno: c for c in slots}
-  assert "tsn 1" not in [e.lower() for e in by_no[1380].exclude]
-  assert "tsn 2" in [e.lower() for e in by_no[1380].exclude]
+  # Same-dial SD+HD simulcast collapses to the HD feed on dial 101.
+  assert by_chno[101].gracenote_station_id == "11"
 
 
-def test_normalizer_and_iptv_org_alias_safety_guards() -> None:
-  """Block nested acronyms, generic CS tokens, & short closed rebrands."""
-  normed = normalize_provider_slots(
-    [
-      RawProviderSlot(chno=1, raw_name="ATN Music Channel", callsign="ATNMTVI"),
-      RawProviderSlot(
-        chno=2, raw_name="Fanatiz 1", callsign="FAN1", country="USA"
-      ),
-      RawProviderSlot(
-        chno=3, raw_name="ESPNEWS", callsign="ESPNW", country="USA"
-      ),
-      RawProviderSlot(
-        chno=4, raw_name="Télé-Mag", callsign="TELE", language="fr"
-      ),
-      RawProviderSlot(
-        chno=5,
-        raw_name="Living Faith Network",
-        callsign="FAITH",
-        country="USA",
-      ),
-      RawProviderSlot(chno=6, raw_name="Mega Cosmos", callsign="MEGATV"),
-      RawProviderSlot(
-        chno=7,
-        raw_name="Ici Radio-Canada Première",
-        callsign="CJBRRAD",
-        network_name="Société Radio-Canada",
-        language="fr",
-      ),
-      RawProviderSlot(
-        chno=8, raw_name="TV5 Unis", callsign="UNIS", language="fr"
-      ),
-      RawProviderSlot(
-        chno=9, raw_name="Télé-Mag", callsign="TELEHD", language="fr"
-      ),
-      RawProviderSlot(
-        chno=10,
-        raw_name="KIRO 7",
-        callsign="KIRO7SD",
-        country="CAN",
-      ),
-    ],
-    postal_code="H3B",
-    pair_sd_hd=False,
-  )
-  by_no = {c.chno: c for c in normed}
-  assert "AMC" not in by_no[1].aliases
-  assert "F1" not in by_no[2].aliases
-  assert "ESPN" not in by_no[3].aliases
-  assert "TELE" not in by_no[4].aliases
-  assert "FAITH" not in by_no[5].aliases
-  assert "MEGATV" not in by_no[6].aliases
-  assert "ICI Radio-Canada Télé" not in by_no[7].aliases
-  assert "UNIS" in by_no[8].aliases
-  assert "TELEHD" not in by_no[9].aliases
-  assert "TELE" not in by_no[9].aliases
-  assert "KIRO" in by_no[10].aliases
-  assert "seattle" in by_no[10].regions
+def test_text_utils_and_closed_rebrand_safety_guards() -> None:
+  """Cover `text_utils` helpers and closed/replaced short-name guard."""
+  assert callsign_stem(None) == ""
+  assert callsign_stem("  ") == ""
+  assert callsign_stem("CBFT-HD") == "CBFT"
+  assert strip_xml_illegal_chars("") == ""
+  assert strip_accents("ꜰɪꜱʏ ᴿᴬᵂ") == "fisy RAW"
+  assert dedupe_casefold([" RDS ", "rds", "", "RDS  2"]) == ["RDS", "RDS 2"]
 
-  # Short generic active channel (`Star` / `STARBL`) must not map to defunct
-  # closed chain (`Star!.ca -> E!.ca`) or secondary `alt_names` on `E!`.
-  idx = IptvOrgIndex.from_json_payloads(
-    channels_raw=[
+  # Closed short-name channel (`Star.ca -> EEntertainment.ca`) resolves
+  # canonical ID directly, without spuriously binding `"Star"` / `"STARBL"`
+  # to `EEntertainment.ca` via its legacy secondary alias.
+  matcher = make_test_matcher(
+    raw_channels=[
       {
         "id": "Star.ca",
         "name": "Star!",
@@ -705,162 +791,25 @@ def test_normalizer_and_iptv_org_alias_safety_guards() -> None:
       {
         "id": "EEntertainment.ca",
         "name": "E!",
-        "alt_names": ["Entertainment", "Star!"],
+        "alt_names": ["Entertainment"],
         "country": "CA",
+        "categories": ["entertainment"],
       },
     ],
-    feeds_raw=[],
-  )
-  assert idx.lookup("Star", callsign="STARBL", country="CA") is None
-
-
-def test_normalizer_and_text_utils_edge_cases() -> None:
-  """Cover normalizer parens, Pacific suffixes, markets, pairing, & text."""
-  from bellhop.common.text_utils import (
-    callsign_stem,
-    dedupe_casefold,
-    strip_accents,
-    strip_xml_illegal_chars,
-  )
-
-  # text_utils helpers (empty guards, small-cap folding, dedupe)
-  assert callsign_stem(None) == ""
-  assert callsign_stem("  ") == ""
-  assert callsign_stem("CBFT-HD") == "CBFT"
-  assert strip_xml_illegal_chars("") == ""
-  assert strip_accents("ꜰɪꜱʏ ᴿᴬᵂ") == "fisy RAW"
-  assert dedupe_casefold([" RDS ", "rds", "", "RDS  2"]) == ["RDS", "RDS 2"]
-
-  slots = normalize_provider_slots(
-    [
-      RawProviderSlot(chno=0, raw_name="Skipped Zero"),
-      RawProviderSlot(chno=1, raw_name="CTV (Toronto)", callsign="CFTO"),
-      RawProviderSlot(chno=2, raw_name="CHCH (Independent)", callsign="CHCH"),
-      RawProviderSlot(chno=3, raw_name="TSN Pacific", callsign="TSNHDP"),
-      RawProviderSlot(chno=4, raw_name="HBO West", callsign="HBO-W"),
-      RawProviderSlot(chno=5, raw_name="TMC", callsign="TMCW"),
-      RawProviderSlot(chno=6, raw_name="TSN", callsign="TSNHW"),
-      RawProviderSlot(
-        chno=7, raw_name="DIRECTV Lifetime", callsign="LIFE", country="USA"
-      ),
-      RawProviderSlot(
-        chno=8, raw_name="DIRECTV Cinema", callsign="DTVC", country="USA"
-      ),
-      RawProviderSlot(
-        chno=9, raw_name="5Starmax East", callsign="5MAX", country="USA"
-      ),
-      RawProviderSlot(
-        chno=10,
-        raw_name="Historia - Canal Histoire",
-        callsign="HIST",
-        language="fr",
-      ),
-      RawProviderSlot(
-        chno=11, raw_name="The Movie Channel", callsign="TMC", country="USA"
-      ),
-      RawProviderSlot(
-        chno=12, raw_name="Oxygen True Crime", callsign="OXYG", country="USA"
-      ),
-      RawProviderSlot(
-        chno=13, raw_name="SHO 2", callsign="SHO2", country="USA"
-      ),
-      RawProviderSlot(
-        chno=14,
-        raw_name="WNBC-DT",
-        callsign="WNBC-DT",
-        network_name="National Broadcasting Company",
-        country="USA",
-      ),
-      RawProviderSlot(chno=15, raw_name="FX", callsign="FX", country="USA"),
-      RawProviderSlot(
-        chno=16, raw_name="Bravo East", callsign="BRAVO", country="USA"
-      ),
-      RawProviderSlot(
-        chno=17,
-        raw_name="Home & Garden Television",
-        callsign="HGTV",
-        country="USA",
-      ),
-      RawProviderSlot(
-        chno=18,
-        raw_name="World Fishing Network Plus",
-        callsign="WFNP",
-        country="USA",
-      ),
-      RawProviderSlot(
-        chno=19, raw_name="Rai Italia", callsign="RAI", language="it"
-      ),
-      RawProviderSlot(
-        chno=20, raw_name="Univision", callsign="UNI", country="USA"
-      ),
-      RawProviderSlot(chno=21, raw_name="TSN East", callsign="TSNE"),
-      RawProviderSlot(
-        chno=22, raw_name="Local US", callsign="KBOI", country="USA"
-      ),
-      RawProviderSlot(
-        chno=23, raw_name="UK Sample", callsign="UKS", country="GBR"
-      ),
-      RawProviderSlot(chno=25, raw_name="TSN", callsign="TSN"),
-      RawProviderSlot(chno=525, raw_name="TSN HD", callsign="TSNHD"),
-      RawProviderSlot(chno=505, raw_name="Weather Network", callsign="CWM"),
-      RawProviderSlot(
-        chno=1505,
-        raw_name="The Weather Network Canada HD",
-        callsign="TWN",
-      ),
+    raw_feeds=[
+      {
+        "channel": "EEntertainment.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["eng"],
+      },
     ],
-    postal_code="K1A",
-    market="Ottawa, ON",
   )
-  by_no = {c.chno: c for c in slots}
-  assert 0 not in by_no
-  assert "CTV Toronto" in by_no[1].aliases
-  assert "Toronto" not in by_no[1].aliases
-  assert "Independent" in by_no[2].aliases
-  assert "CHCH Independent" in by_no[2].aliases
-  assert "west" in by_no[3].regions
-  assert "west" in by_no[4].regions
-  assert "TMC" in by_no[5].aliases and "west" in by_no[5].regions
-  assert "TSN" in by_no[6].aliases and "west" in by_no[6].regions
-  assert "Lifetime" in by_no[7].aliases
-  assert "Cinema" not in by_no[8].aliases
-  assert "Starmax East" in by_no[9].aliases
-  assert "Historia" in by_no[10].aliases
-  assert "TMC" in by_no[11].aliases
-  assert "Oxygen" in by_no[12].aliases
-  assert "Showtime 2" in by_no[13].aliases
-  assert by_no[14].name == "NBC (WNBC)"
-  assert "NBC WNBC" in by_no[14].aliases
-  assert "FX" in by_no[15].aliases
-  assert "BRAVO" not in by_no[16].aliases
-  assert "HGTV" in by_no[17].aliases
-  assert "WFN Plus" in by_no[18].aliases
-  assert by_no[19].language == "it"
-  assert by_no[20].language == "es"
-  assert "ottawa" not in by_no[21].regions
-  assert "ottawa" not in by_no[22].regions
-  assert "gb" in by_no[23].regions
-  assert by_no[525].sd_chno == 25
-  assert by_no[1505].sd_chno == 505
-
-  # Headend regional inference across Calgary, Burlington VT, and Chicago IL
-  cal = normalize_provider_slots(
-    [RawProviderSlot(chno=1, raw_name="Local Cable", country="CAN")],
-    postal_code="T2P",
-    market="Calgary, AB",
-  )[0]
-  assert {"calgary", "ab", "west"} <= set(cal.regions)
-
-  vt = normalize_provider_slots(
-    [RawProviderSlot(chno=1, raw_name="Local Cable", country="USA")],
-    postal_code="05602",
-    market="Burlington, VT",
-  )[0]
-  assert {"burlington", "vt", "us"} <= set(vt.regions)
-
-  chi = normalize_provider_slots(
-    [RawProviderSlot(chno=1, raw_name="Local Cable", country="USA")],
-    postal_code="60601",
-    market="Chicago, IL",
-  )[0]
-  assert {"chicago", "il", "us"} <= set(chi.regions)
+  assert matcher.resolve_canonical("Star.ca") == "EEntertainment.ca"
+  imp = SdLineupImporter("CAN-0000001-X", matcher.taxonomy)
+  res = matcher.match(
+    imp.parse({"stationID": "9", "name": "Star", "callsign": "STARBL"})
+  )
+  assert res.status != "matched"

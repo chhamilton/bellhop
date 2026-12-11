@@ -1,0 +1,27 @@
+version: 1
+language: eng
+name: English
+default_countries:
+  - US
+  - CA
+  - UK
+  - AU
+  - NZ
+  - IE
+  - ZA
+  - SG
+  - PH
+  - IN
+default_regions:
+  - NORAM
+leading_articles:
+  - "the"
+leading_media_nouns: []
+trailing_media_nouns:
+  - "TV"
+  - "Channel"
+  - "Network"
+  - "HDTV"
+  - "Television"
+  - "Broadcasting"
+  - "Cable"

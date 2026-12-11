@@ -17,7 +17,12 @@ from bellhop.pipeline.runner import (
   parse_refresh_targets,
   resolve_active_phases,
 )
-from tests.conftest import TEST_PASSWORD_HASH
+from tests.conftest import (
+  TEST_PASSWORD_HASH,
+  make_mock_sd_lineup_payload,
+  make_test_matcher,
+  write_mock_sd_snapshot,
+)
 
 
 def test_phase_and_refresh_parsing() -> None:
@@ -50,25 +55,30 @@ def test_dry_run_writes_nothing_and_selective_phases_compose(
     ),
     encoding="utf-8",
   )
-  mini_lineup = tmp_path / "lineup.yaml"
-  mini_lineup.write_text(
-    """\
-lineup_id: CAN-BELLFIBE-MTL-X
-provider: Bell Fibe TV
-market: Montréal, QC
-postal_prefix: H3B
-channels:
-  - chno: 1108
-    sd_chno: 108
-    name: RDS
-    callsign: RDS
-    tvg_id: RDS.ca
-    group: Sports
-    language: fr
-    regions: [qc, ca]
-    aliases: [RDS]
-""",
-    encoding="utf-8",
+  state_dir = tmp_path / "state"
+  out_report = tmp_path / "output" / "report.json"
+  out_xtream = tmp_path / "output" / "xtream"
+  write_mock_sd_snapshot(
+    state_dir,
+    make_mock_sd_lineup_payload(
+      lineup_id="CAN-0000001-X",
+      provider="Sample Fiber TV",
+      market="Montréal, QC",
+      postal_prefix="H3B",
+      stations=[
+        {
+          "stationID": "10108",
+          "name": "RDS",
+          "callsign": "RDS",
+          "affiliate": "RDS",
+          "broadcastLanguage": ["fr"],
+        }
+      ],
+      channel_map=[
+        {"stationID": "10108", "channel": "108"},
+        {"stationID": "10108", "channel": "1108"},
+      ],
+    ),
   )
 
   creds_path = tmp_path / "credentials.yaml"
@@ -86,10 +96,6 @@ accounts:
     encoding="utf-8",
   )
 
-  state_dir = tmp_path / "state"
-  out_report = tmp_path / "output" / "report.json"
-  out_xtream = tmp_path / "output" / "xtream"
-
   cache_dir = tmp_path / "cache"
   cfg_path = tmp_path / "config.yaml"
   cfg_path.write_text(
@@ -98,7 +104,6 @@ credentials_file: "{creds_path}"
 paths:
   cache_dir: "{cache_dir}"
   state_dir: "{state_dir}"
-  lineup_file: "{mini_lineup}"
   seed_json: "{seed_catalog}"
   report_path: "{out_report}"
   xtream_output_dir: "{out_xtream}"
@@ -106,7 +111,7 @@ upstream_xtream:
   server_url: "http://panel.example"
 pipeline:
   lineup:
-    lineup_id: "CAN-BELLFIBE-MTL-X"
+    lineup_id: "CAN-0000001-X"
     collapse_sd_dupes: true
   validation:
     enabled: true
@@ -237,24 +242,24 @@ async def test_expired_account_auto_skips_validate_and_completes_matching_and_ex
   try:
     port = int(runner_srv.addresses[0][1])
 
-    mini_lineup = tmp_path / "lineup.yaml"
-    mini_lineup.write_text(
-      """\
-lineup_id: CAN-BELLFIBE-MTL-X
-provider: Bell Fibe TV
-market: Montréal, QC
-postal_prefix: H3B
-channels:
-  - chno: 552
-    name: YTV
-    callsign: YTV
-    tvg_id: YTV.ca
-    group: Kids
-    language: en
-    regions: [ca]
-    aliases: [YTV]
-""",
-      encoding="utf-8",
+    state_dir = tmp_path / "state"
+    write_mock_sd_snapshot(
+      state_dir,
+      make_mock_sd_lineup_payload(
+        lineup_id="CAN-0000001-X",
+        provider="Sample Fiber TV",
+        market="Montréal, QC",
+        postal_prefix="H3B",
+        stations=[
+          {
+            "stationID": "10552",
+            "name": "YTV",
+            "callsign": "YTV",
+            "broadcastLanguage": ["en"],
+          }
+        ],
+        channel_map=[{"stationID": "10552", "channel": "552"}],
+      ),
     )
     creds_path = tmp_path / "credentials.yaml"
     creds_path.write_text(
@@ -270,7 +275,6 @@ accounts:
 """,
       encoding="utf-8",
     )
-    state_dir = tmp_path / "state"
     out_report = tmp_path / "output" / "report.json"
     out_xtream = tmp_path / "output" / "xtream" / "get_live_streams.json"
     cfg_path = tmp_path / "config.yaml"
@@ -280,14 +284,13 @@ credentials_file: "{creds_path}"
 paths:
   state_dir: "{state_dir}"
   cache_dir: "{tmp_path / "cache"}"
-  lineup_file: "{mini_lineup}"
   report_path: "{out_report}"
   xtream_output_dir: "{tmp_path / "output" / "xtream"}"
 upstream_xtream:
   server_url: "http://127.0.0.1:{port}"
 pipeline:
   lineup:
-    lineup_id: "CAN-BELLFIBE-MTL-X"
+    lineup_id: "CAN-0000001-X"
   validation:
     enabled: true
   epg:
@@ -325,10 +328,10 @@ pipeline:
     saved = json.loads((state_dir / "channel_mapping.json").read_text())
     assert saved["schema_version"] == 2
     assert (
-      saved["channels"]["id-ytv.ca"]["candidates"][0]["validation_status"]
+      saved["channels"]["10552"]["candidates"][0]["validation_status"]
       == "unvalidated"
     )
-    assert saved["channels"]["id-ytv.ca"]["preferred_stream_id"] == 501
+    assert saved["channels"]["10552"]["preferred_stream_id"] == 501
   finally:
     await runner_srv.cleanup()
 
@@ -367,31 +370,34 @@ def test_cli_non_quiet_panels_dry_run_export_and_empty_phases(
     ),
     encoding="utf-8",
   )
-  mini_lineup = tmp_path / "lineup.yaml"
-  mini_lineup.write_text(
-    """\
-lineup_id: CAN-BELLFIBE-MTL-X
-provider: Bell Fibe TV
-market: Montréal, QC
-postal_prefix: H3B
-channels:
-  - chno: 1108
-    sd_chno: 108
-    name: RDS
-    callsign: RDS
-    tvg_id: RDS.ca
-    group: Sports
-    language: fr
-    regions: [qc, ca]
-    aliases: [RDS]
-""",
-    encoding="utf-8",
+  state_dir = tmp_path / "state"
+  write_mock_sd_snapshot(
+    state_dir,
+    make_mock_sd_lineup_payload(
+      lineup_id="CAN-0000001-X",
+      provider="Sample Fiber TV",
+      market="Montréal, QC",
+      postal_prefix="H3B",
+      stations=[
+        {
+          "stationID": "10108",
+          "name": "RDS",
+          "callsign": "RDS",
+          "affiliate": "RDS",
+          "broadcastLanguage": ["fr"],
+        }
+      ],
+      channel_map=[
+        {"stationID": "10108", "channel": "108"},
+        {"stationID": "10108", "channel": "1108"},
+      ],
+    ),
   )
   xml_local = tmp_path / "guide.xml"
   xml_local.write_text(
     '<?xml version="1.0" encoding="UTF-8"?>\n'
     "<tv>\n"
-    '  <programme start="20990101000000 +0000" stop="20990101010000 +0000" channel="RDS.ca">\n'
+    '  <programme start="20990101000000 +0000" stop="20990101010000 +0000" channel="sd.10108">\n'
     "    <title>Hockey Canadiens</title>\n"
     "  </programme>\n"
     "</tv>\n",
@@ -417,8 +423,7 @@ accounts:
 credentials_file: "{creds_path}"
 paths:
   cache_dir: "{tmp_path / "cache"}"
-  state_dir: "{tmp_path / "state"}"
-  lineup_file: "{mini_lineup}"
+  state_dir: "{state_dir}"
   seed_json: "{seed_catalog}"
   report_path: "{tmp_path / "output" / "report.json"}"
   xtream_output_dir: "{tmp_path / "output" / "xtream"}"
@@ -427,9 +432,8 @@ upstream_xtream:
   server_url: "http://panel.example"
 pipeline:
   lineup:
-    lineup_id: "CAN-BELLFIBE-MTL-X"
+    lineup_id: "CAN-0000001-X"
     collapse_sd_dupes: false
-    numbering_mode: "both"
   validation:
     enabled: true
   epg:
@@ -444,13 +448,14 @@ pipeline:
   dry_out = buf.getvalue()
   assert "lineup: Retrieving lineups" in dry_out
   assert "catalog: Fetching IPTV catalog" in dry_out
-  assert "match: Indexing catalog streams" in dry_out
-  assert "match: Matching channels" in dry_out
+  assert "match: Matching SD lineups (Side A)" in dry_out
+  assert "match: Matching provider catalog (Side B)" in dry_out
+  assert "match: Joining SD & IPTV matches" in dry_out
   assert "Phase (1) — Lineup Retrieval" in dry_out
   assert "Phase (2) — IPTV Catalog Fetch" in dry_out
-  assert "Phase (3) — Rough Channel Matcher" in dry_out
+  assert "Phase (3) — Two-Sided Channel Matcher" in dry_out
   assert "Dry-Run Mode" in dry_out
-  assert "Bell Fibe TV (Montréal, QC)" in dry_out
+  assert "Sample Fiber TV (Montréal, QC)" in dry_out
 
   # 1b. `--quiet` suppresses both progress output and summary panels
   buf.truncate(0)
@@ -618,13 +623,17 @@ async def test_pipeline_progress_events_for_grouping_matching_and_validation(
   import aiohttp
 
   from bellhop.pipeline.dial_grouping import assign_dial_contiguous_groups
-  from bellhop.pipeline.lineup_loader import CableLineup
+  from bellhop.pipeline.lineup_loader import RawSdLineup
   from bellhop.pipeline.mapping_state import (
     MappingDocument,
-    reconcile_rough_mapping,
+    reconcile_two_sided_mapping,
     validate_mapping_candidates,
   )
-  from bellhop.pipeline.matcher import ChannelMatcher
+  from bellhop.pipeline.matching import (
+    project_raw_sd_lineup,
+    run_side_a_cached,
+    run_side_b_cached,
+  )
   from bellhop.pipeline.models import (
     LineupChannel,
     PipelineProgressEvent,
@@ -675,7 +684,55 @@ async def test_pipeline_progress_events_for_grouping_matching_and_validation(
   assert group_events[-1].finished is True
   assert group_events[-1].completed == len(sample_specs)
 
-  # 2. Indexing & matching emit monotonic progress in single and multi modes.
+  # 2. Side A/B & two-sided join emit monotonic progress in single & multi modes
+  matcher = make_test_matcher(
+    raw_channels=[
+      {
+        "id": "RDS.ca",
+        "name": "RDS",
+        "country": "CA",
+        "categories": ["sports"],
+      },
+      {
+        "id": "CNN.us",
+        "name": "CNN",
+        "country": "US",
+        "categories": ["news"],
+      },
+      {
+        "id": "TSN1.ca",
+        "name": "TSN1",
+        "country": "CA",
+        "categories": ["sports"],
+      },
+    ],
+    raw_feeds=[
+      {
+        "channel": "RDS.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["fra"],
+      },
+      {
+        "channel": "CNN.us",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/US"],
+        "languages": ["eng"],
+      },
+      {
+        "channel": "TSN1.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["eng"],
+      },
+    ],
+  )
   streams = [
     XtreamStream(stream_id=101, name="CA FR: RDS FHD", epg_channel_id="RDS.ca"),
     XtreamStream(
@@ -683,13 +740,18 @@ async def test_pipeline_progress_events_for_grouping_matching_and_validation(
     ),
     XtreamStream(stream_id=103, name="US: CNN FHD", epg_channel_id="CNN.us"),
   ]
-  idx_steps: list[tuple[int, int]] = []
-  matcher = ChannelMatcher(
-    streams, on_progress=lambda d, t: idx_steps.append((d, t))
+  sb_events: list[PipelineProgressEvent] = []
+  sb, sb_recomputed = run_side_b_cached(
+    streams,
+    matcher=matcher,
+    cache_path=tmp_path / "cache" / "sb.json",
+    on_progress=sb_events.append,
   )
-  assert idx_steps[0] == (0, 3)
-  assert idx_steps[-1] == (3, 3)
-  assert [d for d, _ in idx_steps] == sorted(d for d, _ in idx_steps)
+  assert sb_recomputed is True
+  assert sb_events[0].stage == "match"
+  assert sb_events[0].completed == 0
+  assert sb_events[-1].finished is True
+  assert sb_events[-1].completed == sb_events[-1].total == 3
 
   creds = tmp_path / "creds.yaml"
   creds.write_text(
@@ -726,61 +788,63 @@ upstream_xtream:
     streams=streams,
   )
 
-  lu_a = CableLineup(
-    provider="Lineup A",
-    market="Montreal",
-    postal_prefix="H3B",
-    lineup_id="CAN-A-X",
-    channels=[
-      LineupChannel(
-        chno=1108,
-        name="RDS",
-        group="Sports",
-        language="fr",
-        gracenote_station_id="58592",
-        aliases=["RDS"],
-      ),
-      LineupChannel(
-        chno=1500,
-        name="CNN",
-        group="News",
-        language="en",
-        gracenote_station_id="58646",
-        aliases=["CNN"],
-      ),
-    ],
+  raw_a = RawSdLineup.from_payload(
+    "CAN-A-X",
+    make_mock_sd_lineup_payload(
+      lineup_id="CAN-A-X",
+      provider="Lineup A",
+      market="Montreal",
+      postal_prefix="H3B",
+      stations=[
+        {"stationID": "58592", "name": "RDS", "broadcastLanguage": ["fr"]},
+        {"stationID": "58646", "name": "CNN", "broadcastLanguage": ["en"]},
+      ],
+      channel_map=[
+        {"stationID": "58592", "channel": "1108"},
+        {"stationID": "58646", "channel": "1500"},
+      ],
+    ),
   )
-  lu_b = CableLineup(
-    provider="Lineup B",
-    market="Toronto",
-    postal_prefix="M5V",
-    lineup_id="CAN-B-X",
-    channels=[
-      LineupChannel(
-        chno=500,
-        name="CNN",
-        group="News",
-        language="en",
-        gracenote_station_id="58646",
-        aliases=["CNN"],
-      ),
-      LineupChannel(
-        chno=401,
-        name="TSN1",
-        group="Sports",
-        language="en",
-        gracenote_station_id="58600",
-        aliases=["TSN1"],
-      ),
-    ],
+  raw_b = RawSdLineup.from_payload(
+    "CAN-B-X",
+    make_mock_sd_lineup_payload(
+      lineup_id="CAN-B-X",
+      provider="Lineup B",
+      market="Toronto",
+      postal_prefix="M5V",
+      stations=[
+        {"stationID": "58646", "name": "CNN", "broadcastLanguage": ["en"]},
+        {"stationID": "58600", "name": "TSN1", "broadcastLanguage": ["en"]},
+      ],
+      channel_map=[
+        {"stationID": "58646", "channel": "500"},
+        {"stationID": "58600", "channel": "401"},
+      ],
+    ),
   )
+  sa_events: list[PipelineProgressEvent] = []
+  sa, sa_recomputed = run_side_a_cached(
+    [raw_a, raw_b],
+    matcher=matcher,
+    cache_path=tmp_path / "cache" / "sa.json",
+    on_progress=sa_events.append,
+  )
+  assert sa_recomputed is True
+  assert sa_events[0].stage == "match"
+  assert sa_events[-1].finished is True
+  assert sa_events[-1].completed == sa_events[-1].total == 3
+
+  lu_a = project_raw_sd_lineup(raw_a, side_a=sa, matcher=matcher)
+  lu_b = project_raw_sd_lineup(raw_b, side_a=sa, matcher=matcher)
 
   single_events: list[PipelineProgressEvent] = []
-  reconcile_rough_mapping(
+  reconcile_two_sided_mapping(
     None,
     lu_a,
     catalog,
     cfg,
+    side_a=sa,
+    side_b=sb,
     matcher=matcher,
     on_progress=single_events.append,
   )
@@ -790,20 +854,22 @@ upstream_xtream:
   assert single_events[-1].completed == single_events[-1].total == 2
 
   multi_events: list[PipelineProgressEvent] = []
-  doc = reconcile_rough_mapping(
+  doc = reconcile_two_sided_mapping(
     None,
     [lu_a, lu_b],
     catalog,
     cfg,
+    side_a=sa,
+    side_b=sb,
     matcher=matcher,
     on_progress=multi_events.append,
   )
   assert multi_events[0].completed == 0
-  assert multi_events[0].total == 4
+  assert multi_events[0].total == 3
   m_vals = [ev.completed for ev in multi_events if ev.completed is not None]
   assert m_vals == sorted(m_vals)
   assert multi_events[-1].finished is True
-  assert multi_events[-1].completed == 4
+  assert multi_events[-1].completed == 3
   assert "3/3 matched" in multi_events[-1].detail
 
   # 3. Validation emits start, probing, OK/OK(lang)/FAIL results, & finishes.

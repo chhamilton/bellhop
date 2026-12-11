@@ -1,0 +1,33 @@
+version: 1
+language: fra
+name: French
+# Keep CA out of default_countries so un-languaged English Canadian queries never
+# trigger French stripping; French Canadian entries carry explicit lang="fra".
+default_countries:
+  - FR
+  - BE
+  - CH
+default_regions: []
+leading_articles:
+  - "le"
+  - "la"
+  - "les"
+  - "l'"
+leading_media_nouns:
+  - "canal"
+  - "chaîne"
+  - "chaine"
+  - "télé"
+  - "tele"
+trailing_media_nouns:
+  - "TV"
+  - "Télé"
+  - "Tele"
+  - "Télévision"
+  - "Television"
+  - "Chaîne"
+  - "Chaine"
+  - "Canal"
+  - "Channel"
+  - "Network"
+  - "HDTV"

@@ -24,14 +24,11 @@ from bellhop.config.load import (
 )
 from bellhop.config.manager import ConfigManager
 from bellhop.config.model import (
-  DEFAULT_BELL_FIBE_MTL_LINEUP_ID,
   DEFAULT_SD_BASE_URL,
   LINEUP_KEY_RE,
-  VALID_LINEUP_BACKENDS,
   AppConfig,
   EmailConfig,
   EpgConfig,
-  IptvOrgConfig,
   LineupConfig,
   OutputConfig,
   SchedulesDirectConfig,
@@ -44,7 +41,6 @@ from bellhop.config.model import (
 )
 
 __all__ = [
-  "DEFAULT_BELL_FIBE_MTL_LINEUP_ID",
   "DEFAULT_SD_BASE_URL",
   "DEFAULT_SMTP_HOST",
   "DEFAULT_SMTP_PORT",
@@ -52,12 +48,10 @@ __all__ = [
   "LINEUP_KEY_RE",
   "STREAM_CREDENTIAL_ALPHABET",
   "STREAM_CREDENTIAL_LENGTH",
-  "VALID_LINEUP_BACKENDS",
   "AppConfig",
   "ConfigManager",
   "EmailConfig",
   "EpgConfig",
-  "IptvOrgConfig",
   "LineupConfig",
   "LoggingConfig",
   "OutputConfig",

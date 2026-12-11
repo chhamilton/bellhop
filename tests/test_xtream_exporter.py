@@ -17,10 +17,18 @@ from bellhop.config import (
   OutputConfig,
   XtreamConfig,
 )
+from bellhop.pipeline.iptv_org import IptvOrgStore
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.mapping_state import (
   mapping_document_to_mapped_channels,
-  reconcile_rough_mapping,
+  reconcile_two_sided_mapping,
+)
+from bellhop.pipeline.matching import (
+  SideACacheDocument,
+  SideACacheEntry,
+  SideBCacheDocument,
+  SideBCacheEntry,
+  ThreeBandMatcher,
 )
 from bellhop.pipeline.models import (
   LineupChannel,
@@ -29,7 +37,13 @@ from bellhop.pipeline.models import (
 )
 from bellhop.pipeline.xtream_exporter import export_xtream_playlist_and_guide
 from bellhop.xtream import XtreamCatalog, load_catalog_from_json
-from tests.conftest import TEST_PASSWORD_HASH, make_test_account
+from tests.conftest import (
+  TEST_PASSWORD_HASH,
+  make_mini_iptv_org_dir,
+  make_mock_sd_lineup_payload,
+  make_test_account,
+  write_mock_sd_snapshot,
+)
 from tests.http_mock import MockHttpServer
 
 SAMPLE_XMLTV = """\
@@ -57,7 +71,8 @@ def _sample_lineup_and_catalog() -> tuple[CableLineup, XtreamCatalog]:
         sd_chno=101,
         name="ICI Radio-Canada Télé (Montréal)",
         callsign="CBFT-DT",
-        tvg_id="CBFT.ca",
+        tvg_id="ICITeleMontreal.ca",
+        gracenote_station_id="10101",
         logo="https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/ici-tele-ca.png",
         group="Francophone — Généraliste (Montréal)",
         language="fr",
@@ -70,6 +85,7 @@ def _sample_lineup_and_catalog() -> tuple[CableLineup, XtreamCatalog]:
         name="RDS",
         callsign="RDS",
         tvg_id="RDS.ca",
+        gracenote_station_id="10108",
         logo="https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/rds-ca.png",
         group="Sports",
         language="fr",
@@ -90,7 +106,7 @@ def _sample_lineup_and_catalog() -> tuple[CableLineup, XtreamCatalog]:
     streams=[
       XtreamStream(
         stream_id=410101,
-        name="CA FR: ICI MONTREAL ᶠᴴᴰ",
+        name="CA FR: ICI RADIO-CANADA MONTREAL ᶠᴴᴰ",
         category_id="99",
         category_name="CA| FR RAW",
         stream_icon="http://raw-provider.example/ugly_icon_1.png",
@@ -145,15 +161,70 @@ async def test_phase6_xtream_export_collapsed_hd_and_passthrough_epg(
       stream_format="ts",
     ),
     lineup=LineupConfig(
-      lineup_id="CAN-BELLFIBE-MTL-X",
-      numbering_mode="hd",
+      lineup_id="CAN-0000001-X",
       collapse_sd_dupes=True,
     ),
     epg=EpgConfig(verify=True),
     output=OutputConfig(xtream_dir=Path("output/xtream")),
   )
 
-  doc = reconcile_rough_mapping(None, lineup, catalog, cfg)
+  iptv_dir = make_mini_iptv_org_dir(tmp_path / "iptv_org")
+  matcher = ThreeBandMatcher.from_store(IptvOrgStore(iptv_dir))
+  side_a = SideACacheDocument(
+    fingerprint="sa1",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      "10101": SideACacheEntry(
+        station_id="10101",
+        status="matched",
+        channel_id="ICITeleMontreal.ca",
+        feed_id="Main",
+      ),
+      "10108": SideACacheEntry(
+        station_id="10108",
+        status="matched",
+        channel_id="RDS.ca",
+        feed_id="Main",
+      ),
+    },
+  )
+  side_b = SideBCacheDocument(
+    fingerprint="sb1",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    preprocess_digest="none",
+    overrides_digest="none",
+    entries={
+      ("CA| FR RAW", "CA FR: ICI RADIO-CANADA MONTREAL ᶠᴴᴰ"): SideBCacheEntry(
+        category_name="CA| FR RAW",
+        stream_name="CA FR: ICI RADIO-CANADA MONTREAL ᶠᴴᴰ",
+        status="matched",
+        channel_id="ICITeleMontreal.ca",
+        feed_id="Main",
+        tech_tags=("FHD",),
+      ),
+      ("CA| FR RAW", "CA FR: RDS ᴿᴬᵂ ⁶⁰ᶠᵖˢ"): SideBCacheEntry(
+        category_name="CA| FR RAW",
+        stream_name="CA FR: RDS ᴿᴬᵂ ⁶⁰ᶠᵖˢ",
+        status="matched",
+        channel_id="RDS.ca",
+        feed_id="Main",
+        tech_tags=("RAW", "60FPS"),
+      ),
+    },
+  )
+
+  doc = reconcile_two_sided_mapping(
+    None,
+    lineup,
+    catalog,
+    cfg,
+    side_a=side_a,
+    side_b=side_b,
+    matcher=matcher,
+  )
   mappings = mapping_document_to_mapped_channels(doc, lineup)
 
   async with MockHttpServer(mock_epg) as mock, mock.new_session() as client:
@@ -212,7 +283,8 @@ async def test_phase6_xtream_export_collapsed_hd_and_passthrough_epg(
   assert s_ici["stream_icon"] == (
     "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/ici-tele-ca.png"
   )
-  assert s_ici["epg_channel_id"] == "ICITeleMontreal.ca"
+  assert s_ici["epg_channel_id"] == "sd.10101"
+  assert s_ici["guide"]["official_tvg_id"] == "ICITeleMontreal.ca"
   assert s_ici["category_id"] == "1"
   assert s_ici["category_ids"] == [1]
   assert s_ici["custom_sid"] == "1101"
@@ -266,38 +338,6 @@ def test_phase6_both_sd_and_hd_dial_positions_and_cli_commands(
   epg_xml_path = tmp_path / "guide.xml"
   epg_xml_path.write_text(SAMPLE_XMLTV, encoding="utf-8")
 
-  lineup_yaml_path = tmp_path / "mini_lineup.yaml"
-  lineup_yaml_path.write_text(
-    """\
-lineup_id: CAN-BELLFIBE-MTL-X
-provider: Bell Fibe TV
-market: Montréal, QC
-postal_prefix: H3B
-channels:
-  - chno: 1101
-    sd_chno: 101
-    name: ICI Radio-Canada Télé (Montréal)
-    callsign: CBFT-DT
-    tvg_id: CBFT.ca
-    logo: https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/ici-tele-ca.png
-    group: Francophone
-    language: fr
-    regions: [montreal, qc, ca]
-    aliases: [ICI Montreal, Radio-Canada]
-  - chno: 1108
-    sd_chno: 108
-    name: RDS
-    callsign: RDS
-    tvg_id: RDS.ca
-    logo: https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/rds-ca.png
-    group: Sports
-    language: fr
-    regions: [qc, ca]
-    aliases: [RDS]
-""",
-    encoding="utf-8",
-  )
-
   creds_path = tmp_path / "credentials.yaml"
   creds_path.write_text(
     f"""\
@@ -315,6 +355,43 @@ accounts:
   )
 
   state_dir = tmp_path / "state"
+  write_mock_sd_snapshot(
+    state_dir,
+    make_mock_sd_lineup_payload(
+      lineup_id="CAN-0000001-X",
+      provider="Sample Fiber TV",
+      market="Montréal, QC",
+      stations=[
+        {
+          "stationID": "10101",
+          "name": "ICI Radio-Canada Télé (Montréal)",
+          "callsign": "CBFTDT",
+          "affiliate": "SRC",
+          "broadcastLanguage": ["fr"],
+          "descriptionLanguage": ["fr"],
+          "broadcaster": {
+            "city": "Montréal",
+            "state": "QC",
+            "country": "CAN",
+          },
+        },
+        {
+          "stationID": "10108",
+          "name": "RDS",
+          "callsign": "RDS",
+          "affiliate": "RDS",
+          "broadcastLanguage": ["fr"],
+          "descriptionLanguage": ["fr"],
+        },
+      ],
+      channel_map=[
+        {"stationID": "10101", "channel": "101"},
+        {"stationID": "10101", "channel": "1101"},
+        {"stationID": "10108", "channel": "108"},
+        {"stationID": "10108", "channel": "1108"},
+      ],
+    ),
+  )
   out_report = tmp_path / "output" / "report.json"
   xtream_dir = tmp_path / "output" / "xtream_both"
 
@@ -324,7 +401,6 @@ accounts:
 credentials_file: "{creds_path}"
 paths:
   state_dir: "{state_dir}"
-  lineup_file: "{lineup_yaml_path}"
   seed_json: "{input_catalog_path}"
   xmltv_file: "{epg_xml_path}"
   report_path: "{out_report}"
@@ -333,8 +409,7 @@ upstream_xtream:
   server_url: "http://provider.example"
 pipeline:
   lineup:
-    lineup_id: "CAN-BELLFIBE-MTL-X"
-    numbering_mode: "both"
+    lineup_id: "CAN-0000001-X"
     collapse_sd_dupes: false
   epg:
     verify: true
@@ -376,13 +451,12 @@ pipeline:
 credentials_file: "{creds_path}"
 paths:
   state_dir: "{state_dir}"
-  lineup_file: "{lineup_yaml_path}"
   xtream_output_dir: "{xtream_hd_dir}"
 upstream_xtream:
   server_url: "http://provider.example"
 pipeline:
   lineup:
-    lineup_id: "CAN-BELLFIBE-MTL-X"
+    lineup_id: "CAN-0000001-X"
     collapse_sd_dupes: true
   epg:
     verify: false
@@ -430,9 +504,25 @@ async def test_verify_epg_endpoint_redacts_secrets_in_error_and_bundle(
 
   monkeypatch.setattr(aiohttp.ClientSession, "get", _fail_get)
 
+  from bellhop.pipeline.models import MappedChannel, MatchCandidate
+
   lineup, catalog = _sample_lineup_and_catalog()
-  doc = reconcile_rough_mapping(None, lineup, catalog, cfg)
-  mappings = mapping_document_to_mapped_channels(doc, lineup)
+  mappings = [
+    MappedChannel(
+      channel=ch,
+      candidates=(
+        [MatchCandidate(stream=catalog.streams[0], score=100.0)]
+        if i == 0 and catalog.streams
+        else []
+      ),
+      selected=(
+        MatchCandidate(stream=catalog.streams[0], score=100.0)
+        if i == 0 and catalog.streams
+        else None
+      ),
+    )
+    for i, ch in enumerate(lineup.channels)
+  ]
 
   async with aiohttp.ClientSession() as client:
     ver = await verify_epg_endpoint(cfg, client=client)

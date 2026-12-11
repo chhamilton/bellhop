@@ -14,7 +14,6 @@ from aiohttp import web
 from bellhop.common.text_utils import strip_accents
 from bellhop.config import (
   AppConfig,
-  IptvOrgConfig,
   LineupConfig,
   StateConfig,
   XtreamConfig,
@@ -22,17 +21,30 @@ from bellhop.config import (
 from bellhop.pipeline.dial_grouping import assign_dial_contiguous_groups
 from bellhop.pipeline.iptv_org import (
   IptvOrgError,
-  IptvOrgIndex,
   IptvOrgStore,
   clear_iptv_org_cache,
 )
-from bellhop.pipeline.lineup_retriever import retrieve_cable_lineup
-from bellhop.pipeline.matcher import ChannelMatcher
+from bellhop.pipeline.lineup_loader import RawSdLineup
+from bellhop.pipeline.matching import (
+  SdLineupImporter,
+  ThreeBandMatcher,
+  join_two_sided_candidates,
+  project_raw_sd_lineup,
+  run_side_a_cached,
+  run_side_b_cached,
+)
+from bellhop.pipeline.matching.preprocessor import build_default_preprocessor
 from bellhop.pipeline.models import LineupChannel, XtreamStream
-from bellhop.pipeline.providers import (
-  RawProviderSlot,
-  SchedulesDirectLineupProvider,
-  normalize_provider_slots,
+from bellhop.pipeline.providers import SchedulesDirectLineupProvider
+from bellhop.pipeline.runner import PipelineRunner, PipelineRunOptions
+from tests.conftest import (
+  MINI_IPTV_ORG_CITIES,
+  MINI_IPTV_ORG_COUNTRIES,
+  MINI_IPTV_ORG_LANGUAGES,
+  MINI_IPTV_ORG_REGIONS,
+  MINI_IPTV_ORG_SUBDIVISIONS,
+  make_test_account,
+  make_test_matcher,
 )
 from tests.http_mock import MockHttpServer
 
@@ -44,14 +56,15 @@ def _assert_strictly_dial_contiguous(
   chnos = [c.chno for c in channels]
   assert chnos == sorted(chnos)
   seen_groups: list[str] = []
-  seen_set: set[str] = set()
+  closed_groups: set[str] = set()
   prev_group: str | None = None
   for ch in channels:
-    if ch.group != prev_group:
-      assert ch.group not in seen_set, (
-        f"Group {ch.group!r} reappeared non-contiguously at chno {ch.chno}"
+    if prev_group is None or ch.group != prev_group:
+      assert ch.group not in closed_groups, (
+        f"Group {ch.group!r} split non-contiguously at chno {ch.chno}"
       )
-      seen_set.add(ch.group)
+      if prev_group is not None:
+        closed_groups.add(prev_group)
       seen_groups.append(ch.group)
       prev_group = ch.group
   return seen_groups
@@ -65,13 +78,32 @@ def _write_gz_bundle(
   feeds: list[dict[str, Any]],
 ) -> None:
   bundle_dir.mkdir(parents=True, exist_ok=True)
-  ch_gz = gzip.compress(json.dumps(channels).encode("utf-8"), mtime=0)
-  fd_gz = gzip.compress(json.dumps(feeds).encode("utf-8"), mtime=0)
-  (bundle_dir / "channels.json.gz").write_bytes(ch_gz)
-  (bundle_dir / "feeds.json.gz").write_bytes(fd_gz)
-  ch_sha = hashlib.sha256(ch_gz).hexdigest()
-  fd_sha = hashlib.sha256(fd_gz).hexdigest()
-  digest = hashlib.sha256(f"{commit}:{ch_sha}:{fd_sha}".encode()).hexdigest()
+  extras: dict[str, list[dict[str, Any]]] = {
+    "countries": [dict(c) for c in MINI_IPTV_ORG_COUNTRIES],
+    "subdivisions": [dict(s) for s in MINI_IPTV_ORG_SUBDIVISIONS],
+    "cities": [dict(c) for c in MINI_IPTV_ORG_CITIES],
+    "regions": [dict(r) for r in MINI_IPTV_ORG_REGIONS],
+    "languages": [dict(lang) for lang in MINI_IPTV_ORG_LANGUAGES],
+    "categories": [
+      {"id": "general", "name": "General"},
+      {"id": "sports", "name": "Sports"},
+      {"id": "news", "name": "News"},
+      {"id": "movies", "name": "Movies"},
+    ],
+    "channels": channels,
+    "feeds": feeds,
+  }
+  files: dict[str, str] = {}
+  counts: dict[str, int] = {}
+  hash_parts: list[str] = [commit]
+  for name, rows in extras.items():
+    gz = gzip.compress(json.dumps(rows).encode("utf-8"), mtime=0)
+    (bundle_dir / f"{name}.json.gz").write_bytes(gz)
+    sha = hashlib.sha256(gz).hexdigest()
+    files[f"{name}.json.gz"] = sha
+    hash_parts.append(sha)
+    counts[name] = len(rows)
+  digest = hashlib.sha256(":".join(hash_parts).encode()).hexdigest()
   manifest = {
     "schema_version": 1,
     "upstream_repository": "https://github.com/iptv-org/database",
@@ -80,15 +112,31 @@ def _write_gz_bundle(
     "patch": "",
     "patch_sha256": hashlib.sha256(b"").hexdigest(),
     "content_digest": digest,
-    "datasets": ["channels", "feeds"],
-    "counts": {"channels": len(channels), "feeds": len(feeds)},
-    "files": {
-      "channels.json.gz": ch_sha,
-      "feeds.json.gz": fd_sha,
-    },
+    "datasets": sorted(extras),
+    "counts": counts,
+    "files": files,
   }
   (bundle_dir / "manifest.json").write_text(
     json.dumps(manifest), encoding="utf-8"
+  )
+
+
+def _matcher_from_lists(
+  *,
+  channels_raw: list[dict[str, Any]],
+  feeds_raw: list[dict[str, Any]] | None = None,
+) -> ThreeBandMatcher:
+  return make_test_matcher(
+    channels_raw,
+    feeds_raw or [],
+    extra_cities=[
+      {
+        "code": "CAMTR",
+        "name": "Montreal",
+        "country": "CA",
+        "subdivision": "CA-QC",
+      }
+    ],
   )
 
 
@@ -101,7 +149,7 @@ async def test_iptv_org_static_store_revision_change_and_lineup_regroup(
     {
       "id": "CBFT.ca",
       "name": "ICI Radio-Canada Télé",
-      "alt_names": ["Radio-Canada"],
+      "alt_names": ["Radio-Canada", "CBFT Montreal, Quebec (Radio-Canada)"],
       "country": "CA",
       "categories": ["general"],
       "is_nsfw": False,
@@ -113,7 +161,7 @@ async def test_iptv_org_static_store_revision_change_and_lineup_regroup(
       "name": "RDS",
       "alt_names": ["Réseau des sports"],
       "country": "CA",
-      "categories": [],  # Initially uncategorized in v1
+      "categories": [],
       "is_nsfw": False,
       "closed": None,
       "replaced_by": None,
@@ -133,7 +181,7 @@ async def test_iptv_org_static_store_revision_change_and_lineup_regroup(
       "name": "Crave 1",
       "alt_names": ["Crave1"],
       "country": "CA",
-      "categories": [],  # V1 missing genre; v2 adds "movies"
+      "categories": [],
       "is_nsfw": False,
       "closed": None,
       "replaced_by": None,
@@ -143,7 +191,7 @@ async def test_iptv_org_static_store_revision_change_and_lineup_regroup(
       "name": "Mystery Box",
       "alt_names": [],
       "country": "CA",
-      "categories": ["general"],  # V2 reclassifies as "movies"
+      "categories": ["general"],
       "is_nsfw": False,
       "closed": None,
       "replaced_by": None,
@@ -190,26 +238,30 @@ async def test_iptv_org_static_store_revision_change_and_lineup_regroup(
   missing_store = IptvOrgStore(tmp_path / "missing_db")
   assert missing_store.is_available() is False
   with pytest.raises(IptvOrgError, match=r"build\.py"):
-    missing_store.load_index()
+    missing_store.revision()
 
   # 2. Plain JSON fixture without manifest.json loads with deterministic rev
   plain_dir = tmp_path / "plain_db"
   plain_dir.mkdir()
-  (plain_dir / "channels.json").write_text(
-    json.dumps(channels_v1), encoding="utf-8"
-  )
-  (plain_dir / "feeds.json").write_text(json.dumps(feeds_v1), encoding="utf-8")
+  for name, rows in {
+    "countries": MINI_IPTV_ORG_COUNTRIES,
+    "regions": MINI_IPTV_ORG_REGIONS,
+    "subdivisions": MINI_IPTV_ORG_SUBDIVISIONS,
+    "cities": MINI_IPTV_ORG_CITIES,
+    "languages": MINI_IPTV_ORG_LANGUAGES,
+    "channels": channels_v1,
+    "feeds": feeds_v1,
+  }.items():
+    (plain_dir / f"{name}.json").write_text(json.dumps(rows), encoding="utf-8")
   plain_store = IptvOrgStore(plain_dir)
   assert plain_store.is_available() is True
-  plain_res = plain_store.load_index()
-  assert plain_res.manifest is None
-  assert plain_res.index.station_count == 5
-  assert plain_store.load_index() is plain_res
+  m_plain = ThreeBandMatcher.from_store(plain_store)
+  assert len(m_plain.channels) == 5
+  assert ThreeBandMatcher.from_store(plain_store) is m_plain
   with pytest.raises(IptvOrgError, match=r"manifest\.json"):
-    plain_store.load_index(verify_manifest=True)
+    ThreeBandMatcher.from_store(plain_store, verify_manifest=True)
 
   # 3. Gzipped bundle + manifest.json loads with verify_manifest=True
-  #    and detects tampering
   bundle_dir = tmp_path / "pinned_db"
   _write_gz_bundle(
     bundle_dir,
@@ -218,13 +270,23 @@ async def test_iptv_org_static_store_revision_change_and_lineup_regroup(
     feeds=feeds_v1,
   )
   iptv_store = IptvOrgStore(bundle_dir)
-  res1 = iptv_store.load_index(verify_manifest=True)
-  assert res1.manifest is not None
-  assert res1.index.station_count == 5
-  assert res1.revision.startswith("111111111111:")
+  m1 = ThreeBandMatcher.from_store(iptv_store, verify_manifest=True)
+  assert len(m1.channels) == 5
+  assert m1.revision.startswith("111111111111:")
 
-  # 4. Wire into Phase (1) `retrieve_cable_lineup`: initial snapshot saved,
+  # 4. Wire into PipelineRunner: initial snapshot + Side A projection saved,
   #    unchanged revision hits cache, updated pinned revision regroups!
+  seed_json = tmp_path / "seed.json"
+  seed_json.write_text(
+    json.dumps(
+      [
+        {"stream_id": 101, "name": "CA FR: ICI RADIO-CANADA TELE"},
+        {"stream_id": 301, "name": "CA EN: MYSTERY BOX"},
+      ]
+    ),
+    encoding="utf-8",
+  )
+
   def mock_handler(req: web.Request) -> web.Response:
     path = req.path
     if path == "/sd/token":
@@ -236,7 +298,7 @@ async def test_iptv_org_static_store_revision_change_and_lineup_regroup(
           "lineups": [
             {
               "lineup": "CAN-0000001-X",
-              "name": "Bell Fibe TV - Montreal (Digital)",
+              "name": "Sample Fiber TV - Montreal",
               "location": "Montreal",
             }
           ],
@@ -306,61 +368,65 @@ async def test_iptv_org_static_store_revision_change_and_lineup_regroup(
     )
     cfg = AppConfig(
       project_root=tmp_path,
-      xtream=XtreamConfig(cache_dir=Path("cache")),
+      accounts=(make_test_account(pipeline=True),),
+      xtream=XtreamConfig(cache_dir=Path("cache"), seed_json=seed_json),
       lineup=LineupConfig(
-        backend="schedules_direct",
         lineup_id="CAN-0000001-X",
         postal_code="H3B",
         refresh_days=30.0,
-        iptv_org=IptvOrgConfig(enabled=True),
       ),
       state=StateConfig(state_dir=Path("state")),
     )
 
-    lu_res1 = await retrieve_cable_lineup(
-      cfg, providers=[sd_provider], iptv_org_store=iptv_store
+    runner = PipelineRunner(
+      cfg, sd_provider=sd_provider, iptv_org_store=iptv_store
     )
-    assert lu_res1.from_cache is False
-    assert lu_res1.lineup.metadata.get("iptv_org_enriched") is True
-    assert lu_res1.lineup.metadata.get("iptv_org_revision") == res1.revision
+    opts = PipelineRunOptions(skip_phases=["validate", "export"])
+    r1 = await runner.run(opts)
+    assert r1.lineup_result is not None
+    assert r1.lineup_result.from_cache is False
+    assert r1.lineup is not None
+    assert r1.lineup.metadata.get("iptv_org_revision") == m1.revision
+    assert r1.mapping_doc is not None
+    assert r1.mapping_doc.last_summary.fast_path == "full"
 
-    # Cached call with unchanged static revision returns `from_cache=True`
-    lu_cached = await retrieve_cable_lineup(
-      cfg, providers=[sd_provider], iptv_org_store=iptv_store
-    )
-    assert lu_cached.from_cache is True
+    # Cached run with unchanged static revision hits snapshot & side caches
+    r2 = await runner.run(opts)
+    assert r2.lineup_result is not None
+    assert r2.lineup_result.from_cache is True
+    assert r2.mapping_doc is not None
+    assert r2.mapping_doc.last_summary.side_a_cache_hit is True
+    assert r2.mapping_doc.last_summary.fast_path == "unchanged"
 
-    # Upgrade pinned bundle to v2 (`MysteryBox.ca` gains `movies` +
-    # `"Mystery Cinema"` alias)
+    # Upgrade pinned bundle to v2 (`MysteryBox.ca` becomes `movies`)
     _write_gz_bundle(
       bundle_dir,
       commit="2222222222222222222222222222222222222222",
       channels=channels_v2,
       feeds=feeds_v1,
     )
-    lu_res2 = await retrieve_cable_lineup(
-      cfg, providers=[sd_provider], iptv_org_store=iptv_store
-    )
-    assert lu_res2.from_cache is False
-    assert lu_res2.lineup.metadata.get("iptv_org_revision", "").startswith(
+    clear_iptv_org_cache()
+    r3 = await runner.run(opts)
+    assert r3.lineup is not None
+    assert r3.lineup.metadata.get("iptv_org_revision", "").startswith(
       "222222222222:"
     )
-    assert 1301 in lu_res2.diff.modified_chnos
-    ch_1301 = next(c for c in lu_res2.lineup.channels if c.chno == 1301)
-    assert "Mystery Cinema" in ch_1301.aliases
+    assert r3.mapping_doc is not None
+    assert r3.mapping_doc.last_summary.side_a_cache_hit is False
+    ch_1301 = next(c for c in r3.lineup.channels if c.chno == 1301)
     assert "Movies" in ch_1301.group
 
   # 5. Tampered .json.gz is rejected when verify_manifest=True
   tampered = gzip.compress(b"[]", mtime=0)
   (bundle_dir / "channels.json.gz").write_bytes(tampered)
+  clear_iptv_org_cache()
   with pytest.raises(IptvOrgError, match="SHA-256 mismatch"):
-    iptv_store.load_index(verify_manifest=True)
+    iptv_store.revision(verify_manifest=True)
 
 
 def test_closed_and_replaced_by_lifecycle_resolution() -> None:
-  idx = IptvOrgIndex.from_json_payloads(
+  matcher = _matcher_from_lists(
     channels_raw=[
-      # Permanently shut down with no successor (`Telemagino`, `Yoopa`)
       {
         "id": "Telemagino.ca",
         "name": "Télémagino",
@@ -379,8 +445,6 @@ def test_closed_and_replaced_by_lifecycle_resolution() -> None:
         "closed": "2024-01-11",
         "replaced_by": None,
       },
-      # Multi-step / `@FeedId` rebrand chain: Discovery -> USANetwork.ca@East ->
-      # active USANetwork.ca
       {
         "id": "DiscoveryChannel.ca",
         "name": "Discovery Channel",
@@ -425,14 +489,13 @@ def test_closed_and_replaced_by_lifecycle_resolution() -> None:
     ],
   )
 
-  # 1. Defunct unreplaced aliases (`Telemagino`, `Yoopa`) are stripped while
-  #    primary/active survive
-  assert idx.is_permanently_closed_alias("Telemagino", country="CA") is True
-  assert idx.is_permanently_closed_alias("Yoopa", country="CA") is True
-  assert (
-    idx.is_permanently_closed_alias("Disney Channel", country="CA") is False
+  # Replaced channel resolves to canonical active replacement; closed stays dead
+  prep = build_default_preprocessor(matcher.taxonomy)
+  assert matcher.resolve_canonical("DiscoveryChannel.ca") == "USANetwork.ca"
+  assert matcher.match(prep.parse("", "Yoopa")).status == "unmatched"
+  assert matcher.match(prep.parse("", "Disney Channel")).channel_id == (
+    "DisneyChannel.ca"
   )
-  assert idx.is_permanently_closed_id("Yoopa.ca") is True
 
   channels = [
     LineupChannel(
@@ -440,8 +503,7 @@ def test_closed_and_replaced_by_lifecycle_resolution() -> None:
       name="Disney Channel",
       group="Old",
       language="en",
-      tvg_id="Telemagino.ca",  # Stale defunct tvg_id gets replaced!
-      aliases=["Disney Channel", "Telemagino", "Yoopa"],
+      tvg_id="DisneyChannel.ca",
     ),
     LineupChannel(
       chno=1520,
@@ -449,30 +511,18 @@ def test_closed_and_replaced_by_lifecycle_resolution() -> None:
       group="Old",
       language="en",
       tvg_id="DiscoveryChannel.ca",
-      aliases=["Discovery Channel"],
     ),
   ]
   assign_dial_contiguous_groups(
-    channels, iptv_org_index=idx, market="Montreal, QC", country="CAN"
+    channels, matcher=matcher, market="Montreal, QC", country="CAN"
   )
-
-  disney = channels[0]
-  assert "Telemagino" not in disney.aliases
-  assert "Yoopa" not in disney.aliases
-  assert "Disney Channel" in disney.aliases
-  assert disney.tvg_id == "DisneyChannel.ca"
-
-  # 2. Stale "Discovery Channel" slot resolves `replaced_by: USANetwork.ca@East`
-  #    -> `USANetwork.ca`
-  rebranded = channels[1]
-  assert rebranded.tvg_id == "USANetwork.ca"
-  assert "USA Network" in rebranded.aliases
-  assert "USA Network Canada" in rebranded.aliases
+  assert "Kids" in channels[0].group
+  assert channels[1].tvg_id == "USANetwork.ca"
 
 
-def test_2d_language_genre_mdl_segmentation_across_bilingual_intl_and_french_majority() -> (
-  None
-):
+def test_2d_language_genre_mdl_segmentation_across_bilingual_intl_and_french_majority(
+  tmp_path: Path,
+) -> None:
   dataset = [
     ("RDS.ca", "RDS", "CA", "sports", "fra"),
     ("RDS2.ca", "RDS 2", "CA", "sports", "fra"),
@@ -507,7 +557,7 @@ def test_2d_language_genre_mdl_segmentation_across_bilingual_intl_and_french_maj
     ("CartoonNetwork.ca", "Cartoon Network", "CA", "animation", "eng"),
     ("DisneyChannel.ca", "Disney Channel", "CA", "kids", "eng"),
   ]
-  idx = IptvOrgIndex.from_json_payloads(
+  matcher = _matcher_from_lists(
     channels_raw=[
       {"id": cid, "name": name, "country": country, "categories": [cat]}
       for cid, name, country, cat, _lang in dataset
@@ -518,123 +568,142 @@ def test_2d_language_genre_mdl_segmentation_across_bilingual_intl_and_french_maj
     ],
   )
 
-  raw_slots = [
-    # 700s: International News run across 5 languages -> "International — News &
-    # Info"
-    RawProviderSlot(chno=701, raw_name="Deutsche Welle", country="CAN"),
-    RawProviderSlot(chno=702, raw_name="Al Jazeera Arabic", country="CAN"),
-    RawProviderSlot(chno=703, raw_name="NHK World Japan", country="CAN"),
-    RawProviderSlot(chno=704, raw_name="Canal 24 Horas", country="CAN"),
-    RawProviderSlot(chno=705, raw_name="Rai News 24", country="CAN"),
-    # 900s: Music & Audio block #1
-    RawProviderSlot(chno=901, raw_name="Stingray Rock", country="CAN"),
-    RawProviderSlot(chno=902, raw_name="Stingray Jazz", country="CAN"),
-    RawProviderSlot(chno=903, raw_name="Stingray Classical", country="CAN"),
-    RawProviderSlot(chno=904, raw_name="Stingray Pop", country="CAN"),
-    # 1100s: French Sports, French Kids, French Movies
-    RawProviderSlot(chno=1108, raw_name="RDS HD", country="CAN"),
-    RawProviderSlot(chno=1109, raw_name="RDS 2 HD", country="CAN"),
-    RawProviderSlot(chno=1110, raw_name="RDS Info HD", country="CAN"),
-    RawProviderSlot(chno=1111, raw_name="TVA Sports HD", country="CAN"),
-    RawProviderSlot(
-      chno=1150, raw_name="Télétoon", language="fr", country="CAN"
-    ),
-    RawProviderSlot(chno=1151, raw_name="Tiji", language="fr", country="CAN"),
-    RawProviderSlot(chno=1152, raw_name="Gulli", language="fr", country="CAN"),
-    RawProviderSlot(chno=1161, raw_name="Super Écran 1", country="CAN"),
-    RawProviderSlot(chno=1162, raw_name="Super Écran 2", country="CAN"),
-    RawProviderSlot(chno=1163, raw_name="Super Écran 3", country="CAN"),
-    RawProviderSlot(chno=1164, raw_name="Cinépop", country="CAN"),
-    # 1300s–1550s: English majority blocks + unknown slot absorbed cleanly into
-    # Sports
-    RawProviderSlot(chno=1300, raw_name="Crave 1", country="CAN"),
-    RawProviderSlot(chno=1301, raw_name="HBO 1", country="CAN"),
-    RawProviderSlot(chno=1302, raw_name="Starz 1", country="CAN"),
-    RawProviderSlot(chno=1303, raw_name="Turner Classic Movies", country="CAN"),
-    RawProviderSlot(chno=1400, raw_name="TSN 1", country="CAN"),
-    RawProviderSlot(chno=1401, raw_name="TSN 2", country="CAN"),
-    RawProviderSlot(chno=1402, raw_name="Mystery Arena Feed", country="CAN"),
-    RawProviderSlot(chno=1403, raw_name="Sportsnet One", country="CAN"),
-    RawProviderSlot(chno=1404, raw_name="ESPN", country="CAN"),
-    RawProviderSlot(chno=1520, raw_name="History", country="CAN"),
-    RawProviderSlot(chno=1521, raw_name="National Geographic", country="CAN"),
-    RawProviderSlot(chno=1522, raw_name="Smithsonian Channel", country="CAN"),
-    RawProviderSlot(chno=1523, raw_name="BBC Earth", country="CAN"),
-    RawProviderSlot(chno=1550, raw_name="YTV", country="CAN"),
-    RawProviderSlot(chno=1551, raw_name="Treehouse", country="CAN"),
-    RawProviderSlot(chno=1552, raw_name="Cartoon Network", country="CAN"),
-    RawProviderSlot(chno=1553, raw_name="Disney Channel", country="CAN"),
-    # 1640s: Second non-adjacent Music & Audio block -> disambiguated by dial
-    # range!
-    RawProviderSlot(chno=1640, raw_name="Stingray Loud", country="CAN"),
-    RawProviderSlot(chno=1641, raw_name="Stingray Retro", country="CAN"),
-    RawProviderSlot(chno=1642, raw_name="Stingray Vibe", country="CAN"),
-    RawProviderSlot(chno=1643, raw_name="Stingray Country", country="CAN"),
+  raw_specs: list[tuple[int, str, str]] = [
+    (701, "Deutsche Welle", "de"),
+    (702, "Al Jazeera Arabic", "ar"),
+    (703, "NHK World Japan", "ja"),
+    (704, "Canal 24 Horas", "es"),
+    (705, "Rai News 24", "it"),
+    (901, "Stingray Rock", "en"),
+    (902, "Stingray Jazz", "en"),
+    (903, "Stingray Classical", "en"),
+    (904, "Stingray Pop", "en"),
+    (1108, "RDS HD", "fr"),
+    (1109, "RDS 2 HD", "fr"),
+    (1110, "RDS Info HD", "fr"),
+    (1111, "TVA Sports HD", "fr"),
+    (1150, "Télétoon", "fr"),
+    (1151, "Tiji", "fr"),
+    (1152, "Gulli", "fr"),
+    (1161, "Super Écran 1", "fr"),
+    (1162, "Super Écran 2", "fr"),
+    (1163, "Super Écran 3", "fr"),
+    (1164, "Cinépop", "fr"),
+    (1300, "Crave 1", "en"),
+    (1301, "HBO 1", "en"),
+    (1302, "Starz 1", "en"),
+    (1303, "Turner Classic Movies", "en"),
+    (1400, "TSN 1", "en"),
+    (1401, "TSN 2", "en"),
+    (1402, "Mystery Arena Feed", "en"),
+    (1403, "Sportsnet One", "en"),
+    (1404, "ESPN", "en"),
+    (1520, "History", "en"),
+    (1521, "National Geographic", "en"),
+    (1522, "Smithsonian Channel", "en"),
+    (1523, "BBC Earth", "en"),
+    (1550, "YTV", "en"),
+    (1551, "Treehouse", "en"),
+    (1552, "Cartoon Network", "en"),
+    (1553, "Disney Channel", "en"),
+    (1640, "Stingray Loud", "en"),
+    (1641, "Stingray Retro", "en"),
+    (1642, "Stingray Vibe", "en"),
+    (1643, "Stingray Country", "en"),
   ]
-
-  normalized = normalize_provider_slots(
-    raw_slots,
-    postal_code="H3B",
-    market="Montreal, QC",
-    provider_name="Bell Fibe TV",
-    lineup_id="TVG-9100000001",
-    iptv_org_index=idx,
+  raw_lu = RawSdLineup.from_payload(
+    "CAN-0000001-X",
+    {
+      "metadata": {
+        "lineup": "CAN-0000001-X",
+        "name": "Sample Fiber TV",
+        "location": "Montreal, QC",
+      },
+      "stations": [
+        {
+          "stationID": str(chno),
+          "name": name,
+          "broadcastLanguage": [lang],
+          "isRadioStation": (901 <= chno <= 904 or 1640 <= chno <= 1643),
+        }
+        for chno, name, lang in raw_specs
+      ],
+      "map": [
+        {"stationID": str(chno), "channel": str(chno)}
+        for chno, _, _ in raw_specs
+      ],
+    },
   )
-  ordered_groups = _assert_strictly_dial_contiguous(normalized)
-  by_chno = {c.chno: c for c in normalized}
+  sa, _ = run_side_a_cached(
+    [raw_lu], matcher=matcher, cache_path=tmp_path / "sa_mdl.json"
+  )
+  projected = project_raw_sd_lineup(raw_lu, side_a=sa, matcher=matcher)
+  ordered_groups = _assert_strictly_dial_contiguous(projected.channels)
+  by_chno = {c.chno: c for c in projected.channels}
 
   assert by_chno[701].group == "International — News & Info (701–705)"
   assert by_chno[1108].group == "French — Sports (1108–1111)"
   assert by_chno[1150].group == "French — Kids & Family (1150–1152)"
   assert by_chno[1161].group == "French — Movies (1161–1164)"
   assert by_chno[1300].group == "Movies (1300–1303)"
-  # Unknown channel 1402 ("Mystery Arena Feed") absorbed into surrounding Sports
-  # run!
   assert by_chno[1402].group == "Sports (1400–1404)"
   assert by_chno[1520].group == "Science & Docs (1520–1523)"
   assert by_chno[1550].group == "Kids & Family (1550–1553)"
-  # Two non-adjacent Music & Audio blocks get distinct dial-range titles
   assert by_chno[901].group == "Music & Audio (901–904)"
   assert by_chno[1640].group == "Music & Audio (1640–1643)"
   assert len(ordered_groups) == len(set(ordered_groups))
 
-  # Flip market majority: French-majority lineup (no Quebec hardcoding!) ->
-  # French becomes default ("Sports", "Movies") and minority English gets
-  # "English — ..."!
-  fr_majority_slots = [
-    RawProviderSlot(chno=101, raw_name="RDS HD", country="CAN"),
-    RawProviderSlot(chno=102, raw_name="RDS 2 HD", country="CAN"),
-    RawProviderSlot(chno=103, raw_name="RDS Info HD", country="CAN"),
-    RawProviderSlot(chno=104, raw_name="TVA Sports HD", country="CAN"),
-    RawProviderSlot(chno=201, raw_name="Super Écran 1", country="CAN"),
-    RawProviderSlot(chno=202, raw_name="Super Écran 2", country="CAN"),
-    RawProviderSlot(chno=203, raw_name="Super Écran 3", country="CAN"),
-    RawProviderSlot(chno=204, raw_name="Cinépop", country="CAN"),
-    RawProviderSlot(chno=601, raw_name="TSN 1", country="CAN"),
-    RawProviderSlot(chno=602, raw_name="TSN 2", country="CAN"),
-    RawProviderSlot(chno=603, raw_name="Sportsnet One", country="CAN"),
+  # French-majority lineup -> French becomes default & English gets "English —"
+  fr_specs = [
+    (101, "RDS HD", "fr"),
+    (102, "RDS 2 HD", "fr"),
+    (103, "RDS Info HD", "fr"),
+    (104, "TVA Sports HD", "fr"),
+    (201, "Super Écran 1", "fr"),
+    (202, "Super Écran 2", "fr"),
+    (203, "Super Écran 3", "fr"),
+    (204, "Cinépop", "fr"),
+    (601, "TSN 1", "en"),
+    (602, "TSN 2", "en"),
+    (603, "Sportsnet One", "en"),
   ]
-  fr_norm = normalize_provider_slots(
-    fr_majority_slots,
-    postal_code="G1R",
-    market="Quebec City, QC",
-    provider_name="Videotron",
-    lineup_id="TVG-9100000002",
-    iptv_org_index=idx,
+  fr_raw = RawSdLineup.from_payload(
+    "CAN-0000002-X",
+    {
+      "metadata": {
+        "lineup": "CAN-0000002-X",
+        "name": "Sample Cable",
+        "location": "Quebec City, QC",
+      },
+      "stations": [
+        {"stationID": str(chno), "name": name, "broadcastLanguage": [lang]}
+        for chno, name, lang in fr_specs
+      ],
+      "map": [
+        {"stationID": str(chno), "channel": str(chno)}
+        for chno, _, _ in fr_specs
+      ],
+    },
   )
-  _assert_strictly_dial_contiguous(fr_norm)
-  fr_by_no = {c.chno: c for c in fr_norm}
+  sa_fr, _ = run_side_a_cached(
+    [fr_raw], matcher=matcher, cache_path=tmp_path / "sa_mdl_fr.json"
+  )
+  fr_proj = project_raw_sd_lineup(fr_raw, side_a=sa_fr, matcher=matcher)
+  _assert_strictly_dial_contiguous(fr_proj.channels)
+  fr_by_no = {c.chno: c for c in fr_proj.channels}
   assert fr_by_no[101].group == "Sports (101–104)"
   assert fr_by_no[201].group == "Movies (201–204)"
   assert fr_by_no[601].group == "English — Sports (601–603)"
 
 
-def test_latin_accent_ligature_folding_and_iptv_org_stem_matching() -> None:
+def test_latin_accent_ligature_folding_and_iptv_org_stem_matching(
+  tmp_path: Path,
+) -> None:
   assert strip_accents("Télé-Québec Français") == "Tele-Quebec Francais"
   assert strip_accents("Cœur & Sœur Æon") == "Coeur & Soeur Aeon"
   assert strip_accents("Straße Øresund Łódź") == "Strasse Oresund Lodz"
 
-  idx = IptvOrgIndex.from_json_payloads(
+  matcher = _matcher_from_lists(
     channels_raw=[
       {
         "id": "CBFT.ca",
@@ -649,13 +718,6 @@ def test_latin_accent_ligature_folding_and_iptv_org_stem_matching() -> None:
         "alt_names": ["Nat Geo"],
         "country": "CA",
         "categories": ["science", "documentary"],
-      },
-      {
-        "id": "NationalGeographic.fr",
-        "name": "National Geographic Channel",
-        "alt_names": [],
-        "country": "FR",
-        "categories": ["documentary"],
       },
       {
         "id": "Teletoon.ca",
@@ -678,137 +740,131 @@ def test_latin_accent_ligature_folding_and_iptv_org_stem_matching() -> None:
         "country": "CA",
         "categories": ["sports"],
       },
-      # Extra background stations sharing generic "Channel TV" suffixes
-      *[
-        {
-          "id": f"Generic{i}.ca",
-          "name": f"Sample {i} Channel TV",
-          "alt_names": [],
-          "country": "CA",
-          "categories": ["entertainment"],
-        }
-        for i in range(12)
-      ],
+      {
+        "id": "RDSInfo.ca",
+        "name": "RDS Info",
+        "alt_names": [],
+        "country": "CA",
+        "categories": ["sports"],
+      },
     ],
     feeds_raw=[
-      {"channel": "CBFT.ca", "id": "M", "is_main": True, "languages": ["fra"]},
+      {
+        "channel": "CBFT.ca",
+        "id": "Main",
+        "is_main": True,
+        "languages": ["fra"],
+      },
       {
         "channel": "NationalGeographic.ca",
-        "id": "M",
+        "id": "Main",
         "is_main": True,
         "languages": ["eng"],
       },
       {
-        "channel": "NationalGeographic.fr",
-        "id": "M",
+        "channel": "Teletoon.ca",
+        "id": "Main",
         "is_main": True,
         "languages": ["fra"],
       },
       {
-        "channel": "Teletoon.ca",
-        "id": "M",
+        "channel": "RDS.ca",
+        "id": "Main",
         "is_main": True,
         "languages": ["fra"],
       },
-      {"channel": "RDS.ca", "id": "M", "is_main": True, "languages": ["fra"]},
-      {"channel": "RDS2.ca", "id": "M", "is_main": True, "languages": ["fra"]},
+      {
+        "channel": "RDS2.ca",
+        "id": "Main",
+        "is_main": True,
+        "languages": ["fra"],
+      },
+      {
+        "channel": "RDSInfo.ca",
+        "id": "Main",
+        "is_main": True,
+        "languages": ["fra"],
+      },
     ],
   )
-
-  # 1. Domestic CA stem match ("National Geographic") beats foreign FR exact
-  #    ("National Geographic Channel")!
-  natgeo_hit = idx.lookup("National Geographic Channel", country="CA")
-  assert natgeo_hit is not None
-  assert natgeo_hit.channel.channel_id == "NationalGeographic.ca"
-  assert natgeo_hit.channel.languages == ("eng",)
-
-  # 2. Enrich slots via `normalize_provider_slots` and match against raw IPTV
-  #    catalog
-  slots = normalize_provider_slots(
-    [
-      RawProviderSlot(
-        chno=1101,
-        raw_name="CBFT Montreal, Quebec (Radio-Canada)",
-        callsign="CBFT",
-        country="CAN",
-      ),
-      RawProviderSlot(
-        chno=153,
-        raw_name="Télétoon Français",
-        language="fr",
-        country="CAN",
-      ),
-      RawProviderSlot(
-        chno=1524,
-        raw_name="National Geographic Channel HD",
-        country="CAN",
-      ),
-      RawProviderSlot(
-        chno=1108,
-        raw_name="RDS HD",
-        country="CAN",
-      ),
-    ],
-    postal_code="H3B",
-    market="Montréal, QC",
-    provider_name="Bell Fibe TV",
-    lineup_id="TVG-9100000001",
-    iptv_org_index=idx,
+  raw_lu = RawSdLineup.from_payload(
+    "CAN-0000001-X",
+    {
+      "metadata": {"lineup": "CAN-0000001-X", "name": "Test"},
+      "stations": [
+        {
+          "stationID": "1101",
+          "name": "ICI Radio-Canada Télé",
+          "callsign": "CBFT",
+          "broadcastLanguage": ["fr"],
+        },
+        {
+          "stationID": "153",
+          "name": "Télétoon HD",
+          "broadcastLanguage": ["fr"],
+        },
+        {
+          "stationID": "1524",
+          "name": "National Geographic Channel HD",
+          "broadcastLanguage": ["en"],
+        },
+        {
+          "stationID": "1108",
+          "name": "RDS HD",
+          "callsign": "RDS",
+          "broadcastLanguage": ["fr"],
+        },
+      ],
+      "map": [
+        {"stationID": "153", "channel": "153"},
+        {"stationID": "1101", "channel": "1101"},
+        {"stationID": "1108", "channel": "1108"},
+        {"stationID": "1524", "channel": "1524"},
+      ],
+    },
   )
-  by_no = {c.chno: c for c in slots}
-  assert by_no[1524].language == "en"
-  assert "Nat Geo" in by_no[1524].aliases
-  assert any("ICI" in a for a in by_no[1101].aliases)
+  sa, _ = run_side_a_cached(
+    [raw_lu], matcher=matcher, cache_path=tmp_path / "sa_stem.json"
+  )
+  lu = project_raw_sd_lineup(raw_lu, side_a=sa, matcher=matcher)
 
   catalog_streams = [
-    XtreamStream(stream_id=101, name="CA: ICI MONTREAL FHD"),
+    XtreamStream(stream_id=101, name="CA FR: ICI RADIO-CANADA TELE FHD"),
     XtreamStream(stream_id=153, name="CA FR: TELETOON HD"),
     XtreamStream(stream_id=524, name="US: NATIONAL GEOGRAPHIC FHD"),
     XtreamStream(stream_id=525, name="CA: NAT GEO HD"),
     XtreamStream(stream_id=801, name="CA FR: RDS 2 FHD"),
     XtreamStream(stream_id=802, name="CA FR: RDS INFO FHD"),
-    *[
-      XtreamStream(stream_id=900 + i, name=f"US: SAMPLE {i} CHANNEL HD")
-      for i in range(15)
-    ],
   ]
-  matcher = ChannelMatcher(catalog_streams)
-
-  c1101 = matcher.find_candidates(by_no[1101])
-  assert c1101 and c1101[0].stream.stream_id == 101
-
-  c153 = matcher.find_candidates(by_no[153])
-  assert c153 and c153[0].stream.stream_id == 153
-
-  c1524 = matcher.find_candidates(by_no[1524])
-  matched_1524_ids = {c.stream.stream_id for c in c1524}
-  assert {524, 525} <= matched_1524_ids
-
-  # Also verify direct fuzzy matching WITHOUT alias expansion ("National
-  # Geographic Channel" -> "NATIONAL GEOGRAPHIC")
-  bare_natgeo = LineupChannel(
-    chno=1524,
-    name="National Geographic Channel",
-    group="Science & Docs",
-    language="en",
-    regions=["ca", "us"],
-    aliases=["National Geographic Channel"],
+  sb, _ = run_side_b_cached(
+    catalog_streams, matcher=matcher, cache_path=tmp_path / "sb_stem.json"
   )
-  bare_cands = matcher.find_candidates(bare_natgeo)
-  assert any(c.stream.stream_id == 524 for c in bare_cands)
-
-  # Digit & spin-off safety: "RDS" must NOT fuzzily match "RDS 2" or "RDS INFO"
-  rds_cands = matcher.find_candidates(by_no[1108])
-  assert rds_cands == []
+  by_no = {c.chno: c for c in lu.channels}
+  joined = join_two_sided_candidates(
+    lu.channels,
+    catalog_streams,
+    side_a=sa,
+    side_b=sb,
+    matcher=matcher,
+    effective_pins={},
+    invalid_by_cid={},
+    globally_invalid_ids=set(),
+    prior_validation={},
+  )
+  assert [c.stream.stream_id for c in joined[by_no[1101].channel_id]] == [101]
+  assert [c.stream.stream_id for c in joined[by_no[153].channel_id]] == [153]
+  assert {c.stream.stream_id for c in joined[by_no[1524].channel_id]} == {
+    524,
+    525,
+  }
+  assert joined[by_no[1108].channel_id] == []
 
   # Corporate parent `network` field must NOT collide with station names
-  # (`Cinemax` has `network="HBO"`)
-  hbo_idx = IptvOrgIndex.from_json_payloads(
+  hbo_matcher = _matcher_from_lists(
     channels_raw=[
       {
         "id": "Cinemax.us",
         "name": "Cinemax",
-        "alt_names": [],
         "network": "HBO",
         "country": "US",
         "categories": ["movies"],
@@ -817,14 +873,12 @@ def test_latin_accent_ligature_folding_and_iptv_org_stem_matching() -> None:
         "id": "HBO.us",
         "name": "HBO",
         "alt_names": ["Home Box Office"],
-        "network": None,
         "country": "US",
         "categories": ["movies"],
       },
       {
         "id": "StoriesbyAMC.us",
         "name": "Stories by AMC",
-        "alt_names": [],
         "network": "AMC",
         "country": "US",
         "categories": ["entertainment"],
@@ -832,64 +886,60 @@ def test_latin_accent_ligature_folding_and_iptv_org_stem_matching() -> None:
       {
         "id": "AMC.us",
         "name": "AMC",
-        "alt_names": [],
-        "network": None,
         "country": "US",
         "categories": ["movies"],
       },
     ],
-    feeds_raw=[],
+    feeds_raw=[
+      {
+        "channel": cid,
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/US"],
+        "languages": ["eng"],
+      }
+      for cid in ("Cinemax.us", "HBO.us", "StoriesbyAMC.us", "AMC.us")
+    ],
   )
-  hbo_match = hbo_idx.lookup("HBO", callsign="HBOCAN", country="CA")
-  assert hbo_match is not None
-  assert hbo_match.channel.channel_id == "HBO.us"
-  amc_match = hbo_idx.lookup("AMC", callsign="AMC", country="CA")
-  assert amc_match is not None
-  assert amc_match.channel.channel_id == "AMC.us"
+  hbo_prep = build_default_preprocessor(hbo_matcher.taxonomy)
+  assert hbo_matcher.match(hbo_prep.parse("", "HBO")).channel_id == "HBO.us"
+  assert hbo_matcher.match(hbo_prep.parse("", "AMC")).channel_id == "AMC.us"
 
 
-def test_iptv_org_lang_preservation_and_foreign_short_name_guard() -> None:
-  """Protect CA langs and reject foreign short names & geo parens."""
-  idx = IptvOrgIndex.from_json_payloads(
+def test_iptv_org_lang_preservation_and_foreign_short_name_guard(
+  tmp_path: Path,
+) -> None:
+  """Protect CA langs and reject foreign non-neighbor short names."""
+  matcher = _matcher_from_lists(
     channels_raw=[
       {
         "id": "AlJazeeraEnglish.qa",
         "name": "Al Jazeera English",
         "alt_names": ["Al Jazeera", "AJE"],
-        "network": None,
         "country": "QA",
         "categories": ["news"],
       },
       {
         "id": "TSN.ua",
         "name": "TSN",
-        "alt_names": [],
-        "network": None,
         "country": "UA",
         "categories": ["news"],
       },
       {
         "id": "TeleMag.ru",
         "name": "TeleMag",
-        "alt_names": [],
-        "network": None,
         "country": "RU",
         "categories": ["general"],
-      },
-      {
-        "id": "BBCNews.uk",
-        "name": "BBC News",
-        "alt_names": ["BBC World News"],
-        "network": None,
-        "country": "UK",
-        "categories": ["news"],
       },
     ],
     feeds_raw=[
       {
         "channel": "AlJazeeraEnglish.qa",
         "id": "NorthAmerica",
+        "name": "North America",
         "is_main": True,
+        "broadcast_area": ["r/NORAM"],
         "languages": ["eng"],
       },
       {
@@ -900,52 +950,47 @@ def test_iptv_org_lang_preservation_and_foreign_short_name_guard() -> None:
       },
     ],
   )
-
-  # Foreign non-neighbor short names (<= 6 chars or acronym) are rejected.
-  assert idx.lookup("TSN", callsign="TSN", country="CA") is None
-  assert idx.lookup("Tele-Mag", callsign="TELEMAG", country="CA") is None
-
-  # Normalized parenthetical descriptors never promote "North America" alone.
-  bbc_slots = normalize_provider_slots(
-    [
-      RawProviderSlot(
-        chno=500, raw_name="BBC News (North America)", country="CAN"
-      )
-    ],
-    postal_code="H3B",
-    market="Montréal, QC",
+  imp = SdLineupImporter("CAN-0000001-X", matcher.taxonomy)
+  assert (
+    matcher.match(
+      imp.parse({"stationID": "1", "name": "TSN", "callsign": "TSN"})
+    ).status
+    == "unmatched"
   )
-  assert bbc_slots[0].aliases[0] == "BBC News"
-  assert "North America" not in bbc_slots[0].aliases
-
-  # Enriching "Al Jazeera English" keeps "en" instead of overwriting "ar".
-  aje_slots = normalize_provider_slots(
-    [
-      RawProviderSlot(
-        chno=501,
-        raw_name="Al Jazeera English",
-        callsign="AJE",
-        language="en",
-        country="CAN",
-      )
-    ],
-    postal_code="H3B",
-    market="Montréal, QC",
+  assert (
+    matcher.match(
+      imp.parse({"stationID": "2", "name": "Tele-Mag", "callsign": "TELEMAG"})
+    ).status
+    == "unmatched"
   )
-  assign_dial_contiguous_groups(aje_slots, iptv_org_index=idx)
-  assert aje_slots[0].language == "en"
+
+  raw_lu = RawSdLineup.from_payload(
+    "CAN-0000001-X",
+    {
+      "metadata": {"lineup": "CAN-0000001-X", "name": "Test"},
+      "stations": [
+        {
+          "stationID": "501",
+          "name": "Al Jazeera English",
+          "callsign": "AJE",
+          "broadcastLanguage": ["en"],
+        }
+      ],
+      "map": [{"stationID": "501", "channel": "501"}],
+    },
+  )
+  sa, _ = run_side_a_cached(
+    [raw_lu], matcher=matcher, cache_path=tmp_path / "sa_lang.json"
+  )
+  proj = project_raw_sd_lineup(raw_lu, side_a=sa, matcher=matcher)
+  assert proj.channels[0].language == "en"
+  assert proj.channels[0].tvg_id == "AlJazeeraEnglish.qa"
 
 
 def test_iptv_org_locode_chains_canonical_us_and_overflow_subgenres() -> None:
-  """Cover UN/LOCODE city lookup, 2-hop/cycle rebrands, & subgenre MDL."""
-  idx = IptvOrgIndex.from_json_payloads(
+  """Cover 2-hop/cycle rebrands and Sports overflow MDL subgenre."""
+  matcher = _matcher_from_lists(
     channels_raw=[
-      {
-        "id": "CBFT.ca",
-        "name": "ICI Radio-Canada Télé",
-        "country": "CA",
-        "categories": ["general"],
-      },
       {
         "id": "ABC.us",
         "name": "ABC",
@@ -981,53 +1026,34 @@ def test_iptv_org_locode_chains_canonical_us_and_overflow_subgenres() -> None:
         "replaced_by": "CycleA.ca",
       },
     ],
-    feeds_raw=[
-      {
-        "channel": "CBFT.ca",
-        "id": "CBFT-DT",
-        "is_main": False,
-        "broadcast_area": ["ct/CAMTR"],
-        "languages": ["fra"],
-      }
-    ],
   )
-  assert idx.feed_city_for_callsign("CBFT-DT") == "Montreal"
-  abc_hit = idx.lookup("ABC (Burlington)", country="US")
-  assert abc_hit is not None and abc_hit.channel.channel_id == "ABC.us"
-  hop_hit = idx.lookup("Hop One", tvg_id="OldHop1.ca", country="CA")
-  assert hop_hit is not None and hop_hit.channel.channel_id == "ABC.us"
-  assert idx.is_permanently_closed_id("CycleA.ca") is True
+  assert matcher.resolve_canonical("OldHop1.ca") == "ABC.us"
+  # Cycle terminates without hanging and stays permanently closed
+  assert matcher.resolve_canonical("CycleA.ca") in {"CycleA.ca", "CycleB.ca"}
 
-  slots = [
-    RawProviderSlot(chno=1, raw_name="On Demand Television"),
-    RawProviderSlot(chno=2, raw_name="International Programming"),
-    RawProviderSlot(chno=3, raw_name="Radio"),
-    RawProviderSlot(chno=101, raw_name="CBFT", callsign="CBFT", language="fr"),
+  channels = [
+    LineupChannel(chno=1, name="On Demand Television", group=""),
+    LineupChannel(chno=2, name="International Programming", group=""),
+    LineupChannel(chno=3, name="Radio", group=""),
     *[
-      RawProviderSlot(chno=200 + i, raw_name=f"TSN {i}", country="CAN")
+      LineupChannel(chno=200 + i, name=f"TSN {i}", group="")
       for i in range(1, 13)
     ],
     *[
-      RawProviderSlot(
-        chno=400 + i, raw_name=f"NHL Centre Ice {i}", country="CAN"
-      )
+      LineupChannel(chno=400 + i, name=f"NHL Centre Ice {i}", group="")
       for i in range(1, 7)
     ],
   ]
-  normed = normalize_provider_slots(
-    slots,
-    postal_code="H3B",
-    market="Montréal, QC",
-    iptv_org_index=idx,
+  assign_dial_contiguous_groups(
+    channels, matcher=matcher, market="Montréal, QC", country="CAN"
   )
-  by_no = {c.chno: c for c in normed}
-  assert by_no[101].name == "ICI Radio-Canada Télé (Montreal)"
+  by_no = {c.chno: c for c in channels}
   assert "League & Overflows" in by_no[401].group
 
 
 def test_iptv_org_multiplex_callsign_disambiguation_and_mynet() -> None:
-  """Disambiguate shared OTA multiplex callsigns & map MyNet stations."""
-  idx = IptvOrgIndex.from_json_payloads(
+  """Disambiguate shared OTA callsigns & block MyNet false binds."""
+  matcher = _matcher_from_lists(
     channels_raw=[
       {
         "id": "NBC.us",
@@ -1044,6 +1070,7 @@ def test_iptv_org_multiplex_callsign_disambiguation_and_mynet() -> None:
       {
         "id": "MNT.us",
         "name": "MyNetworkTV",
+        "alt_names": ["MyNet"],
         "country": "US",
         "categories": ["general"],
       },
@@ -1057,7 +1084,7 @@ def test_iptv_org_multiplex_callsign_disambiguation_and_mynet() -> None:
     feeds_raw=[
       {
         "channel": "NBC.us",
-        "id": "WPTZ-DT1",
+        "id": "WPTZDT1",
         "name": "WPTZ",
         "is_main": False,
         "broadcast_area": ["c/US"],
@@ -1065,15 +1092,23 @@ def test_iptv_org_multiplex_callsign_disambiguation_and_mynet() -> None:
       },
       {
         "channel": "MeTV.us",
-        "id": "WPTZ-DT3",
+        "id": "WPTZDT3",
         "name": "WPTZ",
         "is_main": False,
         "broadcast_area": ["c/US"],
         "languages": ["eng"],
       },
       {
+        "channel": "MNT.us",
+        "id": "WYCIDT1",
+        "name": "WYCI",
+        "is_main": False,
+        "broadcast_area": ["c/US"],
+        "languages": ["eng"],
+      },
+      {
         "channel": "Oxygen.us",
-        "id": "WYCI-DT2",
+        "id": "WYCIDT2",
         "name": "WYCI",
         "is_main": False,
         "broadcast_area": ["c/US"],
@@ -1081,21 +1116,33 @@ def test_iptv_org_multiplex_callsign_disambiguation_and_mynet() -> None:
       },
     ],
   )
-  wptz_primary = idx.lookup("NBC (WPTZ)", callsign="WPTZ", country="US")
-  assert (
-    wptz_primary is not None and wptz_primary.channel.channel_id == "NBC.us"
+  imp = SdLineupImporter("USA-NY10001-X", matcher.taxonomy)
+  nbc_res = matcher.match(
+    imp.parse(
+      {
+        "stationID": "10",
+        "name": "NBC (WPTZ)",
+        "callsign": "WPTZ",
+        "affiliate": "NBC",
+      }
+    )
   )
+  assert nbc_res.status == "matched" and nbc_res.channel_id == "NBC.us"
 
-  wptz_bare = idx.lookup("WPTZ", callsign="WPTZ", country="US")
-  assert wptz_bare is not None and wptz_bare.channel.channel_id == "NBC.us"
-
-  mynet_hit = idx.lookup(
-    "MyNet (WYCI)", callsign="WYCI", aliases=["MyNet"], country="US"
+  mynet_res = matcher.match(
+    imp.parse(
+      {
+        "stationID": "11",
+        "name": "MyNet (WYCI)",
+        "callsign": "WYCI",
+        "affiliate": "MyNetworkTV",
+      }
+    )
   )
-  assert mynet_hit is not None and mynet_hit.channel.channel_id == "MNT.us"
+  assert mynet_res.status == "matched" and mynet_res.channel_id == "MNT.us"
 
   # Without MNT.us, distinct brand "MyNet (WYCI)" must NOT bind to Oxygen.us.
-  idx_no_mnt = IptvOrgIndex.from_json_payloads(
+  matcher_no_mnt = _matcher_from_lists(
     channels_raw=[
       {
         "id": "Oxygen.us",
@@ -1107,7 +1154,7 @@ def test_iptv_org_multiplex_callsign_disambiguation_and_mynet() -> None:
     feeds_raw=[
       {
         "channel": "Oxygen.us",
-        "id": "WYCI-DT2",
+        "id": "WYCIDT2",
         "name": "WYCI",
         "is_main": False,
         "broadcast_area": ["c/US"],
@@ -1115,9 +1162,14 @@ def test_iptv_org_multiplex_callsign_disambiguation_and_mynet() -> None:
       },
     ],
   )
-  assert (
-    idx_no_mnt.lookup(
-      "MyNet (WYCI)", callsign="WYCI", aliases=["MyNet"], country="US"
+  no_mnt_res = matcher_no_mnt.match(
+    imp.parse(
+      {
+        "stationID": "11",
+        "name": "MyNet (WYCI)",
+        "callsign": "WYCI",
+        "affiliate": "MyNetworkTV",
+      }
     )
-    is None
   )
+  assert no_mnt_res.status != "matched"

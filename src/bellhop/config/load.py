@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from collections.abc import Mapping, MutableMapping
@@ -39,12 +40,9 @@ from bellhop.common.mailer import (
   SmtpConfig,
 )
 from bellhop.config.model import (
-  DEFAULT_BELL_FIBE_MTL_LINEUP_ID,
   LINEUP_KEY_RE,
-  VALID_LINEUP_BACKENDS,
   AppConfig,
   EpgConfig,
-  IptvOrgConfig,
   LineupConfig,
   OutputConfig,
   SchedulesDirectConfig,
@@ -55,6 +53,8 @@ from bellhop.config.model import (
   ValidationConfig,
   XtreamConfig,
 )
+
+logger = logging.getLogger("bellhop.config")
 
 
 def _subdict(mapping: Mapping[str, Any], *keys: str) -> dict[str, Any]:
@@ -106,15 +106,15 @@ def _has_project_markers(candidate: Path) -> bool:
   if candidate == candidate.parent:
     return False
   try:
-    return (candidate / "data" / "lineups").is_dir() or (
-      candidate / "pyproject.toml"
-    ).is_file()
+    return (candidate / "pyproject.toml").is_file() or (
+      candidate / "src" / "bellhop"
+    ).is_dir()
   except OSError:
     return False
 
 
 def find_project_root(config_path: Path | None = None) -> Path:
-  """Locate the workspace/project root directory containing `data/lineups`."""
+  """Locate the workspace/project root directory."""
   if config_path is not None:
     cfg_dir = config_path.resolve().parent
     for candidate in (cfg_dir, *cfg_dir.parents):
@@ -128,7 +128,7 @@ def find_project_root(config_path: Path | None = None) -> Path:
       return candidate
   pkg_root = Path(__file__).resolve().parents[3]
   try:
-    if (pkg_root / "data" / "lineups").is_dir():
+    if _has_project_markers(pkg_root):
       return pkg_root
   except OSError:
     pass
@@ -406,7 +406,240 @@ def _build_xtream_and_validation_cfg(
   return cache_dir_path, xtream, validation
 
 
-def _resolve_lineup_file(
+_ALLOWED_TOP_KEYS = frozenset(
+  {
+    "strict",
+    "credentials_file",
+    "paths",
+    "web_server",
+    "xtream_server",
+    "upstream_xtream",
+    "pipeline",
+    "email",
+    "logging",
+  }
+)
+_ALLOWED_PATHS_KEYS = frozenset(
+  {
+    "cache_dir",
+    "state_dir",
+    "log_dir",
+    "mapping_path",
+    "report_path",
+    "xtream_output_dir",
+    "seed_json",
+    "xmltv_file",
+  }
+)
+_ALLOWED_WEB_SERVER_KEYS = frozenset(
+  {
+    "enabled",
+    "host",
+    "port",
+    "settle_ms",
+    "session_ttl_hours",
+    "public_base_urls",
+    "trust_proxy_headers",
+    "trusted_proxy_ips",
+  }
+)
+_ALLOWED_XTREAM_SERVER_KEYS = frozenset(
+  {
+    "enabled",
+    "host",
+    "port",
+    "public_host",
+    "public_port",
+    "server_protocol",
+  }
+)
+_ALLOWED_UPSTREAM_XTREAM_KEYS = frozenset(
+  {
+    "name",
+    "server_url",
+    "stream_format",
+    "request_timeout_sec",
+    "refresh_hours",
+    "preprocess_file",
+    "overrides_file",
+  }
+)
+_ALLOWED_PIPELINE_KEYS = frozenset(
+  {
+    "lineup",
+    "lineups",
+    "default_lineup",
+    "lineup_refresh_days",
+    "pinned_streams",
+    "schedules_direct",
+    "validation",
+    "epg",
+  }
+)
+_ALLOWED_LINEUP_KEYS = frozenset(
+  {
+    "label",
+    "lineup_id",
+    "postal_code",
+    "refresh_days",
+    "collapse_sd_dupes",
+    "exclude_audio",
+    "pinned_streams",
+    "excluded_channels",
+    "schedules_direct",
+  }
+)
+_ALLOWED_SD_KEYS = frozenset(
+  {
+    "username",
+    "password",
+    "auto_add_lineup",
+    "overrides_file",
+  }
+)
+_ALLOWED_VALIDATION_KEYS = frozenset(
+  {
+    "enabled",
+    "only_changed",
+    "concurrency",
+    "ignore_account_limit",
+    "inter_probe_delay_sec",
+    "http_timeout_sec",
+    "min_bytes_to_read",
+    "use_ffprobe",
+    "ffprobe_timeout_sec",
+    "detect_black_screen",
+    "black_sample_sec",
+    "check_audio_language",
+    "max_candidates_per_channel",
+  }
+)
+_ALLOWED_EPG_KEYS = frozenset({"verify", "refresh_hours"})
+_ALLOWED_EMAIL_KEYS = frozenset(
+  {
+    "enabled",
+    "smtp_host",
+    "smtp_port",
+    "tls_mode",
+    "from_name",
+    "from_address",
+    "send_as",
+    "timeout_sec",
+  }
+)
+_ALLOWED_LOGGING_KEYS = frozenset(
+  {
+    "level",
+    "access_verbosity",
+    "audit_verbosity",
+    "error",
+    "access",
+    "audit",
+  }
+)
+
+
+def _check_mapping_keys(
+  mapping: object,
+  allowed: frozenset[str],
+  prefix: str,
+  unknown_paths: list[str],
+) -> None:
+  if not isinstance(mapping, Mapping):
+    return
+  for raw_key in mapping:
+    key = str(raw_key)
+    if key not in allowed:
+      unknown_paths.append(f"{prefix}.{key}" if prefix else key)
+
+
+def _collect_unknown_config_keys(raw: Mapping[str, Any]) -> list[str]:
+  """Collect dotted paths for any unrecognized configuration keys."""
+  unknown_paths: list[str] = []
+  _check_mapping_keys(raw, _ALLOWED_TOP_KEYS, "", unknown_paths)
+
+  section_checks: tuple[tuple[str, frozenset[str]], ...] = (
+    ("paths", _ALLOWED_PATHS_KEYS),
+    ("web_server", _ALLOWED_WEB_SERVER_KEYS),
+    ("xtream_server", _ALLOWED_XTREAM_SERVER_KEYS),
+    ("upstream_xtream", _ALLOWED_UPSTREAM_XTREAM_KEYS),
+    ("email", _ALLOWED_EMAIL_KEYS),
+    ("logging", _ALLOWED_LOGGING_KEYS),
+  )
+  for sec_name, allowed in section_checks:
+    sec_val = raw.get(sec_name)
+    # Keep dedicated explicit errors for forbidden inline/singular keys.
+    if isinstance(sec_val, Mapping):
+      _check_mapping_keys(sec_val, allowed, sec_name, unknown_paths)
+
+  pipe_val = raw.get("pipeline")
+  if isinstance(pipe_val, Mapping):
+    _check_mapping_keys(
+      pipe_val, _ALLOWED_PIPELINE_KEYS, "pipeline", unknown_paths
+    )
+    if isinstance(pipe_val.get("lineup"), Mapping):
+      lu_map = pipe_val["lineup"]
+      _check_mapping_keys(
+        lu_map, _ALLOWED_LINEUP_KEYS, "pipeline.lineup", unknown_paths
+      )
+      if isinstance(lu_map.get("schedules_direct"), Mapping):
+        _check_mapping_keys(
+          lu_map["schedules_direct"],
+          _ALLOWED_SD_KEYS,
+          "pipeline.lineup.schedules_direct",
+          unknown_paths,
+        )
+    if isinstance(pipe_val.get("lineups"), Mapping):
+      for raw_lu_key, lu_entry in pipe_val["lineups"].items():
+        lu_prefix = f"pipeline.lineups.{raw_lu_key}"
+        if isinstance(lu_entry, Mapping):
+          _check_mapping_keys(
+            lu_entry, _ALLOWED_LINEUP_KEYS, lu_prefix, unknown_paths
+          )
+          if isinstance(lu_entry.get("schedules_direct"), Mapping):
+            _check_mapping_keys(
+              lu_entry["schedules_direct"],
+              _ALLOWED_SD_KEYS,
+              f"{lu_prefix}.schedules_direct",
+              unknown_paths,
+            )
+    if isinstance(pipe_val.get("schedules_direct"), Mapping):
+      _check_mapping_keys(
+        pipe_val["schedules_direct"],
+        _ALLOWED_SD_KEYS,
+        "pipeline.schedules_direct",
+        unknown_paths,
+      )
+    if isinstance(pipe_val.get("validation"), Mapping):
+      _check_mapping_keys(
+        pipe_val["validation"],
+        _ALLOWED_VALIDATION_KEYS,
+        "pipeline.validation",
+        unknown_paths,
+      )
+    if isinstance(pipe_val.get("epg"), Mapping):
+      _check_mapping_keys(
+        pipe_val["epg"], _ALLOWED_EPG_KEYS, "pipeline.epg", unknown_paths
+      )
+
+  # Suppress duplicate reporting on keys that already have specialized errors.
+  ignored_explicit = {
+    "web_server.public_base_url",
+    "upstream_xtream.preprocess",
+    "upstream_xtream.preprocessor",
+    "upstream_xtream.overrides",
+    "pipeline.schedules_direct.overrides",
+    "pipeline.lineup.schedules_direct.overrides",
+  }
+  return [
+    p
+    for p in unknown_paths
+    if p not in ignored_explicit
+    and not p.endswith(".schedules_direct.overrides")
+  ]
+
+
+def _resolve_include_file(
   file_path: Path,
   *,
   effective_root: Path,
@@ -431,13 +664,11 @@ def _parse_pin_stream_id(raw_val: object, *, label: str) -> int:
 
 
 def _build_lineup_cfg(
-  paths_raw: Mapping[str, Any],
   lu_raw: Mapping[str, Any],
   sd_creds: Mapping[str, Any],
   *,
   key: str = "default",
   shared_sd_raw: Mapping[str, Any] = {},
-  shared_iptv_org_raw: Mapping[str, Any] = {},
   shared_refresh_days: float | None = None,
 ) -> LineupConfig:
   clean_key = key.strip().lower()
@@ -446,7 +677,6 @@ def _build_lineup_cfg(
       f"Invalid lineup key {key!r}: use 1-64 chars of [a-z0-9_-]."
     )
   sd_cfg_raw = _subdict(lu_raw, "schedules_direct")
-  iptv_org_raw = _subdict(lu_raw, "iptv_org")
   for sd_sec, sd_map in (
     ("schedules_direct", sd_cfg_raw),
     ("pipeline.schedules_direct", shared_sd_raw),
@@ -461,29 +691,10 @@ def _build_lineup_cfg(
   ) or _parse_optional_include_file(
     shared_sd_raw, "overrides_file", section="pipeline.schedules_direct"
   )
-  backend_norm = (
-    str(lu_raw.get("backend", "auto")).strip().lower().replace("-", "_")
-  )
-  if backend_norm not in VALID_LINEUP_BACKENDS:
-    valid = ", ".join(sorted(VALID_LINEUP_BACKENDS))
-    raise ValueError(
-      f"Invalid backend {backend_norm!r} for lineup {clean_key!r}. "
-      f"Expected one of: {valid}."
-    )
-  if backend_norm == "sd":
-    backend_norm = "schedules_direct"
 
-  collapse_sd = bool(lu_raw.get("collapse_sd_dupes", False))
-  raw_num_mode = str(
-    lu_raw.get("numbering_mode") or ("hd" if collapse_sd else "both")
-  ).lower()
+  collapse_sd = bool(lu_raw.get("collapse_sd_dupes", True))
   default_refresh = (
     shared_refresh_days if shared_refresh_days is not None else 30.0
-  )
-  file_val = _first_str(
-    lu_raw.get("file"),
-    paths_raw.get("lineup_file"),
-    default="data/lineups/bell_fibe_montreal.yaml",
   )
 
   raw_pins = lu_raw.get("pinned_streams") or {}
@@ -530,21 +741,13 @@ def _build_lineup_cfg(
       sd_creds.get("auto_add_lineup", False),
     ),
   )
-  iptv_enabled = iptv_org_raw.get(
-    "enabled", shared_iptv_org_raw.get("enabled", True)
-  )
 
   return LineupConfig(
     key=clean_key,
     label=str(lu_raw.get("label", "")).strip(),
-    backend=backend_norm,
-    lineup_id=str(
-      lu_raw.get("lineup_id", DEFAULT_BELL_FIBE_MTL_LINEUP_ID)
-    ).strip(),
+    lineup_id=str(lu_raw.get("lineup_id") or "").strip(),
     postal_code=str(lu_raw.get("postal_code", "")).strip(),
     refresh_days=float(lu_raw.get("refresh_days", default_refresh)),
-    file=Path(file_val),
-    numbering_mode=raw_num_mode,
     collapse_sd_dupes=collapse_sd,
     exclude_audio=bool(lu_raw.get("exclude_audio", False)),
     pinned_streams=pinned_streams,
@@ -563,9 +766,6 @@ def _build_lineup_cfg(
       ),
       auto_add_lineup=bool(auto_add),
       overrides_file=sd_overrides_file,
-    ),
-    iptv_org=IptvOrgConfig(
-      enabled=bool(iptv_enabled),
     ),
   )
 
@@ -757,6 +957,23 @@ def build_config_from_raw_dict(
 ) -> AppConfig:
   """Validate and construct an `AppConfig` from a parsed `config.yaml` dict."""
   raw = dict(pre_raw)
+  strict_raw = raw.get("strict", False)
+  if "strict" in raw and not isinstance(strict_raw, bool):
+    raise ValueError("`strict` must be a boolean.")
+  strict_mode = bool(strict_raw)
+
+  unknown_paths = _collect_unknown_config_keys(raw)
+  config_warnings: list[str] = []
+  for u_path in unknown_paths:
+    msg = f"Unknown config option '{u_path}'"
+    config_warnings.append(msg)
+    logger.warning(msg)
+  if strict_mode and unknown_paths:
+    raise ValueError(
+      "Strict mode enabled; unknown configuration option(s): "
+      + ", ".join(unknown_paths)
+    )
+
   creds_target = resolve_credentials_path(
     raw,
     root=root,
@@ -784,12 +1001,10 @@ def build_config_from_raw_dict(
   pipe_raw = _subdict(raw, "pipeline")
   lu_raw = _subdict(pipe_raw, "lineup")
   shared_sd_raw = _subdict(pipe_raw, "schedules_direct")
-  shared_iptv_org_raw = _subdict(pipe_raw, "iptv_org")
   shared_refresh_raw = pipe_raw.get("lineup_refresh_days")
   shared_refresh_days = (
     float(shared_refresh_raw) if shared_refresh_raw is not None else None
   )
-  match_raw = _subdict(pipe_raw, "matching")
   val_raw = _subdict(pipe_raw, "validation")
   epg_raw = _subdict(pipe_raw, "epg")
 
@@ -802,14 +1017,14 @@ def build_config_from_raw_dict(
     base_dir if (is_explicit and not (base_dir / "src").is_dir()) else root
   )
   if xtream.preprocess_file is not None:
-    xtream.preprocess_file = _resolve_lineup_file(
+    xtream.preprocess_file = _resolve_include_file(
       xtream.preprocess_file,
       effective_root=effective_root,
       root=root,
       pkg_root=pkg_root,
     )
   if xtream.overrides_file is not None:
-    xtream.overrides_file = _resolve_lineup_file(
+    xtream.overrides_file = _resolve_include_file(
       xtream.overrides_file,
       effective_root=effective_root,
       root=root,
@@ -820,7 +1035,7 @@ def build_config_from_raw_dict(
   if "lineups" in pipe_raw:
     if lu_raw:
       raise ValueError(
-        "Use either `pipeline.lineups` or legacy `pipeline.lineup`, not both."
+        "Use either `pipeline.lineups` or `pipeline.lineup`, not both."
       )
     raw_lus = pipe_raw.get("lineups")
     if not isinstance(raw_lus, Mapping) or not raw_lus:
@@ -831,22 +1046,14 @@ def build_config_from_raw_dict(
           f"`pipeline.lineups.{raw_key}` must be a YAML mapping."
         )
       lu_obj = _build_lineup_cfg(
-        paths_raw,
         raw_entry,
         sd_creds,
         key=str(raw_key),
         shared_sd_raw=shared_sd_raw,
-        shared_iptv_org_raw=shared_iptv_org_raw,
         shared_refresh_days=shared_refresh_days,
       )
-      lu_obj.file = _resolve_lineup_file(
-        lu_obj.file,
-        effective_root=effective_root,
-        root=root,
-        pkg_root=pkg_root,
-      )
       if lu_obj.schedules_direct.overrides_file is not None:
-        lu_obj.schedules_direct.overrides_file = _resolve_lineup_file(
+        lu_obj.schedules_direct.overrides_file = _resolve_include_file(
           lu_obj.schedules_direct.overrides_file,
           effective_root=effective_root,
           root=root,
@@ -872,22 +1079,14 @@ def build_config_from_raw_dict(
     lineup = lineups_map[default_key]
   else:
     lineup = _build_lineup_cfg(
-      paths_raw,
       lu_raw,
       sd_creds,
       key="default",
       shared_sd_raw=shared_sd_raw,
-      shared_iptv_org_raw=shared_iptv_org_raw,
       shared_refresh_days=shared_refresh_days,
     )
-    lineup.file = _resolve_lineup_file(
-      lineup.file,
-      effective_root=effective_root,
-      root=root,
-      pkg_root=pkg_root,
-    )
     if lineup.schedules_direct.overrides_file is not None:
-      lineup.schedules_direct.overrides_file = _resolve_lineup_file(
+      lineup.schedules_direct.overrides_file = _resolve_include_file(
         lineup.schedules_direct.overrides_file,
         effective_root=effective_root,
         root=root,
@@ -946,9 +1145,6 @@ def build_config_from_raw_dict(
         default=str(state_dir_path / "channel_mapping.json"),
       )
     ),
-    upgrade_hysteresis_score=float(
-      match_raw.get("upgrade_hysteresis_score", 5.0)
-    ),
     pinned_channel_streams=global_pinned_channels,
   )
 
@@ -979,6 +1175,8 @@ def build_config_from_raw_dict(
     project_root=effective_root,
     config_file=config_file,
     credentials_file=creds_target,
+    strict=strict_mode,
+    config_warnings=tuple(config_warnings),
     cache_dir=cache_dir_path,
     accounts=accounts,
     xtream=xtream,

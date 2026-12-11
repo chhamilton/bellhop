@@ -1,80 +1,35 @@
-"""Phase (1): Lineup Retriever (Schedules Direct / Gracenote & YAML).
-
-Lineup Snapshot Schema (`state/lineups/<lineup_id>.json`)
----------------------------------------------------------
-```json
-{
-  "saved_timestamp": 1763510400.0,
-  "retrieved_at": "2026-11-19T00:00:00+00:00",
-  "lineup_id": "CAN-BELLFIBE-MTL-X",
-  "backend": "yaml",
-  "last_diff": {
-    "added_chnos": [],
-    "removed_chnos": [],
-    "modified_chnos": [],
-    "has_changes": false
-  },
-  "lineup": {
-    "lineup_id": "CAN-BELLFIBE-MTL-X",
-    "provider": "Sample Fiber TV",
-    "market": "Sample Market",
-    "postal_prefix": "",
-    "retrieved_at": "...",
-    "metadata": {},
-    "channels": [ /* LineupChannelDict entries */ ]
-  }
-}
-```
-"""
+"""Phase (1): Schedules Direct Raw Lineup Retriever & Snapshot Cache (v2)."""
 
 from __future__ import annotations
 
 import json
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from bellhop.common.dial import dial_sort_key
+from bellhop.common.dial import dial_sort_key, parse_sd_map_channel
 from bellhop.common.file_utils import write_private_text
-from bellhop.config import (
-  DEFAULT_SD_BASE_URL,
-  AppConfig,
-)
-from bellhop.pipeline.dial_grouping import assign_dial_contiguous_groups
-from bellhop.pipeline.iptv_org import (
-  IptvOrgIndex,
-  IptvOrgLoadResult,
-  IptvOrgStore,
-)
-from bellhop.pipeline.lineup_loader import (
-  DEFAULT_BELL_FIBE_MTL_LINEUP_ID,
-  CableLineup,
-)
-from bellhop.pipeline.models import (
-  LineupChannel,
-  PipelineProgressCallback,
-)
+from bellhop.config import DEFAULT_SD_BASE_URL, AppConfig
+from bellhop.pipeline.lineup_loader import CableLineup, RawSdLineup
+from bellhop.pipeline.models import PipelineProgressCallback
 from bellhop.pipeline.providers import (
   LineupBackendError,
   LineupProvider,
   SchedulesDirectLineupProvider,
-  YamlLineupProvider,
 )
-from bellhop.pipeline.providers.normalizer import populate_sibling_exclusions
 
-# Gracenote / Schedules Direct SD-JSON lineupId convention:
-# <ISO3_COUNTRY>-<HEADEND_CODE>-<DEVICE_TYPE>
-# Examples: "USA-NY10001-X", "CAN-0000001-X", "CAN-BELLFIBE-MTL-X",
-# "CAN-OTA-H3B1A1"
+LINEUP_SNAPSHOT_SCHEMA_VERSION = 2
+
 GRACENOTE_LINEUP_ID_RE = re.compile(
   r"^(?P<country>[A-Z]{3})-(?P<headend>[A-Z0-9][A-Z0-9_-]*?)(?:-(?P<device>[A-Z0-9]+))?$"
 )
 
 
 class LineupRetrieverError(LineupBackendError):
-  """Raised when a lineup ID is invalid or retrieval fails on all backends."""
+  """Raised when a lineup ID is invalid or Schedules Direct retrieval fails."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,19 +44,23 @@ class GracenoteLineupId:
   @classmethod
   def parse(cls, value: str) -> GracenoteLineupId:
     cleaned = value.strip().upper()
-    for prefix in ("SD:", "YAML:"):
-      if cleaned.startswith(prefix):
-        cleaned = cleaned[len(prefix) :].strip()
-        break
+    if cleaned.startswith("SD:"):
+      cleaned = cleaned[3:].strip()
 
     m = GRACENOTE_LINEUP_ID_RE.match(cleaned)
     if not m:
       raise LineupRetrieverError(
-        f"Invalid lineup ID {value!r}. Expected Gracenote format "
-        f"'<ISO3>-<HEADEND>-<DEVICE>' (e.g. 'USA-NY10001-X', "
-        f"'USA-OTA-10001', or '{DEFAULT_BELL_FIBE_MTL_LINEUP_ID}')."
+        f"Invalid Schedules Direct lineup ID {value!r}. Expected Gracenote "
+        "format '<ISO3>-<HEADEND>-<DEVICE>' (e.g. 'CAN-0000001-X' or "
+        "'USA-NY10001-X')."
       )
     country = m.group("country")
+    if country == "TVG":
+      raise LineupRetrieverError(
+        f"Invalid Schedules Direct lineup ID {value!r}. Expected Gracenote "
+        "format '<ISO3>-<HEADEND>-<DEVICE>' (e.g. 'CAN-0000001-X' or "
+        "'USA-NY10001-X')."
+      )
     headend = m.group("headend")
     device = m.group("device") or "DEFAULT"
     canonical = (
@@ -116,7 +75,7 @@ class GracenoteLineupId:
 
 @dataclass(slots=True)
 class LineupDiff:
-  """Changes detected between previous and newly retrieved lineups."""
+  """Changes detected between previous and newly retrieved raw SD lineups."""
 
   added_chnos: list[int] = field(default_factory=list)
   removed_chnos: list[int] = field(default_factory=list)
@@ -135,7 +94,7 @@ class LineupDiff:
     }
 
   @classmethod
-  def from_dict(cls, data: dict[str, Any] | None) -> LineupDiff:
+  def from_dict(cls, data: Mapping[str, Any] | None) -> LineupDiff:
     if not data:
       return cls()
     return cls(
@@ -147,323 +106,281 @@ class LineupDiff:
 
 @dataclass(slots=True)
 class LineupRetrievalResult:
-  """Result of Phase (1) cable lineup retrieval."""
+  """Result of Phase (1) raw Schedules Direct lineup retrieval."""
 
   lineup_id: GracenoteLineupId
-  lineup: CableLineup
+  raw_lineup: RawSdLineup
   backend: str
   from_cache: bool
   age_days: float
   diff: LineupDiff
   snapshot_path: Path
+  lineup: CableLineup | None = None
+  projection_digest: str = ""
+  saved_timestamp: float = 0.0
 
 
-def build_default_providers(config: AppConfig) -> list[LineupProvider]:
-  """Construct the ordered registry of lineup providers from `AppConfig`."""
+def build_default_provider(config: AppConfig) -> SchedulesDirectLineupProvider:
+  """Construct the default `SchedulesDirectLineupProvider` from `AppConfig`."""
   cache_dir = config.resolve_path(config.cache_dir)
-  yaml_path = config.resolve_path(config.lineup.file)
   sd_cfg = config.lineup.schedules_direct
-
-  return [
-    SchedulesDirectLineupProvider(
-      username=sd_cfg.username,
-      password=sd_cfg.password,
-      base_url=DEFAULT_SD_BASE_URL,
-      token_cache_path=cache_dir / "sd_token.json",
-      auto_add_lineup=sd_cfg.auto_add_lineup,
-    ),
-    YamlLineupProvider(yaml_path),
-  ]
-
-
-def select_lineup_provider(
-  lineup_id: str,
-  *,
-  backend_hint: str = "auto",
-  providers: list[LineupProvider],
-) -> LineupProvider:
-  """Select matching `LineupProvider` for `lineup_id` and `backend_hint`."""
-  norm_hint = (backend_hint or "auto").strip().lower().replace("-", "_")
-  if norm_hint == "sd":
-    norm_hint = "schedules_direct"
-
-  # In "auto" mode, prefer curated YAML for the built-in Bell Fibe default ID
-  # when YAML exists
-  if norm_hint == "auto":
-    for p in providers:
-      if (
-        p.backend_name == "yaml"
-        and p.supports(lineup_id, backend_hint="auto")
-        and lineup_id.strip().upper()
-        in {DEFAULT_BELL_FIBE_MTL_LINEUP_ID, "CAN-BELLFIBE-QC-X"}
-      ):
-        return p
-
-  for provider in providers:
-    if provider.supports(lineup_id, backend_hint=norm_hint):
-      return provider
-
-  available = ", ".join(p.backend_name for p in providers)
-  raise LineupRetrieverError(
-    f"No lineup provider matched lineup_id={lineup_id!r} (backend={norm_hint!r}; "
-    f"registered backends: {available})."
+  return SchedulesDirectLineupProvider(
+    username=sd_cfg.username,
+    password=sd_cfg.password,
+    base_url=DEFAULT_SD_BASE_URL,
+    token_cache_path=cache_dir / "sd_token.json",
+    auto_add_lineup=sd_cfg.auto_add_lineup,
   )
 
 
-def compute_lineup_diff(
-  previous: CableLineup | None, current: CableLineup
+def _index_raw_dials(
+  raw_lineup: RawSdLineup,
+) -> dict[int, tuple[str, tuple[tuple[str, str, str, str], ...]]]:
+  stations_by_id: dict[str, Mapping[str, Any]] = {
+    str(st["stationID"]).strip(): st
+    for st in (raw_lineup.raw_payload.get("stations") or ())
+    if isinstance(st, Mapping) and st.get("stationID")
+  }
+  by_chno: dict[int, list[tuple[str, str, str, str]]] = {}
+  labels: dict[int, str] = {}
+  for idx, entry in enumerate(raw_lineup.raw_payload.get("map") or (), start=1):
+    if not isinstance(entry, Mapping):
+      continue
+    sid = str(entry.get("stationID") or "").strip()
+    dial = parse_sd_map_channel(entry, fallback_seq=idx)
+    st = stations_by_id.get(sid, {})
+    labels.setdefault(dial.chno, dial.display)
+    by_chno.setdefault(dial.chno, []).append(
+      (
+        sid,
+        str(st.get("name") or ""),
+        str(st.get("callsign") or ""),
+        str(st.get("affiliate") or ""),
+      )
+    )
+  return {
+    chno: (labels[chno], tuple(sorted(items)))
+    for chno, items in by_chno.items()
+  }
+
+
+def compute_raw_sd_diff(
+  previous: RawSdLineup | None, current: RawSdLineup
 ) -> LineupDiff:
-  """Compare two CableLineup snapshots by channel number and metadata."""
+  """Compare two `RawSdLineup` snapshots across dials and station metadata."""
+  curr_by_no = _index_raw_dials(current)
   if previous is None:
-    return LineupDiff(added_chnos=[ch.chno for ch in current.channels])
+    return LineupDiff(
+      added_chnos=sorted(
+        curr_by_no, key=lambda c: dial_sort_key(c, curr_by_no[c][0])
+      )
+    )
 
-  prev_by_no: dict[int, LineupChannel] = {
-    ch.chno: ch for ch in previous.channels
-  }
-  curr_by_no: dict[int, LineupChannel] = {
-    ch.chno: ch for ch in current.channels
-  }
-
-  added = sorted(set(curr_by_no) - set(prev_by_no), key=dial_sort_key)
-  removed = sorted(set(prev_by_no) - set(curr_by_no), key=dial_sort_key)
-  modified: list[int] = []
-
-  for chno in sorted(set(curr_by_no) & set(prev_by_no), key=dial_sort_key):
-    p = prev_by_no[chno]
-    c = curr_by_no[chno]
-    if (
-      p.channel_number != c.channel_number
-      or p.name != c.name
-      or p.sd_chno != c.sd_chno
-      or p.callsign != c.callsign
-      or p.tvg_id != c.tvg_id
-      or p.logo != c.logo
-      or p.group != c.group
-      or p.aliases != c.aliases
-      or p.exclude != c.exclude
-    ):
-      modified.append(chno)
-
+  prev_by_no = _index_raw_dials(previous)
+  added = sorted(
+    set(curr_by_no) - set(prev_by_no),
+    key=lambda c: dial_sort_key(c, curr_by_no[c][0]),
+  )
+  removed = sorted(
+    set(prev_by_no) - set(curr_by_no),
+    key=lambda c: dial_sort_key(c, prev_by_no[c][0]),
+  )
+  modified = [
+    chno
+    for chno in sorted(
+      set(curr_by_no) & set(prev_by_no),
+      key=lambda c: dial_sort_key(c, curr_by_no[c][0]),
+    )
+    if prev_by_no[chno] != curr_by_no[chno]
+  ]
   return LineupDiff(
     added_chnos=added, removed_chnos=removed, modified_chnos=modified
   )
 
 
-def _snapshot_path_for(state_dir: Path, lineup_id: GracenoteLineupId) -> Path:
+def snapshot_path_for(state_dir: Path, lineup_id: GracenoteLineupId) -> Path:
+  """Return canonical lineup snapshot JSON path under `state/lineups/`."""
   safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", lineup_id.raw_id)
   return state_dir / "lineups" / f"{safe_name}.json"
 
 
-def _filter_excluded_audio(
-  channels: list[LineupChannel],
-) -> list[LineupChannel]:
-  return [c for c in channels if "music & audio" not in c.group.lower()]
-
-
-def _filter_excluded_channels(
-  channels: list[LineupChannel], excluded: set[int]
-) -> list[LineupChannel]:
-  return [
-    c
-    for c in channels
-    if c.chno not in excluded
-    and (c.sd_chno is None or c.sd_chno not in excluded)
-  ]
-
-
-def _apply_lineup_filters(
-  lineup: CableLineup, config: AppConfig
-) -> CableLineup:
-  channels = list(lineup.channels)
-  if config.lineup.excluded_channels:
-    channels = _filter_excluded_channels(
-      channels, config.lineup.excluded_channels
-    )
-  if config.lineup.exclude_audio:
-    channels = _filter_excluded_audio(channels)
-  return CableLineup(
-    lineup_id=lineup.lineup_id,
-    provider=lineup.provider,
-    market=lineup.market,
-    postal_prefix=lineup.postal_prefix,
-    retrieved_at=lineup.retrieved_at,
-    metadata=dict(lineup.metadata),
-    channels=channels,
+def _write_snapshot_payload(
+  snap_path: Path,
+  *,
+  saved_ts: float,
+  lineup_id: GracenoteLineupId,
+  raw_lineup: RawSdLineup,
+  diff: LineupDiff,
+  projected_lineup: CableLineup | None = None,
+  projection_digest: str = "",
+) -> None:
+  payload: dict[str, Any] = {
+    "schema_version": LINEUP_SNAPSHOT_SCHEMA_VERSION,
+    "saved_timestamp": saved_ts,
+    "retrieved_at": raw_lineup.retrieved_at,
+    "lineup_id": lineup_id.raw_id,
+    "backend": "schedules_direct",
+    "last_diff": diff.to_dict(),
+    "raw_sd": raw_lineup.to_dict(),
+    "projection_digest": projection_digest,
+    "lineup": (
+      projected_lineup.to_dict() if projected_lineup is not None else None
+    ),
+  }
+  write_private_text(
+    snap_path, json.dumps(payload, indent=2, ensure_ascii=False)
   )
 
 
-async def retrieve_cable_lineup(
+def save_projected_lineup_to_snapshot(
+  snap_path: Path,
+  raw_lineup: RawSdLineup,
+  projected_lineup: CableLineup,
+  projection_digest: str,
+  *,
+  diff: LineupDiff | None = None,
+  saved_timestamp: float | None = None,
+) -> None:
+  """Persist Phase 3 projected/grouped `CableLineup` inside the v2 snapshot."""
+  parsed_id = GracenoteLineupId.parse(raw_lineup.lineup_id)
+  ts = saved_timestamp if saved_timestamp is not None else time.time()
+  active_diff = diff if diff is not None else LineupDiff()
+  if diff is None and snap_path.is_file():
+    try:
+      existing = json.loads(snap_path.read_text(encoding="utf-8"))
+      if isinstance(existing, Mapping):
+        if saved_timestamp is None and existing.get("saved_timestamp"):
+          ts = float(existing["saved_timestamp"])
+        active_diff = LineupDiff.from_dict(existing.get("last_diff"))
+    except (OSError, ValueError, TypeError):
+      pass
+  _write_snapshot_payload(
+    snap_path,
+    saved_ts=ts,
+    lineup_id=parsed_id,
+    raw_lineup=raw_lineup,
+    diff=active_diff,
+    projected_lineup=projected_lineup,
+    projection_digest=projection_digest,
+  )
+
+
+def load_cached_lineup_snapshot(
+  snap_path: Path,
+) -> tuple[RawSdLineup | None, CableLineup | None, str]:
+  """Load `(raw_lineup, projected_lineup, projection_digest)` if valid v2."""
+  if not snap_path.is_file():
+    return None, None, ""
+  try:
+    raw = json.loads(snap_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+      return None, None, ""
+    if int(raw.get("schema_version") or 0) != LINEUP_SNAPSHOT_SCHEMA_VERSION:
+      return None, None, ""
+    raw_sd_dict = raw.get("raw_sd")
+    if not isinstance(raw_sd_dict, Mapping):
+      return None, None, ""
+    raw_lu = RawSdLineup.from_dict(raw_sd_dict)
+    proj_dict = raw.get("lineup")
+    projected = (
+      CableLineup.from_dict(proj_dict)
+      if isinstance(proj_dict, Mapping)
+      else None
+    )
+    proj_digest = str(raw.get("projection_digest") or "")
+    return raw_lu, projected, proj_digest
+  except (OSError, ValueError, KeyError, TypeError):
+    return None, None, ""
+
+
+async def retrieve_raw_lineup(
   config: AppConfig,
   *,
   force_refresh: bool = False,
   dry_run: bool = False,
-  providers: list[LineupProvider] | None = None,
-  iptv_org_store: IptvOrgStore | None = None,
+  provider: LineupProvider | None = None,
   on_progress: PipelineProgressCallback | None = None,
 ) -> LineupRetrievalResult:
-  """Retrieve target cable lineup on a monthly cadence (default 30 days).
-
-  Persists updated snapshots and channel diffs across runs.
-  """
+  """Retrieve full raw SD lineup payload on a monthly cadence (30d TTL)."""
   raw_id_input = config.lineup.lineup_id
   parsed_id = GracenoteLineupId.parse(raw_id_input)
-  active_providers = (
-    providers if providers is not None else build_default_providers(config)
+  active_provider: LineupProvider = (
+    provider if provider is not None else build_default_provider(config)
   )
-  chosen_provider = select_lineup_provider(
-    raw_id_input,
-    backend_hint=config.lineup.backend,
-    providers=active_providers,
-  )
-
-  iptv_org_res: IptvOrgLoadResult | None = None
-  iptv_org_index: IptvOrgIndex | None = None
-  if chosen_provider.backend_name != "yaml" and config.lineup.iptv_org.enabled:
-    active_iptv_org = iptv_org_store or IptvOrgStore()
-    iptv_org_res = active_iptv_org.load_index()
-    iptv_org_index = iptv_org_res.index
 
   state_dir = config.resolve_path(config.state.state_dir)
-  snap_path = _snapshot_path_for(state_dir, parsed_id)
+  snap_path = snapshot_path_for(state_dir, parsed_id)
   refresh_sec = max(0.0, config.lineup.refresh_days) * 86400.0
 
-  yaml_path = config.resolve_path(config.lineup.file)
-  logos_path = yaml_path.parent.parent / "official_logos.json"
-  if chosen_provider.backend_name == "yaml":
-    source_mtime = max(
-      yaml_path.stat().st_mtime if yaml_path.is_file() else 0.0,
-      logos_path.stat().st_mtime if logos_path.is_file() else 0.0,
-    )
-  else:
-    source_mtime = 0.0
-
-  previous_lineup: CableLineup | None = None
+  previous_raw: RawSdLineup | None = None
   cached_diff = LineupDiff()
 
   if snap_path.is_file():
     try:
       raw = json.loads(snap_path.read_text(encoding="utf-8"))
-      saved_ts = float(raw.get("saved_timestamp", snap_path.stat().st_mtime))
-      saved_backend = str(raw.get("backend") or chosen_provider.backend_name)
-      age_sec = max(0.0, time.time() - saved_ts)
-      previous_lineup = CableLineup.from_dict(raw.get("lineup") or {})
-      cached_diff = LineupDiff.from_dict(raw.get("last_diff"))
-
-      lineup_cache_fresh = (
-        not force_refresh
-        and refresh_sec > 0
-        and age_sec <= refresh_sec
-        and saved_ts >= source_mtime
-        and saved_backend == chosen_provider.backend_name
-      )
-      prev_revision = str(
-        previous_lineup.metadata.get("iptv_org_revision") or ""
-      )
-      iptv_org_needs_reapply = (
-        chosen_provider.backend_name != "yaml"
-        and iptv_org_res is not None
-        and not iptv_org_res.index.is_empty
-        and (
-          not bool(previous_lineup.metadata.get("iptv_org_enriched"))
-          or prev_revision != iptv_org_res.revision
-        )
-      )
-
-      if lineup_cache_fresh and not iptv_org_needs_reapply:
-        return LineupRetrievalResult(
-          lineup_id=parsed_id,
-          lineup=_apply_lineup_filters(previous_lineup, config),
-          backend=chosen_provider.backend_name,
-          from_cache=True,
-          age_days=round(age_sec / 86400.0, 2),
-          diff=cached_diff,
-          snapshot_path=snap_path,
-        )
-
       if (
-        lineup_cache_fresh
-        and iptv_org_needs_reapply
-        and iptv_org_res is not None
-        and iptv_org_index is not None
+        isinstance(raw, Mapping)
+        and int(raw.get("schema_version") or 0)
+        == LINEUP_SNAPSHOT_SCHEMA_VERSION
+        and isinstance(raw.get("raw_sd"), Mapping)
       ):
-        re_grouped = CableLineup.from_dict(previous_lineup.to_dict())
-        country_hint = (
-          parsed_id.country if parsed_id.country in {"CAN", "USA"} else "CAN"
+        saved_ts = float(raw.get("saved_timestamp", snap_path.stat().st_mtime))
+        age_sec = max(0.0, time.time() - saved_ts)
+        previous_raw = RawSdLineup.from_dict(raw["raw_sd"])
+        cached_diff = LineupDiff.from_dict(raw.get("last_diff"))
+        cached_proj = (
+          CableLineup.from_dict(raw["lineup"])
+          if isinstance(raw.get("lineup"), Mapping)
+          else None
         )
-        assign_dial_contiguous_groups(
-          re_grouped.channels,
-          iptv_org_index=iptv_org_index,
-          market=re_grouped.market,
-          country=country_hint,
-          on_progress=on_progress,
-          label=re_grouped.provider or parsed_id.raw_id,
+        proj_digest = str(raw.get("projection_digest") or "")
+
+        cache_fresh = (
+          not force_refresh and refresh_sec > 0 and age_sec <= refresh_sec
         )
-        populate_sibling_exclusions(re_grouped.channels)
-        re_grouped.metadata["iptv_org_enriched"] = True
-        re_grouped.metadata["iptv_org_station_count"] = (
-          iptv_org_index.station_count
-        )
-        re_grouped.metadata["iptv_org_revision"] = iptv_org_res.revision
-        re_diff = compute_lineup_diff(previous_lineup, re_grouped)
-        if not dry_run:
-          payload = {
-            "saved_timestamp": saved_ts,
-            "retrieved_at": re_grouped.retrieved_at,
-            "lineup_id": parsed_id.raw_id,
-            "backend": chosen_provider.backend_name,
-            "last_diff": re_diff.to_dict(),
-            "lineup": re_grouped.to_dict(),
-          }
-          write_private_text(
-            snap_path, json.dumps(payload, indent=2, ensure_ascii=False)
+        if cache_fresh:
+          return LineupRetrievalResult(
+            lineup_id=parsed_id,
+            raw_lineup=previous_raw,
+            backend=active_provider.backend_name,
+            from_cache=True,
+            age_days=round(age_sec / 86400.0, 2),
+            diff=cached_diff,
+            snapshot_path=snap_path,
+            lineup=cached_proj,
+            projection_digest=proj_digest,
+            saved_timestamp=saved_ts,
           )
-        return LineupRetrievalResult(
-          lineup_id=parsed_id,
-          lineup=_apply_lineup_filters(re_grouped, config),
-          backend=chosen_provider.backend_name,
-          from_cache=False,
-          age_days=round(age_sec / 86400.0, 2),
-          diff=re_diff,
-          snapshot_path=snap_path,
-        )
     except (OSError, ValueError, KeyError, TypeError):
-      previous_lineup = None
+      previous_raw = None
 
   try:
-    fresh_lineup = await chosen_provider.retrieve_lineup(
-      raw_id_input,
+    fresh_raw = await active_provider.fetch_raw_lineup(
+      parsed_id.raw_id,
       postal_code=config.lineup.postal_code,
-      excluded_channels=None,
-      iptv_org_index=iptv_org_index,
       on_progress=on_progress,
     )
   except LineupBackendError as exc:
     raise LineupRetrieverError(str(exc)) from exc
 
-  if iptv_org_res is not None and not iptv_org_res.index.is_empty:
-    fresh_lineup.metadata["iptv_org_revision"] = iptv_org_res.revision
-
-  diff = compute_lineup_diff(previous_lineup, fresh_lineup)
-
+  diff = compute_raw_sd_diff(previous_raw, fresh_raw)
+  now_ts = time.time()
   if not dry_run:
-    payload = {
-      "saved_timestamp": time.time(),
-      "retrieved_at": fresh_lineup.retrieved_at,
-      "lineup_id": parsed_id.raw_id,
-      "backend": chosen_provider.backend_name,
-      "last_diff": diff.to_dict(),
-      "lineup": fresh_lineup.to_dict(),
-    }
-    write_private_text(
-      snap_path, json.dumps(payload, indent=2, ensure_ascii=False)
+    _write_snapshot_payload(
+      snap_path,
+      saved_ts=now_ts,
+      lineup_id=parsed_id,
+      raw_lineup=fresh_raw,
+      diff=diff,
     )
 
   return LineupRetrievalResult(
     lineup_id=parsed_id,
-    lineup=_apply_lineup_filters(fresh_lineup, config),
-    backend=chosen_provider.backend_name,
+    raw_lineup=fresh_raw,
+    backend=active_provider.backend_name,
     from_cache=False,
     age_days=0.0,
     diff=diff,
     snapshot_path=snap_path,
+    saved_timestamp=now_ts,
   )

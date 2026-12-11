@@ -32,6 +32,7 @@ import yaml
 from bellhop.common.accounts import STREAM_CREDENTIAL_LENGTH
 from bellhop.common.http_utils import UPSTREAM_ERRORS
 from bellhop.config import load_config
+from tests.conftest import make_mock_sd_lineup_payload, write_mock_sd_snapshot
 from tests.fake_xtream_server import (
   FakeProgram,
   FakeStreamDef,
@@ -445,24 +446,34 @@ async def test_container_entrypoint_end_to_end_pipeline_and_serve(
     port = _pick_free_port()
 
     # Build a minimal container-layout default config template for entrypoint
-    # seeding.
-    lineup_yaml = tmp_path / "mini_lineup.yaml"
-    lineup_yaml.write_text(
-      """\
-provider: "Bell Fibe TV"
-market: "Montréal, QC"
-postal_prefix: "H3B"
-channels:
-  - chno: 1101
-    sd_chno: 101
-    name: "ICI Radio-Canada Télé (Montréal)"
-    callsign: "CBFT"
-    group: "Francophone - Généralistes"
-    language: "fr"
-    tvg_id: "ICITeleMontreal.ca"
-    aliases: ["ICI Radio-Canada Montreal", "Radio-Canada Montreal", "CBFT"]
-""",
-      encoding="utf-8",
+    # seeding and pre-seed the Schedules Direct lineup snapshot.
+    write_mock_sd_snapshot(
+      state_dir,
+      make_mock_sd_lineup_payload(
+        lineup_id="CAN-0000001-X",
+        provider="Sample Fiber TV",
+        market="Montréal, QC",
+        postal_prefix="H3B",
+        stations=[
+          {
+            "stationID": "10101",
+            "name": "ICI Radio-Canada Télé (Montréal)",
+            "callsign": "CBFTDT",
+            "affiliate": "SRC",
+            "broadcastLanguage": ["fr"],
+            "descriptionLanguage": ["fr"],
+            "broadcaster": {
+              "city": "Montréal",
+              "state": "QC",
+              "country": "CAN",
+            },
+          }
+        ],
+        channel_map=[
+          {"stationID": "10101", "channel": "101"},
+          {"stationID": "10101", "channel": "1101"},
+        ],
+      ),
     )
 
     default_tpl = tmp_path / "config.docker.test.yaml"
@@ -480,10 +491,6 @@ channels:
       )
       .replace('"/data/state"', f'"{state_dir}"')
       .replace(
-        '"/app/data/lineups/bell_fibe_montreal.yaml"',
-        f'"{lineup_yaml}"',
-      )
-      .replace(
         '"/data/output/lineup_report.json"',
         f'"{output_dir / "lineup_report.json"}"',
       )
@@ -497,7 +504,6 @@ channels:
         '  host: "0.0.0.0"\n  port: 8080',
         f'  host: "127.0.0.1"\n  port: {port}',
       )
-      .replace('backend: "auto"', 'backend: "yaml"')
     )
     default_tpl.write_text(tpl_text, encoding="utf-8")
 
@@ -868,6 +874,44 @@ accounts:
         encoding="utf-8",
       )
       seeded_creds.chmod(0o600)
+      write_mock_sd_snapshot(
+        state_dir,
+        make_mock_sd_lineup_payload(
+          lineup_id="CAN-0000001-X",
+          provider="Sample Fiber TV",
+          market="Montréal, QC",
+          postal_prefix="H3B",
+          stations=[
+            {
+              "stationID": "10101",
+              "name": "ICI Radio-Canada Télé (Montréal)",
+              "callsign": "CBFTDT",
+              "affiliate": "SRC",
+              "broadcastLanguage": ["fr"],
+              "descriptionLanguage": ["fr"],
+              "broadcaster": {
+                "city": "Montréal",
+                "state": "QC",
+                "country": "CAN",
+              },
+            },
+            {
+              "stationID": "10401",
+              "name": "TSN1 HD",
+              "callsign": "TSN1HD",
+              "affiliate": "TSN",
+              "broadcastLanguage": ["en"],
+              "descriptionLanguage": ["en"],
+              "isHD": True,
+            },
+          ],
+          channel_map=[
+            {"stationID": "10101", "channel": "101"},
+            {"stationID": "10101", "channel": "1101"},
+            {"stationID": "10401", "channel": "1401"},
+          ],
+        ),
+      )
 
     async with TestHttpClient(
       base_url=f"http://127.0.0.1:{host_port}",

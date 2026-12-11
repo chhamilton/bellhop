@@ -201,7 +201,6 @@ def test_repository_and_private_permissions_hygiene(tmp_path: Path) -> None:
   checked_trees = [
     REPO_ROOT / "src",
     REPO_ROOT / "tests",
-    REPO_ROOT / "data",
     REPO_ROOT / "contrib",
     REPO_ROOT / "docker",
     REPO_ROOT / "scripts",

@@ -32,7 +32,12 @@ from bellhop.pipeline.validator import (
   has_mpegts_sync,
 )
 from bellhop.xtream import fetch_xtream_catalog
-from tests.conftest import TEST_PASSWORD_HASH, make_test_account
+from tests.conftest import (
+  TEST_PASSWORD_HASH,
+  make_mock_sd_lineup_payload,
+  make_test_account,
+  write_mock_sd_snapshot,
+)
 from tests.http_mock import MockHttpServer
 
 
@@ -294,7 +299,7 @@ def test_playlist_numbering_modes_and_password_redaction(
       server_url="http://panel.example:8080",
       stream_format="ts",
     ),
-    lineup=LineupConfig(numbering_mode="both"),
+    lineup=LineupConfig(collapse_sd_dupes=False),
     output=OutputConfig(),
   )
 
@@ -313,25 +318,96 @@ def test_playlist_numbering_modes_and_password_redaction(
   assert "bobs_other_secret" not in json.dumps(report)
 
 
+def _seed_playlist_sd_snapshot(state_dir: Path) -> None:
+  write_mock_sd_snapshot(
+    state_dir,
+    make_mock_sd_lineup_payload(
+      lineup_id="CAN-0000001-X",
+      provider="Sample Fiber TV",
+      market="Montréal, QC",
+      stations=[
+        {
+          "stationID": "10101",
+          "name": "ICI Radio-Canada Télé (Montréal)",
+          "callsign": "CBFTDT",
+          "affiliate": "SRC",
+          "broadcastLanguage": ["fr"],
+          "descriptionLanguage": ["fr"],
+          "broadcaster": {
+            "city": "Montréal",
+            "state": "QC",
+            "country": "CAN",
+          },
+        },
+        {
+          "stationID": "10103",
+          "name": "TVA Montreal",
+          "callsign": "CFTMDT",
+          "affiliate": "TVA",
+          "broadcastLanguage": ["fr"],
+          "descriptionLanguage": ["fr"],
+          "broadcaster": {
+            "city": "Montréal",
+            "state": "QC",
+            "country": "CAN",
+          },
+        },
+        {
+          "stationID": "10402",
+          "name": "TSN2 HD",
+          "callsign": "TSN2HD",
+          "affiliate": "TSN",
+          "broadcastLanguage": ["en"],
+          "descriptionLanguage": ["en"],
+          "isHD": True,
+        },
+        {
+          "stationID": "10148",
+          "name": "Canal M (FM)",
+          "callsign": "VMB",
+          "broadcastLanguage": ["fr"],
+          "descriptionLanguage": ["fr"],
+        },
+        {
+          "stationID": "10901",
+          "name": "Stingray Classic Rock",
+          "callsign": "SROCK",
+          "broadcastLanguage": ["en"],
+          "descriptionLanguage": ["en"],
+        },
+      ],
+      channel_map=[
+        {"stationID": "10101", "channel": "101"},
+        {"stationID": "10101", "channel": "1101"},
+        {"stationID": "10148", "channel": "148"},
+        {"stationID": "10901", "channel": "901"},
+        {"stationID": "10103", "channel": "1103"},
+        {"stationID": "10402", "channel": "1402"},
+      ],
+    ),
+  )
+
+
 def test_cli_build_from_local_json(tmp_path: Path) -> None:
+  _seed_playlist_sd_snapshot(tmp_path / "state")
   sample_json = tmp_path / "xtream_streams.json"
   sample_json.write_text(
     json.dumps(
       [
         {
           "stream_id": 11,
-          "name": "QC | ICI Radio-Canada Montréal FHD",
-          "category_name": "QC",
+          "name": "CA FR: ICI RADIO-CANADA MONTREAL FHD",
+          "category_name": "CA| FR",
         },
         {
           "stream_id": 12,
-          "name": "QC | TVA Montréal FHD",
-          "category_name": "QC",
+          "name": "CA FR: TVA MONTREAL FHD",
+          "category_name": "CA| FR",
         },
         {
           "stream_id": 13,
-          "name": "CA | TSN 2 FHD",
-          "category_name": "CA Sports",
+          "name": "CA EN: TSN 2 FHD",
+          "category_name": "CA| Sports",
         },
       ]
     ),
@@ -366,7 +442,8 @@ paths:
   xtream_output_dir: "{xtream_dir}"
 pipeline:
   lineup:
-    numbering_mode: "hd"
+    lineup_id: "CAN-0000001-X"
+    collapse_sd_dupes: true
   epg:
     verify: false
 """,
@@ -385,20 +462,22 @@ pipeline:
 def test_collapse_sd_dupes_keeps_hd_and_sd_only_channels(
   tmp_path: Path,
 ) -> None:
+  _seed_playlist_sd_snapshot(tmp_path / "state1")
+  _seed_playlist_sd_snapshot(tmp_path / "state2")
   sample_json = tmp_path / "xtream_streams.json"
   sample_json.write_text(
     json.dumps(
       [
         {
           "stream_id": 11,
-          "name": "QC | ICI Radio-Canada Montréal FHD",
-          "category_name": "QC",
+          "name": "CA FR: ICI RADIO-CANADA MONTREAL FHD",
+          "category_name": "CA| FR",
         },
-        {"stream_id": 14, "name": "CA FR: CANAL M FM", "category_name": "QC"},
+        {"stream_id": 14, "name": "CA FR: CANAL M", "category_name": "CA| FR"},
         {
           "stream_id": 15,
-          "name": "AT&T: STINGRAY CLASSIC ROCK",
-          "category_name": "US",
+          "name": "CA EN: STINGRAY CLASSIC ROCK",
+          "category_name": "CA| EN",
         },
       ]
     ),
@@ -434,6 +513,7 @@ paths:
   xtream_output_dir: "{xtream_full}"
 pipeline:
   lineup:
+    lineup_id: "CAN-0000001-X"
     collapse_sd_dupes: false
   validation:
     enabled: false
@@ -466,6 +546,7 @@ paths:
   xtream_output_dir: "{xtream_collapsed}"
 pipeline:
   lineup:
+    lineup_id: "CAN-0000001-X"
     collapse_sd_dupes: true
   validation:
     enabled: false

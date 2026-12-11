@@ -76,7 +76,6 @@ from bellhop.pipeline.providers.base import LineupBackendError
 from bellhop.pipeline.providers.schedules_direct import (
   SchedulesDirectLineupProvider,
 )
-from bellhop.pipeline.providers.yaml_provider import YamlLineupProvider
 from bellhop.pipeline.validator import (
   FFMPEG_PROTOCOL_WHITELIST,
   StreamValidator,
@@ -169,10 +168,10 @@ def test_python_module_entrypoint_and_cli_error_branches(
     MappedChannel(channel=ch1, candidates=[c1], selected=c1),
     MappedChannel(channel=ch2, candidates=[], selected=None),
   ]
-  for mode in ("sd", "both"):
+  for collapse_dupes in (False, True):
     cfg = AppConfig(
       project_root=tmp_path,
-      lineup=LineupConfig(collapse_sd_dupes=False, numbering_mode=mode),
+      lineup=LineupConfig(collapse_sd_dupes=collapse_dupes),
     )
     cli._print_coverage_summary(
       lu,
@@ -182,8 +181,8 @@ def test_python_module_entrypoint_and_cli_error_branches(
       dry_run=False,
     )
   out_text = buf.getvalue()
-  assert "SD numbering" in out_text
-  assert "full SD + HD dial" in out_text
+  assert "Test Cable" in out_text
+  assert "Sports" in out_text
 
   sync_ok: EpgStatusDict = {
     "enabled": True,
@@ -565,19 +564,6 @@ async def test_lineup_providers_and_pipeline_models_edge_cases(
   )
   assert ProbeResult(stream_id=1, url="u", ok=True).resolution_label == ""
 
-  sample_yaml = Path("data/lineups/bell_fibe_montreal.yaml")
-  yp = YamlLineupProvider(sample_yaml)
-  assert yp.supports("CAN-BELLFIBE-MTL-X", backend_hint="yaml") is True
-  assert yp.supports("YAML:custom", backend_hint="auto") is True
-  assert yp.supports("ANY", backend_hint="tvguide") is False
-  retrieved_lu = await yp.retrieve_lineup(
-    "CAN-BELLFIBE-MTL-X", excluded_channels={2}
-  )
-  assert retrieved_lu.channels
-  yp_missing = YamlLineupProvider(tmp_path / "missing.yaml")
-  with pytest.raises(LineupBackendError):
-    await yp_missing.retrieve_lineup("X")
-
   assert parse_sd_map_channel({}, fallback_seq=5) == DialNumber(
     chno=5, major=5, minor=0, display="5"
   )
@@ -595,7 +581,7 @@ async def test_lineup_providers_and_pipeline_models_edge_cases(
     token_cache_path=tmp_path / "t.json"
   )
   with pytest.raises(LineupBackendError, match="credentials"):
-    await sd_unconf.retrieve_lineup("CAN-0001-X")
+    await sd_unconf.fetch_raw_lineup("CAN-0001-X")
 
   subscribed = {"added": False}
 
@@ -647,8 +633,8 @@ async def test_lineup_providers_and_pipeline_models_edge_cases(
       client=client,
     )
     with pytest.raises(LineupBackendError, match="Invalid Schedules Direct"):
-      await sd.retrieve_lineup("bad_id")
-    sd_lu = await sd.retrieve_lineup("CAN-0001-X")
+      await sd.fetch_raw_lineup("bad_id")
+    sd_lu = await sd.fetch_raw_lineup("CAN-0001-X")
     assert sd_lu.provider == "Bell Fibe TV"
     assert sd_lu.market == "Montréal (Cable)"
     assert subscribed["added"] is True
@@ -1061,8 +1047,26 @@ async def test_remaining_validator_client_auth_and_postal_branches(
       token_cache_path=tmp_path / "sd_p.json",
       client=sess,
     )
-    lu = await sd.retrieve_lineup("CAN-0001-X")
-    assert any(ch.chno == 2 for ch in lu.channels)
+    raw_lu = await sd.fetch_raw_lineup("CAN-0001-X")
+    from bellhop.pipeline.matching import (
+      SideACacheDocument,
+      project_raw_sd_lineup,
+    )
+    from tests.conftest import make_test_matcher
+
+    lu = project_raw_sd_lineup(
+      raw_lu,
+      side_a=SideACacheDocument(
+        fingerprint="",
+        iptv_org_revision="",
+        languages_digest="",
+        overrides_digest="",
+      ),
+      matcher=make_test_matcher([]),
+    )
+    assert any(
+      ch.chno == 1_000_201 and ch.channel_number == "2.1" for ch in lu.channels
+    )
 
     # `allow_error_codes` allows non-zero code without raising
     sd_sess = SchedulesDirectSession(
@@ -1365,8 +1369,7 @@ upstream_xtream:
   server_url: "http://127.0.0.1:9"
 pipeline:
   lineup:
-    backend: "yaml"
-    lineup_id: "CAN-BELLFIBE-MTL-X"
+    lineup_id: "CAN-0000001-X"
     postal_code: "H3B"
 """,
     encoding="utf-8",

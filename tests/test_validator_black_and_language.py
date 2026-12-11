@@ -15,14 +15,22 @@ from bellhop.config import (
   ValidationConfig,
   XtreamConfig,
 )
+from bellhop.pipeline.iptv_org import IptvOrgStore
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.mapping_state import (
   ChannelMappingSlot,
   MappingDocument,
   load_mapping_document,
-  reconcile_rough_mapping,
+  reconcile_two_sided_mapping,
   save_mapping_document,
   validate_mapping_candidates,
+)
+from bellhop.pipeline.matching import (
+  SideACacheDocument,
+  SideACacheEntry,
+  SideBCacheDocument,
+  SideBCacheEntry,
+  ThreeBandMatcher,
 )
 from bellhop.pipeline.models import (
   LineupChannel,
@@ -36,6 +44,7 @@ from bellhop.pipeline.validator import (
   parse_blackdetect_duration,
 )
 from bellhop.xtream import XtreamCatalog
+from tests.conftest import make_mini_iptv_org_dir
 from tests.http_mock import MockHttpServer
 
 
@@ -282,9 +291,156 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
     ),
   )
 
-  # Phase (3) initial rough mapping: #4001 and #5001 win initially by FHD + EPG
-  # score
-  doc1 = reconcile_rough_mapping(None, lineup, catalog, cfg)
+  # Phase (3) initial two-sided mapping: #4001 and #5001 win initially by FHD +
+  # EPG score
+  iptv_dir = make_mini_iptv_org_dir(
+    tmp_path / "iptv_org",
+    extra_channels=[
+      {"id": "CanalFamille.ca", "name": "Canal Famille", "country": "CA"},
+      {"id": "Telemagino.ca", "name": "Telemagino", "country": "CA"},
+      {"id": "Addik.ca", "name": "Addik", "country": "CA"},
+      {"id": "TeleQuebec.ca", "name": "Télé-Québec", "country": "CA"},
+    ],
+    extra_feeds=[
+      {
+        "channel": "CanalFamille.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "languages": ["fra"],
+      },
+      {
+        "channel": "Telemagino.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "languages": ["fra"],
+      },
+      {
+        "channel": "Addik.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "languages": ["fra"],
+      },
+      {
+        "channel": "TeleQuebec.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "languages": ["fra"],
+      },
+    ],
+  )
+  matcher = ThreeBandMatcher.from_store(IptvOrgStore(iptv_dir))
+  side_a = SideACacheDocument(
+    fingerprint="sa1",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      ch.channel_id: SideACacheEntry(
+        station_id=ch.channel_id,
+        status="matched",
+        channel_id={
+          1143: "CanalFamille.ca",
+          1140: "Telemagino.ca",
+          1651: "Telemagino.ca",
+          1120: "Addik.ca",
+          146: "TeleQuebec.ca",
+        }[ch.chno],
+        feed_id="Main",
+      )
+      for ch in lineup.channels
+    },
+  )
+  side_b_entries = {
+    ("", "CA FR: CANAL FAMILLE FHD"): SideBCacheEntry(
+      category_name="",
+      stream_name="CA FR: CANAL FAMILLE FHD",
+      status="matched",
+      channel_id="CanalFamille.ca",
+      feed_id="Main",
+      tech_tags=("FHD",),
+    ),
+    ("", "CA FR: CANAL FAMILLE HD"): SideBCacheEntry(
+      category_name="",
+      stream_name="CA FR: CANAL FAMILLE HD",
+      status="matched",
+      channel_id="CanalFamille.ca",
+      feed_id="Main",
+      tech_tags=("HD",),
+    ),
+    ("", "CA FR: TELEMAGINO FHD"): SideBCacheEntry(
+      category_name="",
+      stream_name="CA FR: TELEMAGINO FHD",
+      status="matched",
+      channel_id="Telemagino.ca",
+      feed_id="Main",
+      tech_tags=("FHD",),
+    ),
+    ("", "CA FR: TELETOON HD"): SideBCacheEntry(
+      category_name="",
+      stream_name="CA FR: TELETOON HD",
+      status="matched",
+      channel_id="Telemagino.ca",
+      feed_id="Main",
+      tech_tags=("HD",),
+    ),
+    ("", "CA FR: ADDIK FHD"): SideBCacheEntry(
+      category_name="",
+      stream_name="CA FR: ADDIK FHD",
+      status="matched",
+      channel_id="Addik.ca",
+      feed_id="Main",
+      tech_tags=("FHD",),
+    ),
+    ("", "CA FR: TELE QUEBEC FHD"): SideBCacheEntry(
+      category_name="",
+      stream_name="CA FR: TELE QUEBEC FHD",
+      status="matched",
+      channel_id="TeleQuebec.ca",
+      feed_id="Main",
+      tech_tags=("FHD",),
+    ),
+    ("", "CA FR: TELE QUEBEC HD"): SideBCacheEntry(
+      category_name="",
+      stream_name="CA FR: TELE QUEBEC HD",
+      status="matched",
+      channel_id="TeleQuebec.ca",
+      feed_id="Main",
+      tech_tags=("HD",),
+    ),
+    ("", "CA FR: TELE QUEBEC RAW"): SideBCacheEntry(
+      category_name="",
+      stream_name="CA FR: TELE QUEBEC RAW",
+      status="matched",
+      channel_id="TeleQuebec.ca",
+      feed_id="Main",
+      tech_tags=("RAW",),
+    ),
+  }
+  side_b1 = SideBCacheDocument(
+    fingerprint="sb1",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    preprocess_digest="none",
+    overrides_digest="none",
+    entries={
+      k: v
+      for k, v in side_b_entries.items()
+      if k[1] != "CA FR: TELE QUEBEC RAW"
+    },
+  )
+  doc1 = reconcile_two_sided_mapping(
+    None,
+    lineup,
+    catalog,
+    cfg,
+    side_a=side_a,
+    side_b=side_b1,
+    matcher=matcher,
+  )
   assert _slot_by_chno(doc1, 1143).preferred_stream_id == 4001
   assert _slot_by_chno(doc1, 1140).preferred_stream_id == 5001
   assert _slot_by_chno(doc1, 1651).preferred_stream_id == 5001
@@ -386,7 +542,23 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
       ),
     ],
   )
-  doc2 = reconcile_rough_mapping(reloaded, lineup, catalog_day2, cfg)
+  side_b2 = SideBCacheDocument(
+    fingerprint="sb2",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    preprocess_digest="none",
+    overrides_digest="none",
+    entries=side_b_entries,
+  )
+  doc2 = reconcile_two_sided_mapping(
+    reloaded,
+    lineup,
+    catalog_day2,
+    cfg,
+    side_a=side_a,
+    side_b=side_b2,
+    matcher=matcher,
+  )
 
   doc2_1140 = _slot_by_chno(doc2, 1140)
   doc2_146 = _slot_by_chno(doc2, 146)

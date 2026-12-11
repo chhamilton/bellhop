@@ -1,68 +1,136 @@
-"""Load cable provider lineups from YAML or JSON snapshots.
-
-Enriches Bell Fibe lineups with verified official logos.
-"""
+"""Lineup container models for raw Schedules Direct data and projected slots."""
 
 from __future__ import annotations
 
+import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
+from datetime import datetime, timezone
 from typing import Any
 
-import yaml
-
 from bellhop.common.dial import dial_sort_key
-from bellhop.config.model import (
-  DEFAULT_BELL_FIBE_MTL_LINEUP_ID as DEFAULT_BELL_FIBE_MTL_LINEUP_ID,
-)
 from bellhop.pipeline.models import LineupChannel
 
 
-def is_bell_fibe_lineup(*, lineup_id: str = "", provider: str = "") -> bool:
-  """Return True when lineup uses Bell Fibe dial numbering for logos."""
-  lid = lineup_id.strip().upper()
-  prov = provider.strip().lower()
-  return lid == DEFAULT_BELL_FIBE_MTL_LINEUP_ID or "bell fibe" in prov
-
-
-def _load_official_logo_index(base_dir: Path | None = None) -> dict[int, str]:
-  """Load verified official logo URLs keyed by Bell Fibe channel."""
-  candidates: list[Path] = []
-  if base_dir is not None:
-    candidates.append(base_dir / "official_logos.json")
-    candidates.append(base_dir.parent / "official_logos.json")
-  pkg_data = (
-    Path(__file__).resolve().parents[3] / "data" / "official_logos.json"
+def compute_raw_sd_digest(raw_payload: Mapping[str, Any]) -> str:
+  """Return SHA-256 prefix over raw SD `metadata`/`stations`/`map`."""
+  canonical = json.dumps(
+    {
+      "metadata": raw_payload.get("metadata") or {},
+      "stations": raw_payload.get("stations") or [],
+      "map": raw_payload.get("map") or [],
+    },
+    sort_keys=True,
+    separators=(",", ":"),
+    ensure_ascii=False,
   )
-  candidates.append(pkg_data)
-  candidates.append(Path.cwd().resolve() / "data" / "official_logos.json")
+  return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
 
-  for path in candidates:
-    if path.is_file():
-      try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return {int(k): str(v) for k, v in raw.items() if v}
-      except (OSError, ValueError, TypeError):
-        continue
-  return {}
+
+@dataclass(slots=True)
+class RawSdLineup:
+  """Verbatim Schedules Direct snapshot (`stations`, `map`, `metadata`)."""
+
+  lineup_id: str
+  provider: str
+  market: str
+  postal_prefix: str
+  retrieved_at: str
+  raw_payload: dict[str, Any]
+  raw_digest: str = ""
+  metadata: dict[str, Any] = field(default_factory=dict)
+
+  def __post_init__(self) -> None:
+    if not self.raw_digest:
+      self.raw_digest = compute_raw_sd_digest(self.raw_payload)
+
+  def to_dict(self) -> dict[str, Any]:
+    return {
+      "lineup_id": self.lineup_id,
+      "provider": self.provider,
+      "market": self.market,
+      "postal_prefix": self.postal_prefix,
+      "retrieved_at": self.retrieved_at,
+      "raw_digest": self.raw_digest,
+      "metadata": dict(self.metadata),
+      "raw_payload": dict(self.raw_payload),
+    }
+
+  @classmethod
+  def from_dict(cls, data: Mapping[str, Any]) -> RawSdLineup:
+    raw_payload_in = data.get("raw_payload")
+    raw_payload = (
+      dict(raw_payload_in) if isinstance(raw_payload_in, Mapping) else {}
+    )
+    return cls(
+      lineup_id=str(data.get("lineup_id") or "").strip(),
+      provider=str(data.get("provider") or "").strip(),
+      market=str(data.get("market") or "").strip(),
+      postal_prefix=str(data.get("postal_prefix") or "").strip(),
+      retrieved_at=str(data.get("retrieved_at") or "").strip(),
+      raw_payload=raw_payload,
+      raw_digest=str(data.get("raw_digest") or "").strip(),
+      metadata=dict(data.get("metadata") or {}),
+    )
+
+  @classmethod
+  def from_payload(
+    cls,
+    lineup_id: str,
+    payload: Mapping[str, Any],
+    *,
+    retrieved_at: str = "",
+  ) -> RawSdLineup:
+    canonical_id = str(lineup_id or "").strip().upper()
+    raw_payload = dict(payload)
+    meta_raw = raw_payload.get("metadata")
+    meta: Mapping[str, Any] = meta_raw if isinstance(meta_raw, Mapping) else {}
+    provider = str(
+      meta.get("name") or meta.get("lineup") or canonical_id
+    ).strip()
+    transport = str(meta.get("transport") or "Cable").strip()
+    location = str(meta.get("location") or "").strip()
+    country_prefix = (
+      canonical_id.split("-", 1)[0].upper() if canonical_id else ""
+    )
+    market = (
+      f"{location} ({transport})"
+      if location
+      else (f"{country_prefix} ({transport})" if country_prefix else "")
+    )
+    postal_prefix = str(meta.get("postalCode") or "").strip()[:3].upper()
+    ts = retrieved_at.strip() or datetime.now(timezone.utc).isoformat()
+    return cls(
+      lineup_id=canonical_id,
+      provider=provider,
+      market=market,
+      postal_prefix=postal_prefix,
+      retrieved_at=ts,
+      raw_payload=raw_payload,
+      raw_digest=compute_raw_sd_digest(raw_payload),
+      metadata={
+        "transport": transport,
+        "modified": meta.get("modified", ""),
+      },
+    )
 
 
 @dataclass(slots=True)
 class CableLineup:
-  """Normalized cable, fiber, or OTA provider channel lineup."""
+  """Projected cable, satellite, or OTA provider channel lineup."""
 
   provider: str
   market: str
   postal_prefix: str
   channels: list[LineupChannel]
-  lineup_id: str = DEFAULT_BELL_FIBE_MTL_LINEUP_ID
+  lineup_id: str = ""
   retrieved_at: str = ""
   metadata: dict[str, Any] = field(default_factory=dict)
 
   @property
   def total_dial_positions(self) -> int:
-    """Total Bell Fibe dial slots (counting both SD and HD positions)."""
+    """Total dial slots (counting paired SD + HD positions)."""
     return sum(
       2 if (ch.sd_chno is not None and ch.sd_chno != ch.chno) else 1
       for ch in self.channels
@@ -82,25 +150,12 @@ class CableLineup:
   @classmethod
   def from_dict(
     cls,
-    data: dict[str, Any],
+    data: Mapping[str, Any],
     excluded_channels: set[int] | None = None,
-    official_logos: dict[int, str] | None = None,
   ) -> CableLineup:
     excluded = excluded_channels or set()
-    resolved_id = str(data.get("lineup_id") or DEFAULT_BELL_FIBE_MTL_LINEUP_ID)
-    resolved_provider = str(data.get("provider", "Cable Provider"))
-    if official_logos is not None:
-      logos = (
-        official_logos
-        if is_bell_fibe_lineup(
-          lineup_id=resolved_id, provider=resolved_provider
-        )
-        else {}
-      )
-    elif is_bell_fibe_lineup(lineup_id=resolved_id, provider=resolved_provider):
-      logos = _load_official_logo_index()
-    else:
-      logos = {}
+    resolved_id = str(data.get("lineup_id") or "")
+    resolved_provider = str(data.get("provider", "TV Provider"))
     channels: list[LineupChannel] = []
     for entry in data.get("channels", []):
       ch = LineupChannel.from_dict(entry)
@@ -108,8 +163,6 @@ class CableLineup:
         ch.sd_chno is not None and ch.sd_chno in excluded
       ):
         continue
-      if not ch.logo and ch.chno in logos:
-        ch.logo = logos[ch.chno]
       channels.append(ch)
     channels.sort(key=lambda c: dial_sort_key(c.chno, c.channel_number))
     return cls(
@@ -121,15 +174,3 @@ class CableLineup:
       metadata=dict(data.get("metadata") or {}),
       channels=channels,
     )
-
-
-def load_lineup(
-  yaml_path: Path, excluded_channels: set[int] | None = None
-) -> CableLineup:
-  """Parse a YAML lineup definition into `LineupChannel` entries."""
-  with yaml_path.open("r", encoding="utf-8") as fh:
-    data = yaml.safe_load(fh) or {}
-  logos = _load_official_logo_index(yaml_path.parent)
-  return CableLineup.from_dict(
-    data, excluded_channels=excluded_channels, official_logos=logos
-  )

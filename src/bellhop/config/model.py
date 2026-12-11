@@ -17,10 +17,8 @@ from bellhop.common.http_utils import DEFAULT_TRUSTED_PROXY_IPS
 from bellhop.common.logging_utils import LoggingConfig
 from bellhop.common.mailer import SmtpConfig
 
-DEFAULT_BELL_FIBE_MTL_LINEUP_ID = "CAN-BELLFIBE-MTL-X"
 DEFAULT_SD_BASE_URL = "https://json.schedulesdirect.org/20141201"
 LINEUP_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-VALID_LINEUP_BACKENDS = frozenset({"auto", "schedules_direct", "sd", "yaml"})
 
 
 def _mask(secret: str, redact: bool) -> str:
@@ -72,23 +70,13 @@ class SchedulesDirectConfig:
 
 
 @dataclass(slots=True)
-class IptvOrgConfig:
-  """Phase (1) static pinned `iptv-org` channel/feed enrichment toggle."""
-
-  enabled: bool = True
-
-
-@dataclass(slots=True)
 class LineupConfig:
-  """Phase (1) official cable/fiber lineup retrieval and numbering settings."""
+  """Phase (1) Schedules Direct lineup retrieval and SD/HD dedup settings."""
 
-  backend: str = "auto"
-  lineup_id: str = DEFAULT_BELL_FIBE_MTL_LINEUP_ID
+  lineup_id: str = ""
   postal_code: str = ""
   refresh_days: float = 30.0
-  file: Path = Path("data/lineups/bell_fibe_montreal.yaml")
-  numbering_mode: str = "both"  # "both", "hd", or "sd"
-  collapse_sd_dupes: bool = False
+  collapse_sd_dupes: bool = True
   exclude_audio: bool = False
   pinned_streams: dict[int, int] = field(default_factory=dict)
   pinned_channel_streams: dict[str, int] = field(default_factory=dict)
@@ -96,18 +84,16 @@ class LineupConfig:
   schedules_direct: SchedulesDirectConfig = field(
     default_factory=SchedulesDirectConfig
   )
-  iptv_org: IptvOrgConfig = field(default_factory=IptvOrgConfig)
   key: str = "default"
   label: str = ""
 
 
 @dataclass(slots=True)
 class StateConfig:
-  """Phase (3) persistent incremental mapping state & hysteresis settings."""
+  """Phase (3) persistent incremental mapping state settings."""
 
   state_dir: Path = Path("state")
   mapping_path: Path = Path("state/channel_mapping.json")
-  upgrade_hysteresis_score: float = 5.0
   pinned_channel_streams: dict[str, int] = field(default_factory=dict)
 
 
@@ -192,6 +178,8 @@ class AppConfig:
   project_root: Path = field(default_factory=Path.cwd)
   config_file: Path | None = None
   credentials_file: Path = Path("credentials.yaml")
+  strict: bool = False
+  config_warnings: tuple[str, ...] = ()
   cache_dir: Path = Path("cache")
   accounts: tuple[UserAccount, ...] = ()
   xtream: XtreamConfig = field(default_factory=XtreamConfig)
@@ -272,6 +260,14 @@ class AppConfig:
     """Return shared intrinsic probe cache path (`state/stream_probes.json`)."""
     return self.resolve_path(self.state.state_dir) / "stream_probes.json"
 
+  def side_a_cache_path(self) -> Path:
+    """Return Side A lineup match cache (`match_lineup_cache.json`)."""
+    return self.resolve_path(self.state.state_dir) / "match_lineup_cache.json"
+
+  def side_b_cache_path(self) -> Path:
+    """Return Side B provider match cache (`match_provider_cache.json`)."""
+    return self.resolve_path(self.state.state_dir) / "match_provider_cache.json"
+
   def report_path_for(self, key: str | None = None) -> Path:
     """Return diagnostics JSON report path for `key`."""
     target = self.resolve_lineup_key(key)
@@ -347,12 +343,9 @@ class AppConfig:
     return {
       "key": lu.key,
       "label": lu.label,
-      "backend": lu.backend,
       "lineup_id": lu.lineup_id,
       "postal_code": lu.postal_code,
       "refresh_days": lu.refresh_days,
-      "file": str(lu.file),
-      "numbering_mode": lu.numbering_mode,
       "collapse_sd_dupes": lu.collapse_sd_dupes,
       "exclude_audio": lu.exclude_audio,
       "pinned_streams": lu.pinned_streams,
@@ -366,15 +359,13 @@ class AppConfig:
         if lu.schedules_direct.overrides_file
         else None,
       },
-      "iptv_org": {
-        "enabled": lu.iptv_org.enabled,
-      },
     }
 
   def to_dict(self, *, redact_secrets: bool = True) -> dict[str, Any]:
     """Serialize full config for diagnostics, redacting secrets by default."""
     return {
       "credentials_file": str(self.credentials_file),
+      "strict": self.strict,
       "accounts": {
         acct.account_id: {
           "email": acct.email,
@@ -416,7 +407,6 @@ class AppConfig:
       "state": {
         "state_dir": str(self.state.state_dir),
         "mapping_path": str(self.state.mapping_path),
-        "upgrade_hysteresis_score": self.state.upgrade_hysteresis_score,
         "pinned_channel_streams": self.state.pinned_channel_streams,
       },
       "validation": {

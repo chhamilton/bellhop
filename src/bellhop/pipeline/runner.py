@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +26,8 @@ from bellhop.pipeline.iptv_org import IptvOrgStore
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.lineup_retriever import (
   LineupRetrievalResult,
-  retrieve_cable_lineup,
+  retrieve_raw_lineup,
+  save_projected_lineup_to_snapshot,
 )
 from bellhop.pipeline.mapping_state import (
   MappingDocument,
@@ -33,12 +36,22 @@ from bellhop.pipeline.mapping_state import (
   load_mapping_document,
   load_stream_probe_cache,
   mapping_document_to_mapped_channels,
-  reconcile_rough_mapping,
+  reconcile_two_sided_mapping,
   save_mapping_document,
   save_stream_probe_cache,
   validate_mapping_candidates,
 )
-from bellhop.pipeline.matcher import ChannelMatcher
+from bellhop.pipeline.matching import (
+  MatcherStrictError,
+  RuleDiagnostic,
+  SideACacheDocument,
+  ThreeBandMatcher,
+  apply_lineup_filters,
+  compute_projection_digest,
+  project_raw_sd_lineup,
+  run_side_a_cached,
+  run_side_b_cached,
+)
 from bellhop.pipeline.models import (
   MappedChannel,
   PipelineProgressCallback,
@@ -49,7 +62,6 @@ from bellhop.pipeline.playlist import write_report
 from bellhop.pipeline.providers import (
   LineupProvider,
   SchedulesDirectLineupProvider,
-  YamlLineupProvider,
 )
 from bellhop.pipeline.validator import ProgressCallback, StreamValidator
 from bellhop.pipeline.xtream_exporter import (
@@ -57,6 +69,8 @@ from bellhop.pipeline.xtream_exporter import (
   export_xtream_playlist_and_guide,
 )
 from bellhop.xtream.client import fetch_xtream_account_info
+
+logger = logging.getLogger(__name__)
 
 ALL_PHASES: tuple[str, ...] = (
   "lineup",
@@ -227,6 +241,8 @@ class PipelineRunResult:
   xtream_result: XtreamExportResult | None = None
   epg_sync_status: EpgStatusDict | None = None
   lineup_runs: dict[str, LineupRunItem] = field(default_factory=dict)
+  config_warnings: tuple[str, ...] = ()
+  rule_diagnostics: tuple[RuleDiagnostic, ...] = ()
 
 
 def _lineup_mapping_summary(
@@ -278,6 +294,72 @@ def _lineup_mapping_summary(
   }
 
 
+def _collect_sd_override_paths(
+  config: AppConfig,
+  lineup_keys: Sequence[str],
+) -> list[Path]:
+  paths: list[Path] = []
+  seen: set[Path] = set()
+  for key in lineup_keys:
+    lu_cfg = config.for_lineup(key)
+    ov = lu_cfg.lineup.schedules_direct.overrides_file
+    if ov is not None:
+      resolved = lu_cfg.resolve_path(ov)
+      if resolved not in seen:
+        seen.add(resolved)
+        paths.append(resolved)
+  return paths
+
+
+def _project_and_filter_lineup(
+  lu_res: LineupRetrievalResult,
+  lu_cfg: AppConfig,
+  *,
+  side_a: SideACacheDocument,
+  matcher: ThreeBandMatcher,
+  reset_mapping: bool,
+  dry_run: bool,
+  on_progress: PipelineProgressCallback | None = None,
+) -> CableLineup:
+  proj_digest = compute_projection_digest(lu_res.raw_lineup, side_a)
+  if (
+    not reset_mapping
+    and lu_res.lineup is not None
+    and lu_res.projection_digest == proj_digest
+    and lu_res.lineup.metadata.get("iptv_org_revision")
+    == side_a.iptv_org_revision
+  ):
+    projected = lu_res.lineup
+  else:
+    projected = project_raw_sd_lineup(
+      lu_res.raw_lineup,
+      side_a=side_a,
+      matcher=matcher,
+      on_progress=on_progress,
+    )
+    if not dry_run:
+      save_projected_lineup_to_snapshot(
+        lu_res.snapshot_path,
+        lu_res.raw_lineup,
+        projected,
+        proj_digest,
+        diff=lu_res.diff,
+        saved_timestamp=lu_res.saved_timestamp or None,
+      )
+  return apply_lineup_filters(
+    projected,
+    excluded_channels=lu_cfg.lineup.excluded_channels,
+    exclude_audio=lu_cfg.lineup.exclude_audio,
+  )
+
+
+def _probe_redact_secret(config: AppConfig) -> str:
+  pipe_acct = config.pipeline_account
+  if config.xtream.server_url and pipe_acct is not None:
+    return pipe_acct.upstream_password
+  return ""
+
+
 class PipelineRunner:
   """Executes selected pipeline phases against an `AppConfig`."""
 
@@ -286,9 +368,13 @@ class PipelineRunner:
     config: AppConfig,
     *,
     validator: StreamValidator | None = None,
+    sd_provider: LineupProvider | None = None,
+    iptv_org_store: IptvOrgStore | None = None,
   ) -> None:
     self.config = config
     self._custom_validator = validator
+    self._sd_provider = sd_provider
+    self._iptv_org_store = iptv_org_store
 
   async def run(
     self,
@@ -336,7 +422,10 @@ class PipelineRunner:
     )
     needs_catalog = bool(set(active_phases) & {"catalog", "match", "validate"})
 
-    # Phase (1): Lineup Retrieval (shared SD/iptv-org clients across lineups)
+    raw_results: dict[str, LineupRetrievalResult] = {}
+    rule_diagnostics: tuple[RuleDiagnostic, ...] = ()
+
+    # Phase (1): Raw Schedules Direct Lineup Retrieval
     if needs_lineup:
       force_lu = ("lineup" in active_phases) and (
         "lineup" in opts.force_refresh
@@ -354,21 +443,16 @@ class PipelineRunner:
       sd_auto_add = any(
         lu.schedules_direct.auto_add_lineup for lu in lu_configs
       )
-      shared_sd: SchedulesDirectLineupProvider | None = None
-      if sd_cfg.username.strip() or any(
-        lu.backend in {"auto", "schedules_direct", "sd"} for lu in lu_configs
-      ):
-        shared_sd = SchedulesDirectLineupProvider(
+      shared_sd: LineupProvider = (
+        self._sd_provider
+        if self._sd_provider is not None
+        else SchedulesDirectLineupProvider(
           username=sd_cfg.username,
           password=sd_cfg.password,
           base_url=DEFAULT_SD_BASE_URL,
           token_cache_path=cache_dir / "sd_token.json",
           auto_add_lineup=sd_auto_add,
         )
-      shared_iptv_org: IptvOrgStore | None = (
-        IptvOrgStore()
-        if any(lu.iptv_org.enabled for lu in lu_configs)
-        else None
       )
 
       if on_progress is not None:
@@ -395,21 +479,14 @@ class PipelineRunner:
               detail=f"{lu_lbl} ({lu_cfg.lineup.lineup_id})",
             )
           )
-        providers: list[LineupProvider] = []
-        if shared_sd is not None:
-          providers.append(shared_sd)
-        providers.append(
-          YamlLineupProvider(lu_cfg.resolve_path(lu_cfg.lineup.file))
-        )
-        lu_res = await retrieve_cable_lineup(
+        lu_res = await retrieve_raw_lineup(
           lu_cfg,
           force_refresh=force_lu,
           dry_run=opts.dry_run,
-          providers=providers,
-          iptv_org_store=shared_iptv_org,
+          provider=shared_sd,
           on_progress=on_progress,
         )
-        items[key].lineup = lu_res.lineup
+        raw_results[key] = lu_res
         if "lineup" in active_phases:
           items[key].lineup_result = lu_res
 
@@ -456,21 +533,16 @@ class PipelineRunner:
           )
         )
 
-    # Phase (3): Global Station-Keyed Channel Matcher & shared probe cache
+    # Phase (3): Two-Sided Matching, Lineup Projection & Global Mapping Join
     probes_path = self.config.resolve_path(self.config.stream_probes_path())
     shared_probes: dict[int, ProbeResult] = load_stream_probe_cache(probes_path)
-    all_lineups: list[CableLineup] = []
-    for k in lineup_keys:
-      lu_obj = items[k].lineup
-      if lu_obj is not None:
-        all_lineups.append(lu_obj)
-    default_lineup_obj = items[default_key].lineup
     default_lu_id = (
-      default_lineup_obj.lineup_id
-      if default_lineup_obj is not None
+      raw_results[default_key].raw_lineup.lineup_id
+      if default_key in raw_results
       else self.config.lineup.lineup_id
     )
     global_doc: MappingDocument | None = None
+    all_lineups: list[CableLineup] = []
 
     if "match" in active_phases:
       assert catalog_res is not None
@@ -498,55 +570,76 @@ class PipelineRunner:
           if val[1] is not None and (not opts.reprobe_all or val[0] == "valid"):
             shared_probes.setdefault(sid, val[1])
 
-      extra_pins: dict[str | int, int] = {}
-      for key in lineup_keys:
-        lu_cfg = self.config.for_lineup(key)
-        lu_obj = items[key].lineup
-        if (
-          lu_obj is not None
-          and not lu_cfg.lineup.lineup_id.strip()
-          and lu_cfg.lineup.pinned_streams
-        ):
-          for ch in lu_obj.channels:
-            if ch.chno in lu_cfg.lineup.pinned_streams:
-              extra_pins[ch.channel_id] = lu_cfg.lineup.pinned_streams[ch.chno]
-            elif (
-              ch.sd_chno is not None
-              and ch.sd_chno in lu_cfg.lineup.pinned_streams
-            ):
-              extra_pins[ch.channel_id] = lu_cfg.lineup.pinned_streams[
-                ch.sd_chno
-              ]
-
-      def _on_index_progress(done: int, total: int) -> None:
-        if on_progress is not None:
-          on_progress(
-            PipelineProgressEvent(
-              stage="match",
-              message="Indexing catalog streams",
-              completed=done,
-              total=total,
-              detail=(
-                f"{done:,}/{total:,} streams"
-                if done < total
-                else f"{total:,} streams indexed"
-              ),
-              finished=(done >= total),
-            )
-          )
-
-      base_matcher = ChannelMatcher(
-        catalog_res.catalog.streams,
-        on_progress=_on_index_progress if on_progress is not None else None,
+      matcher = ThreeBandMatcher.from_store(self._iptv_org_store)
+      sd_ov_paths = _collect_sd_override_paths(self.config, lineup_keys)
+      side_a_doc, side_a_recomputed = run_side_a_cached(
+        [raw_results[k].raw_lineup for k in lineup_keys],
+        matcher=matcher,
+        cache_path=self.config.resolve_path(self.config.side_a_cache_path()),
+        sd_override_paths=sd_ov_paths,
+        force_recompute=opts.reset_mapping,
+        dry_run=opts.dry_run,
+        on_progress=on_progress,
       )
-      global_doc = reconcile_rough_mapping(
+      prep_file = (
+        self.config.resolve_path(self.config.xtream.preprocess_file)
+        if self.config.xtream.preprocess_file is not None
+        else None
+      )
+      prov_ov_file = (
+        self.config.resolve_path(self.config.xtream.overrides_file)
+        if self.config.xtream.overrides_file is not None
+        else None
+      )
+      side_b_doc, side_b_recomputed = run_side_b_cached(
+        catalog_res.catalog.streams,
+        matcher=matcher,
+        cache_path=self.config.resolve_path(self.config.side_b_cache_path()),
+        preprocess_file=prep_file,
+        overrides_file=prov_ov_file,
+        force_recompute=opts.reset_mapping,
+        dry_run=opts.dry_run,
+        on_progress=on_progress,
+      )
+
+      rule_diagnostics = (
+        *side_a_doc.diagnostics.warnings,
+        *side_b_doc.diagnostics.warnings,
+      )
+      for diag in rule_diagnostics:
+        logger.warning(
+          "%s rule diagnostic [%s]: %s", diag.source, diag.kind, diag.message
+        )
+      if self.config.strict and rule_diagnostics:
+        raise MatcherStrictError(rule_diagnostics)
+
+      for key in lineup_keys:
+        lu_res = raw_results[key]
+        filtered = _project_and_filter_lineup(
+          lu_res,
+          self.config.for_lineup(key),
+          side_a=side_a_doc,
+          matcher=matcher,
+          reset_mapping=opts.reset_mapping,
+          dry_run=opts.dry_run,
+          on_progress=on_progress,
+        )
+        items[key].lineup = filtered
+        lu_res.lineup = filtered
+        all_lineups.append(filtered)
+
+      global_doc = reconcile_two_sided_mapping(
         existing_doc,
         all_lineups,
         catalog_res.catalog,
         self.config,
-        matcher=base_matcher,
+        side_a=side_a_doc,
+        side_b=side_b_doc,
+        matcher=matcher,
+        side_a_recomputed=side_a_recomputed,
+        side_b_recomputed=side_b_recomputed,
         shared_validation=shared_validation,
-        extra_pins=extra_pins,
+        shared_probes=shared_probes,
         reprobe_all=opts.reprobe_all,
         on_progress=on_progress,
       )
@@ -561,21 +654,84 @@ class PipelineRunner:
       if not opts.dry_run:
         save_mapping_document(global_doc, global_mpath)
         saved_flag = True
+        if global_doc.last_summary.url_invalidated_streams > 0:
+          save_stream_probe_cache(
+            shared_probes,
+            probes_path,
+            redact_secret=_probe_redact_secret(self.config),
+          )
       for key in lineup_keys:
         items[key].mapping_doc = global_doc
         items[key].mapping_saved = saved_flag
-    elif set(active_phases) & {"validate", "export"}:
-      if global_mpath.is_file():
-        global_doc = load_mapping_document(
-          global_mpath, lineup_id=default_lu_id
+    else:
+      if needs_lineup:
+        needs_proj = bool(set(active_phases) & {"validate", "export"}) and any(
+          raw_results[k].lineup is None for k in lineup_keys
         )
-      else:
-        raise FileNotFoundError(
-          f"Channel mapping state file not found at {global_mpath}. "
-          f"Run the `match` phase (or a full `bellhop run`) first."
-        )
-      for key in lineup_keys:
-        items[key].mapping_doc = global_doc
+        if needs_proj:
+          matcher = ThreeBandMatcher.from_store(self._iptv_org_store)
+          sd_ov_paths = _collect_sd_override_paths(self.config, lineup_keys)
+          side_a_doc, _recomp = run_side_a_cached(
+            [raw_results[k].raw_lineup for k in lineup_keys],
+            matcher=matcher,
+            cache_path=self.config.resolve_path(
+              self.config.side_a_cache_path()
+            ),
+            sd_override_paths=sd_ov_paths,
+            force_recompute=opts.reset_mapping,
+            dry_run=opts.dry_run,
+            on_progress=on_progress,
+          )
+          rule_diagnostics = tuple(side_a_doc.diagnostics.warnings)
+          for diag in rule_diagnostics:
+            logger.warning(
+              "%s rule diagnostic [%s]: %s",
+              diag.source,
+              diag.kind,
+              diag.message,
+            )
+          if self.config.strict and rule_diagnostics:
+            raise MatcherStrictError(rule_diagnostics)
+          for key in lineup_keys:
+            lu_res = raw_results[key]
+            filtered = _project_and_filter_lineup(
+              lu_res,
+              self.config.for_lineup(key),
+              side_a=side_a_doc,
+              matcher=matcher,
+              reset_mapping=opts.reset_mapping,
+              dry_run=opts.dry_run,
+              on_progress=on_progress,
+            )
+            items[key].lineup = filtered
+            lu_res.lineup = filtered
+            all_lineups.append(filtered)
+        else:
+          for key in lineup_keys:
+            lu_res = raw_results[key]
+            if lu_res.lineup is not None:
+              lu_cfg = self.config.for_lineup(key)
+              filtered = apply_lineup_filters(
+                lu_res.lineup,
+                excluded_channels=lu_cfg.lineup.excluded_channels,
+                exclude_audio=lu_cfg.lineup.exclude_audio,
+              )
+              items[key].lineup = filtered
+              lu_res.lineup = filtered
+              all_lineups.append(filtered)
+
+      if set(active_phases) & {"validate", "export"}:
+        if global_mpath.is_file():
+          global_doc = load_mapping_document(
+            global_mpath, lineup_id=default_lu_id
+          )
+        else:
+          raise FileNotFoundError(
+            f"Channel mapping state file not found at {global_mpath}. "
+            f"Run the `match` phase (or a full `bellhop run`) first."
+          )
+        for key in lineup_keys:
+          items[key].mapping_doc = global_doc
 
     # Phase (4): Candidate-Only Stream Validation across unique global channels
     if "validate" in active_phases:
@@ -586,10 +742,20 @@ class PipelineRunner:
       for sl in global_doc.channels.values():
         if not sl.candidates:
           continue
+        pref_cand = (
+          next(
+            (c for c in sl.candidates if c.stream_id == sl.preferred_stream_id),
+            None,
+          )
+          if sl.preferred_stream_id is not None
+          else None
+        )
         if (
           only_changed
           and sl.preferred_source in {"validated", "pinned"}
           and sl.change_status in {"unchanged", "candidates_updated"}
+          and pref_cand is not None
+          and pref_cand.validation_status != "unvalidated"
         ):
           continue
         would_probe_slots += 1
@@ -653,13 +819,10 @@ class PipelineRunner:
           )
           shared_probes.update(active_validator._probe_cache)
           if shared_probes or self.config.is_multi_lineup_layout:
-            probe_secret = (
-              pipe_acct.upstream_password
-              if (self.config.xtream.server_url and pipe_acct is not None)
-              else ""
-            )
             save_stream_probe_cache(
-              shared_probes, probes_path, redact_secret=probe_secret
+              shared_probes,
+              probes_path,
+              redact_secret=_probe_redact_secret(self.config),
             )
         elif on_progress is not None:
           on_progress(
@@ -833,4 +996,6 @@ class PipelineRunner:
       xtream_result=primary.xtream_result,
       epg_sync_status=epg_sync_status,
       lineup_runs=items,
+      config_warnings=self.config.config_warnings,
+      rule_diagnostics=rule_diagnostics,
     )

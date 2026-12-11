@@ -351,12 +351,10 @@ def build_xtream_export_bundle(
 
   entries = _expand_entries_with_labels(
     mappings,
-    config.lineup.numbering_mode,
     collapse_sd_dupes=config.lineup.collapse_sd_dupes,
   )
   group_labels = resolve_group_display_map(
     mappings,
-    config.lineup.numbering_mode,
     collapse_sd_dupes=config.lineup.collapse_sd_dupes,
   )
 
@@ -548,9 +546,6 @@ def build_xtream_export_bundle(
     "market": lineup.market,
     "postal_prefix": lineup.postal_prefix,
     "collapse_sd_dupes": config.lineup.collapse_sd_dupes,
-    "numbering_mode": (
-      "hd" if config.lineup.collapse_sd_dupes else config.lineup.numbering_mode
-    ),
     "emitted_channels": len(streams),
     "emitted_categories": len(categories),
   }

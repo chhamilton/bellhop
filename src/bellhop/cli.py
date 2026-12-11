@@ -49,6 +49,7 @@ from bellhop.pipeline.lineup_retriever import (
   LineupRetrieverError,
 )
 from bellhop.pipeline.mapping_state import MappingDocument
+from bellhop.pipeline.matching import MatcherStrictError, RuleDiagnostic
 from bellhop.pipeline.models import (
   MappedChannel,
   PipelineProgressCallback,
@@ -284,6 +285,7 @@ def _print_lineup_panel(
   res: LineupRetrievalResult, cfg: AppConfig, *, dry_run: bool
 ) -> None:
   lu = res.lineup
+  raw_lu = res.raw_lineup
   src = (
     f"monthly cache (age: {res.age_days:.1f}d / {cfg.lineup.refresh_days:.0f}d TTL)"
     if res.from_cache
@@ -295,13 +297,31 @@ def _print_lineup_panel(
     else str(res.snapshot_path)
   )
   diff = res.diff
+  if lu is not None:
+    provider = lu.provider
+    market = lu.market
+    postal = lu.postal_prefix
+    slots_line = (
+      f"{lu.total_dial_positions} total dial numbers "
+      f"({len(lu.channels)} unique networks; "
+      f"collapse_sd_dupes={cfg.lineup.collapse_sd_dupes})"
+    )
+  else:
+    provider = raw_lu.provider
+    market = raw_lu.market
+    postal = raw_lu.postal_prefix
+    map_cnt = len(raw_lu.raw_payload.get("map") or ())
+    st_cnt = len(raw_lu.raw_payload.get("stations") or ())
+    slots_line = (
+      f"{map_cnt} raw dial map entries ({st_cnt} SD stations; "
+      f"collapse_sd_dupes={cfg.lineup.collapse_sd_dupes})"
+    )
   console.print(
     Panel.fit(
       f"[bold]Lineup ID:[/bold]           {res.lineup_id.raw_id} "
       f"(backend=[cyan]{res.backend}[/cyan], country={res.lineup_id.country}, headend={res.lineup_id.headend})\n"
-      f"[bold]Provider / Market:[/bold]   {lu.provider} — {lu.market} (Postal: {lu.postal_prefix})\n"
-      f"[bold]Guide Slots:[/bold]         {lu.total_dial_positions} total dial numbers "
-      f"({len(lu.channels)} unique networks; collapse_sd_dupes={cfg.lineup.collapse_sd_dupes})\n"
+      f"[bold]Provider / Market:[/bold]   {provider} — {market} (Postal: {postal})\n"
+      f"[bold]Guide Slots:[/bold]         {slots_line}\n"
       f"[bold]Lineup Diff:[/bold]         +{len(diff.added_chnos)} added, "
       f"-{len(diff.removed_chnos)} removed, ~{len(diff.modified_chnos)} modified\n"
       f"[bold]Source:[/bold]              {src}\n"
@@ -344,6 +364,24 @@ def _print_catalog_panel(
   )
 
 
+def _print_warning_panel(title: str, lines: list[str]) -> None:
+  if not lines:
+    return
+  body = "\n".join(f"[yellow]•[/yellow] {escape_markup(msg)}" for msg in lines)
+  console.print(Panel.fit(body, title=title, border_style="yellow"))
+
+
+def _print_rule_diagnostics_panel(
+  diagnostics: tuple[RuleDiagnostic, ...],
+) -> None:
+  if not diagnostics:
+    return
+  lines = [
+    f"[{d.source}:{d.kind}] {d.message or d.rule_id}" for d in diagnostics
+  ]
+  _print_warning_panel("Matcher Rule Diagnostics", lines)
+
+
 def _print_mapping_panel(
   doc: MappingDocument, mapping_path: Path, *, saved: bool
 ) -> None:
@@ -361,10 +399,19 @@ def _print_mapping_panel(
   persisted_label = (
     str(mapping_path) if saved else f"{mapping_path} (dry-run, not written)"
   )
+  sa_state = "cached" if s.side_a_cache_hit else "recomputed"
+  sb_state = "cached" if s.side_b_cache_hit else "recomputed"
+  fp_note = f", path={s.fast_path}" if s.fast_path else ""
+  url_note = (
+    f"\n[bold]URL Invalidated:[/bold]    {s.url_invalidated_streams} probe(s)"
+    if s.url_invalidated_streams > 0
+    else ""
+  )
 
   console.print(
     Panel.fit(
       f"[bold]Mode:[/bold]                {run_mode}\n"
+      f"[bold]Two-Sided Cache:[/bold]     Side A={sa_state}, Side B={sb_state}{fp_note}\n"
       f"[bold]Lineup ID:[/bold]           {doc.lineup_id} ({doc.provider} — {doc.market})\n"
       f"[bold]Matched Slots:[/bold]       [green]{s.matched_slots}[/green] / {s.total_lineup_slots} "
       f"([cyan]{s.slots_with_native_epg}[/cyan] with native provider EPG)\n"
@@ -372,9 +419,10 @@ def _print_mapping_panel(
       f"↑{s.upgraded_slots} upgraded, ↻{s.replaced_missing_slots + s.replaced_invalid_slots} replaced, "
       f"~{s.candidates_updated_slots} alts updated, -{len(s.removed_lineup_chnos)} pruned\n"
       f"[bold]Candidate Pool:[/bold]      [bold yellow]{s.unique_candidate_streams:,}[/bold yellow] unique streams "
-      f"selected from {s.raw_catalog_streams:,} raw channels ([green]{reduction:.1f}% reduction[/green])\n"
+      f"selected from {s.raw_catalog_streams:,} raw channels ([green]{reduction:.1f}% reduction[/green])"
+      f"{url_note}\n"
       f"[bold]Mapping State File:[/bold]  {persisted_label}",
-      title="Phase (3) — Rough Channel Matcher (`match`)",
+      title="Phase (3) — Two-Sided Channel Matcher (`match`)",
       border_style="cyan",
     )
   )
@@ -437,7 +485,6 @@ def _print_coverage_summary(
 ) -> None:
   group_labels = resolve_group_display_map(
     mappings,
-    cfg.lineup.numbering_mode,
     collapse_sd_dupes=cfg.lineup.collapse_sd_dupes,
   )
   groups: dict[str, list[MappedChannel]] = {}
@@ -486,12 +533,9 @@ def _print_coverage_summary(
   if dry_run:
     return
 
-  if cfg.lineup.collapse_sd_dupes or cfg.lineup.numbering_mode == "hd":
+  if cfg.lineup.collapse_sd_dupes:
     dial_count, dial_total = total_active, total_slots
     sd_note = "SD dupes collapsed"
-  elif cfg.lineup.numbering_mode == "sd":
-    dial_count, dial_total = total_active, total_slots
-    sd_note = "SD numbering"
   else:
     dial_count = sum(
       (
@@ -1002,6 +1046,11 @@ async def _execute_cli_run(args: argparse.Namespace) -> int:
     if args.quiet:
       return 0
 
+    if cfg.config_warnings:
+      _print_warning_panel("Configuration Warnings", list(cfg.config_warnings))
+    if result.rule_diagnostics:
+      _print_rule_diagnostics_panel(result.rule_diagnostics)
+
     if len(result.lineup_runs) > 1:
       run_items = list(result.lineup_runs.values())
       if (
@@ -1241,6 +1290,9 @@ def main(argv: list[str] | None = None) -> int:
   ) as exc:
     console.print(f"[bold red]Error:[/bold red] {exc}")
     return 2
+  except MatcherStrictError as exc:
+    console.print(f"[bold red]Strict Matcher Error:[/bold red] {exc}")
+    return 1
   except FileNotFoundError as exc:
     console.print(f"[bold red]File Not Found:[/bold red] {exc}")
     return 2

@@ -42,6 +42,7 @@ bellhop = [
     "py.typed",
     "data/iptv_org/*.json.gz",
     "data/iptv_org/manifest.json",
+    "data/languages/*.yaml",
 ]
 "bellhop.web" = ["static/*", "static/vendor/*"]
 

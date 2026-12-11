@@ -22,30 +22,42 @@ from bellhop.pipeline.catalog_fetcher import (
   compute_catalog_diff,
   fetch_daily_iptv_catalog,
 )
-from bellhop.pipeline.lineup_loader import CableLineup
+from bellhop.pipeline.iptv_org import IptvOrgStore
+from bellhop.pipeline.lineup_loader import CableLineup, RawSdLineup
 from bellhop.pipeline.lineup_retriever import (
   GracenoteLineupId,
   LineupRetrieverError,
-  compute_lineup_diff,
-  retrieve_cable_lineup,
+  compute_raw_sd_diff,
+  retrieve_raw_lineup,
 )
 from bellhop.pipeline.mapping_state import (
   ChannelMappingSlot,
   MappingDocument,
   mapping_document_to_mapped_channels,
-  reconcile_rough_mapping,
+  reconcile_two_sided_mapping,
   validate_mapping_candidates,
 )
-from bellhop.pipeline.matcher import ChannelMatcher
+from bellhop.pipeline.matching import (
+  SideACacheDocument,
+  SideACacheEntry,
+  ThreeBandMatcher,
+  join_two_sided_candidates,
+  run_side_b_cached,
+)
 from bellhop.pipeline.models import (
   LineupChannel,
   XtreamAccountInfo,
   XtreamStream,
 )
+from bellhop.pipeline.providers.base import LineupProvider
 from bellhop.pipeline.validator import StreamValidator
 from bellhop.pipeline.xtream_exporter import build_xtream_export_bundle
 from bellhop.xtream import XtreamCatalog
-from tests.conftest import make_test_account
+from tests.conftest import (
+  make_mini_iptv_org_dir,
+  make_mock_sd_lineup_payload,
+  make_test_account,
+)
 from tests.http_mock import MockHttpServer
 
 
@@ -55,6 +67,25 @@ def _ts_payload(packets: int = 50) -> bytes:
 
 def _slot_by_chno(doc: MappingDocument, chno: int) -> ChannelMappingSlot:
   return next(sl for sl in doc.channels.values() if sl.chno == chno)
+
+
+class _StubSdProvider(LineupProvider):
+  backend_name = "schedules_direct"
+
+  def __init__(self, payload: dict[str, object]) -> None:
+    self.payload = payload
+    self.calls = 0
+
+  async def fetch_raw_lineup(
+    self,
+    lineup_id: str,
+    *,
+    postal_code: str = "",
+    on_progress: object | None = None,
+  ) -> RawSdLineup:
+    _ = postal_code, on_progress
+    self.calls += 1
+    return RawSdLineup.from_payload(lineup_id, self.payload)
 
 
 @pytest.mark.asyncio
@@ -70,53 +101,59 @@ async def test_gracenote_lineup_retriever_monthly_cadence_and_diff(
   with pytest.raises(LineupRetrieverError):
     GracenoteLineupId.parse("not_gracenote")
 
-  repo_lineup_yaml = (
-    Path(__file__).resolve().parents[1]
-    / "data"
-    / "lineups"
-    / "bell_fibe_montreal.yaml"
-  )
   cfg = AppConfig(
     project_root=tmp_path,
     lineup=LineupConfig(
-      lineup_id="CAN-BELLFIBE-MTL-X",
+      lineup_id="CAN-0000001-X",
       postal_code="H3B 1A1",
       refresh_days=30.0,
-      file=repo_lineup_yaml,
     ),
     state=StateConfig(state_dir=Path("state")),
   )
+  stub = _StubSdProvider(make_mock_sd_lineup_payload())
 
-  res1 = await retrieve_cable_lineup(cfg)
+  res1 = await retrieve_raw_lineup(cfg, provider=stub)
   assert not res1.from_cache
-  assert res1.lineup.lineup_id == "CAN-BELLFIBE-MTL-X"
-  assert len(res1.diff.added_chnos) == len(res1.lineup.channels)
+  assert stub.calls == 1
+  assert res1.raw_lineup.lineup_id == "CAN-0000001-X"
+  assert len(res1.diff.added_chnos) == 4
 
   # Second call within 30 days hits monthly state snapshot
-  res2 = await retrieve_cable_lineup(cfg)
+  res2 = await retrieve_raw_lineup(cfg, provider=stub)
   assert res2.from_cache
-  assert len(res2.lineup.channels) == len(res1.lineup.channels)
+  assert stub.calls == 1
+  assert res2.raw_lineup.raw_digest == res1.raw_lineup.raw_digest
 
-  # Verify LineupDiff detects added, removed, and renamed channels
-  lu_a = CableLineup(
-    provider="Bell Fibe TV",
-    market="Montréal",
-    postal_prefix="H3B",
-    channels=[
-      LineupChannel(chno=1101, name="ICI Radio-Canada", group="FR"),
-      LineupChannel(chno=1102, name="Noovo", group="FR"),
-    ],
+  # Verify LineupDiff detects added, removed, and modified dials
+  raw_a = RawSdLineup.from_payload(
+    "CAN-0000001-X",
+    {
+      "metadata": {"name": "Sample", "location": "City"},
+      "stations": [
+        {"stationID": "101", "name": "ICI Radio-Canada"},
+        {"stationID": "102", "name": "Noovo"},
+      ],
+      "map": [
+        {"stationID": "101", "channel": "1101"},
+        {"stationID": "102", "channel": "1102"},
+      ],
+    },
   )
-  lu_b = CableLineup(
-    provider="Bell Fibe TV",
-    market="Montréal",
-    postal_prefix="H3B",
-    channels=[
-      LineupChannel(chno=1101, name="ICI Radio-Canada Télé", group="FR"),
-      LineupChannel(chno=1108, name="RDS", group="Sports"),
-    ],
+  raw_b = RawSdLineup.from_payload(
+    "CAN-0000001-X",
+    {
+      "metadata": {"name": "Sample", "location": "City"},
+      "stations": [
+        {"stationID": "101", "name": "ICI Radio-Canada Télé"},
+        {"stationID": "108", "name": "RDS"},
+      ],
+      "map": [
+        {"stationID": "101", "channel": "1101"},
+        {"stationID": "108", "channel": "1108"},
+      ],
+    },
   )
-  diff = compute_lineup_diff(lu_a, lu_b)
+  diff = compute_raw_sd_diff(raw_a, raw_b)
   assert diff.added_chnos == [1108]
   assert diff.removed_chnos == [1102]
   assert diff.modified_chnos == [1101]
@@ -208,9 +245,9 @@ async def test_daily_iptv_fetcher_cadence_and_diff(tmp_path: Path) -> None:
     assert calls["n"] == 3
 
 
-def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg() -> (
-  None
-):
+def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg(
+  tmp_path: Path,
+) -> None:
   ch_noovo = LineupChannel(
     chno=1102,
     sd_chno=102,
@@ -278,29 +315,162 @@ def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg() -> 
     ),
   ]
 
-  matcher = ChannelMatcher(streams)
-  noovo_cands = matcher.find_candidates(ch_noovo)
+  iptv_dir = make_mini_iptv_org_dir(
+    tmp_path / "iptv_rank",
+    extra_channels=[
+      {"id": "Noovo.ca", "name": "Noovo", "country": "CA"},
+      {"id": "SuperEcran4.ca", "name": "Super Ecran 4", "country": "CA"},
+      {"id": "TeleMag.ca", "name": "Tele-Mag", "country": "CA"},
+    ],
+    extra_feeds=[
+      {
+        "channel": "Noovo.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "languages": ["fra"],
+      },
+      {
+        "channel": "SuperEcran4.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "languages": ["fra"],
+      },
+      {
+        "channel": "TeleMag.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "languages": ["fra"],
+      },
+    ],
+  )
+  matcher = ThreeBandMatcher.from_store(IptvOrgStore(iptv_dir))
+  side_a = SideACacheDocument(
+    fingerprint="sa-rank",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      ch_noovo.channel_id: SideACacheEntry(
+        station_id=ch_noovo.channel_id,
+        status="matched",
+        channel_id="Noovo.ca",
+        feed_id="Main",
+      ),
+      ch_se4.channel_id: SideACacheEntry(
+        station_id=ch_se4.channel_id,
+        status="matched",
+        channel_id="SuperEcran4.ca",
+        feed_id="Main",
+      ),
+      ch_telemag.channel_id: SideACacheEntry(
+        station_id=ch_telemag.channel_id,
+        status="matched",
+        channel_id="TeleMag.ca",
+        feed_id="Main",
+      ),
+    },
+  )
+  side_b, _ = run_side_b_cached(
+    streams,
+    matcher=matcher,
+    cache_path=tmp_path / "sb_rank.json",
+  )
+  joined = join_two_sided_candidates(
+    [ch_noovo, ch_se4, ch_telemag],
+    streams,
+    side_a=side_a,
+    side_b=side_b,
+    matcher=matcher,
+    effective_pins={},
+    invalid_by_cid={},
+    globally_invalid_ids=set(),
+    prior_validation={},
+  )
+  noovo_cands = joined[ch_noovo.channel_id]
   assert [c.stream.stream_id for c in noovo_cands] == [3, 2, 1]
   assert noovo_cands[0].has_native_epg is True
   assert noovo_cands[0].quality_tier == "fhd"
   assert noovo_cands[2].quality_tier == "sd"
 
   # Télé-Mag must NOT match SUPER ECRAN 4 despite epg_channel_id="Telemag.ca"
-  assert matcher.find_candidates(ch_telemag) == []
+  assert joined[ch_telemag.channel_id] == []
 
-  # Super Écran 4 prefers #412881 (HD + plausible native EPG) and marks #412880
-  # has_native_epg=False
-  se4_cands = matcher.find_candidates(ch_se4)
+  # Super Écran 4 prefers #412881 (HD) over #412880 (unknown quality tier)
+  se4_cands = joined[ch_se4.channel_id]
   assert se4_cands[0].stream.stream_id == 412881
-  assert se4_cands[0].has_native_epg is True
-  mislabeled = next(c for c in se4_cands if c.stream.stream_id == 412880)
-  assert mislabeled.has_native_epg is False
+
+
+def _build_incremental_env(
+  tmp_path: Path,
+) -> tuple[ThreeBandMatcher, SideACacheDocument]:
+  iptv_dir = make_mini_iptv_org_dir(
+    tmp_path / "iptv_inc",
+    extra_channels=[
+      {
+        "id": "TSN2.ca",
+        "name": "TSN2",
+        "alt_names": ["TSN 2"],
+        "country": "CA",
+      },
+      {"id": "LCN.ca", "name": "LCN", "country": "CA"},
+    ],
+    extra_feeds=[
+      {
+        "channel": "TSN2.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["eng"],
+      },
+      {
+        "channel": "LCN.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["fra"],
+      },
+    ],
+  )
+  matcher = ThreeBandMatcher.from_store(IptvOrgStore(iptv_dir))
+  side_a = SideACacheDocument(
+    fingerprint="sa-inc",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      "1108": SideACacheEntry(
+        station_id="1108", status="matched", channel_id="RDS.ca", feed_id="Main"
+      ),
+      "1201": SideACacheEntry(
+        station_id="1201",
+        status="matched",
+        channel_id="CFCF.ca",
+        feed_id="Main",
+      ),
+      "1402": SideACacheEntry(
+        station_id="1402",
+        status="matched",
+        channel_id="TSN2.ca",
+        feed_id="Main",
+      ),
+      "1115": SideACacheEntry(
+        station_id="1115", status="matched", channel_id="LCN.ca", feed_id="Main"
+      ),
+    },
+  )
+  return matcher, side_a
 
 
 def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
   cfg = AppConfig(project_root=tmp_path)
+  matcher, side_a = _build_incremental_env(tmp_path)
   lineup_v1 = CableLineup(
-    provider="Bell Fibe TV",
+    provider="Sample Fiber TV",
     market="Montréal, QC",
     postal_prefix="H3B",
     channels=[
@@ -309,6 +479,7 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         name="RDS",
         group="Sports",
         language="fr",
+        gracenote_station_id="1108",
         regions=["qc", "ca"],
         aliases=["RDS"],
       ),
@@ -317,6 +488,7 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         name="CTV (Montréal)",
         group="EN",
         language="en",
+        gracenote_station_id="1201",
         regions=["montreal", "ca"],
         aliases=["CTV Montreal", "CTV"],
       ),
@@ -325,6 +497,7 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         name="TSN2",
         group="Sports",
         language="en",
+        gracenote_station_id="1402",
         regions=["ca"],
         aliases=["TSN 2", "TSN2"],
       ),
@@ -349,18 +522,46 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
     ],
   )
 
+  sb_path = tmp_path / "sb_inc.json"
+  sb1, _ = run_side_b_cached(
+    cat_day1.streams, matcher=matcher, cache_path=sb_path
+  )
+
   # Run 1: empty initial mapping
-  doc1 = reconcile_rough_mapping(
-    MappingDocument.empty(), lineup_v1, cat_day1, cfg
+  doc1 = reconcile_two_sided_mapping(
+    MappingDocument.empty(),
+    lineup_v1,
+    cat_day1,
+    cfg,
+    side_a=side_a,
+    side_b=sb1,
+    matcher=matcher,
+    side_a_recomputed=True,
+    side_b_recomputed=True,
   )
   assert doc1.last_summary.was_empty_initial_run is True
   assert doc1.last_summary.new_slots == 3
   assert _slot_by_chno(doc1, 1108).preferred_stream_id == 10
 
-  # Run 2: identical catalog & lineup -> all 3 unchanged
-  doc2 = reconcile_rough_mapping(doc1, lineup_v1, cat_day1, cfg)
+  # Run 2: identical catalog & lineup -> all 3 unchanged (fast path!)
+  sb2, sb2_rec = run_side_b_cached(
+    cat_day1.streams, matcher=matcher, cache_path=sb_path
+  )
+  assert not sb2_rec
+  doc2 = reconcile_two_sided_mapping(
+    doc1,
+    lineup_v1,
+    cat_day1,
+    cfg,
+    side_a=side_a,
+    side_b=sb2,
+    matcher=matcher,
+    side_a_recomputed=False,
+    side_b_recomputed=sb2_rec,
+  )
   assert doc2.last_summary.was_empty_initial_run is False
   assert doc2.last_summary.unchanged_slots == 3
+  assert doc2.last_summary.fast_path == "unchanged"
 
   # Run 3:
   # - RDS gets a new FHD + native EPG stream (#11) -> upgraded!
@@ -368,7 +569,7 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
   # - Lineup drops 1201 and adds 1115 LCN -> removed_lineup_chnos=[1201],
   # new_slots=1!
   lineup_v2 = CableLineup(
-    provider="Bell Fibe TV",
+    provider="Sample Fiber TV",
     market="Montréal, QC",
     postal_prefix="H3B",
     channels=[
@@ -377,6 +578,7 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         name="RDS",
         group="Sports",
         language="fr",
+        gracenote_station_id="1108",
         regions=["qc", "ca"],
         aliases=["RDS"],
       ),
@@ -385,6 +587,7 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         name="LCN",
         group="News",
         language="fr",
+        gracenote_station_id="1115",
         regions=["qc", "ca"],
         aliases=["LCN"],
       ),
@@ -393,6 +596,7 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         name="TSN2",
         group="Sports",
         language="en",
+        gracenote_station_id="1402",
         regions=["ca"],
         aliases=["TSN 2", "TSN2"],
       ),
@@ -426,7 +630,20 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
     ],
   )
 
-  doc3 = reconcile_rough_mapping(doc2, lineup_v2, cat_day2, cfg)
+  sb3, sb3_rec = run_side_b_cached(
+    cat_day2.streams, matcher=matcher, cache_path=sb_path
+  )
+  doc3 = reconcile_two_sided_mapping(
+    doc2,
+    lineup_v2,
+    cat_day2,
+    cfg,
+    side_a=side_a,
+    side_b=sb3,
+    matcher=matcher,
+    side_a_recomputed=False,
+    side_b_recomputed=sb3_rec,
+  )
   assert doc3.last_summary.removed_lineup_chnos == [1201]
   assert _slot_by_chno(doc3, 1108).change_status == "upgraded"
   assert _slot_by_chno(doc3, 1108).preferred_stream_id == 11
@@ -441,8 +658,8 @@ async def test_candidate_only_validation_and_native_epg_m3u8(
   tmp_path: Path,
 ) -> None:
   lineup = CableLineup(
-    lineup_id="CAN-BELLFIBE-MTL-X",
-    provider="Bell Fibe TV",
+    lineup_id="CAN-0000001-X",
+    provider="Sample Fiber TV",
     market="Montréal, QC",
     postal_prefix="H3B",
     channels=[
@@ -450,7 +667,7 @@ async def test_candidate_only_validation_and_native_epg_m3u8(
         chno=1101,
         sd_chno=101,
         name="ICI Radio-Canada Télé (Montréal)",
-        tvg_id="CBFT.ca",
+        tvg_id="ICITeleMontreal.ca",
         group="Francophone",
         language="fr",
         regions=["montreal", "qc", "ca"],
@@ -469,13 +686,13 @@ async def test_candidate_only_validation_and_native_epg_m3u8(
   cands = [
     XtreamStream(
       stream_id=901,
-      name="CA FR: ICI MONTREAL FHD",
+      name="CA FR: ICI RADIO-CANADA MONTREAL FHD",
       category_name="CA",
       epg_channel_id="ICITeleMontreal.ca",
     ),
     XtreamStream(
       stream_id=902,
-      name="CA FR: ICI MONTREAL HD",
+      name="CA FR: ICI RADIO-CANADA MONTREAL HD",
       category_name="CA",
       epg_channel_id="ICITeleMontreal.ca",
     ),
@@ -498,7 +715,35 @@ async def test_candidate_only_validation_and_native_epg_m3u8(
     ),
   )
 
-  doc = reconcile_rough_mapping(None, lineup, catalog, cfg)
+  matcher = ThreeBandMatcher.from_store(
+    IptvOrgStore(make_mini_iptv_org_dir(tmp_path / "iptv_val"))
+  )
+  sa = SideACacheDocument(
+    fingerprint="sa-val",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      lineup.channels[0].channel_id: SideACacheEntry(
+        station_id=lineup.channels[0].channel_id,
+        status="matched",
+        channel_id="ICITeleMontreal.ca",
+        feed_id="Main",
+      )
+    },
+  )
+  sb, _ = run_side_b_cached(
+    catalog.streams, matcher=matcher, cache_path=tmp_path / "sb_val.json"
+  )
+  doc = reconcile_two_sided_mapping(
+    None,
+    lineup,
+    catalog,
+    cfg,
+    side_a=sa,
+    side_b=sb,
+    matcher=matcher,
+  )
   # Candidate pool contains ONLY the 2 matched streams (99% reduction from 202
   # raw streams!)
   assert doc.unique_candidate_stream_ids() == {901, 902}
@@ -533,7 +778,17 @@ async def test_candidate_only_validation_and_native_epg_m3u8(
     # Re-reconcile on next day with no changes + run
     # validate_mapping_candidates(only_changed=True):
     # should perform ZERO probes because 1101 is validated & unchanged!
-    doc_day2 = reconcile_rough_mapping(doc, lineup, catalog, cfg)
+    doc_day2 = reconcile_two_sided_mapping(
+      doc,
+      lineup,
+      catalog,
+      cfg,
+      side_a=sa,
+      side_b=sb,
+      matcher=matcher,
+      side_a_recomputed=False,
+      side_b_recomputed=False,
+    )
     validator2 = StreamValidator(
       cfg,
       catalog.account,
@@ -554,10 +809,9 @@ async def test_candidate_only_validation_and_native_epg_m3u8(
   # ("ICITeleMontreal.ca") while omitting raw upstream credentials!
   mapped_list = mapping_document_to_mapped_channels(doc_day2, lineup)
   bundle = build_xtream_export_bundle(lineup, mapped_list, cfg)
-  assert [s.num for s in bundle.streams] == [101, 1101]
-  assert bundle.streams[0].epg_channel_id == "ICITeleMontreal.ca.101"
-  assert bundle.streams[1].epg_channel_id == "ICITeleMontreal.ca"
+  assert [s.num for s in bundle.streams] == [1101]
+  assert bundle.streams[0].epg_channel_id == "ICITeleMontreal.ca"
   assert bundle.streams[0].direct_source == ""
-  assert bundle.streams[1].direct_source == ""
+  assert bundle.streams[0].guide.sd_chno == 101
   assert bundle.streams[0].guide.fallback_stream_ids == [901]
   assert bundle.server_info["xmltv_url"] == ""

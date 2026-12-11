@@ -55,7 +55,6 @@ WORKDIR /app
 
 COPY VERSION pyproject.toml requirements.lock README.md LICENSE NOTICE ./
 COPY src ./src
-COPY data ./data
 COPY docker ./docker
 COPY --from=frontend-builder /build/src/bellhop/web/static/*.js ./src/bellhop/web/static/
 COPY --from=iptv-org-builder /build/out/ ./src/bellhop/data/iptv_org/

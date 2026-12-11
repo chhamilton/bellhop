@@ -565,7 +565,6 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
         cache_dir=Path("cache"),
       ),
       lineup=LineupConfig(
-        backend="tvguide",
         lineup_id="TVG-9100000001",
         postal_code="H3B",
         schedules_direct=SchedulesDirectConfig(

@@ -9,7 +9,6 @@ Diagnostics Report Schema (`output/lineup_report.json`)
   "provider": "Sample Fiber TV",
   "market": "Sample Market",
   "postal_prefix": "",
-  "numbering_mode": "hd",
   "collapse_sd_dupes": true,
   "validation_skipped": false,
   "summary": {
@@ -137,31 +136,20 @@ def resolve_playback_url(
 
 def _expand_entries_with_labels(
   mappings: list[MappedChannel],
-  numbering_mode: str,
   *,
-  collapse_sd_dupes: bool = False,
+  collapse_sd_dupes: bool = True,
 ) -> list[tuple[int, str, str, MappedChannel]]:
   """Expand mapped channels into `(chno, ch_num, name, mapped)` tuples."""
-  mode = "hd" if collapse_sd_dupes else numbering_mode.lower().strip()
   entries: list[tuple[int, str, str, MappedChannel]] = []
 
   for mapped in mappings:
     ch = mapped.channel
     ch_label = ch.channel_number or default_channel_number(ch.chno)
-    if mode == "sd":
-      target_no = ch.sd_chno if ch.sd_chno is not None else ch.chno
-      target_label = (
-        str(ch.sd_chno)
-        if ch.sd_chno is not None and ch.sd_chno != ch.chno
-        else ch_label
-      )
-      entries.append((target_no, target_label, ch.name, mapped))
-    elif mode == "both":
-      if ch.sd_chno is not None and ch.sd_chno != ch.chno:
-        entries.append((ch.sd_chno, str(ch.sd_chno), ch.name, mapped))
-      entries.append((ch.chno, ch_label, ch.name, mapped))
-    else:
-      entries.append((ch.chno, ch_label, ch.name, mapped))
+    if (
+      not collapse_sd_dupes and ch.sd_chno is not None and ch.sd_chno != ch.chno
+    ):
+      entries.append((ch.sd_chno, str(ch.sd_chno), ch.name, mapped))
+    entries.append((ch.chno, ch_label, ch.name, mapped))
 
   entries.sort(key=lambda item: dial_sort_key(item[0], item[1]))
   return entries
@@ -169,16 +157,14 @@ def _expand_entries_with_labels(
 
 def _expand_entries_by_numbering(
   mappings: list[MappedChannel],
-  numbering_mode: str,
   *,
-  collapse_sd_dupes: bool = False,
+  collapse_sd_dupes: bool = True,
 ) -> list[tuple[int, str, MappedChannel]]:
   """Expand mapped channels into `(chno, display_name, mapped)` tuples."""
   return [
     (chno, name, mapped)
     for chno, _label, name, mapped in _expand_entries_with_labels(
       mappings,
-      numbering_mode,
       collapse_sd_dupes=collapse_sd_dupes,
     )
   ]
@@ -186,14 +172,12 @@ def _expand_entries_by_numbering(
 
 def resolve_group_display_map(
   mappings: list[MappedChannel],
-  numbering_mode: str,
   *,
-  collapse_sd_dupes: bool = False,
+  collapse_sd_dupes: bool = True,
 ) -> dict[str, str]:
   """Map each `channel.group` key to its surviving `(lo–hi)` title."""
   entries = _expand_entries_by_numbering(
     mappings,
-    numbering_mode,
     collapse_sd_dupes=collapse_sd_dupes,
   )
   active_chnos_by_group: dict[str, list[int]] = {}
@@ -368,7 +352,6 @@ class LineupDiagnosticsReport:
   provider: str
   market: str
   postal_prefix: str
-  numbering_mode: str
   collapse_sd_dupes: bool
   validation_skipped: bool
   summary: ReportSummaryStats
@@ -383,7 +366,6 @@ class LineupDiagnosticsReport:
       "provider": self.provider,
       "market": self.market,
       "postal_prefix": self.postal_prefix,
-      "numbering_mode": self.numbering_mode,
       "collapse_sd_dupes": self.collapse_sd_dupes,
       "validation_skipped": self.validation_skipped,
       "summary": self.summary.to_dict(),
@@ -421,7 +403,6 @@ def build_diagnostics_report(
   channels_report: list[ReportChannelRecord] = []
   group_labels = resolve_group_display_map(
     mappings,
-    config.lineup.numbering_mode,
     collapse_sd_dupes=config.lineup.collapse_sd_dupes,
   )
 
@@ -474,13 +455,11 @@ def build_diagnostics_report(
 
   dial_entries = _expand_entries_by_numbering(
     [m for m in mappings if m.selected is not None],
-    config.lineup.numbering_mode,
     collapse_sd_dupes=config.lineup.collapse_sd_dupes,
   )
   total_dial_slots = len(
     _expand_entries_by_numbering(
       mappings,
-      config.lineup.numbering_mode,
       collapse_sd_dupes=config.lineup.collapse_sd_dupes,
     )
   )
@@ -491,9 +470,6 @@ def build_diagnostics_report(
     provider=lineup.provider,
     market=lineup.market,
     postal_prefix=lineup.postal_prefix,
-    numbering_mode="hd"
-    if config.lineup.collapse_sd_dupes
-    else config.lineup.numbering_mode,
     collapse_sd_dupes=config.lineup.collapse_sd_dupes,
     validation_skipped=validation_skipped,
     summary=ReportSummaryStats(

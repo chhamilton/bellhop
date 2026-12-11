@@ -18,7 +18,11 @@ from bellhop.pipeline.runner import PipelineRunner, PipelineRunOptions
 from bellhop.web.auth import WebAuthConfig, WebAuthManager
 from bellhop.web.server import WebGuideApp
 from bellhop.web.store import LineupGuideStore
-from tests.conftest import make_test_account
+from tests.conftest import (
+  make_mock_sd_lineup_payload,
+  make_test_account,
+  write_mock_sd_snapshot,
+)
 from tests.fake_xtream_server import (
   FakeProgram,
   FakeStreamDef,
@@ -27,36 +31,43 @@ from tests.fake_xtream_server import (
 from tests.http_mock import new_test_session
 
 
-def _write_mini_lineup(path: Path) -> None:
-  path.write_text(
-    """\
-lineup_id: CAN-BELLFIBE-MTL-X
-provider: Bell Fibe TV
-market: Montréal, QC
-postal_prefix: H3B
-channels:
-  - chno: 1101
-    sd_chno: 101
-    name: ICI Radio-Canada Télé (Montréal)
-    callsign: CBFT-DT
-    tvg_id: CBFT.ca
-    logo: https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/ici-tele-ca.png
-    group: Francophone
-    language: fr
-    regions: [montreal, qc, ca]
-    aliases: [ICI Montreal, Radio-Canada]
-  - chno: 1108
-    sd_chno: 108
-    name: RDS
-    callsign: RDS
-    tvg_id: RDS.ca
-    logo: https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/rds-ca.png
-    group: Sports
-    language: fr
-    regions: [qc, ca]
-    aliases: [RDS]
-""",
-    encoding="utf-8",
+def _write_e2e_sd_snapshot(state_dir: Path) -> None:
+  write_mock_sd_snapshot(
+    state_dir,
+    make_mock_sd_lineup_payload(
+      lineup_id="CAN-0000001-X",
+      provider="Sample Fiber TV",
+      market="Montréal, QC",
+      stations=[
+        {
+          "stationID": "10101",
+          "name": "ICI Radio-Canada Télé (Montréal)",
+          "callsign": "CBFTDT",
+          "affiliate": "SRC",
+          "broadcastLanguage": ["fr"],
+          "descriptionLanguage": ["fr"],
+          "broadcaster": {
+            "city": "Montréal",
+            "state": "QC",
+            "country": "CAN",
+          },
+        },
+        {
+          "stationID": "10108",
+          "name": "RDS",
+          "callsign": "RDS",
+          "affiliate": "RDS",
+          "broadcastLanguage": ["fr"],
+          "descriptionLanguage": ["fr"],
+        },
+      ],
+      channel_map=[
+        {"stationID": "10101", "channel": "101"},
+        {"stationID": "10101", "channel": "1101"},
+        {"stationID": "10108", "channel": "108"},
+        {"stationID": "10108", "channel": "1108"},
+      ],
+    ),
   )
 
 
@@ -97,7 +108,7 @@ async def test_e2e_pipeline_to_web_guide_passthrough_epg_and_single_tuner(
       # -> validator must reject!
       FakeStreamDef(
         stream_id=410100,
-        name="CA FR: ICI MONTREAL 4K",
+        name="CA FR: ICI RADIO-CANADA MONTREAL 4K",
         category_id="99",
         epg_channel_id="ICITeleMontreal.ca",
         offline_placeholder=True,
@@ -106,7 +117,7 @@ async def test_e2e_pipeline_to_web_guide_passthrough_epg_and_single_tuner(
       # stream!
       FakeStreamDef(
         stream_id=410101,
-        name="CA FR: ICI MONTREAL FHD",
+        name="CA FR: ICI RADIO-CANADA MONTREAL FHD",
         category_id="99",
         epg_channel_id="ICITeleMontreal.ca",
         marker_byte=0xA1,
@@ -150,8 +161,7 @@ async def test_e2e_pipeline_to_web_guide_passthrough_epg_and_single_tuner(
   )
 
   async with fake:
-    lineup_file = tmp_path / "lineup.yaml"
-    _write_mini_lineup(lineup_file)
+    _write_e2e_sd_snapshot(tmp_path / "state")
 
     creds_path = tmp_path / "credentials.yaml"
     creds_path.write_text(
@@ -176,7 +186,6 @@ credentials_file: "{creds_path}"
 paths:
   cache_dir: "cache"
   state_dir: "state"
-  lineup_file: "{lineup_file}"
   report_path: "output/report.json"
   xtream_output_dir: "output/xtream"
 upstream_xtream:
@@ -184,8 +193,7 @@ upstream_xtream:
   stream_format: "ts"
 pipeline:
   lineup:
-    backend: "yaml"
-    lineup_id: "CAN-BELLFIBE-MTL-X"
+    lineup_id: "CAN-0000001-X"
     collapse_sd_dupes: true
   validation:
     enabled: true

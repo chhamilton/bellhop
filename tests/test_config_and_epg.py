@@ -19,7 +19,6 @@ from bellhop.config import (
   DEFAULT_SD_BASE_URL,
   AppConfig,
   ConfigManager,
-  IptvOrgConfig,
   SchedulesDirectConfig,
   XtreamConfig,
   load_config,
@@ -94,7 +93,6 @@ xtream_server:
 
 pipeline:
   lineup:
-    backend: "schedules_direct"
     lineup_id: "CAN-0000001-X"
     postal_code: "H3B1A1"
     collapse_sd_dupes: true
@@ -102,16 +100,12 @@ pipeline:
     pinned_streams:
       1108: 410108
     excluded_channels: [1107]
-  matching:
-    upgrade_hysteresis_score: 6.5
   validation:
     enabled: false
     max_candidates_per_channel: 7
   epg:
     verify: true
     refresh_hours: 4.0
-  output:
-    include_unmatched_comment: true
 """,
     encoding="utf-8",
   )
@@ -122,9 +116,8 @@ pipeline:
   assert cfg.xtream.cache_ttl_hours == 12.0
   assert cfg.xtream.cache_dir == tmp_path / "custom_cache"
 
-  assert cfg.lineup.backend == "schedules_direct"
   assert cfg.lineup.lineup_id == "CAN-0000001-X"
-  assert cfg.lineup.numbering_mode == "hd"
+  assert cfg.lineup.collapse_sd_dupes is True
   assert cfg.lineup.pinned_streams == {1108: 410108}
   assert cfg.lineup.excluded_channels == {1107}
   assert cfg.lineup.schedules_direct.username == "sd_account"
@@ -134,7 +127,6 @@ pipeline:
   assert (
     cfg.state.mapping_path == tmp_path / "custom_state" / "channel_mapping.json"
   )
-  assert cfg.state.upgrade_hysteresis_score == 6.5
 
   assert cfg.validation.enabled is False
   assert cfg.validation.max_candidates_per_channel == 7
@@ -398,10 +390,7 @@ def test_config_manager_caching_and_self_service_account_mutations(
   from bellhop.config.load import _load_yaml_dict
 
   assert DEFAULT_SD_BASE_URL.startswith("https://")
-  assert IptvOrgConfig().enabled is True
   assert not hasattr(SchedulesDirectConfig(), "base_url")
-  assert not hasattr(IptvOrgConfig(), "base_url")
-  assert not hasattr(IptvOrgConfig(), "recheck_hours")
 
   creds_path = tmp_path / "credentials.yaml"
   creds_path.write_text(
@@ -434,7 +423,7 @@ upstream_xtream:
   server_url: "http://panel.example:8080"
 pipeline:
   lineup:
-    backend: "schedules_direct"
+    lineup_id: "CAN-0000001-X"
     refresh_days: 30
 """,
     encoding="utf-8",
@@ -510,8 +499,8 @@ pipeline:
   assert stat.S_IMODE(creds_path.stat().st_mode) == 0o600
 
 
-def test_docker_template_and_numbering_mode(tmp_path: Path) -> None:
-  """Verify `docker/` templates load cleanly & preserve `numbering_mode`."""
+def test_docker_template_and_collapse_sd_dupes(tmp_path: Path) -> None:
+  """Verify `docker/` templates load cleanly & preserve `collapse_sd_dupes`."""
   repo_root = Path(__file__).resolve().parents[1]
   docker_cfg_src = (repo_root / "docker" / "config.docker.yaml").read_text(
     encoding="utf-8"
@@ -532,23 +521,24 @@ def test_docker_template_and_numbering_mode(tmp_path: Path) -> None:
   )
   docker_cfg = load_config(cfg_copy)
   assert docker_cfg.xtream.stream_format == "ts"
+  assert docker_cfg.strict is False
+  assert docker_cfg.config_warnings == ()
   assert len(docker_cfg.accounts) == 1
   assert docker_cfg.accounts[0].email == "admin@example.com"
 
-  cfg_path = tmp_path / "num_mode.yaml"
+  cfg_path = tmp_path / "dedup_mode.yaml"
   cfg_path.write_text(
     f"""\
 credentials_file: "{creds_copy}"
 pipeline:
   lineup:
-    collapse_sd_dupes: true
-    numbering_mode: "both"
+    lineup_id: "CAN-0000001-X"
+    collapse_sd_dupes: false
 """,
     encoding="utf-8",
   )
   parsed = load_config(cfg_path)
-  assert parsed.lineup.collapse_sd_dupes is True
-  assert parsed.lineup.numbering_mode == "both"
+  assert parsed.lineup.collapse_sd_dupes is False
 
 
 def test_pinned_streams_rejects_booleans_and_top_level_fractional_dials(
@@ -579,7 +569,6 @@ pipeline:
   default_lineup: "a"
   lineups:
     a:
-      backend: "yaml"
       lineup_id: "CAN-0000001-X"
 """,
     encoding="utf-8",
@@ -595,7 +584,7 @@ pipeline:
   pinned_streams:
     "58646": true
   lineup:
-    backend: "yaml"
+    lineup_id: "CAN-0000001-X"
 """,
     # Fractional dial key under top-level pinned_streams
     """\
@@ -606,14 +595,14 @@ pipeline:
   default_lineup: "a"
   lineups:
     a:
-      backend: "yaml"
+      lineup_id: "CAN-0000001-X"
 """,
     # Boolean key under per-lineup pinned_streams
     """\
 credentials_file: "credentials.yaml"
 pipeline:
   lineup:
-    backend: "yaml"
+    lineup_id: "CAN-0000001-X"
     pinned_streams:
       true: 7001
 """,
@@ -772,10 +761,8 @@ pipeline:
     overrides_file: "sd_overrides.yaml"
   lineups:
     bell_fibe:
-      backend: "schedules_direct"
       lineup_id: "CAN-0000001-X"
     directv:
-      backend: "schedules_direct"
       lineup_id: "USA-NY10001-X"
 """,
     encoding="utf-8",
@@ -806,13 +793,9 @@ pipeline:
 credentials_file: "credentials.yaml"
 pipeline:
   lineup:
-    backend: "schedules_direct"
     lineup_id: "CAN-0000001-X"
     schedules_direct:
       overrides_file: "sd_overrides.yaml"
-    iptv_org:
-      enabled: true
-      recheck_hours: 24.0
 """,
     encoding="utf-8",
   )
@@ -820,7 +803,6 @@ pipeline:
   assert loaded_single.lineup.schedules_direct.overrides_file == Path(
     "sd_overrides.yaml"
   )
-  assert loaded_single.lineup.iptv_org.enabled is True
 
   bad_multi = tmp_path / "bad_multi_inline.yaml"
   bad_multi.write_text(
@@ -832,7 +814,6 @@ pipeline:
       - id: x
   lineups:
     bell_fibe:
-      backend: "schedules_direct"
       lineup_id: "CAN-0000001-X"
 """,
     encoding="utf-8",
@@ -853,3 +834,64 @@ pipeline:
   )
   with pytest.raises(ValueError):
     load_config(bad_single, persist_credential_updates=False)
+
+
+def test_unknown_config_options_warn_and_strict_fails(
+  tmp_path: Path,
+  caplog: pytest.LogCaptureFixture,
+) -> None:
+  """Verify unknown config keys warn when lenient and fail under strict."""
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  admin:
+    email: "admin@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "up_admin"
+    upstream_password: "up_password"
+""",
+    encoding="utf-8",
+  )
+
+  lenient_cfg = tmp_path / "lenient.yaml"
+  lenient_cfg.write_text(
+    """\
+credentials_file: "credentials.yaml"
+strict: false
+legacy_top_option: 42
+pipeline:
+  matching:
+    upgrade_hysteresis_score: 5.0
+  lineup:
+    lineup_id: "CAN-0000001-X"
+    numbering_mode: "both"
+    backend: "yaml"
+""",
+    encoding="utf-8",
+  )
+  with caplog.at_level("WARNING"):
+    loaded = load_config(lenient_cfg, persist_credential_updates=False)
+
+  assert any("legacy_top_option" in w for w in loaded.config_warnings)
+  assert any("pipeline.matching" in w for w in loaded.config_warnings)
+  assert any(
+    "pipeline.lineup.numbering_mode" in w for w in loaded.config_warnings
+  )
+  assert any("pipeline.lineup.backend" in w for w in loaded.config_warnings)
+  assert any("Unknown config option" in rec.message for rec in caplog.records)
+
+  strict_cfg = tmp_path / "strict.yaml"
+  strict_cfg.write_text(
+    """\
+credentials_file: "credentials.yaml"
+strict: true
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+    numbering_mode: "hd"
+""",
+    encoding="utf-8",
+  )
+  with pytest.raises(ValueError, match="numbering_mode"):
+    load_config(strict_cfg, persist_credential_updates=False)

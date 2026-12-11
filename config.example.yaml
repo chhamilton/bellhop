@@ -4,13 +4,15 @@
 
 credentials_file: "credentials.yaml"
 
+# Set `strict: true` to fail fast on unknown config keys, zero-hit preprocessor/override
+# rules, or ambiguous over-matching `channel:` overrides. When `false`, warnings are logged.
+strict: false
+
 paths:
   cache_dir: "cache"
   state_dir: "state"
   log_dir: "logs"
   mapping_path: "state/channel_mapping.json"
-  # Bundled sample YAML definition used when pipeline.lineup.backend="yaml" (or auto with CAN-BELLFIBE-MTL-X)
-  lineup_file: "data/lineups/bell_fibe_montreal.yaml"
   # Phase (5) diagnostics report & Xtream JSON export directory
   report_path: "output/lineup_report.json"
   xtream_output_dir: "output/xtream"
@@ -67,14 +69,13 @@ upstream_xtream:
   overrides_file: null
 
 pipeline:
+  # All configured lineups are retrieved via Schedules Direct (SD-JSON / Gracenote)
+  # and matched against Bellhop's static pinned `iptv-org` dataset.
   lineup:
-    # Phase (1) `lineup` Backend: "auto", "schedules_direct" (SD-JSON / Gracenote), or "yaml"
-    backend: "auto"
-    lineup_id: "CAN-BELLFIBE-MTL-X"
+    lineup_id: "CAN-0000001-X"
     postal_code: ""
     refresh_days: 30.0
-    # Channel numbering mode: "both" (100s SD + 1000s HD), "hd", or "sd"
-    numbering_mode: "both"
+    # Collapse SD channels that pair cleanly onto their HD twin (e.g. +1000 / +600 offsets)
     collapse_sd_dupes: true
     exclude_audio: false
     # Per-lineup pin map accepts dial ints (1204), fractional subchannels ("206.1"), or station IDs ("58646").
@@ -85,9 +86,6 @@ pipeline:
       auto_add_lineup: false
       # Optional separate YAML file for global Schedules Direct station_id overrides (never inlined)
       overrides_file: null
-    iptv_org:
-      # Enrich lineups using Bellhop's static pinned iptv-org database
-      enabled: true
 
   # Optional multi-lineup mode (replaces single `pipeline.lineup` above when present):
   # Reads one shared backing Xtream catalog, exports per-lineup bundles under
@@ -99,21 +97,14 @@ pipeline:
   # lineups:
   #   cable_mtl:
   #     label: "Sample Fiber Montreal"
-  #     backend: "schedules_direct"
   #     lineup_id: "CAN-0000001-X"
   #     postal_code: "H3B1A1"
-  #     numbering_mode: "both"
   #     collapse_sd_dupes: true
   #   satellite_ny:
   #     label: "Satellite New York"
-  #     backend: "schedules_direct"
   #     lineup_id: "USA-NY10001-X"
   #     postal_code: "10001"
-  #     numbering_mode: "hd"
   #     collapse_sd_dupes: true
-
-  matching:
-    upgrade_hysteresis_score: 5.0
 
   validation:
     enabled: true

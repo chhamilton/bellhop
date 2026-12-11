@@ -24,8 +24,10 @@ from bellhop.xtream import (
 )
 from tests.conftest import (
   await_until,
+  make_mock_sd_lineup_payload,
   make_test_account,
   write_minimal_xtream_export,
+  write_mock_sd_snapshot,
 )
 from tests.fake_xtream_server import (
   FakeProgram,
@@ -35,36 +37,43 @@ from tests.fake_xtream_server import (
 from tests.http_mock import TestHttpClient, new_test_session
 
 
-def _write_mini_lineup(path: Path) -> None:
-  path.write_text(
-    """\
-lineup_id: CAN-BELLFIBE-MTL-X
-provider: Bell Fibe TV
-market: Montréal, QC
-postal_prefix: H3B
-channels:
-  - chno: 1101
-    sd_chno: 101
-    name: ICI Radio-Canada Télé (Montréal)
-    callsign: CBFT-DT
-    tvg_id: CBFT.ca
-    logo: https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/ici-tele-ca.png
-    group: Francophone — Généraliste
-    language: fr
-    regions: [montreal, qc, ca]
-    aliases: [ICI Montreal, Radio-Canada]
-  - chno: 1108
-    sd_chno: 108
-    name: RDS
-    callsign: RDS
-    tvg_id: RDS.ca
-    logo: https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/rds-ca.png
-    group: Sports
-    language: fr
-    regions: [qc, ca]
-    aliases: [RDS]
-""",
-    encoding="utf-8",
+def _seed_xtream_server_snapshot(state_dir: Path) -> None:
+  write_mock_sd_snapshot(
+    state_dir,
+    make_mock_sd_lineup_payload(
+      lineup_id="CAN-0000001-X",
+      provider="Sample Fiber TV",
+      market="Montréal, QC",
+      stations=[
+        {
+          "stationID": "10101",
+          "name": "ICI Radio-Canada Télé (Montréal)",
+          "callsign": "CBFTDT",
+          "affiliate": "SRC",
+          "broadcastLanguage": ["fr"],
+          "descriptionLanguage": ["fr"],
+          "broadcaster": {
+            "city": "Montréal",
+            "state": "QC",
+            "country": "CAN",
+          },
+        },
+        {
+          "stationID": "10108",
+          "name": "RDS",
+          "callsign": "RDS",
+          "affiliate": "RDS",
+          "broadcastLanguage": ["fr"],
+          "descriptionLanguage": ["fr"],
+        },
+      ],
+      channel_map=[
+        {"stationID": "10101", "channel": "101"},
+        {"stationID": "10101", "channel": "1101"},
+        {"stationID": "10108", "channel": "108"},
+        {"stationID": "10108", "channel": "1108"},
+      ],
+    ),
   )
 
 
@@ -85,7 +94,7 @@ async def test_bellhop_serve_xtream_contract_and_302_passthrough(
     streams=[
       FakeStreamDef(
         stream_id=410101,
-        name="CA FR: ICI MONTREAL FHD",
+        name="CA FR: ICI RADIO-CANADA MONTREAL FHD",
         category_id="99",
         epg_channel_id="ICITeleMontreal.ca",
         marker_byte=0xA1,
@@ -109,8 +118,7 @@ async def test_bellhop_serve_xtream_contract_and_302_passthrough(
   )
 
   async with upstream:
-    lineup_file = tmp_path / "lineup.yaml"
-    _write_mini_lineup(lineup_file)
+    _seed_xtream_server_snapshot(tmp_path / "state")
 
     creds_path = tmp_path / "credentials.yaml"
     creds_path.write_text(
@@ -135,7 +143,6 @@ credentials_file: "{creds_path}"
 paths:
   cache_dir: "cache"
   state_dir: "state"
-  lineup_file: "{lineup_file}"
   report_path: "output/report.json"
   xtream_output_dir: "output/xtream"
 web_server:
@@ -148,8 +155,7 @@ xtream_server:
   enabled: true
 pipeline:
   lineup:
-    backend: "yaml"
-    lineup_id: "CAN-BELLFIBE-MTL-X"
+    lineup_id: "CAN-0000001-X"
     collapse_sd_dupes: true
   validation:
     enabled: true
@@ -205,8 +211,8 @@ pipeline:
         assert login_ok.status_code == 200
 
         authed_health = (await client.get("/health")).json()
-        assert authed_health["lineup_id"] == "CAN-BELLFIBE-MTL-X"
-        assert authed_health["provider"] == "Bell Fibe TV"
+        assert authed_health["lineup_id"] == "CAN-0000001-X"
+        assert authed_health["provider"] == "Sample Fiber TV"
         assert authed_health["market"] == "Montréal, QC"
 
         # --- Web Guide routes on the same port ---
@@ -325,7 +331,7 @@ pipeline:
           )
         ).json()
         assert [c["category_name"] for c in cats] == [
-          "Francophone — Généraliste (1101)",
+          "Broadcast & Networks (1101)",
           "Sports (1108)",
         ]
 
@@ -393,7 +399,7 @@ pipeline:
         )
         assert player_alias.status_code == 200
         assert [c["category_name"] for c in player_alias.json()] == [
-          "Francophone — Généraliste (1101)",
+          "Broadcast & Networks (1101)",
           "Sports (1108)",
         ]
 
@@ -572,7 +578,7 @@ pipeline:
           f'url-tvg="http://127.0.0.1:{unified_srv.bound_port}'
           '/xmltv.php?username=client_alice&password=client_secret_42"'
         ) in m3u_default.text
-        assert 'tvg-id="RDS.ca"' in m3u_default.text
+        assert 'tvg-id="sd.10108"' in m3u_default.text
 
       # Follow redirects end-to-end: XMLTV and live TS bytes come directly from
       # upstream
@@ -604,7 +610,7 @@ pipeline:
         )
         assert roundtrip_cat.account.username == "client_alice"
         assert roundtrip_cat.categories == {
-          "1": "Francophone — Généraliste (1101)",
+          "1": "Broadcast & Networks (1101)",
           "2": "Sports (1108)",
         }
         assert [
@@ -636,7 +642,7 @@ pipeline:
           )
         ).json()
         assert [c["category_name"] for c in cats_reloaded] == [
-          "Francophone — Généraliste (1101)",
+          "Broadcast & Networks (1101)",
           "Sports (1108)",
           "News",
         ]
