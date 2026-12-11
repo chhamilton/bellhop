@@ -14,7 +14,18 @@ RUN umask 022 \
   && npx tsc
 
 # -----------------------------------------------------------------------------
-# Stage 2: Minimal Alpine Linux Python runtime for `bellhop`
+# Stage 2: Build deterministic pinned `iptv-org` dataset bundle
+# -----------------------------------------------------------------------------
+FROM python:3.13-alpine AS iptv-org-builder
+
+WORKDIR /build
+RUN apk add --no-cache ca-certificates
+COPY third_party/iptv_org ./third_party/iptv_org
+RUN umask 022 \
+  && python3 third_party/iptv_org/build.py --output-dir /build/out
+
+# -----------------------------------------------------------------------------
+# Stage 3: Minimal Alpine Linux Python runtime for `bellhop`
 # -----------------------------------------------------------------------------
 FROM python:3.13-alpine AS runtime
 
@@ -47,6 +58,7 @@ COPY src ./src
 COPY data ./data
 COPY docker ./docker
 COPY --from=frontend-builder /build/src/bellhop/web/static/*.js ./src/bellhop/web/static/
+COPY --from=iptv-org-builder /build/out/ ./src/bellhop/data/iptv_org/
 
 RUN umask 022 \
   && pip install --no-cache-dir -r requirements.lock \

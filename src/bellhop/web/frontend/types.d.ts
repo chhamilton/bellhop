@@ -79,9 +79,16 @@ interface MpegtsStatic {
       enableWorker: boolean;
       enableStashBuffer: boolean;
       stashInitialSize: number;
+      liveSync: boolean;
+      liveSyncMaxLatency: number;
+      liveSyncTargetLatency: number;
+      liveSyncPlaybackRate: number;
       liveBufferLatencyChasing: boolean;
       liveBufferLatencyMaxLatency: number;
       liveBufferLatencyMinRemain: number;
+      autoCleanupSourceBuffer: boolean;
+      autoCleanupMaxBackwardDuration: number;
+      autoCleanupMinBackwardDuration: number;
     },
   ): MpegtsPlayer;
 }
@@ -104,7 +111,11 @@ interface HlsConstructor {
     readonly ERROR: string;
   };
   isSupported(): boolean;
-  new (config: { lowLatencyMode: boolean; maxBufferLength: number }): HlsInstance;
+  new (config: {
+    lowLatencyMode: boolean;
+    maxBufferLength: number;
+    liveBackBufferLength: number;
+  }): HlsInstance;
 }
 
 interface WebkitHTMLVideoElement extends HTMLVideoElement {

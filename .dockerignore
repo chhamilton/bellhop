@@ -40,6 +40,10 @@ docker-data/
 *.m3u
 *.m3u8
 
+# Generated static iptv-org data (built cleanly in Dockerfile stage)
+src/bellhop/data/iptv_org/*.json.gz
+src/bellhop/data/iptv_org/manifest.json
+
 # Dev/agent files & tests (not needed in runtime image)
 .agents/
 contrib/

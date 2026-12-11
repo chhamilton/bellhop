@@ -1,0 +1,311 @@
+"""Tests for static pinned `iptv-org` DB builder, patcher, and integrity."""
+
+from __future__ import annotations
+
+import gzip
+import importlib.util
+import io
+import json
+import sys
+import tarfile
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+from bellhop.pipeline.iptv_org import (
+  IPTV_ORG_DATASETS,
+  IptvOrgStore,
+  clear_iptv_org_cache,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BUILD_SCRIPT = REPO_ROOT / "third_party" / "iptv_org" / "build.py"
+PIN_PATH = REPO_ROOT / "third_party" / "iptv_org" / "pin.json"
+STATIC_DB_DIR = REPO_ROOT / "src" / "bellhop" / "data" / "iptv_org"
+
+
+def _load_build_module() -> ModuleType:
+  spec = importlib.util.spec_from_file_location(
+    "bellhop_iptv_org_build", BUILD_SCRIPT
+  )
+  assert spec is not None and spec.loader is not None
+  mod = importlib.util.module_from_spec(spec)
+  sys.modules[spec.name] = mod
+  spec.loader.exec_module(mod)
+  return mod
+
+
+def _minimal_csvs() -> dict[str, bytes]:
+  return {
+    "blocklist": b"channel,reason,ref\r\n",
+    "categories": b"id,name,description\r\ngeneral,General,General TV\r\n",
+    "channels": (
+      b"id,name,alt_names,network,owners,country,categories,"
+      b"is_nsfw,launched,closed,replaced_by,website\r\n"
+      b"AlphaTV.us,Alpha TV,Alpha,,,US,general,FALSE,,,,\r\n"
+    ),
+    "cities": (
+      b"country,subdivision,code,name,wikidata_id\r\n"
+      b"US,US-NY,USNYC,New York,Q60\r\n"
+    ),
+    "countries": b"name,code,languages,flag\r\nUnited States,US,eng,\r\n",
+    "feeds": (
+      b"channel,id,name,alt_names,is_main,broadcast_area,"
+      b"timezones,languages,format\r\n"
+      b"AlphaTV.us,HD,HD,,TRUE,ct/USNYC,America/New_York,eng,1080i\r\n"
+    ),
+    "languages": b"code,name\r\neng,English\r\n",
+    "logos": (
+      b"channel,feed,in_use,tags,width,height,format,url\r\n"
+      b"AlphaTV.us,HD,TRUE,,200,100,PNG,https://img.example/alpha.png\r\n"
+    ),
+    "regions": b"code,name,countries\r\nNAM,North America,US\r\n",
+    "subdivisions": (b"country,code,name,parent\r\nUS,US-NY,New York,\r\n"),
+    "timezones": b"id,utc_offset,countries\r\nAmerica/New_York,-05:00,US\r\n",
+  }
+
+
+def _make_tarball(dest: Path, csvs: dict[str, bytes]) -> None:
+  with tarfile.open(dest, mode="w:gz") as tf:
+    # Include a nested test fixture CSV to ensure loader picks root `data/` only
+    fake_nested = b"id,name\r\nwrong\r\n"
+    nested_info = tarfile.TarInfo(
+      "database-test/tests/__data__/input/data/channels.csv"
+    )
+    nested_info.size = len(fake_nested)
+    tf.addfile(nested_info, io.BytesIO(fake_nested))
+
+    for name, payload in csvs.items():
+      info = tarfile.TarInfo(f"database-test/data/{name}.csv")
+      info.size = len(payload)
+      tf.addfile(info, io.BytesIO(payload))
+
+
+def test_apply_unified_patch_strict_crlf_and_safety() -> None:
+  mod = _load_build_module()
+  csvs = {
+    "channels": (
+      b"id,name\r\nAlpha.us,Alpha\r\nBeta.us,Beta\r\nGamma.us,Gamma\r\n"
+    )
+  }
+
+  # Empty patch is a clean no-op
+  assert mod.apply_unified_patch(csvs, b"   \n") == csvs
+
+  # Strict CRLF add/delete/context replacement
+  patch = (
+    b"diff --git a/data/channels.csv b/data/channels.csv\n"
+    b"--- a/data/channels.csv\n"
+    b"+++ b/data/channels.csv\n"
+    b"@@ -1,4 +1,4 @@\n"
+    b" id,name\r\n"
+    b" Alpha.us,Alpha\r\n"
+    b"-Beta.us,Beta\r\n"
+    b"+BetaPlus.us,Beta+\r\n"
+    b" Gamma.us,Gamma\r\n"
+  )
+  patched = mod.apply_unified_patch(csvs, patch)
+  assert patched["channels"] == (
+    b"id,name\r\nAlpha.us,Alpha\r\nBetaPlus.us,Beta+\r\nGamma.us,Gamma\r\n"
+  )
+
+  # Context mismatch raises PatchApplyError (zero fuzz)
+  bad_ctx = patch.replace(b" Alpha.us,Alpha", b" Wrong.us,Wrong")
+  with pytest.raises(mod.PatchApplyError, match="mismatch"):
+    mod.apply_unified_patch(csvs, bad_ctx)
+
+  # Path traversal and /dev/null targets are rejected
+  traversal = patch.replace(b"b/data/channels.csv", b"b/../channels.csv")
+  with pytest.raises(mod.PatchApplyError, match="Unsafe path traversal"):
+    mod.apply_unified_patch(csvs, traversal)
+
+  devnull = patch.replace(b"a/data/channels.csv", b"/dev/null")
+  with pytest.raises(mod.PatchApplyError, match="/dev/null"):
+    mod.apply_unified_patch(csvs, devnull)
+
+
+def test_csv_coercion_and_referential_validation() -> None:
+  mod = _load_build_module()
+  csvs = _minimal_csvs()
+  parsed: dict[str, list[dict[str, Any]]] = {
+    name: mod.csv_bytes_to_rows(payload, dataset_name=name)
+    for name, payload in csvs.items()
+  }
+  mod.validate_datasets(parsed)
+
+  ch = parsed["channels"][0]
+  assert ch["alt_names"] == ["Alpha"]
+  assert ch["is_nsfw"] is False
+  assert ch["network"] is None
+  lg = parsed["logos"][0]
+  assert lg["width"] == 200
+  assert lg["in_use"] is True
+
+  # Duplicate channel id
+  dup_ch = {k: list(v) for k, v in parsed.items()}
+  dup_ch["channels"] = [dict(ch), dict(ch)]
+  with pytest.raises(mod.DatasetValidationError, match="Duplicate channel id"):
+    mod.validate_datasets(dup_ch)
+
+  # Duplicate feed key (case-insensitive)
+  dup_fd = {k: list(v) for k, v in parsed.items()}
+  fd = dup_fd["feeds"][0]
+  dup_fd["feeds"] = [dict(fd), {**fd, "id": "hd"}]
+  with pytest.raises(mod.DatasetValidationError, match="Duplicate feed key"):
+    mod.validate_datasets(dup_fd)
+
+  # Orphan feed referencing missing channel
+  bad_fd = {k: list(v) for k, v in parsed.items()}
+  bad_fd["feeds"] = [{**fd, "channel": "Missing.us"}]
+  with pytest.raises(mod.DatasetValidationError, match="missing channel"):
+    mod.validate_datasets(bad_fd)
+
+  # Unknown broadcast_area city
+  bad_area = {k: list(v) for k, v in parsed.items()}
+  bad_area["feeds"] = [{**fd, "broadcast_area": ["ct/UNKNOWN"]}]
+  with pytest.raises(mod.DatasetValidationError, match="unknown city"):
+    mod.validate_datasets(bad_area)
+
+  # Unknown timezone
+  bad_tz = {k: list(v) for k, v in parsed.items()}
+  bad_tz["feeds"] = [{**fd, "timezones": ["Mars/Olympus"]}]
+  with pytest.raises(mod.DatasetValidationError, match="unknown timezone"):
+    mod.validate_datasets(bad_tz)
+
+  # Invalid replaced_by target
+  bad_rb = {k: list(v) for k, v in parsed.items()}
+  bad_rb["channels"] = [{**ch, "replaced_by": "MissingSuccessor.us"}]
+  with pytest.raises(mod.DatasetValidationError, match="replaced_by"):
+    mod.validate_datasets(bad_rb)
+
+  # Orphan logo feed
+  bad_lg = {k: list(v) for k, v in parsed.items()}
+  bad_lg["logos"] = [{**lg, "feed": "NoSuchFeed"}]
+  with pytest.raises(mod.DatasetValidationError, match="missing feed"):
+    mod.validate_datasets(bad_lg)
+
+
+def test_offline_reproducible_build_and_verify(tmp_path: Path) -> None:
+  mod = _load_build_module()
+  csvs = _minimal_csvs()
+  src_dir = tmp_path / "src_repo" / "data"
+  src_dir.mkdir(parents=True)
+  for name, payload in csvs.items():
+    (src_dir / f"{name}.csv").write_bytes(payload)
+
+  tarball_path = tmp_path / "upstream.tar.gz"
+  _make_tarball(tarball_path, csvs)
+
+  patch_dir = tmp_path / "patches"
+  patch_dir.mkdir()
+  patch_path = patch_dir / "local.patch"
+  patch_path.write_bytes(
+    b"diff --git a/data/channels.csv b/data/channels.csv\n"
+    b"--- a/data/channels.csv\n"
+    b"+++ b/data/channels.csv\n"
+    b"@@ -1,2 +1,3 @@\n"
+    b" id,name,alt_names,network,owners,country,categories,is_nsfw,launched,closed,replaced_by,website\r\n"
+    b" AlphaTV.us,Alpha TV,Alpha,,,US,general,FALSE,,,,\r\n"
+    b"+BetaTV.us,Beta TV,,,,US,general,FALSE,,,,\r\n"
+  )
+
+  pin_path = tmp_path / "pin.json"
+  pin_path.write_text(
+    json.dumps(
+      {
+        "schema_version": 1,
+        "repository": "https://github.com/iptv-org/database",
+        "commit": "abcdef0123456789abcdef0123456789abcdef01",
+        "license": "Unlicense",
+        "patch": "patches/local.patch",
+        "datasets": list(IPTV_ORG_DATASETS),
+      }
+    ),
+    encoding="utf-8",
+  )
+
+  out_src = tmp_path / "out_src"
+  out_tb = tmp_path / "out_tb"
+
+  m1 = mod.build_database(
+    pin_path=pin_path,
+    output_dir=out_src,
+    source_dir=src_dir.parent,
+    update_pin=True,
+  )
+  assert m1["counts"]["channels"] == 2
+
+  m2 = mod.build_database(
+    pin_path=pin_path,
+    output_dir=out_tb,
+    tarball=tarball_path,
+  )
+  assert m1["files"] == m2["files"]
+  assert m1["content_digest"] == m2["content_digest"]
+  for name in IPTV_ORG_DATASETS:
+    fn = f"{name}.json.gz"
+    assert (out_src / fn).read_bytes() == (out_tb / fn).read_bytes()
+
+  verified = mod.verify_built_database(pin_path=pin_path, output_dir=out_tb)
+  assert verified["content_digest"] == m1["content_digest"]
+
+  # Tampered .json.gz triggers verification failure
+  (out_tb / "channels.json.gz").write_bytes(gzip.compress(b"[]", mtime=0))
+  with pytest.raises(mod.BuildError, match="SHA-256 mismatch"):
+    mod.verify_built_database(pin_path=pin_path, output_dir=out_tb)
+
+  # Restore and test tampered manifest detection
+  mod.build_database(pin_path=pin_path, output_dir=out_tb, tarball=tarball_path)
+  manifest_obj = json.loads(
+    (out_tb / "manifest.json").read_text(encoding="utf-8")
+  )
+  manifest_obj["content_digest"] = "0" * 64
+  (out_tb / "manifest.json").write_text(
+    json.dumps(manifest_obj), encoding="utf-8"
+  )
+  with pytest.raises(mod.BuildError, match="content_digest"):
+    mod.verify_built_database(pin_path=pin_path, output_dir=out_tb)
+
+
+def test_real_pinned_iptv_org_bundle_and_local_patches() -> None:
+  clear_iptv_org_cache()
+  mod = _load_build_module()
+
+  expected_commit = str(
+    json.loads(PIN_PATH.read_text(encoding="utf-8"))["commit"]
+  )
+  assert len(expected_commit) == 40
+
+  manifest_check = mod.verify_built_database(
+    pin_path=PIN_PATH, output_dir=STATIC_DB_DIR
+  )
+  assert manifest_check["upstream_commit"] == expected_commit
+
+  store = IptvOrgStore()
+  assert store.data_dir == STATIC_DB_DIR
+  assert store.is_available() is True
+
+  manifest = store.load_manifest()
+  assert manifest.upstream_commit == expected_commit
+  assert tuple(manifest.datasets) == IPTV_ORG_DATASETS
+
+  for ds_name in ("countries", "cities", "languages"):
+    rows = store.load_dataset(
+      ds_name, verify_sha256=manifest.files[f"{ds_name}.json.gz"]
+    )
+    assert len(rows) == manifest.counts[ds_name]
+
+  res = store.load_index(verify_manifest=True)
+  idx = res.index
+  assert idx.has_id("ICITelevision.ca")
+  assert idx.has_id("SpaceCityHomeNetwork.us")
+  assert idx.has_id("DisneyJr.be")
+  assert idx.has_id("NTV.ca")
+  assert not idx.has_id("NBALeaguePass750.us")
+  # Replaced closed channel resolves forward
+  rep = idx.lookup("Hallmark Drama", country="US")
+  assert rep is not None
+  assert rep.channel.channel_id == "HallmarkFamily.us"
+  assert rep.was_replaced is True

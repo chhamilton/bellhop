@@ -12,7 +12,6 @@ from typing import Any
 
 from bellhop.common.api_contracts import EpgStatusDict
 from bellhop.config import (
-  DEFAULT_IPTV_ORG_API_URL,
   DEFAULT_SD_BASE_URL,
   AppConfig,
 )
@@ -21,7 +20,7 @@ from bellhop.pipeline.catalog_fetcher import (
   CatalogFetchResult,
   fetch_daily_iptv_catalog,
 )
-from bellhop.pipeline.iptv_org import IptvOrgClient
+from bellhop.pipeline.iptv_org import IptvOrgStore
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.lineup_retriever import (
   LineupRetrievalResult,
@@ -366,14 +365,9 @@ class PipelineRunner:
           token_cache_path=cache_dir / "sd_token.json",
           auto_add_lineup=sd_auto_add,
         )
-      enabled_iptv = [lu.iptv_org for lu in lu_configs if lu.iptv_org.enabled]
-      shared_iptv_org: IptvOrgClient | None = (
-        IptvOrgClient(
-          cache_dir=cache_dir,
-          base_url=DEFAULT_IPTV_ORG_API_URL,
-          recheck_hours=min(cfg.recheck_hours for cfg in enabled_iptv),
-        )
-        if enabled_iptv
+      shared_iptv_org: IptvOrgStore | None = (
+        IptvOrgStore()
+        if any(lu.iptv_org.enabled for lu in lu_configs)
         else None
       )
 
@@ -412,7 +406,7 @@ class PipelineRunner:
           force_refresh=force_lu,
           dry_run=opts.dry_run,
           providers=providers,
-          iptv_org_client=shared_iptv_org,
+          iptv_org_store=shared_iptv_org,
           on_progress=on_progress,
         )
         items[key].lineup = lu_res.lineup

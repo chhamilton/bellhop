@@ -51,6 +51,7 @@ def test_mypy_strict_passes_with_zero_errors() -> None:
       str(REPO_ROOT / "pyproject.toml"),
       str(REPO_ROOT / "src"),
       str(REPO_ROOT / "tests"),
+      str(REPO_ROOT / "third_party"),
     ]
   )
   assert exit_code == 0, f"mypy --strict failed:\n{stdout}\n{stderr}"
@@ -62,7 +63,7 @@ def test_ruff_google_style_and_no_tabs() -> None:
     pytest.skip("ruff not installed in test environment")
 
   lint = subprocess.run(
-    [ruff_bin, "check", "src", "tests"],
+    [ruff_bin, "check", "src", "tests", "third_party"],
     cwd=REPO_ROOT,
     capture_output=True,
     text=True,
@@ -73,20 +74,24 @@ def test_ruff_google_style_and_no_tabs() -> None:
   )
 
   fmt = subprocess.run(
-    [ruff_bin, "format", "--check", "src", "tests"],
+    [ruff_bin, "format", "--check", "src", "tests", "third_party"],
     cwd=REPO_ROOT,
     capture_output=True,
     text=True,
     check=False,
   )
   assert fmt.returncode == 0, (
-    f"ruff format --check failed (run `ruff format src tests`):\n"
+    f"ruff format --check failed (run `ruff format src tests third_party`):\n"
     f"{fmt.stdout}\n{fmt.stderr}"
   )
 
   # Ensure zero tab characters exist in any non-vendored source file.
   tab_files: list[str] = []
-  for root in (REPO_ROOT / "src", REPO_ROOT / "tests"):
+  for root in (
+    REPO_ROOT / "src",
+    REPO_ROOT / "tests",
+    REPO_ROOT / "third_party",
+  ):
     for path in root.rglob("*"):
       if (
         path.is_file()
@@ -191,6 +196,7 @@ def test_repository_and_private_permissions_hygiene(tmp_path: Path) -> None:
     Path("docker/entrypoint.sh"),
     Path("docker/bellhop-shim.sh"),
     Path("scripts/docker-build.sh"),
+    Path("third_party/iptv_org/build.py"),
   }
   checked_trees = [
     REPO_ROOT / "src",
@@ -199,6 +205,7 @@ def test_repository_and_private_permissions_hygiene(tmp_path: Path) -> None:
     REPO_ROOT / "contrib",
     REPO_ROOT / "docker",
     REPO_ROOT / "scripts",
+    REPO_ROOT / "third_party",
     REPO_ROOT / ".agents",
   ]
   if (REPO_ROOT / ".github").exists():
@@ -304,7 +311,6 @@ def test_no_personal_setup_identifiers_in_tracked_files() -> None:
   }
   user_handle = "ch" + "hamilton"
   local_user = "c" + "hamilton"
-  allowed_github_url = "github.com/" + user_handle + "/bellhop"
   forbidden_patterns: list[tuple[str, re.Pattern[str]]] = [
     ("personal host", re.compile("smooth" + "road", re.IGNORECASE)),
     ("local home path", re.compile("/home/" + user_handle, re.IGNORECASE)),
@@ -365,12 +371,6 @@ def test_no_personal_setup_identifiers_in_tracked_files() -> None:
     for label, pattern in forbidden_patterns:
       for lineno, line in enumerate(text.splitlines(), start=1):
         if not pattern.search(line):
-          continue
-        if (
-          label == "personal user token"
-          and rel == "src/bellhop/pipeline/iptv_org.py"
-          and not pattern.search(line.replace(allowed_github_url, ""))
-        ):
           continue
         leaks.append(f"{rel}:{lineno} [{label}]")
 

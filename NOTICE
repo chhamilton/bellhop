@@ -16,10 +16,19 @@ libraries under the Apache License, Version 2.0 (see
 `src/bellhop/web/static/vendor/VERSIONS.md` for pinned versions and SHA-256
 digests):
 
-- mpegts.js (v1.7.3) — https://github.com/xqq/mpegts.js
+- mpegts.js (v1.8.2) — https://github.com/xqq/mpegts.js
   Copyright (C) xqq and contributors. Licensed under the Apache License,
   Version 2.0.
 
 - hls.js (v1.5.17) — https://github.com/video-dev/hls.js
   Copyright (C) Dailymotion and hls.js contributors. Licensed under the
   Apache License, Version 2.0.
+
+-------------------------------------------------------------------------------
+Bundled Third-Party Data (`src/bellhop/data/iptv_org/`)
+-------------------------------------------------------------------------------
+
+- iptv-org/database — https://github.com/iptv-org/database
+  Dedicated to the public domain under The Unlicense (`https://unlicense.org/`).
+  Built reproducibly from the pinned upstream commit and patch manifest in
+  `third_party/iptv_org/pin.json`.

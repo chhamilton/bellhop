@@ -1115,7 +1115,7 @@ class StreamValidator:
       "-sn",
       "-dn",
       "-vf",
-      f"blackdetect=d={min_black_dur:.2f}:pix_th=0.10:pic_th=0.98",
+      f"blackdetect=d={min_black_dur:.2f}:pix_th=0.05:pic_th=0.98",
       "-f",
       "null",
       "-",

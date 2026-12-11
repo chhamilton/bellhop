@@ -19,7 +19,6 @@ from bellhop.common.mailer import SmtpConfig
 
 DEFAULT_BELL_FIBE_MTL_LINEUP_ID = "CAN-BELLFIBE-MTL-X"
 DEFAULT_SD_BASE_URL = "https://json.schedulesdirect.org/20141201"
-DEFAULT_IPTV_ORG_API_URL = "https://iptv-org.github.io/api"
 LINEUP_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 VALID_LINEUP_BACKENDS = frozenset({"auto", "schedules_direct", "sd", "yaml"})
 
@@ -32,12 +31,15 @@ def _mask(secret: str, redact: bool) -> str:
 class XtreamConfig:
   """Upstream Xtream Codes IPTV host and catalog cache settings."""
 
+  name: str = ""
   server_url: str = ""
   stream_format: str = "ts"
   request_timeout_sec: float = 90.0
   cache_dir: Path = Path("cache")
   cache_ttl_hours: float = 24.0
   seed_json: Path | None = None
+  preprocess_file: Path | None = None
+  overrides_file: Path | None = None
 
 
 @dataclass(slots=True)
@@ -66,14 +68,14 @@ class SchedulesDirectConfig:
   username: str = ""
   password: str = ""
   auto_add_lineup: bool = False
+  overrides_file: Path | None = None
 
 
 @dataclass(slots=True)
 class IptvOrgConfig:
-  """Phase (1) `iptv-org` channel/feed metadata & HTTP ETag cache settings."""
+  """Phase (1) static pinned `iptv-org` channel/feed enrichment toggle."""
 
   enabled: bool = True
-  recheck_hours: float = 24.0
 
 
 @dataclass(slots=True)
@@ -360,10 +362,12 @@ class AppConfig:
         "username": lu.schedules_direct.username,
         "password": _mask(lu.schedules_direct.password, redact_secrets),
         "auto_add_lineup": lu.schedules_direct.auto_add_lineup,
+        "overrides_file": str(lu.schedules_direct.overrides_file)
+        if lu.schedules_direct.overrides_file
+        else None,
       },
       "iptv_org": {
         "enabled": lu.iptv_org.enabled,
-        "recheck_hours": lu.iptv_org.recheck_hours,
       },
     }
 
@@ -385,6 +389,7 @@ class AppConfig:
         for acct in self.accounts
       },
       "xtream": {
+        "name": self.xtream.name,
         "server_url": self.xtream.server_url,
         "stream_format": self.xtream.stream_format,
         "request_timeout_sec": self.xtream.request_timeout_sec,
@@ -392,6 +397,12 @@ class AppConfig:
         "cache_dir": str(self.cache_dir),
         "seed_json": str(self.xtream.seed_json)
         if self.xtream.seed_json
+        else None,
+        "preprocess_file": str(self.xtream.preprocess_file)
+        if self.xtream.preprocess_file
+        else None,
+        "overrides_file": str(self.xtream.overrides_file)
+        if self.xtream.overrides_file
         else None,
       },
       "default_lineup": self.default_lineup,

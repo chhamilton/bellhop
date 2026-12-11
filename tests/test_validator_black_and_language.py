@@ -103,12 +103,16 @@ print(json.dumps({{"streams": streams}}))
   )
   ffprobe_script.chmod(0o755)
 
+  ffmpeg_log = bin_dir / "ffmpeg_args.log"
   ffmpeg_script = bin_dir / "fake_ffmpeg"
   ffmpeg_script.write_text(
     f"""#!{py}
+from pathlib import Path
 import sys
 
 args = " ".join(sys.argv[1:])
+with Path({str(ffmpeg_log)!r}).open("a", encoding="utf-8") as fh:
+  fh.write(args + "\\n")
 if "/4001." in args:
   # Pure black 1.50s window -> triggers blackdetect rejection
   sys.stderr.write("[blackdetect @ 0x7f01] black_start:0 black_end:1.50 black_duration:1.50\\n")
@@ -304,6 +308,13 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
     )
 
   # 1. Slot 1143 rejected pure-black #4001 and promoted #4002!
+  ffmpeg_calls = (
+    (tmp_path / "bin" / "ffmpeg_args.log")
+    .read_text(encoding="utf-8")
+    .splitlines()
+  )
+  assert ffmpeg_calls
+  assert all("pix_th=0.05:pic_th=0.98" in line for line in ffmpeg_calls)
   slot_1143 = _slot_by_chno(doc1, 1143)
   assert slot_1143.preferred_stream_id == 4002
   cand_4001 = next(c for c in slot_1143.candidates if c.stream_id == 4001)

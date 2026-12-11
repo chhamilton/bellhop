@@ -327,14 +327,47 @@ def load_and_normalize_credentials(
   return plain_dict, validated
 
 
+_FORBIDDEN_INLINE_XTREAM_KEYS: tuple[str, ...] = (
+  "preprocess",
+  "preprocessor",
+  "overrides",
+)
+
+
+def _parse_optional_include_file(
+  mapping: Mapping[str, Any],
+  key: str,
+  *,
+  section: str,
+) -> Path | None:
+  if key not in mapping or mapping[key] is None:
+    return None
+  val = mapping[key]
+  if not isinstance(val, str):
+    raise ValueError(
+      f"`{section}.{key}` must be a file path string, not {type(val).__name__}."
+    )
+  cleaned = val.strip()
+  return Path(cleaned) if cleaned else None
+
+
 def _build_xtream_and_validation_cfg(
   paths_raw: Mapping[str, Any],
   xt_raw: Mapping[str, Any],
   val_raw: Mapping[str, Any],
 ) -> tuple[Path, XtreamConfig, ValidationConfig]:
+  for inline_key in _FORBIDDEN_INLINE_XTREAM_KEYS:
+    if inline_key in xt_raw and xt_raw[inline_key] is not None:
+      raise ValueError(
+        f"`upstream_xtream.{inline_key}` cannot be inlined; reference a "
+        f"separate YAML file via `upstream_xtream.preprocess_file` or "
+        f"`upstream_xtream.overrides_file`."
+      )
+
   cache_dir_path = Path(_first_str(paths_raw.get("cache_dir"), default="cache"))
   seed_json_raw = paths_raw.get("seed_json")
   xtream = XtreamConfig(
+    name=_first_str(xt_raw.get("name")),
     server_url=_first_str(xt_raw.get("server_url")),
     stream_format=_first_str(
       xt_raw.get("stream_format"),
@@ -344,6 +377,12 @@ def _build_xtream_and_validation_cfg(
     cache_dir=cache_dir_path,
     cache_ttl_hours=float(xt_raw.get("refresh_hours", 24.0)),
     seed_json=Path(str(seed_json_raw)) if seed_json_raw else None,
+    preprocess_file=_parse_optional_include_file(
+      xt_raw, "preprocess_file", section="upstream_xtream"
+    ),
+    overrides_file=_parse_optional_include_file(
+      xt_raw, "overrides_file", section="upstream_xtream"
+    ),
   )
   validation = ValidationConfig(
     enabled=bool(val_raw.get("enabled", True)),
@@ -408,6 +447,20 @@ def _build_lineup_cfg(
     )
   sd_cfg_raw = _subdict(lu_raw, "schedules_direct")
   iptv_org_raw = _subdict(lu_raw, "iptv_org")
+  for sd_sec, sd_map in (
+    ("schedules_direct", sd_cfg_raw),
+    ("pipeline.schedules_direct", shared_sd_raw),
+  ):
+    if "overrides" in sd_map and sd_map["overrides"] is not None:
+      raise ValueError(
+        f"`{sd_sec}.overrides` cannot be inlined; reference a separate "
+        f"YAML file via `{sd_sec}.overrides_file`."
+      )
+  sd_overrides_file = _parse_optional_include_file(
+    sd_cfg_raw, "overrides_file", section="schedules_direct"
+  ) or _parse_optional_include_file(
+    shared_sd_raw, "overrides_file", section="pipeline.schedules_direct"
+  )
   backend_norm = (
     str(lu_raw.get("backend", "auto")).strip().lower().replace("-", "_")
   )
@@ -480,9 +533,6 @@ def _build_lineup_cfg(
   iptv_enabled = iptv_org_raw.get(
     "enabled", shared_iptv_org_raw.get("enabled", True)
   )
-  iptv_recheck = iptv_org_raw.get(
-    "recheck_hours", shared_iptv_org_raw.get("recheck_hours", 24.0)
-  )
 
   return LineupConfig(
     key=clean_key,
@@ -512,10 +562,10 @@ def _build_lineup_cfg(
         shared_sd_raw.get("password"),
       ),
       auto_add_lineup=bool(auto_add),
+      overrides_file=sd_overrides_file,
     ),
     iptv_org=IptvOrgConfig(
       enabled=bool(iptv_enabled),
-      recheck_hours=max(0.0, float(iptv_recheck)),
     ),
   )
 
@@ -751,6 +801,20 @@ def build_config_from_raw_dict(
   effective_root = (
     base_dir if (is_explicit and not (base_dir / "src").is_dir()) else root
   )
+  if xtream.preprocess_file is not None:
+    xtream.preprocess_file = _resolve_lineup_file(
+      xtream.preprocess_file,
+      effective_root=effective_root,
+      root=root,
+      pkg_root=pkg_root,
+    )
+  if xtream.overrides_file is not None:
+    xtream.overrides_file = _resolve_lineup_file(
+      xtream.overrides_file,
+      effective_root=effective_root,
+      root=root,
+      pkg_root=pkg_root,
+    )
 
   lineups_map: dict[str, LineupConfig] = {}
   if "lineups" in pipe_raw:
@@ -781,6 +845,13 @@ def build_config_from_raw_dict(
         root=root,
         pkg_root=pkg_root,
       )
+      if lu_obj.schedules_direct.overrides_file is not None:
+        lu_obj.schedules_direct.overrides_file = _resolve_lineup_file(
+          lu_obj.schedules_direct.overrides_file,
+          effective_root=effective_root,
+          root=root,
+          pkg_root=pkg_root,
+        )
       if lu_obj.key in lineups_map:
         raise ValueError(
           f"Duplicate lineup key {lu_obj.key!r} in `pipeline.lineups`."
@@ -815,6 +886,13 @@ def build_config_from_raw_dict(
       root=root,
       pkg_root=pkg_root,
     )
+    if lineup.schedules_direct.overrides_file is not None:
+      lineup.schedules_direct.overrides_file = _resolve_lineup_file(
+        lineup.schedules_direct.overrides_file,
+        effective_root=effective_root,
+        root=root,
+        pkg_root=pkg_root,
+      )
     default_key = "default"
     lineups_map = {"default": lineup}
 

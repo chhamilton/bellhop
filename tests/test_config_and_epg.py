@@ -16,7 +16,6 @@ from bellhop.common.accounts import (
   verify_web_password,
 )
 from bellhop.config import (
-  DEFAULT_IPTV_ORG_API_URL,
   DEFAULT_SD_BASE_URL,
   AppConfig,
   ConfigManager,
@@ -399,9 +398,10 @@ def test_config_manager_caching_and_self_service_account_mutations(
   from bellhop.config.load import _load_yaml_dict
 
   assert DEFAULT_SD_BASE_URL.startswith("https://")
-  assert DEFAULT_IPTV_ORG_API_URL.startswith("https://")
+  assert IptvOrgConfig().enabled is True
   assert not hasattr(SchedulesDirectConfig(), "base_url")
   assert not hasattr(IptvOrgConfig(), "base_url")
+  assert not hasattr(IptvOrgConfig(), "recheck_hours")
 
   creds_path = tmp_path / "credentials.yaml"
   creds_path.write_text(
@@ -672,3 +672,184 @@ xtream_server:
     )
     with pytest.raises(ValueError):
       load_config(bad_cfg, persist_credential_updates=False)
+
+
+def test_upstream_xtream_include_files_and_reject_inline(
+  tmp_path: Path,
+) -> None:
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  admin:
+    email: "admin@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u"
+    upstream_password: "p"
+""",
+    encoding="utf-8",
+  )
+
+  prep_path = tmp_path / "strong8k_preprocess.yaml"
+  prep_path.write_text(
+    'name: "strong8k"\nversion: 2\nrules: []\n', encoding="utf-8"
+  )
+  ov_path = tmp_path / "strong8k_overrides.yaml"
+  ov_path.write_text(
+    'version: 1\nplaylist: "strong8k"\noverrides: []\n', encoding="utf-8"
+  )
+
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    """\
+credentials_file: "credentials.yaml"
+upstream_xtream:
+  name: "strong8k"
+  server_url: "http://provider.example:8080"
+  preprocess_file: "strong8k_preprocess.yaml"
+  overrides_file: "strong8k_overrides.yaml"
+""",
+    encoding="utf-8",
+  )
+
+  loaded = load_config(cfg_path, persist_credential_updates=False)
+  assert loaded.xtream.name == "strong8k"
+  assert loaded.xtream.preprocess_file == Path("strong8k_preprocess.yaml")
+  assert loaded.xtream.overrides_file == Path("strong8k_overrides.yaml")
+  assert loaded.resolve_path(loaded.xtream.preprocess_file) == prep_path
+  assert loaded.resolve_path(loaded.xtream.overrides_file) == ov_path
+  redacted_xt = loaded.to_dict(redact_secrets=True)["xtream"]
+  assert redacted_xt["name"] == "strong8k"
+  assert redacted_xt["preprocess_file"] == "strong8k_preprocess.yaml"
+  assert redacted_xt["overrides_file"] == "strong8k_overrides.yaml"
+
+  for bad_block in (
+    "  preprocess:\n    version: 2\n",
+    "  preprocessor:\n    rules: []\n",
+    "  overrides:\n    - id: x\n",
+    "  preprocess_file: [1, 2]\n",
+    "  overrides_file: true\n",
+  ):
+    bad_cfg = tmp_path / "bad_inline.yaml"
+    bad_cfg.write_text(
+      f'credentials_file: "credentials.yaml"\nupstream_xtream:\n  server_url: "http://provider.example:8080"\n{bad_block}',
+      encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+      load_config(bad_cfg, persist_credential_updates=False)
+
+
+def test_schedules_direct_overrides_file_and_reject_inline(
+  tmp_path: Path,
+) -> None:
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  admin:
+    email: "admin@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u"
+    upstream_password: "p"
+""",
+    encoding="utf-8",
+  )
+
+  sd_ov_path = tmp_path / "sd_overrides.yaml"
+  sd_ov_path.write_text(
+    'version: 1\nsource: "schedules_direct"\noverrides: []\n',
+    encoding="utf-8",
+  )
+
+  multi_cfg = tmp_path / "multi.yaml"
+  multi_cfg.write_text(
+    """\
+credentials_file: "credentials.yaml"
+pipeline:
+  default_lineup: "bell_fibe"
+  schedules_direct:
+    auto_add_lineup: true
+    overrides_file: "sd_overrides.yaml"
+  lineups:
+    bell_fibe:
+      backend: "schedules_direct"
+      lineup_id: "CAN-0000001-X"
+    directv:
+      backend: "schedules_direct"
+      lineup_id: "USA-NY10001-X"
+""",
+    encoding="utf-8",
+  )
+
+  loaded_multi = load_config(multi_cfg, persist_credential_updates=False)
+  assert loaded_multi.lineups[
+    "bell_fibe"
+  ].schedules_direct.overrides_file == Path("sd_overrides.yaml")
+  assert loaded_multi.lineups[
+    "directv"
+  ].schedules_direct.overrides_file == Path("sd_overrides.yaml")
+  assert (
+    loaded_multi.resolve_path(
+      loaded_multi.lineups["bell_fibe"].schedules_direct.overrides_file
+    )
+    == sd_ov_path
+  )
+  redacted_multi = loaded_multi.to_dict(redact_secrets=True)
+  assert (
+    redacted_multi["lineups"]["bell_fibe"]["schedules_direct"]["overrides_file"]
+    == "sd_overrides.yaml"
+  )
+
+  single_cfg = tmp_path / "single.yaml"
+  single_cfg.write_text(
+    """\
+credentials_file: "credentials.yaml"
+pipeline:
+  lineup:
+    backend: "schedules_direct"
+    lineup_id: "CAN-0000001-X"
+    schedules_direct:
+      overrides_file: "sd_overrides.yaml"
+    iptv_org:
+      enabled: true
+      recheck_hours: 24.0
+""",
+    encoding="utf-8",
+  )
+  loaded_single = load_config(single_cfg, persist_credential_updates=False)
+  assert loaded_single.lineup.schedules_direct.overrides_file == Path(
+    "sd_overrides.yaml"
+  )
+  assert loaded_single.lineup.iptv_org.enabled is True
+
+  bad_multi = tmp_path / "bad_multi_inline.yaml"
+  bad_multi.write_text(
+    """\
+credentials_file: "credentials.yaml"
+pipeline:
+  schedules_direct:
+    overrides:
+      - id: x
+  lineups:
+    bell_fibe:
+      backend: "schedules_direct"
+      lineup_id: "CAN-0000001-X"
+""",
+    encoding="utf-8",
+  )
+  with pytest.raises(ValueError):
+    load_config(bad_multi, persist_credential_updates=False)
+
+  bad_single = tmp_path / "bad_single_type.yaml"
+  bad_single.write_text(
+    """\
+credentials_file: "credentials.yaml"
+pipeline:
+  lineup:
+    schedules_direct:
+      overrides_file: 123
+""",
+    encoding="utf-8",
+  )
+  with pytest.raises(ValueError):
+    load_config(bad_single, persist_credential_updates=False)

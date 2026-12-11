@@ -1,7 +1,10 @@
-"""Tests for `iptv-org` ETag caching, closures, and 2D dial grouping."""
+"""Tests for static pinned `iptv-org` store, closures, and 2D dial grouping."""
 
 from __future__ import annotations
 
+import gzip
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -18,9 +21,10 @@ from bellhop.config import (
 )
 from bellhop.pipeline.dial_grouping import assign_dial_contiguous_groups
 from bellhop.pipeline.iptv_org import (
-  IptvOrgClient,
   IptvOrgError,
   IptvOrgIndex,
+  IptvOrgStore,
+  clear_iptv_org_cache,
 )
 from bellhop.pipeline.lineup_retriever import retrieve_cable_lineup
 from bellhop.pipeline.matcher import ChannelMatcher
@@ -30,7 +34,6 @@ from bellhop.pipeline.providers import (
   SchedulesDirectLineupProvider,
   normalize_provider_slots,
 )
-from tests.conftest import FakeClock
 from tests.http_mock import MockHttpServer
 
 
@@ -54,20 +57,46 @@ def _assert_strictly_dial_contiguous(
   return seen_groups
 
 
-@pytest.mark.asyncio
-async def test_iptv_org_etag_conditional_cache_304_revalidation_and_lineup_regroup(
-  tmp_path: Path,
-  fake_clock: FakeClock,
+def _write_gz_bundle(
+  bundle_dir: Path,
+  *,
+  commit: str,
+  channels: list[dict[str, Any]],
+  feeds: list[dict[str, Any]],
 ) -> None:
-  state: dict[str, Any] = {
-    "version": 1,
-    "channels_hits": 0,
-    "feeds_hits": 0,
-    "seen_if_none_match": [],
-    "seen_if_modified_since": [],
-    "fail_network": False,
+  bundle_dir.mkdir(parents=True, exist_ok=True)
+  ch_gz = gzip.compress(json.dumps(channels).encode("utf-8"), mtime=0)
+  fd_gz = gzip.compress(json.dumps(feeds).encode("utf-8"), mtime=0)
+  (bundle_dir / "channels.json.gz").write_bytes(ch_gz)
+  (bundle_dir / "feeds.json.gz").write_bytes(fd_gz)
+  ch_sha = hashlib.sha256(ch_gz).hexdigest()
+  fd_sha = hashlib.sha256(fd_gz).hexdigest()
+  digest = hashlib.sha256(f"{commit}:{ch_sha}:{fd_sha}".encode()).hexdigest()
+  manifest = {
+    "schema_version": 1,
+    "upstream_repository": "https://github.com/iptv-org/database",
+    "upstream_commit": commit,
+    "license": "Unlicense",
+    "patch": "",
+    "patch_sha256": hashlib.sha256(b"").hexdigest(),
+    "content_digest": digest,
+    "datasets": ["channels", "feeds"],
+    "counts": {"channels": len(channels), "feeds": len(feeds)},
+    "files": {
+      "channels.json.gz": ch_sha,
+      "feeds.json.gz": fd_sha,
+    },
   }
+  (bundle_dir / "manifest.json").write_text(
+    json.dumps(manifest), encoding="utf-8"
+  )
 
+
+@pytest.mark.asyncio
+async def test_iptv_org_static_store_revision_change_and_lineup_regroup(
+  tmp_path: Path,
+) -> None:
+  clear_iptv_org_cache()
   channels_v1 = [
     {
       "id": "CBFT.ca",
@@ -157,57 +186,47 @@ async def test_iptv_org_etag_conditional_cache_304_revalidation_and_lineup_regro
     },
   ]
 
+  # 1. Missing store raises IptvOrgError with build instructions
+  missing_store = IptvOrgStore(tmp_path / "missing_db")
+  assert missing_store.is_available() is False
+  with pytest.raises(IptvOrgError, match=r"build\.py"):
+    missing_store.load_index()
+
+  # 2. Plain JSON fixture without manifest.json loads with deterministic rev
+  plain_dir = tmp_path / "plain_db"
+  plain_dir.mkdir()
+  (plain_dir / "channels.json").write_text(
+    json.dumps(channels_v1), encoding="utf-8"
+  )
+  (plain_dir / "feeds.json").write_text(json.dumps(feeds_v1), encoding="utf-8")
+  plain_store = IptvOrgStore(plain_dir)
+  assert plain_store.is_available() is True
+  plain_res = plain_store.load_index()
+  assert plain_res.manifest is None
+  assert plain_res.index.station_count == 5
+  assert plain_store.load_index() is plain_res
+  with pytest.raises(IptvOrgError, match=r"manifest\.json"):
+    plain_store.load_index(verify_manifest=True)
+
+  # 3. Gzipped bundle + manifest.json loads with verify_manifest=True
+  #    and detects tampering
+  bundle_dir = tmp_path / "pinned_db"
+  _write_gz_bundle(
+    bundle_dir,
+    commit="1111111111111111111111111111111111111111",
+    channels=channels_v1,
+    feeds=feeds_v1,
+  )
+  iptv_store = IptvOrgStore(bundle_dir)
+  res1 = iptv_store.load_index(verify_manifest=True)
+  assert res1.manifest is not None
+  assert res1.index.station_count == 5
+  assert res1.revision.startswith("111111111111:")
+
+  # 4. Wire into Phase (1) `retrieve_cable_lineup`: initial snapshot saved,
+  #    unchanged revision hits cache, updated pinned revision regroups!
   def mock_handler(req: web.Request) -> web.Response:
     path = req.path
-    if state["fail_network"] and (
-      "/channels.json" in path or "/feeds.json" in path
-    ):
-      return web.Response(status=503, text="Upstream Unavailable")
-
-    if path.endswith("/channels.json"):
-      state["channels_hits"] += 1
-      inm = req.headers.get("If-None-Match")
-      ims = req.headers.get("If-Modified-Since")
-      if inm:
-        state["seen_if_none_match"].append(inm)
-      if ims:
-        state["seen_if_modified_since"].append(ims)
-      etag = f'"ch-etag-v{state["version"]}"'
-      last_mod = (
-        "Mon, 16 Nov 2026 00:00:00 GMT"
-        if state["version"] == 1
-        else "Tue, 17 Nov 2026 00:00:00 GMT"
-      )
-      if inm == etag:
-        return web.Response(
-          status=304,
-          headers={"ETag": etag, "Last-Modified": last_mod},
-        )
-      payload = channels_v1 if state["version"] == 1 else channels_v2
-      return web.json_response(
-        payload,
-        headers={
-          "ETag": etag,
-          "Last-Modified": last_mod,
-          "Cache-Control": "public, max-age=3600",
-        },
-      )
-
-    if path.endswith("/feeds.json"):
-      state["feeds_hits"] += 1
-      inm = req.headers.get("If-None-Match")
-      etag = '"fd-etag-v1"'
-      last_mod = "Mon, 16 Nov 2026 00:00:00 GMT"
-      if inm == etag:
-        return web.Response(
-          status=304,
-          headers={"ETag": etag, "Last-Modified": last_mod},
-        )
-      return web.json_response(
-        feeds_v1,
-        headers={"ETag": etag, "Last-Modified": last_mod},
-      )
-
     if path == "/sd/token":
       return web.json_response({"code": 0, "token": "sd-tok"})
     if path == "/sd/lineups":
@@ -272,61 +291,12 @@ async def test_iptv_org_etag_conditional_cache_304_revalidation_and_lineup_regro
           ],
         }
       )
-
     return web.Response(status=404)
 
   async with (
     MockHttpServer(mock_handler) as mock,
     mock.new_session() as session,
   ):
-    cache_dir = tmp_path / "cache"
-    iptv_client = IptvOrgClient(
-      cache_dir=cache_dir,
-      base_url=f"{mock.base_url}/iptv-org",
-      recheck_hours=24.0,
-      client=session,
-      clock=fake_clock,
-    )
-
-    # 1. Dry-run fetches in memory without writing cache files
-    dry_res = await iptv_client.fetch_index(dry_run=True)
-    assert dry_res.channels_status == "fetched_200"
-    assert not (cache_dir / "iptv_org" / "http_cache_meta.json").exists()
-
-    # 2. Initial real fetch stores ETag, Last-Modified, and SHA-256 on disk
-    res1 = await iptv_client.fetch_index()
-    assert res1.updated is True
-    assert res1.from_cache is False
-    assert res1.channels_status == "fetched_200"
-    assert res1.metadata["channels.json"].etag == '"ch-etag-v1"'
-    assert (
-      res1.metadata["channels.json"].last_modified
-      == "Mon, 16 Nov 2026 00:00:00 GMT"
-    )
-    assert (cache_dir / "iptv_org" / "http_cache_meta.json").is_file()
-    hits_after_initial = state["channels_hits"]
-
-    # 3. Within 24h `recheck_hours`, skips network (`fresh_local`)
-    fake_clock.advance(3600.0)
-    res_local = await iptv_client.fetch_index()
-    assert res_local.channels_status == "fresh_local"
-    assert res_local.updated is False
-    assert res_local.from_cache is True
-    assert state["channels_hits"] == hits_after_initial
-
-    # 4. Past `recheck_hours` (25h), sends `If-None-Match` + `If-Modified-Since`
-    #    -> 304 Not Modified!
-    fake_clock.advance(25.0 * 3600.0)
-    res_304 = await iptv_client.fetch_index()
-    assert res_304.channels_status == "not_modified_304"
-    assert res_304.feeds_status == "not_modified_304"
-    assert res_304.updated is False
-    assert res_304.from_cache is True
-    assert '"ch-etag-v1"' in state["seen_if_none_match"]
-    assert "Mon, 16 Nov 2026 00:00:00 GMT" in state["seen_if_modified_since"]
-
-    # 5. Wire into Phase (1) `retrieve_cable_lineup`: initial snapshot saved,
-    #    then upstream ETag rotates!
     sd_provider = SchedulesDirectLineupProvider(
       username="u",
       password="p",
@@ -342,59 +312,49 @@ async def test_iptv_org_etag_conditional_cache_304_revalidation_and_lineup_regro
         lineup_id="CAN-0000001-X",
         postal_code="H3B",
         refresh_days=30.0,
-        iptv_org=IptvOrgConfig(
-          enabled=True,
-          recheck_hours=24.0,
-        ),
+        iptv_org=IptvOrgConfig(enabled=True),
       ),
       state=StateConfig(state_dir=Path("state")),
     )
 
     lu_res1 = await retrieve_cable_lineup(
-      cfg, providers=[sd_provider], iptv_org_client=iptv_client
+      cfg, providers=[sd_provider], iptv_org_store=iptv_store
     )
     assert lu_res1.from_cache is False
     assert lu_res1.lineup.metadata.get("iptv_org_enriched") is True
+    assert lu_res1.lineup.metadata.get("iptv_org_revision") == res1.revision
 
-    # Cached call with unchanged ETag returns `from_cache=True`
+    # Cached call with unchanged static revision returns `from_cache=True`
     lu_cached = await retrieve_cable_lineup(
-      cfg, providers=[sd_provider], iptv_org_client=iptv_client
+      cfg, providers=[sd_provider], iptv_org_store=iptv_store
     )
     assert lu_cached.from_cache is True
 
-    # Rotate upstream `channels.json` to v2 (`MysteryBox.ca` gains `movies` +
+    # Upgrade pinned bundle to v2 (`MysteryBox.ca` gains `movies` +
     # `"Mystery Cinema"` alias)
-    state["version"] = 2
-    fake_clock.advance(25.0 * 3600.0)
+    _write_gz_bundle(
+      bundle_dir,
+      commit="2222222222222222222222222222222222222222",
+      channels=channels_v2,
+      feeds=feeds_v1,
+    )
     lu_res2 = await retrieve_cable_lineup(
-      cfg, providers=[sd_provider], iptv_org_client=iptv_client
+      cfg, providers=[sd_provider], iptv_org_store=iptv_store
     )
     assert lu_res2.from_cache is False
+    assert lu_res2.lineup.metadata.get("iptv_org_revision", "").startswith(
+      "222222222222:"
+    )
     assert 1301 in lu_res2.diff.modified_chnos
     ch_1301 = next(c for c in lu_res2.lineup.channels if c.chno == 1301)
     assert "Mystery Cinema" in ch_1301.aliases
     assert "Movies" in ch_1301.group
 
-    # 6. Upstream 503 outage falls back cleanly to cached disk files
-    #    (`stale_cache_fallback`)
-    state["fail_network"] = True
-    fake_clock.advance(25.0 * 3600.0)
-    res_fallback = await iptv_client.fetch_index()
-    assert res_fallback.channels_status == "stale_cache_fallback"
-    assert res_fallback.index.station_count == 5
-
-    # 7. Uncached client with `allow_offline_empty=False` raises `IptvOrgError`
-    #    on outage
-    empty_client = IptvOrgClient(
-      cache_dir=tmp_path / "empty_cache",
-      base_url=f"{mock.base_url}/iptv-org",
-      client=session,
-      clock=fake_clock,
-    )
-    with pytest.raises(IptvOrgError):
-      await empty_client.fetch_index(allow_offline_empty=False)
-    res_empty = await empty_client.fetch_index(allow_offline_empty=True)
-    assert res_empty.channels_status == "offline_empty"
+  # 5. Tampered .json.gz is rejected when verify_manifest=True
+  tampered = gzip.compress(b"[]", mtime=0)
+  (bundle_dir / "channels.json.gz").write_bytes(tampered)
+  with pytest.raises(IptvOrgError, match="SHA-256 mismatch"):
+    iptv_store.load_index(verify_manifest=True)
 
 
 def test_closed_and_replaced_by_lifecycle_resolution() -> None:

@@ -25,7 +25,6 @@ from bellhop.config.load import (
 from bellhop.config.manager import ConfigManager
 from bellhop.config.model import (
   DEFAULT_BELL_FIBE_MTL_LINEUP_ID,
-  DEFAULT_IPTV_ORG_API_URL,
   DEFAULT_SD_BASE_URL,
   LINEUP_KEY_RE,
   VALID_LINEUP_BACKENDS,
@@ -46,7 +45,6 @@ from bellhop.config.model import (
 
 __all__ = [
   "DEFAULT_BELL_FIBE_MTL_LINEUP_ID",
-  "DEFAULT_IPTV_ORG_API_URL",
   "DEFAULT_SD_BASE_URL",
   "DEFAULT_SMTP_HOST",
   "DEFAULT_SMTP_PORT",

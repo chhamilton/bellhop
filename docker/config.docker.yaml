@@ -42,10 +42,14 @@ xtream_server:
   server_protocol: "http"
 
 upstream_xtream:
+  name: "default"
   server_url: "http://provider.example:8080"
   stream_format: "ts"
   request_timeout_sec: 90.0
   refresh_hours: 24.0
+  # Optional separate YAML files for stream preprocessing and manual overrides (never inlined)
+  preprocess_file: null
+  overrides_file: null
 
 pipeline:
   lineup:
@@ -64,9 +68,11 @@ pipeline:
     excluded_channels: []
     schedules_direct:
       auto_add_lineup: false
+      # Optional separate YAML file for global Schedules Direct station_id overrides (never inlined)
+      overrides_file: null
     iptv_org:
+      # Enrich lineups using Bellhop's static pinned iptv-org database
       enabled: true
-      recheck_hours: 24.0
 
   matching:
     upgrade_hysteresis_score: 5.0

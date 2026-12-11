@@ -1,39 +1,29 @@
-"""Conditional-cached `iptv-org` channel and feed metadata client.
+"""Static pinned `iptv-org` channel and feed metadata loader and index.
 
-Fetches `channels.json` and `feeds.json` from `https://iptv-org.github.io/api`
-(public domain / The Unlicense), tracks `ETag` and `Last-Modified` validators in
-`cache/iptv_org/http_cache_meta.json` so upstream datasets are re-downloaded
-only when changed (`HTTP 304 Not Modified` fast path), resolves `closed` /
-`replaced_by` station transitions, and indexes categories, ISO-639-3 languages,
-XMLTV IDs, and alternate names for Phase (1) normalization and dial grouping.
+Loads locally built `<dataset>.json.gz` (or `.json`) resources from Bellhop's
+pinned `iptv-org/database` dataset (`third_party/iptv_org/`), resolves
+`closed` / `replaced_by` station transitions, and indexes categories,
+ISO-639-3 languages, XMLTV IDs, and alternate names for Phase (1)
+normalization and dial grouping.
 """
 
 from __future__ import annotations
 
-import asyncio
+import gzip
 import hashlib
 import json
 import re
-import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import aiohttp
-
-from bellhop.common.file_utils import write_private_bytes, write_private_text
 from bellhop.common.text_utils import (
   compact_alnum,
   strip_accents,
 )
-from bellhop.config.model import (
-  DEFAULT_IPTV_ORG_API_URL as DEFAULT_IPTV_ORG_API_URL,
-)
 from bellhop.pipeline.matcher_vocab import LETTER_DIGIT_RE
-
-IPTV_ORG_USER_AGENT = "Bellhop/0.1 (+https://github.com/chhamilton/bellhop)"
 
 COUNTRY_ISO2_MAP: dict[str, str] = {
   "CAN": "CA",
@@ -282,51 +272,6 @@ class IptvOrgMatch:
   channel: IptvOrgChannelInfo
   was_replaced: bool = False
   similarity: float = 1.0
-
-
-@dataclass(slots=True)
-class HttpCacheEntry:
-  """Persisted HTTP conditional validators for one JSON resource."""
-
-  url: str
-  etag: str | None = None
-  last_modified: str | None = None
-  cache_control: str | None = None
-  sha256: str = ""
-  size_bytes: int = 0
-  checked_at: float = 0.0
-  updated_at: float = 0.0
-
-  def to_dict(self) -> dict[str, Any]:
-    """Serialize validator entry to JSON-compatible dictionary."""
-    return {
-      "url": self.url,
-      "etag": self.etag,
-      "last_modified": self.last_modified,
-      "cache_control": self.cache_control,
-      "sha256": self.sha256,
-      "size_bytes": self.size_bytes,
-      "checked_at": self.checked_at,
-      "updated_at": self.updated_at,
-    }
-
-  @classmethod
-  def from_dict(cls, raw: Mapping[str, Any]) -> HttpCacheEntry:
-    """Deserialize validator entry from parsed `http_cache_meta.json`."""
-    return cls(
-      url=str(raw.get("url") or ""),
-      etag=str(raw["etag"]) if raw.get("etag") else None,
-      last_modified=(
-        str(raw["last_modified"]) if raw.get("last_modified") else None
-      ),
-      cache_control=(
-        str(raw["cache_control"]) if raw.get("cache_control") else None
-      ),
-      sha256=str(raw.get("sha256") or ""),
-      size_bytes=int(raw.get("size_bytes", 0) or 0),
-      checked_at=float(raw.get("checked_at", 0.0) or 0.0),
-      updated_at=float(raw.get("updated_at", 0.0) or 0.0),
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -854,223 +799,261 @@ class IptvOrgIndex:
     )
 
 
+IPTV_ORG_DATASETS: tuple[str, ...] = (
+  "blocklist",
+  "categories",
+  "channels",
+  "cities",
+  "countries",
+  "feeds",
+  "languages",
+  "logos",
+  "regions",
+  "subdivisions",
+  "timezones",
+)
+
+
+def default_iptv_org_data_dir() -> Path:
+  """Return the packaged static `iptv-org` data directory."""
+  return Path(__file__).resolve().parents[1] / "data" / "iptv_org"
+
+
+@dataclass(frozen=True, slots=True)
+class IptvOrgManifest:
+  """Provenance and SHA-256 manifest for a built static `iptv-org` bundle."""
+
+  upstream_repository: str
+  upstream_commit: str
+  license: str
+  patch_sha256: str
+  content_digest: str
+  datasets: tuple[str, ...] = ()
+  counts: dict[str, int] = field(default_factory=dict)
+  files: dict[str, str] = field(default_factory=dict)
+
+  @property
+  def revision_tag(self) -> str:
+    """Return short deterministic revision tag for snapshot invalidation."""
+    return f"{self.upstream_commit[:12]}:{self.content_digest[:12]}"
+
+  @classmethod
+  def from_dict(cls, raw: Mapping[str, Any]) -> IptvOrgManifest:
+    """Parse and validate `manifest.json` mapping."""
+    upstream_repo = str(raw.get("upstream_repository") or "").strip()
+    upstream_commit = str(raw.get("upstream_commit") or "").strip()
+    content_digest = str(raw.get("content_digest") or "").strip()
+    if not upstream_commit or not content_digest:
+      raise IptvOrgError(
+        "Malformed iptv-org manifest.json: missing upstream_commit or "
+        "content_digest"
+      )
+    raw_datasets = raw.get("datasets")
+    datasets = (
+      tuple(str(item) for item in raw_datasets)
+      if isinstance(raw_datasets, list)
+      else ()
+    )
+    raw_counts = raw.get("counts")
+    counts = (
+      {str(k): int(v) for k, v in raw_counts.items()}
+      if isinstance(raw_counts, Mapping)
+      else {}
+    )
+    raw_files = raw.get("files")
+    files = (
+      {str(k): str(v) for k, v in raw_files.items()}
+      if isinstance(raw_files, Mapping)
+      else {}
+    )
+    return cls(
+      upstream_repository=upstream_repo,
+      upstream_commit=upstream_commit,
+      license=str(raw.get("license") or "Unlicense"),
+      patch_sha256=str(raw.get("patch_sha256") or ""),
+      content_digest=content_digest,
+      datasets=datasets,
+      counts=counts,
+      files=files,
+    )
+
+
 @dataclass(slots=True)
-class IptvOrgFetchResult:
-  """Outcome of fetching or conditionally revalidating `iptv-org` datasets."""
+class IptvOrgLoadResult:
+  """Result of loading Bellhop's static pinned `iptv-org` channel index."""
 
   index: IptvOrgIndex
-  updated: bool
-  from_cache: bool
-  channels_status: str
-  feeds_status: str
-  metadata: dict[str, HttpCacheEntry] = field(default_factory=dict)
+  manifest: IptvOrgManifest | None
+  revision: str
 
 
-class IptvOrgClient:
-  """HTTP client for `iptv-org` JSON API with `ETag` / `Last-Modified`."""
+_INDEX_CACHE: dict[tuple[Path, str, int, int, int, int], IptvOrgLoadResult] = {}
 
-  def __init__(
-    self,
-    *,
-    cache_dir: Path,
-    base_url: str = DEFAULT_IPTV_ORG_API_URL,
-    recheck_hours: float = 24.0,
-    timeout_sec: float = 30.0,
-    client: aiohttp.ClientSession | None = None,
-    clock: Callable[[], float] = time.time,
-  ) -> None:
-    self.cache_dir = cache_dir
-    self.store_dir = cache_dir / "iptv_org"
-    self.meta_path = self.store_dir / "http_cache_meta.json"
-    self.base_url = base_url.rstrip("/")
-    self.recheck_hours = recheck_hours
-    self.timeout_sec = timeout_sec
-    self._external_client = client
-    self._clock = clock
 
-  def _load_meta(self) -> dict[str, HttpCacheEntry]:
-    if not self.meta_path.is_file():
-      return {}
-    try:
-      raw = json.loads(self.meta_path.read_text(encoding="utf-8"))
-      if not isinstance(raw, Mapping):
-        return {}
-      out: dict[str, HttpCacheEntry] = {}
-      for name, entry in raw.items():
-        if isinstance(entry, Mapping):
-          out[str(name)] = HttpCacheEntry.from_dict(entry)
-      return out
-    except (OSError, ValueError, TypeError):
-      return {}
+def clear_iptv_org_cache() -> None:
+  """Clear in-memory cached `IptvOrgIndex` instances (used by tests)."""
+  _INDEX_CACHE.clear()
 
-  def _save_meta(self, meta: Mapping[str, HttpCacheEntry]) -> None:
-    serialized = {k: v.to_dict() for k, v in sorted(meta.items())}
-    write_private_text(
-      self.meta_path, json.dumps(serialized, indent=2, ensure_ascii=False)
+
+class IptvOrgStore:
+  """Static pinned `iptv-org` dataset reader with in-process index cache."""
+
+  def __init__(self, data_dir: Path | None = None) -> None:
+    self._data_dir = (
+      data_dir if data_dir is not None else default_iptv_org_data_dir()
     )
 
-  async def _fetch_resource(
-    self,
-    session: aiohttp.ClientSession,
-    filename: str,
-    meta: dict[str, HttpCacheEntry],
-    *,
-    force_refresh: bool,
-    dry_run: bool,
-    allow_offline_empty: bool,
-  ) -> tuple[list[Any], str, bool, bool]:
-    """Fetch or revalidate one `iptv-org` JSON resource with cache info."""
-    url = f"{self.base_url}/{filename}"
-    file_path = self.store_dir / filename
-    now = self._clock()
-    recheck_sec = max(0.0, self.recheck_hours) * 3600.0
-    prev = meta.get(filename)
-    has_local = file_path.is_file()
+  @property
+  def data_dir(self) -> Path:
+    """Directory holding `<dataset>.json.gz` (or `.json`) & `manifest.json`."""
+    return self._data_dir
 
-    if (
-      has_local
-      and prev is not None
-      and prev.url == url
-      and not force_refresh
-      and recheck_sec > 0.0
-      and max(0.0, now - prev.checked_at) < recheck_sec
-    ):
-      try:
-        cached_list = json.loads(file_path.read_text(encoding="utf-8"))
-        if isinstance(cached_list, list):
-          return cached_list, "fresh_local", False, True
-      except (OSError, ValueError):
-        has_local = False
+  def is_available(self) -> bool:
+    """Return True if both `channels` and `feeds` datasets exist on disk."""
+    for name in ("channels", "feeds"):
+      if not (
+        (self._data_dir / f"{name}.json.gz").is_file()
+        or (self._data_dir / f"{name}.json").is_file()
+      ):
+        return False
+    return True
 
-    req_headers: dict[str, str] = {}
-    if has_local and prev is not None and prev.url == url:
-      if prev.etag:
-        req_headers["If-None-Match"] = prev.etag
-      if prev.last_modified:
-        req_headers["If-Modified-Since"] = prev.last_modified
+  def _resolve_dataset_path(self, name: str) -> Path:
+    gz_path = self._data_dir / f"{name}.json.gz"
+    if gz_path.is_file():
+      return gz_path
+    plain_path = self._data_dir / f"{name}.json"
+    if plain_path.is_file():
+      return plain_path
+    raise IptvOrgError(
+      f"Pinned iptv-org dataset {name!r} not found under {self._data_dir}; "
+      "run `python3 third_party/iptv_org/build.py` to build static data."
+    )
 
+  def load_manifest(self) -> IptvOrgManifest:
+    """Load and parse `manifest.json` from `self.data_dir`."""
+    manifest_path = self._data_dir / "manifest.json"
+    if not manifest_path.is_file():
+      raise IptvOrgError(
+        f"Pinned iptv-org manifest.json not found at {manifest_path}; "
+        "run `python3 third_party/iptv_org/build.py` to build static data."
+      )
     try:
-      async with session.get(url, headers=req_headers) as resp:
-        if resp.status == 304 and has_local:
-          cached_list = json.loads(file_path.read_text(encoding="utf-8"))
-          if not isinstance(cached_list, list):
-            raise ValueError(f"Cached {filename} is not a JSON array")
-          refreshed_etag = resp.headers.get("ETag") or (
-            prev.etag if prev else None
-          )
-          refreshed_lm = resp.headers.get("Last-Modified") or (
-            prev.last_modified if prev else None
-          )
-          refreshed_cc = resp.headers.get("Cache-Control") or (
-            prev.cache_control if prev else None
-          )
-          meta[filename] = HttpCacheEntry(
-            url=url,
-            etag=refreshed_etag,
-            last_modified=refreshed_lm,
-            cache_control=refreshed_cc,
-            sha256=prev.sha256 if prev else "",
-            size_bytes=prev.size_bytes if prev else file_path.stat().st_size,
-            checked_at=now,
-            updated_at=prev.updated_at if prev else now,
-          )
-          return cached_list, "not_modified_304", False, True
+      raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+      raise IptvOrgError(
+        f"Failed reading iptv-org manifest {manifest_path}: {exc}"
+      ) from exc
+    if not isinstance(raw, Mapping):
+      raise IptvOrgError(
+        f"Malformed iptv-org manifest {manifest_path}: expected JSON object"
+      )
+    return IptvOrgManifest.from_dict(raw)
 
-        resp.raise_for_status()
-        raw_bytes = await resp.read()
-        parsed = json.loads(raw_bytes.decode("utf-8"))
-        if not isinstance(parsed, list):
-          raise ValueError(f"Expected JSON array from {url}")
+  def load_dataset(
+    self,
+    name: str,
+    *,
+    verify_sha256: str | None = None,
+  ) -> list[dict[str, Any]]:
+    """Load one `.json.gz` or `.json` dataset list from `self.data_dir`."""
+    path = self._resolve_dataset_path(name)
+    try:
+      raw_bytes = path.read_bytes()
+    except OSError as exc:
+      raise IptvOrgError(f"Failed reading {path}: {exc}") from exc
 
-        digest = hashlib.sha256(raw_bytes).hexdigest()
-        content_changed = not has_local or prev is None or prev.sha256 != digest
-        if not dry_run:
-          write_private_bytes(file_path, raw_bytes)
-
-        meta[filename] = HttpCacheEntry(
-          url=url,
-          etag=resp.headers.get("ETag"),
-          last_modified=resp.headers.get("Last-Modified"),
-          cache_control=resp.headers.get("Cache-Control"),
-          sha256=digest,
-          size_bytes=len(raw_bytes),
-          checked_at=now,
-          updated_at=(
-            now if content_changed else (prev.updated_at if prev else now)
-          ),
+    if verify_sha256 is not None:
+      actual_hash = hashlib.sha256(raw_bytes).hexdigest()
+      if actual_hash != verify_sha256:
+        raise IptvOrgError(
+          f"SHA-256 mismatch for {path}: "
+          f"expected {verify_sha256}, got {actual_hash}"
         )
-        return parsed, "fetched_200", content_changed, False
-    except (
-      aiohttp.ClientError,
-      asyncio.TimeoutError,
-      OSError,
-      ValueError,
-    ) as exc:
-      if has_local:
-        try:
-          fallback_list = json.loads(file_path.read_text(encoding="utf-8"))
-          if isinstance(fallback_list, list):
-            return fallback_list, "stale_cache_fallback", False, True
-        except (OSError, ValueError):
-          pass
-      if allow_offline_empty:
-        return [], "offline_empty", False, True
-      raise IptvOrgError(f"Failed to retrieve {url}: {exc}") from exc
 
-  async def fetch_index(
-    self,
-    *,
-    force_refresh: bool = False,
-    dry_run: bool = False,
-    allow_offline_empty: bool = True,
-  ) -> IptvOrgFetchResult:
-    """Fetch or revalidate `channels.json` and `feeds.json` via `ETag`."""
-    meta = self._load_meta()
-    before_meta = dict(meta)
-
-    owns = self._external_client is None
-    session = self._external_client or aiohttp.ClientSession(
-      headers={
-        "User-Agent": IPTV_ORG_USER_AGENT,
-        "Accept": "application/json",
-      },
-      timeout=aiohttp.ClientTimeout(total=self.timeout_sec),
-    )
     try:
-      (
-        channels_data,
-        ch_status,
-        ch_updated,
-        ch_cached,
-      ) = await self._fetch_resource(
-        session,
-        "channels.json",
-        meta,
-        force_refresh=force_refresh,
-        dry_run=dry_run,
-        allow_offline_empty=allow_offline_empty,
+      text = (
+        gzip.decompress(raw_bytes).decode("utf-8")
+        if path.suffix == ".gz"
+        else raw_bytes.decode("utf-8")
       )
-      feeds_data, fd_status, fd_updated, fd_cached = await self._fetch_resource(
-        session,
-        "feeds.json",
-        meta,
-        force_refresh=force_refresh,
-        dry_run=dry_run,
-        allow_offline_empty=allow_offline_empty,
+      parsed = json.loads(text)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+      raise IptvOrgError(f"Failed decoding {path}: {exc}") from exc
+
+    if not isinstance(parsed, list):
+      raise IptvOrgError(f"Expected JSON array in {path}")
+    return parsed
+
+  def _expected_hash_for(
+    self, manifest: IptvOrgManifest, path: Path, name: str
+  ) -> str:
+    expected = manifest.files.get(path.name) or manifest.files.get(name)
+    if not expected:
+      raise IptvOrgError(
+        f"Manifest missing SHA-256 entry for {path.name} in {self._data_dir}"
       )
-    finally:
-      if owns:
-        await session.close()
+    return expected
 
-    if not dry_run and meta != before_meta:
-      self._save_meta(meta)
+  def _cache_revision_key(
+    self, *, verify_manifest: bool
+  ) -> tuple[IptvOrgManifest | None, str, tuple[Path, str, int, int, int, int]]:
+    ch_path = self._resolve_dataset_path("channels")
+    fd_path = self._resolve_dataset_path("feeds")
+    ch_st = ch_path.stat()
+    fd_st = fd_path.stat()
+    manifest_path = self._data_dir / "manifest.json"
+    if manifest_path.is_file():
+      manifest = self.load_manifest()
+      rev = manifest.revision_tag
+    elif verify_manifest:
+      # Trigger standard missing-manifest error cleanly.
+      manifest = self.load_manifest()
+      rev = manifest.revision_tag
+    else:
+      manifest = None
+      ch_hash = hashlib.sha256(ch_path.read_bytes()).hexdigest()
+      fd_hash = hashlib.sha256(fd_path.read_bytes()).hexdigest()
+      rev = hashlib.sha256(f"{ch_hash}:{fd_hash}".encode()).hexdigest()[:24]
 
-    index = IptvOrgIndex.from_json_payloads(channels_data, feeds_data)
-    return IptvOrgFetchResult(
-      index=index,
-      updated=bool(ch_updated or fd_updated),
-      from_cache=bool(ch_cached and fd_cached),
-      channels_status=ch_status,
-      feeds_status=fd_status,
-      metadata=meta,
+    cache_key = (
+      self._data_dir.resolve(),
+      rev,
+      ch_st.st_mtime_ns,
+      ch_st.st_size,
+      fd_st.st_mtime_ns,
+      fd_st.st_size,
     )
+    return manifest, rev, cache_key
+
+  def load_index(self, *, verify_manifest: bool = False) -> IptvOrgLoadResult:
+    """Load and cache `IptvOrgIndex` from `self.data_dir`."""
+    manifest, rev, cache_key = self._cache_revision_key(
+      verify_manifest=verify_manifest
+    )
+    ch_verify: str | None = None
+    fd_verify: str | None = None
+    if verify_manifest:
+      assert manifest is not None
+      ch_path = self._resolve_dataset_path("channels")
+      fd_path = self._resolve_dataset_path("feeds")
+      ch_verify = self._expected_hash_for(manifest, ch_path, "channels")
+      fd_verify = self._expected_hash_for(manifest, fd_path, "feeds")
+      # Verify file digests even if `_INDEX_CACHE` already holds this revision.
+      for p, exp in ((ch_path, ch_verify), (fd_path, fd_verify)):
+        act = hashlib.sha256(p.read_bytes()).hexdigest()
+        if act != exp:
+          raise IptvOrgError(
+            f"SHA-256 mismatch for {p}: expected {exp}, got {act}"
+          )
+
+    cached = _INDEX_CACHE.get(cache_key)
+    if cached is not None:
+      return cached
+
+    channels_data = self.load_dataset("channels", verify_sha256=ch_verify)
+    feeds_data = self.load_dataset("feeds", verify_sha256=fd_verify)
+    index = IptvOrgIndex.from_json_payloads(channels_data, feeds_data)
+    res = IptvOrgLoadResult(index=index, manifest=manifest, revision=rev)
+    _INDEX_CACHE[cache_key] = res
+    return res

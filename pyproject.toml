@@ -38,7 +38,11 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-bellhop = ["py.typed"]
+bellhop = [
+    "py.typed",
+    "data/iptv_org/*.json.gz",
+    "data/iptv_org/manifest.json",
+]
 "bellhop.web" = ["static/*", "static/vendor/*"]
 
 [tool.setuptools.dynamic]
@@ -69,7 +73,7 @@ exclude_also = [
 python_version = "3.10"
 strict = true
 mypy_path = ["src"]
-files = ["src", "tests"]
+files = ["src", "tests", "third_party"]
 warn_unreachable = true
 show_error_codes = true
 
@@ -77,7 +81,7 @@ show_error_codes = true
 target-version = "py310"
 line-length = 80
 indent-width = 2
-src = ["src", "tests"]
+src = ["src", "tests", "third_party"]
 
 [tool.ruff.format]
 indent-style = "space"

@@ -75,3 +75,10 @@ Thumbs.db
 # External upstream checkouts (local reference & upstream contributions)
 # =============================================================================
 /external/
+
+# =============================================================================
+# Generated static pinned `iptv-org` dataset build artifacts
+# (Built deterministically by `third_party/iptv_org/build.py`)
+# =============================================================================
+/src/bellhop/data/iptv_org/*.json.gz
+/src/bellhop/data/iptv_org/manifest.json

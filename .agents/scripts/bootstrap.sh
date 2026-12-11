@@ -28,6 +28,11 @@ if [[ -f "package.json" && -x ".venv/bin/npm" ]]; then
   .venv/bin/node ./node_modules/typescript/bin/tsc
 fi
 
+echo "==> Building/verifying static pinned iptv-org database..."
+if ! .venv/bin/python third_party/iptv_org/build.py --verify-only >/dev/null 2>&1; then
+  .venv/bin/python third_party/iptv_org/build.py
+fi
+
 if ! command -v ffprobe >/dev/null 2>&1; then
   echo "NOTE: ffprobe (ffmpeg) not found on PATH; Phase (4) codec validation falls back to HTTP/TS header checks."
 fi

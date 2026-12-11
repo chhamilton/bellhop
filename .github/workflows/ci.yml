@@ -42,6 +42,9 @@ jobs:
       - name: Install TypeScript frontend toolchain
         run: umask 022 && npm ci --no-audit --no-fund
 
+      - name: Build static pinned iptv-org database
+        run: umask 022 && python third_party/iptv_org/build.py
+
       - name: Run full non-Docker verification suite (ruff, mypy --strict, tsc, Node, pytest + branch coverage >= 85%)
         run: umask 022 && chmod -R go-w . && pytest -m "not docker" -v
 

@@ -8,12 +8,12 @@ CDNs and satisfies the strict `Content-Security-Policy` (`script-src 'self' blob
 
 | File | Library | Version | License | Upstream | Bytes | SHA-256 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `mpegts.js` | `mpegts.js` | `1.7.3` | Apache-2.0 | https://github.com/xqq/mpegts.js | `217829` | `b83dccba1525ae65763b373a85a6513f0b533359292a90083b25b29977a75f90` |
+| `mpegts.js` | `mpegts.js` | `1.8.2` | Apache-2.0 | https://github.com/xqq/mpegts.js | `275488` | `bda31748736a69cb610c2edf4623e633f1f4f47b5bda83668c8d287e51b0c3a8` |
 | `hls.min.js` | `hls.js` | `1.5.17` | Apache-2.0 | https://github.com/video-dev/hls.js | `413952` | `484054e8cd03d3f6d1781fb7f402bdc318d8a4c527f933a95c624e27cc9a9470` |
 
 ## License Notices
 
-- **`mpegts.js` (`1.7.3`)** — Copyright (C) xqq and contributors. Licensed under
+- **`mpegts.js` (`1.8.2`)** — Copyright (C) xqq and contributors. Licensed under
   the Apache License, Version 2.0 (`https://github.com/xqq/mpegts.js/blob/master/LICENSE`).
 - **`hls.js` (`1.5.17`)** — Copyright (C) Dailymotion and `hls.js` contributors.
   Licensed under the Apache License, Version 2.0 (`https://github.com/video-dev/hls.js/blob/master/LICENSE`).
@@ -21,7 +21,7 @@ CDNs and satisfies the strict `Content-Security-Policy` (`script-src 'self' blob
 ## Upgrade Procedure
 
 1. Download the official release artifact (`dist/mpegts.js` or `dist/hls.min.js`)
-   from the upstream GitHub release tag.
+   from the upstream GitHub release tag or official npm package.
 2. Compute its byte size and SHA-256 digest:
    ```bash
    sha256sum src/bellhop/web/static/vendor/mpegts.js src/bellhop/web/static/vendor/hls.min.js

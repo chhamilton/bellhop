@@ -70,6 +70,28 @@ export interface PlayerController {
 const errorMessage = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
 
+export const MPEGTS_STASH_INITIAL_BYTES = 384 * 1024;
+export const MPEGTS_PREROLL_TARGET_SEC = 1.8;
+export const MPEGTS_PREROLL_POLL_MS = 150;
+export const MPEGTS_PREROLL_TIMEOUT_MS = 3500;
+
+export const getBufferedRunwaySec = (video: HTMLVideoElement): number => {
+  const buffered = video.buffered;
+  if (!buffered || buffered.length === 0) return 0;
+  const ct = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+  for (let i = 0; i < buffered.length; i += 1) {
+    const start = buffered.start(i);
+    const end = buffered.end(i);
+    if (ct >= start && ct <= end) {
+      return Math.max(0, end - ct);
+    }
+    if (ct < start) {
+      return Math.max(0, end - start);
+    }
+  }
+  return 0;
+};
+
 export const createPlayerController = (
   deps: PlayerControllerDeps,
 ): PlayerController => {
@@ -110,8 +132,30 @@ export const createPlayerController = (
   let hlsPlayer: HlsInstance | null = null;
   let autoMuted = false;
   let lastFocusedBeforePlayer: HTMLElement | null = null;
+  let tuneSeq = 0;
+  let preRollPending = false;
+  let hasStartedPlaying = false;
+  let preRollPollTimer: number | null = null;
+  let preRollTimeoutTimer: number | null = null;
+  let activePreRollCheck: (() => void) | null = null;
+
+  const clearPreRollTimers = (): void => {
+    if (preRollPollTimer !== null) {
+      globalThis.clearInterval(preRollPollTimer);
+      preRollPollTimer = null;
+    }
+    if (preRollTimeoutTimer !== null) {
+      globalThis.clearTimeout(preRollTimeoutTimer);
+      preRollTimeoutTimer = null;
+    }
+    activePreRollCheck = null;
+    preRollPending = false;
+  };
 
   const destroyActivePlayers = (notifyServerRelease = false): void => {
+    clearPreRollTimers();
+    tuneSeq += 1;
+    hasStartedPlaying = false;
     if (mpegtsPlayer) {
       try {
         mpegtsPlayer.pause();
@@ -260,17 +304,19 @@ export const createPlayerController = (
   const attemptPlayback = async (
     playFn: () => Promise<void> | void,
   ): Promise<void> => {
+    const callTuneSeq = tuneSeq;
     try {
       const p = playFn();
       if (p && typeof p.then === "function") {
         await p;
       }
+      if (!state.activeChannel || tuneSeq !== callTuneSeq) return;
       elClickPlayBox.hidden = true;
       if (autoMuted && elVideo.muted) {
         elUnmuteBtn.hidden = false;
       }
     } catch (err: unknown) {
-      if (!state.activeChannel) return;
+      if (!state.activeChannel || tuneSeq !== callTuneSeq) return;
       const errName = err instanceof Error ? err.name : "";
       const errMsg = errorMessage(err);
       const isAutoplayBlocked =
@@ -286,11 +332,12 @@ export const createPlayerController = (
           if (p2 && typeof p2.then === "function") {
             await p2;
           }
+          if (!state.activeChannel || tuneSeq !== callTuneSeq) return;
           elClickPlayBox.hidden = true;
           elUnmuteBtn.hidden = false;
           return;
         } catch {
-          // Fall through to explicit click-to-play button.
+          if (!state.activeChannel || tuneSeq !== callTuneSeq) return;
         }
       }
       elSpinner.hidden = true;
@@ -336,24 +383,82 @@ export const createPlayerController = (
           },
           {
             enableWorker: true,
-            enableStashBuffer: false,
-            stashInitialSize: 128 * 1024,
+            enableStashBuffer: true,
+            stashInitialSize: MPEGTS_STASH_INITIAL_BYTES,
+            liveSync: true,
+            liveSyncMaxLatency: 8.0,
+            liveSyncTargetLatency: 4.0,
+            liveSyncPlaybackRate: 1.05,
             liveBufferLatencyChasing: true,
-            liveBufferLatencyMaxLatency: 4.0,
-            liveBufferLatencyMinRemain: 0.8,
+            liveBufferLatencyMaxLatency: 25.0,
+            liveBufferLatencyMinRemain: 5.0,
+            autoCleanupSourceBuffer: true,
+            autoCleanupMaxBackwardDuration: 60,
+            autoCleanupMinBackwardDuration: 30,
           },
         );
         mpegtsPlayer = player;
+        const myTuneSeq = tuneSeq;
+        preRollPending = true;
+
+        const startPreRolledMpegts = (): void => {
+          if (
+            !preRollPending ||
+            tuneSeq !== myTuneSeq ||
+            mpegtsPlayer !== player
+          ) {
+            return;
+          }
+          clearPreRollTimers();
+          try {
+            if (
+              elVideo.buffered &&
+              elVideo.buffered.length > 0 &&
+              elVideo.currentTime < elVideo.buffered.start(0)
+            ) {
+              elVideo.currentTime = elVideo.buffered.start(0);
+            }
+          } catch {
+            // Ignore currentTime alignment errors before metadata loads.
+          }
+          void attemptPlayback(() => player.play());
+        };
+
+        const checkPreRollReady = (): void => {
+          if (
+            !preRollPending ||
+            tuneSeq !== myTuneSeq ||
+            mpegtsPlayer !== player
+          ) {
+            return;
+          }
+          if (getBufferedRunwaySec(elVideo) >= MPEGTS_PREROLL_TARGET_SEC) {
+            startPreRolledMpegts();
+          }
+        };
+
+        activePreRollCheck = checkPreRollReady;
         player.attachMediaElement(elVideo);
         player.on(window.mpegts.Events.ERROR, (_errType, errDetail) => {
           if (mpegtsPlayer !== player) return;
+          clearPreRollTimers();
           setPlayerStatus(
             "error",
             `MPEG-TS playback error (${errDetail || "stream interrupted"}). Try switching to HLS mode.`,
           );
         });
         player.load();
-        void attemptPlayback(() => player.play());
+        checkPreRollReady();
+        if (preRollPending && tuneSeq === myTuneSeq && mpegtsPlayer === player) {
+          preRollPollTimer = globalThis.setInterval(
+            checkPreRollReady,
+            MPEGTS_PREROLL_POLL_MS,
+          );
+          preRollTimeoutTimer = globalThis.setTimeout(
+            startPreRolledMpegts,
+            MPEGTS_PREROLL_TIMEOUT_MS,
+          );
+        }
       } else {
         state.streamMode = "hls";
         syncModeButtons();
@@ -364,8 +469,9 @@ export const createPlayerController = (
       const hlsUrl = `${ch.hls_url}${sep(ch.hls_url)}t=${cacheBuster}&client=${clientParam}`;
       if (window.Hls && window.Hls.isSupported()) {
         const hls = new window.Hls({
-          lowLatencyMode: true,
-          maxBufferLength: 15,
+          lowLatencyMode: false,
+          maxBufferLength: 30,
+          liveBackBufferLength: 30,
         });
         hlsPlayer = hls;
         hls.loadSource(hlsUrl);
@@ -394,13 +500,32 @@ export const createPlayerController = (
   };
 
   elVideo.addEventListener("canplay", () => {
-    if (state.activeChannel && elVideo.paused && elErrorBox.hidden) {
+    if (preRollPending) {
+      activePreRollCheck?.();
+      return;
+    }
+    if (
+      state.activeChannel &&
+      !hasStartedPlaying &&
+      elVideo.paused &&
+      elErrorBox.hidden
+    ) {
       void attemptPlayback(() => elVideo.play());
     }
   });
 
+  const onPreRollMediaUpdate = (): void => {
+    if (preRollPending) {
+      activePreRollCheck?.();
+    }
+  };
+  elVideo.addEventListener("progress", onPreRollMediaUpdate);
+  elVideo.addEventListener("loadeddata", onPreRollMediaUpdate);
+
   elVideo.addEventListener("playing", () => {
     if (state.activeChannel) {
+      hasStartedPlaying = true;
+      clearPreRollTimers();
       setPlayerStatus("live");
       if (autoMuted && elVideo.muted) {
         elUnmuteBtn.hidden = false;

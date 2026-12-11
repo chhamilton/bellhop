@@ -35,7 +35,7 @@ bellhop serve
 Executed by `PipelineRunner` (`src/bellhop/pipeline/runner.py`) and driven exclusively by `config.yaml`:
 
 1. **`lineup` — Multi-Lineup Retrieval, Subchannels & Grouping** *(30-day TTL in `state/lineups/`)*
-   - Pluggable `LineupProvider` backends (`src/bellhop/pipeline/providers/`) using official Schedules Direct endpoints or local YAML (plus conditional `iptv-org` exact/stem enrichment and 2D `(Language x Genre)` MDL dial grouping):
+   - Pluggable `LineupProvider` backends (`src/bellhop/pipeline/providers/`) using official Schedules Direct endpoints or local YAML (plus static pinned `iptv-org` exact/stem enrichment via `IptvOrgStore` and 2D `(Language x Genre)` MDL dial grouping):
      - `schedules_direct` — Official SD-JSON `20141201` client with cached SHA-1 token auth (`src/bellhop/epg/sd_client.py`), preserving broadcast subchannels (`5.1`, `206-1`, `atscMajor`/`atscMinor`) as full channels (`1_000_000 + major * 100 + minor`) sorted in fractional dial order.
      - `yaml` — Curated YAML lineups ([data/lineups/bell_fibe_montreal.yaml](data/lineups/bell_fibe_montreal.yaml) + [data/official_logos.json](data/official_logos.json)).
 2. **`catalog` — Shared Upstream IPTV Catalog Fetch** *(24-hour TTL in `state/catalogs/`)*
@@ -168,7 +168,7 @@ Create a gitignored `.docker-build.local` (for example `BELLHOP_DOCKER_IMAGE=<do
 |---|---|
 | `/config` | `config.yaml` and `credentials.yaml` (auto-seeded from [docker/](docker/) templates on first boot) |
 | `/data/state` | Monthly lineup snapshots, daily catalog snapshots, global station-keyed `channel_mapping.json` (v2), and shared `stream_probes.json` |
-| `/data/cache` | Embedded WAL SQLite v4 EPG store (`epg.sqlite3`), SD token (`sd_token.json`), `iptv_org/` metadata cache, persistent session signing key (`session_secret.key`), and revocations (`session_revoked.json`) |
+| `/data/cache` | Embedded WAL SQLite v4 EPG store (`epg.sqlite3`), SD token (`sd_token.json`), persistent session signing key (`session_secret.key`), and revocations (`session_revoked.json`) |
 | `/data/output` | Per-lineup diagnostics reports (`reports/<key>.json`) and exported `xtream/<key>/*.json` bundles |
 | `/data/logs` | Optional file-backed `error.log`, `access.log`, and `audit.log` streams (`0600`, `SIGHUP` / `WatchedFileHandler` logrotate-ready; see [contrib/logrotate/bellhop](contrib/logrotate/bellhop) and [contrib/fail2ban/](contrib/fail2ban/)) |
 

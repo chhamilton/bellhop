@@ -9,7 +9,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createPlayerController } from "../../src/bellhop/web/static/player.js";
+import {
+  MPEGTS_PREROLL_POLL_MS,
+  MPEGTS_PREROLL_TIMEOUT_MS,
+  MPEGTS_STASH_INITIAL_BYTES,
+  createPlayerController,
+  getBufferedRunwaySec,
+} from "../../src/bellhop/web/static/player.js";
 
 function makeEl(id = "") {
   const listeners = new Map();
@@ -440,5 +446,336 @@ test("createPlayerController supports native HLS video playback and unknown chan
     globalThis.window = origWindow;
     globalThis.document = origDoc;
     globalThis.fetch = origFetch;
+  }
+});
+
+function makeTimeRanges(ranges = []) {
+  return {
+    get length() {
+      return ranges.length;
+    },
+    start(idx) {
+      return ranges[idx][0];
+    },
+    end(idx) {
+      return ranges[idx][1];
+    },
+  };
+}
+
+test("getBufferedRunwaySec handles empty ranges, active ranges, and MSE leading gaps", () => {
+  assert.equal(getBufferedRunwaySec({ currentTime: 0, buffered: null }), 0);
+  assert.equal(
+    getBufferedRunwaySec({ currentTime: 0, buffered: makeTimeRanges([]) }),
+    0,
+  );
+  assert.equal(
+    getBufferedRunwaySec({
+      currentTime: 2.0,
+      buffered: makeTimeRanges([[1.0, 4.5]]),
+    }),
+    2.5,
+  );
+  assert.equal(
+    getBufferedRunwaySec({
+      currentTime: 0,
+      buffered: makeTimeRanges([[1.4, 3.3]]),
+    }),
+    1.9,
+  );
+  assert.equal(
+    getBufferedRunwaySec({
+      currentTime: 5.0,
+      buffered: makeTimeRanges([[1.0, 4.0]]),
+    }),
+    0,
+  );
+});
+
+test("createPlayerController configures v1.8.2 liveSync, gates MPEG-TS pre-roll, aligns leading gap, and configures HLS", async () => {
+  const buttons = new Map();
+  for (const id of [
+    "close-player-btn",
+    "fullscreen-btn",
+    "prev-ch-btn",
+    "next-ch-btn",
+    "pip-btn",
+    "retry-stream-btn",
+    "switch-mode-btn",
+  ]) {
+    buttons.set(id, makeEl(id));
+  }
+
+  const elOverlay = makeEl("player-overlay");
+  elOverlay.hidden = true;
+  const elVideo = makeEl("video");
+  elVideo.currentTime = 0;
+  elVideo.buffered = makeTimeRanges([]);
+  let videoPlayCalls = 0;
+  elVideo.play = () => {
+    videoPlayCalls += 1;
+    elVideo.paused = false;
+    return Promise.resolve();
+  };
+
+  let nextTimerId = 1;
+  const intervals = new Map();
+  const timeouts = new Map();
+  const clearedIntervals = [];
+  const clearedTimeouts = [];
+
+  const createdMpegtsConfigs = [];
+  let mpegtsPlayCalls = 0;
+  let lastHlsInstance = null;
+
+  class FakeHls {
+    static isSupported() {
+      return true;
+    }
+    static Events = {
+      MANIFEST_PARSED: "manifestParsed",
+      ERROR: "hlsError",
+    };
+    constructor(config) {
+      this.config = config;
+      this.handlers = new Map();
+      lastHlsInstance = this;
+    }
+    loadSource() {}
+    attachMedia() {}
+    on(ev, cb) {
+      this.handlers.set(ev, cb);
+    }
+    destroy() {}
+  }
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+
+  globalThis.setInterval = (fn, ms) => {
+    const id = nextTimerId++;
+    intervals.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearInterval = (id) => {
+    clearedIntervals.push(id);
+    intervals.delete(id);
+  };
+  globalThis.setTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timeouts.set(id, { fn, ms });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    clearedTimeouts.push(id);
+    timeouts.delete(id);
+  };
+
+  globalThis.window = {
+    location: { origin: "http://bellhop.local:8080" },
+    mpegts: {
+      Events: { ERROR: "error" },
+      isSupported: () => true,
+      createPlayer(_source, config) {
+        createdMpegtsConfigs.push(config);
+        return {
+          attachMediaElement() {},
+          on() {},
+          load() {},
+          play() {
+            mpegtsPlayCalls += 1;
+            return elVideo.play();
+          },
+          pause() {},
+          unload() {},
+          detachMediaElement() {},
+          destroy() {},
+        };
+      },
+    },
+    Hls: FakeHls,
+  };
+  globalThis.document = {
+    activeElement: null,
+    fullscreenElement: null,
+    pictureInPictureElement: null,
+    body: { style: { overflow: "" } },
+    querySelectorAll: () => [],
+  };
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ programs: [] }),
+  });
+
+  try {
+    const state = {
+      channels: [
+        {
+          chno: 1101,
+          sd_chno: 101,
+          name: "ICI RDI",
+          callsign: "RDI",
+          category_id: "1",
+          category_name: "News",
+          logo: "",
+          quality_tier: "HD",
+          epg_id: "ICIRDI.ca",
+          stream_url: "/api/stream/1101.ts",
+          hls_url: "/api/hls/1101/index.m3u8",
+          now_playing: null,
+          up_next: null,
+          schedule: [],
+        },
+        {
+          chno: 1108,
+          sd_chno: 108,
+          name: "RDS",
+          callsign: "RDS",
+          category_id: "2",
+          category_name: "Sports",
+          logo: "",
+          quality_tier: "FHD",
+          epg_id: "RDS.ca",
+          stream_url: "/api/stream/1108.ts",
+          hls_url: "/api/hls/1108/index.m3u8",
+          now_playing: null,
+          up_next: null,
+          schedule: [],
+        },
+      ],
+      filteredChannels: [],
+      activeChannel: null,
+      streamMode: "mpegts",
+      timezone: "UTC",
+    };
+
+    const ctrl = createPlayerController({
+      pageClientId: "tab-sync",
+      state,
+      elOverlay,
+      elBackdrop: makeEl("backdrop"),
+      elPlayerStage: makeEl("stage"),
+      elVideo,
+      elUnmuteBtn: makeEl("unmute"),
+      elClickPlayBox: makeEl("click-play"),
+      elClickPlayBtn: makeEl("click-play-btn"),
+      elSpinner: makeEl("spinner"),
+      elStatusText: makeEl("status"),
+      elErrorBox: makeEl("err-box"),
+      elErrorText: makeEl("err-txt"),
+      elPlayerLogoWrap: makeEl("logo"),
+      elPlayerChno: makeEl("chno"),
+      elPlayerName: makeEl("name"),
+      elPlayerQuality: makeEl("qual"),
+      elPlayerLivePill: makeEl("live"),
+      elPlayerCategory: makeEl("cat"),
+      elPlayerNowTitle: makeEl("now-title"),
+      elPlayerNowTime: makeEl("now-time"),
+      elPlayerProgressWrap: makeEl("prog-wrap"),
+      elPlayerProgressBar: makeEl("prog-bar"),
+      elPlayerNowDesc: makeEl("now-desc"),
+      elPlayerUpcomingList: makeEl("upcoming"),
+      elSettingsOverlay: null,
+      requireEl: (id) => buttons.get(id),
+      syncUrlFromState: () => {},
+      syncModeButtons: () => {},
+    });
+
+    // 1. Verify v1.8.2 config & delayed playback while runway < 1.8s (even on canplay)
+    ctrl.openChannelOverlay(1101);
+    assert.deepEqual(createdMpegtsConfigs[0], {
+      enableWorker: true,
+      enableStashBuffer: true,
+      stashInitialSize: MPEGTS_STASH_INITIAL_BYTES,
+      liveSync: true,
+      liveSyncMaxLatency: 8.0,
+      liveSyncTargetLatency: 4.0,
+      liveSyncPlaybackRate: 1.05,
+      liveBufferLatencyChasing: true,
+      liveBufferLatencyMaxLatency: 25.0,
+      liveBufferLatencyMinRemain: 5.0,
+      autoCleanupSourceBuffer: true,
+      autoCleanupMaxBackwardDuration: 60,
+      autoCleanupMinBackwardDuration: 30,
+    });
+    assert.equal(mpegtsPlayCalls, 0);
+    assert.equal(videoPlayCalls, 0);
+    assert.equal(intervals.size, 1);
+    assert.equal([...intervals.values()][0].ms, MPEGTS_PREROLL_POLL_MS);
+    assert.equal(timeouts.size, 1);
+    assert.equal([...timeouts.values()][0].ms, MPEGTS_PREROLL_TIMEOUT_MS);
+
+    elVideo.buffered = makeTimeRanges([[1.4, 2.5]]); // 1.1s < 1.8s
+    elVideo.dispatch("canplay");
+    elVideo.dispatch("progress");
+    assert.equal(mpegtsPlayCalls, 0);
+    assert.equal(videoPlayCalls, 0);
+
+    // 2. Once buffered reaches >= 1.8s, align currentTime to buffered.start(0) and play()
+    elVideo.buffered = makeTimeRanges([[1.4, 3.25]]); // 1.85s >= 1.8s
+    elVideo.dispatch("loadeddata");
+    assert.equal(elVideo.currentTime, 1.4);
+    assert.equal(mpegtsPlayCalls, 1);
+    assert.equal(intervals.size, 0);
+    assert.equal(timeouts.size, 0);
+
+    elVideo.dispatch("playing");
+    elVideo.pause();
+    elVideo.dispatch("canplay");
+    assert.equal(videoPlayCalls, 1); // manual pause not overridden after playback starts
+
+    // 3a. Fallback timeout starts playback if buffer stays < 1.8s
+    elVideo.currentTime = 0;
+    elVideo.buffered = makeTimeRanges([[0.5, 1.1]]); // 0.6s < 1.8s
+    ctrl.openChannelOverlay(1108);
+    assert.equal(mpegtsPlayCalls, 1);
+    assert.equal(timeouts.size, 1);
+    const timeoutEntry = [...timeouts.values()][0];
+    timeoutEntry.fn();
+    assert.equal(elVideo.currentTime, 0.5);
+    assert.equal(mpegtsPlayCalls, 2);
+    assert.equal(intervals.size, 0);
+
+    // 3b. destroyActivePlayers cancels pending timers and neutralizes stale callbacks
+    elVideo.currentTime = 0;
+    elVideo.buffered = makeTimeRanges([]);
+    ctrl.openChannelOverlay(1101);
+    assert.equal(intervals.size, 1);
+    assert.equal(timeouts.size, 1);
+    const stalePollFn = [...intervals.values()][0].fn;
+    const staleTimeoutFn = [...timeouts.values()][0].fn;
+    ctrl.destroyActivePlayers(false);
+    assert.equal(intervals.size, 0);
+    assert.equal(timeouts.size, 0);
+    assert.ok(clearedIntervals.length >= 2);
+    assert.ok(clearedTimeouts.length >= 2);
+    elVideo.buffered = makeTimeRanges([[0, 5.0]]);
+    stalePollFn();
+    staleTimeoutFn();
+    assert.equal(mpegtsPlayCalls, 2);
+
+    // 4. HLS mode uses standard IPTV live buffering without LL-HLS mode
+    state.streamMode = "hls";
+    ctrl.openChannelOverlay(1108);
+    assert.deepEqual(lastHlsInstance.config, {
+      lowLatencyMode: false,
+      maxBufferLength: 30,
+      liveBackBufferLength: 30,
+    });
+    await ctrl.closeOverlay();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
   }
 });

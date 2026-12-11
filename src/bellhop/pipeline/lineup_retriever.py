@@ -39,15 +39,14 @@ from typing import Any
 from bellhop.common.dial import dial_sort_key
 from bellhop.common.file_utils import write_private_text
 from bellhop.config import (
-  DEFAULT_IPTV_ORG_API_URL,
   DEFAULT_SD_BASE_URL,
   AppConfig,
 )
 from bellhop.pipeline.dial_grouping import assign_dial_contiguous_groups
 from bellhop.pipeline.iptv_org import (
-  IptvOrgClient,
-  IptvOrgFetchResult,
   IptvOrgIndex,
+  IptvOrgLoadResult,
+  IptvOrgStore,
 )
 from bellhop.pipeline.lineup_loader import (
   DEFAULT_BELL_FIBE_MTL_LINEUP_ID,
@@ -299,7 +298,7 @@ async def retrieve_cable_lineup(
   force_refresh: bool = False,
   dry_run: bool = False,
   providers: list[LineupProvider] | None = None,
-  iptv_org_client: IptvOrgClient | None = None,
+  iptv_org_store: IptvOrgStore | None = None,
   on_progress: PipelineProgressCallback | None = None,
 ) -> LineupRetrievalResult:
   """Retrieve target cable lineup on a monthly cadence (default 30 days).
@@ -317,18 +316,11 @@ async def retrieve_cable_lineup(
     providers=active_providers,
   )
 
-  iptv_org_res: IptvOrgFetchResult | None = None
+  iptv_org_res: IptvOrgLoadResult | None = None
   iptv_org_index: IptvOrgIndex | None = None
   if chosen_provider.backend_name != "yaml" and config.lineup.iptv_org.enabled:
-    active_iptv_org = iptv_org_client or IptvOrgClient(
-      cache_dir=config.resolve_path(config.cache_dir),
-      base_url=DEFAULT_IPTV_ORG_API_URL,
-      recheck_hours=config.lineup.iptv_org.recheck_hours,
-    )
-    iptv_org_res = await active_iptv_org.fetch_index(
-      force_refresh=force_refresh,
-      dry_run=dry_run,
-    )
+    active_iptv_org = iptv_org_store or IptvOrgStore()
+    iptv_org_res = active_iptv_org.load_index()
     iptv_org_index = iptv_org_res.index
 
   state_dir = config.resolve_path(config.state.state_dir)
@@ -364,13 +356,16 @@ async def retrieve_cable_lineup(
         and saved_ts >= source_mtime
         and saved_backend == chosen_provider.backend_name
       )
+      prev_revision = str(
+        previous_lineup.metadata.get("iptv_org_revision") or ""
+      )
       iptv_org_needs_reapply = (
         chosen_provider.backend_name != "yaml"
         and iptv_org_res is not None
         and not iptv_org_res.index.is_empty
         and (
-          iptv_org_res.updated
-          or not bool(previous_lineup.metadata.get("iptv_org_enriched"))
+          not bool(previous_lineup.metadata.get("iptv_org_enriched"))
+          or prev_revision != iptv_org_res.revision
         )
       )
 
@@ -388,6 +383,7 @@ async def retrieve_cable_lineup(
       if (
         lineup_cache_fresh
         and iptv_org_needs_reapply
+        and iptv_org_res is not None
         and iptv_org_index is not None
       ):
         re_grouped = CableLineup.from_dict(previous_lineup.to_dict())
@@ -407,6 +403,7 @@ async def retrieve_cable_lineup(
         re_grouped.metadata["iptv_org_station_count"] = (
           iptv_org_index.station_count
         )
+        re_grouped.metadata["iptv_org_revision"] = iptv_org_res.revision
         re_diff = compute_lineup_diff(previous_lineup, re_grouped)
         if not dry_run:
           payload = {
@@ -442,6 +439,9 @@ async def retrieve_cable_lineup(
     )
   except LineupBackendError as exc:
     raise LineupRetrieverError(str(exc)) from exc
+
+  if iptv_org_res is not None and not iptv_org_res.index.is_empty:
+    fresh_lineup.metadata["iptv_org_revision"] = iptv_org_res.revision
 
   diff = compute_lineup_diff(previous_lineup, fresh_lineup)
 

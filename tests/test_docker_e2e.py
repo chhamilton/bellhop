@@ -68,8 +68,14 @@ def _detect_container_cli() -> str | None:
 def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
   dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
   assert "FROM node:22-alpine AS frontend-builder" in dockerfile
+  assert "FROM python:3.13-alpine AS iptv-org-builder" in dockerfile
   assert "FROM python:3.13-alpine AS runtime" in dockerfile
   assert "COPY package.json package-lock.json tsconfig.json ./" in dockerfile
+  assert "COPY third_party/iptv_org ./third_party/iptv_org" in dockerfile
+  assert (
+    "COPY --from=iptv-org-builder /build/out/ ./src/bellhop/data/iptv_org/"
+    in dockerfile
+  )
   assert "npm ci --no-audit --no-fund" in dockerfile
   assert "ARG INSTALL_FFMPEG=1" in dockerfile
   assert "ARG BELLHOP_VERSION=unknown" in dockerfile
@@ -110,6 +116,7 @@ def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
 
   dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
   assert "scripts/" in dockerignore
+  assert "src/bellhop/data/iptv_org/*.json.gz" in dockerignore
   assert ".docker-build.local" in dockerignore
 
   version_text = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()

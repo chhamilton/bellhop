@@ -56,11 +56,15 @@ xtream_server:
 upstream_xtream:
   # Shared upstream Xtream Codes IPTV provider server URL & transport format
   # (per-account upstream usernames & passwords live under `accounts:` in credentials.yaml)
+  name: "default"
   server_url: "http://provider.example:8080"
   stream_format: "ts"
   request_timeout_sec: 90.0
   # Phase (2) `catalog`: Daily IPTV playlist fetch cadence (hours)
   refresh_hours: 24.0
+  # Optional separate YAML files for stream preprocessing and manual overrides (never inlined)
+  preprocess_file: null
+  overrides_file: null
 
 pipeline:
   lineup:
@@ -79,9 +83,11 @@ pipeline:
     excluded_channels: []
     schedules_direct:
       auto_add_lineup: false
+      # Optional separate YAML file for global Schedules Direct station_id overrides (never inlined)
+      overrides_file: null
     iptv_org:
+      # Enrich lineups using Bellhop's static pinned iptv-org database
       enabled: true
-      recheck_hours: 24.0
 
   # Optional multi-lineup mode (replaces single `pipeline.lineup` above when present):
   # Reads one shared backing Xtream catalog, exports per-lineup bundles under
