@@ -76,8 +76,6 @@ def _sample_lineup_and_catalog() -> tuple[CableLineup, XtreamCatalog]:
         logo="https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/ici-tele-ca.png",
         group="Francophone — Généraliste (Montréal)",
         language="fr",
-        regions=["montreal", "qc", "ca"],
-        aliases=["ICI Montreal", "Radio-Canada"],
       ),
       LineupChannel(
         chno=1108,
@@ -89,8 +87,6 @@ def _sample_lineup_and_catalog() -> tuple[CableLineup, XtreamCatalog]:
         logo="https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/rds-ca.png",
         group="Sports",
         language="fr",
-        regions=["qc", "ca"],
-        aliases=["RDS", "Reseau des sports"],
       ),
     ],
   )

@@ -29,7 +29,6 @@ Catalog Snapshot Schema (`state/catalogs/iptv_catalog_<sha256_16>.json`)
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
 from dataclasses import asdict, dataclass, field
@@ -40,6 +39,7 @@ from typing import Any
 import aiohttp
 
 from bellhop.common.file_utils import ensure_private_dir, write_private_text
+from bellhop.common.schedule import is_cache_fresh
 from bellhop.config import AppConfig
 from bellhop.xtream.client import (
   XtreamCatalog,
@@ -141,19 +141,6 @@ def compute_catalog_diff(
   )
 
 
-def _catalog_snapshot_path(
-  state_dir: Path, server_url: str, username: str
-) -> Path:
-  norm = server_url.strip().rstrip("/").lower()
-  for prefix in ("https://", "http://"):
-    if norm.startswith(prefix):
-      norm = norm[len(prefix) :]
-      break
-  ident = f"{norm}|{username}" if (norm or username) else "local_catalog"
-  digest = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:16]
-  return state_dir / "catalogs" / f"iptv_catalog_{digest}.json"
-
-
 def _count_native_epg(streams: list[XtreamStream]) -> int:
   return sum(1 for s in streams if bool(s.epg_channel_id.strip()))
 
@@ -190,15 +177,13 @@ async def fetch_daily_iptv_catalog(
 ) -> CatalogFetchResult:
   """Fetch IPTV live channels on a daily cadence, tracking catalog diffs."""
   xt = config.xtream
-  pipe_acct = config.pipeline_account
-  state_dir = config.resolve_path(config.state.state_dir)
-  snap_path = _catalog_snapshot_path(
-    state_dir, xt.server_url, pipe_acct.upstream_username if pipe_acct else ""
-  )
+  snap_path = config.catalog_snapshot_path()
   ttl_sec = max(0.0, xt.cache_ttl_hours) * 3600.0
 
   previous_catalog: XtreamCatalog | None = None
   cached_diff = CatalogDiff()
+  saved_ts: float | None = None
+  now_ts = time.time()
   snap_age_sec = 0.0
 
   if snap_path.is_file():
@@ -207,13 +192,14 @@ async def fetch_daily_iptv_catalog(
       saved_ts = float(
         raw_meta.get("saved_timestamp", snap_path.stat().st_mtime)
       )
-      snap_age_sec = max(0.0, time.time() - saved_ts)
+      snap_age_sec = max(0.0, now_ts - saved_ts)
       previous_catalog = load_catalog_from_data(
         raw_meta, source_name=str(snap_path)
       )
       cached_diff = CatalogDiff.from_dict(raw_meta.get("last_diff"))
     except (OSError, ValueError, KeyError, TypeError):
       previous_catalog = None
+      saved_ts = None
 
   # Offline JSON seed (via config `xtream.seed_json` or explicit `input_json`)
   effective_seed = input_json or xt.seed_json
@@ -235,12 +221,14 @@ async def fetch_daily_iptv_catalog(
       snapshot_path=snap_path,
     )
 
-  # Daily TTL check: reuse existing state snapshot if younger than 24 hours
+  # Daily TTL + next-run lookahead check
+  sched_win = config.schedule_window(now=now_ts)
   if (
     previous_catalog is not None
+    and saved_ts is not None
     and not force_refresh
     and ttl_sec > 0
-    and snap_age_sec <= ttl_sec
+    and is_cache_fresh(saved_ts, ttl_sec, now=now_ts, schedule_window=sched_win)
   ):
     if not xt.server_url.startswith(("http://", "https://")) and xt.server_url:
       proto = previous_catalog.account.server_protocol or "http"

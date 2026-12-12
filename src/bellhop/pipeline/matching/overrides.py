@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import collections
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
-
+from bellhop.pipeline.matching._rules import (
+  compile_optional_regex,
+  load_yaml_mapping,
+  parse_max_matches,
+  validate_rule_mapping,
+)
 from bellhop.pipeline.matching.models import (
   BindingHint,
   ChannelInfo,
@@ -49,7 +53,6 @@ class OverrideRule:
   channel_id: str | None
   feed_id: str | None
   drop: bool
-  note: str = ""
   max_matches: int | None = None
 
 
@@ -59,35 +62,22 @@ class PlaylistOverrides:
   def __init__(
     self,
     *,
-    version: int,
-    playlist: str,
     raw_rules: list[dict[str, Any]],
     channels: dict[str, ChannelInfo],
     feeds_by_key: dict[tuple[str, str], FeedInfo],
   ) -> None:
-    self.version = version
-    self.playlist = playlist
     rules: list[OverrideRule] = []
     seen_ids: set[str] = set()
     seen_source_ids: set[str] = set()
     for idx, entry in enumerate(raw_rules):
-      if not isinstance(entry, dict):
-        raise ValueError(f"Override entry #{idx} must be a mapping")
-      unknown = set(entry) - _VALID_OVERRIDE_RULE_KEYS
-      if unknown:
-        raise ValueError(
-          f"Override entry #{idx} has unknown keys: {sorted(unknown)}"
-        )
-
-      rid_raw = entry.get("id")
-      if not isinstance(rid_raw, str) or not rid_raw.strip():
-        raise ValueError(
-          f"Override entry #{idx} must have a non-empty string `id`"
-        )
-      rid = rid_raw.strip()
-      if rid in seen_ids:
-        raise ValueError(f"Duplicate override `id` {rid!r}")
-      seen_ids.add(rid)
+      rid = validate_rule_mapping(
+        entry,
+        idx,
+        seen_ids,
+        valid_keys=_VALID_OVERRIDE_RULE_KEYS,
+        label="Override entry",
+        dup_label="override `id`",
+      )
 
       sid_raw = entry.get("source_id")
       sid_val: str | None = None
@@ -98,33 +88,22 @@ class PlaylistOverrides:
           )
         sid_val = sid_raw.strip()
 
-      g_raw = entry.get("group_regex")
-      g_re: re.Pattern[str] | None = None
-      if g_raw is not None:
-        if not isinstance(g_raw, str) or not g_raw.strip():
-          raise ValueError(
-            f"Override {rid!r} `group_regex` must be a non-empty regex string"
-          )
-        try:
-          g_re = re.compile(g_raw, re.IGNORECASE)
-        except re.error as exc:
-          raise ValueError(
-            f"Override {rid!r} invalid `group_regex`: {exc}"
-          ) from exc
-
-      t_raw = entry.get("title_regex")
-      t_re: re.Pattern[str] | None = None
-      if t_raw is not None:
-        if not isinstance(t_raw, str) or not t_raw.strip():
-          raise ValueError(
-            f"Override {rid!r} `title_regex` must be a non-empty string"
-          )
-        try:
-          t_re = re.compile(t_raw, re.IGNORECASE)
-        except re.error as exc:
-          raise ValueError(
-            f"Override {rid!r} invalid `title_regex`: {exc}"
-          ) from exc
+      g_re = compile_optional_regex(
+        entry.get("group_regex"),
+        field="group_regex",
+        rid=rid,
+        label="Override",
+        flags=re.IGNORECASE,
+        non_empty_str=True,
+      )
+      t_re = compile_optional_regex(
+        entry.get("title_regex"),
+        field="title_regex",
+        rid=rid,
+        label="Override",
+        flags=re.IGNORECASE,
+        non_empty_str=True,
+      )
       if sid_val is None and t_re is None:
         raise ValueError(
           f"Override {rid!r} must specify `source_id` or `title_regex`"
@@ -148,14 +127,9 @@ class PlaylistOverrides:
           f"Override {rid!r} must set exactly one of `channel` or `drop: true`"
         )
 
-      max_raw = entry.get("max_matches")
-      max_matches: int | None = None
-      if max_raw is not None:
-        if isinstance(max_raw, bool) or not isinstance(max_raw, int):
-          raise ValueError(f"Override {rid!r} `max_matches` must be an integer")
-        if max_raw < 1:
-          raise ValueError(f"Override {rid!r} `max_matches` must be >= 1")
-        max_matches = max_raw
+      max_matches = parse_max_matches(
+        entry.get("max_matches"), rid, label="Override"
+      )
 
       cid: str | None = None
       fid: str | None = None
@@ -193,8 +167,6 @@ class PlaylistOverrides:
             f"Override {rid!r} references unknown feed {fid!r} on {cid!r}"
           )
 
-      note_raw = entry.get("note", "")
-      note = str(note_raw) if note_raw is not None else ""
       rules.append(
         OverrideRule(
           rule_id=rid,
@@ -204,7 +176,6 @@ class PlaylistOverrides:
           channel_id=cid,
           feed_id=fid,
           drop=drop_raw,
-          note=note,
           max_matches=max_matches,
         )
       )
@@ -215,6 +186,16 @@ class PlaylistOverrides:
     self.matched_key_sets: dict[str, set[str]] = collections.defaultdict(set)
 
   @classmethod
+  def _load_raw_rules(cls, overrides_path: Path) -> list[dict[str, Any]]:
+    raw_doc = load_yaml_mapping(
+      overrides_path, valid_top_keys=_VALID_OVERRIDE_TOP_KEYS
+    )
+    raw_rules = raw_doc.get("overrides", [])
+    if not isinstance(raw_rules, list):
+      raise ValueError(f"`overrides` in {overrides_path} must be a list")
+    return raw_rules
+
+  @classmethod
   def from_file(
     cls,
     overrides_path: Path,
@@ -222,25 +203,31 @@ class PlaylistOverrides:
     feeds_by_key: dict[tuple[str, str], FeedInfo],
   ) -> PlaylistOverrides:
     """Load and validate an override YAML file against `channels` & `feeds`."""
-    raw_doc = yaml.safe_load(overrides_path.read_text(encoding="utf-8"))
-    if not isinstance(raw_doc, dict):
-      raise ValueError(f"Expected YAML mapping in {overrides_path}")
-    unknown_top = set(raw_doc) - _VALID_OVERRIDE_TOP_KEYS
-    if unknown_top:
-      raise ValueError(
-        f"Unknown top-level keys in {overrides_path}: {sorted(unknown_top)}"
-      )
-    ver_raw = raw_doc.get("version", 1)
-    playlist = str(
-      raw_doc.get("playlist") or raw_doc.get("source") or ""
-    ).strip()
-    raw_rules = raw_doc.get("overrides", [])
-    if not isinstance(raw_rules, list):
-      raise ValueError(f"`overrides` in {overrides_path} must be a list")
     return cls(
-      version=int(ver_raw) if isinstance(ver_raw, int) else 1,
-      playlist=playlist,
-      raw_rules=raw_rules,
+      raw_rules=cls._load_raw_rules(overrides_path),
+      channels=channels,
+      feeds_by_key=feeds_by_key,
+    )
+
+  @classmethod
+  def from_files(
+    cls,
+    paths: Sequence[Path],
+    channels: dict[str, ChannelInfo],
+    feeds_by_key: dict[tuple[str, str], FeedInfo],
+  ) -> PlaylistOverrides | None:
+    """Load and merge multiple override YAML files with per-file validation."""
+    if not paths:
+      return None
+    if len(paths) == 1:
+      return cls.from_file(paths[0], channels, feeds_by_key)
+    merged_rules: list[dict[str, Any]] = []
+    for p in paths:
+      raw_rules = cls._load_raw_rules(p)
+      cls(raw_rules=raw_rules, channels=channels, feeds_by_key=feeds_by_key)
+      merged_rules.extend(raw_rules)
+    return cls(
+      raw_rules=merged_rules,
       channels=channels,
       feeds_by_key=feeds_by_key,
     )
@@ -251,13 +238,9 @@ class PlaylistOverrides:
     raw_rules: list[dict[str, Any]],
     channels: dict[str, ChannelInfo],
     feeds_by_key: dict[tuple[str, str], FeedInfo],
-    *,
-    playlist: str = "inline",
   ) -> PlaylistOverrides:
     """Construct overrides directly from raw rule mappings."""
     return cls(
-      version=1,
-      playlist=playlist,
       raw_rules=raw_rules,
       channels=channels,
       feeds_by_key=feeds_by_key,
@@ -375,6 +358,5 @@ class PlaylistOverrides:
         feed_id=fid,
         band="Override",
         step=f"override:{rule.rule_id}",
-        is_closed=False,
       )
     return None

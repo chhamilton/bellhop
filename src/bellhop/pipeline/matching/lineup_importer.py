@@ -1,4 +1,4 @@
-"""Schedules Direct lineup importer and deterministic logo ranking."""
+"""Schedules Direct raw station importer and heuristic query builder."""
 
 from __future__ import annotations
 
@@ -8,13 +8,16 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from bellhop.pipeline.matching.models import (
+  ALNUM_STRIP_RE,
   NON_CALLSIGN_WORDS,
   BindingHint,
-  LogoInfo,
   MatchQuery,
+  clean_empty_brackets,
   folded_norm,
 )
 from bellhop.pipeline.matching.taxonomy import IptvOrgTaxonomy
+
+_LANG_SPLIT_RE = re.compile(r"[-_]")
 
 ISO3_TO_IPTV_COUNTRY: dict[str, str] = {
   "ARE": "AE",
@@ -232,15 +235,18 @@ _CENTRAL_STATES: frozenset[str] = frozenset(
 _MOUNTAIN_STATES: frozenset[str] = frozenset(
   {"AB", "AZ", "CO", "ID", "MT", "NM", "NT", "UT", "WY"}
 )
+_STATE_DIRS: tuple[tuple[frozenset[str], str], ...] = (
+  (_EAST_STATES, "East"),
+  (_PACIFIC_STATES, "West"),
+  (_CENTRAL_STATES, "Central"),
+  (_MOUNTAIN_STATES, "Mountain"),
+)
 
-_NON_LINEAR_NAME_RES: tuple[re.Pattern[str], ...] = (
-  re.compile(r"(?i)^music\s+choice:"),
-  re.compile(r"(?i)^(?:direct\s*tv|directv)\s*(?:dt)?\d{2,4}$"),
-  re.compile(r"(?i)^bell\s+fbt[lv]\d+$"),
-  re.compile(r"(?i)^(?:epg\s+)?local\s+origination$"),
-  re.compile(r"(?i)^time\s+shifting\s+information\b"),
-  re.compile(r"(?i)\b(?:on\s+demand|sur\s+demande)\b"),
-  re.compile(r"(?i)\(alternate\)\s*$"),
+_NON_LINEAR_NAME_RE = re.compile(
+  r"(?i)^music\s+choice:|^(?:direct\s*tv|directv)\s*(?:dt)?\d{2,4}$"
+  r"|^bell\s+fbt[lv]\d+$|^(?:epg\s+)?local\s+origination$"
+  r"|^time\s+shifting\s+information\b|\b(?:on\s+demand|sur\s+demande)\b"
+  r"|\(alternate\)\s*$"
 )
 
 _OTA_CALLSIGN_RE = re.compile(
@@ -250,21 +256,13 @@ _TECH_NAME_RE = re.compile(r"(?i)\b(4K|UHD|FHD|HDTV|HD|SD)\b")
 _DIR_NAME_RE = re.compile(
   r"(?i)\b(East|West|Pacific|Atlantic|Mountain|Central|National)\b"
 )
-_BOILERPLATE_RES: tuple[tuple[re.Pattern[str], str], ...] = (
-  (re.compile(r"(?i)\s*-\s*out\s+of\s+market.*$"), " "),
-  (re.compile(r"(?i)\bout\s+of\s+market(?:\s+feed)?\b"), " "),
-  (re.compile(r"(?i)\bouter\s+market(?:\s+feed)?\b"), " "),
-  (re.compile(r"(?i)\s+blackout\b.*$"), " "),
-  (re.compile(r"(?i)\bblackout\b"), " "),
-  (re.compile(r"(?i)\bb/o\b"), " "),
-  (re.compile(r"(?i)\(non-[a-z]+\s+feed\)"), " "),
-  (re.compile(r"(?i)\[charter\]"), " "),
-  (re.compile(r"(?i)\((?:hd|sd)\s+feed\)"), " "),
-  (re.compile(r"(?i)\bsatellite\s+feed\b"), " "),
-  (re.compile(r"(?i)\b(?:hd|sd|us|canadian)\s+feed\b"), " "),
-  (re.compile(r"(?i)\(pacific\s+[a-z]\s+feed\)"), " "),
-  (re.compile(r"(?i)\binc\.?\b"), " "),
-  (re.compile(r"(?i)\b(?:4K|UHD|FHD|HDTV|HD|SD)\b"), " "),
+_BOILERPLATE_RE = re.compile(
+  r"(?i)(?:\s*-\s*out\s+of\s+market.*$|\s+blackout\b.*$"
+  r"|\bout\s+of\s+market(?:\s+feed)?\b|\bouter\s+market(?:\s+feed)?\b"
+  r"|\bblackout\b|\bb/o\b|\(non-[a-z]+\s+feed\)|\[charter\]"
+  r"|\((?:hd|sd)\s+feed\)|\bsatellite\s+feed\b"
+  r"|\b(?:hd|sd|us|canadian)\s+feed\b|\(pacific\s+[a-z]\s+feed\)"
+  r"|\binc\.?\b|\b(?:4K|UHD|FHD|HDTV|HD|SD)\b)"
 )
 _TRAIL_FALLBACK_SUFFIX_RE = re.compile(
   r"(?i)(?:\s+(?:Canada|Canadian|USA|U\.S\.|US|North\s+America|"
@@ -277,12 +275,78 @@ _PAREN_NOISE_RE = re.compile(
   r"pacific\s+[a-z]\s+feed|alternate)$"
 )
 _PAREN_RE = re.compile(r"\(([^()]+)\)")
-_NON_ALPHA_RE = re.compile(r"[^A-Za-z0-9]+")
 
 
 def _clean_spaces(text: str) -> str:
-  text = re.sub(r"\(\s*\)|\[\s*\]", " ", text)
-  return " ".join(text.split()).strip(" -:./")
+  return clean_empty_brackets(text).strip(" -:./")
+
+
+def parse_sd_bcp47_tag(raw_tag: object) -> tuple[str | None, str | None]:
+  """Extract `(iso639_3, country_iso2)` from one SD BCP-47 language tag."""
+  tag = str(raw_tag or "").strip()
+  if not tag:
+    return (None, None)
+  parts = _LANG_SPLIT_RE.split(tag)
+  lang = BCP47_TO_ISO639_3.get(parts[0].lower())
+  cc: str | None = None
+  if len(parts) >= 2:
+    reg = parts[1].upper()
+    if len(reg) == 2 and reg.isalpha():
+      cc = "UK" if reg == "GB" else reg
+  return (lang, cc)
+
+
+def resolve_sd_primary_language(
+  station: Mapping[str, Any],
+  *,
+  valid_langs: Mapping[str, Any] | None = None,
+) -> tuple[str, tuple[str, ...], str | None, tuple[str, ...]]:
+  """Resolve primary ISO-639-3 language, expanded feeds, and country subtags."""
+  raw_langs = list(station.get("broadcastLanguage") or ())
+  raw_desc_langs = list(station.get("descriptionLanguage") or ())
+  expanded: list[str] = []
+  primary_lang = ""
+  primary_cc: str | None = None
+  secondary_ccs: list[str] = []
+
+  def _is_valid(lg: str) -> bool:
+    return valid_langs is None or lg in valid_langs
+
+  for idx, raw in enumerate(raw_langs):
+    iso_prim, cand_cc = parse_sd_bcp47_tag(raw)
+    if iso_prim:
+      if not primary_lang:
+        primary_lang = iso_prim
+      for exp in LANG_FEED_EXPANSIONS.get(iso_prim, (iso_prim,)):
+        if _is_valid(exp) and exp not in expanded:
+          expanded.append(exp)
+    if cand_cc is not None:
+      if idx == 0 and primary_cc is None:
+        primary_cc = cand_cc
+      elif cand_cc != primary_cc and cand_cc not in secondary_ccs:
+        secondary_ccs.append(cand_cc)
+
+  if not primary_lang:
+    primary_lang = "eng"
+  if not expanded:
+    expanded = [primary_lang]
+
+  if primary_lang == "eng" and raw_desc_langs:
+    dl_iso, dcc = parse_sd_bcp47_tag(raw_desc_langs[0])
+    if dl_iso and dl_iso != "eng" and _is_valid(dl_iso):
+      primary_lang = dl_iso
+      prepended = [
+        exp
+        for exp in LANG_FEED_EXPANSIONS.get(dl_iso, (dl_iso,))
+        if _is_valid(exp)
+      ]
+      expanded = prepended + [lg for lg in expanded if lg not in prepended]
+      if dcc is not None and primary_cc is None:
+        primary_cc = dcc
+        if dcc in secondary_ccs:
+          secondary_ccs.remove(dcc)
+
+  return (primary_lang, tuple(expanded), primary_cc, tuple(secondary_ccs))
 
 
 def infer_direction_from_stations(
@@ -295,14 +359,10 @@ def infer_direction_from_stations(
     if not isinstance(bc, Mapping):
       continue
     state = str(bc.get("state") or "").strip().upper()
-    if state in _EAST_STATES:
-      counts["East"] += 1
-    elif state in _PACIFIC_STATES:
-      counts["West"] += 1
-    elif state in _CENTRAL_STATES:
-      counts["Central"] += 1
-    elif state in _MOUNTAIN_STATES:
-      counts["Mountain"] += 1
+    for state_set, label in _STATE_DIRS:
+      if state in state_set:
+        counts[label] += 1
+        break
   if not counts:
     return None
   top_dir, top_cnt = counts.most_common(1)[0]
@@ -326,71 +386,17 @@ class SdLineupImporter:
 
   def _parse_languages(
     self,
-    raw_langs: list[Any],
-    raw_desc_langs: list[Any] | None = None,
+    station: Mapping[str, Any],
   ) -> tuple[str, tuple[str, ...], str | None, tuple[str, ...]]:
-    expanded: list[str] = []
-    primary_lang = ""
-    primary_subtag_country: str | None = None
-    secondary_subtag_countries: list[str] = []
-
-    for idx, raw in enumerate(raw_langs):
-      tag = str(raw or "").strip()
-      if not tag:
-        continue
-      parts = re.split(r"[-_]", tag)
-      iso_prim = BCP47_TO_ISO639_3.get(parts[0].lower())
-      if iso_prim and not primary_lang:
-        primary_lang = iso_prim
-      if iso_prim:
-        for exp in LANG_FEED_EXPANSIONS.get(iso_prim, (iso_prim,)):
-          if exp in self._tax.language_names and exp not in expanded:
-            expanded.append(exp)
-      if len(parts) >= 2:
-        reg = parts[1].upper()
-        if len(reg) == 2 and reg.isalpha():
-          cand_cc = "UK" if reg == "GB" else reg
-          if cand_cc in self._tax.country_names:
-            if idx == 0 and primary_subtag_country is None:
-              primary_subtag_country = cand_cc
-            elif (
-              cand_cc != primary_subtag_country
-              and cand_cc not in secondary_subtag_countries
-            ):
-              secondary_subtag_countries.append(cand_cc)
-
-    if not primary_lang:
-      primary_lang = "eng"
-    if not expanded:
-      expanded = [primary_lang]
-
-    if primary_lang == "eng" and raw_desc_langs:
-      dtag = str(raw_desc_langs[0] or "").strip()
-      if dtag:
-        dparts = re.split(r"[-_]", dtag)
-        dl_iso = BCP47_TO_ISO639_3.get(dparts[0].lower())
-        if dl_iso and dl_iso != "eng" and dl_iso in self._tax.language_names:
-          primary_lang = dl_iso
-          prepended = [
-            exp
-            for exp in LANG_FEED_EXPANSIONS.get(dl_iso, (dl_iso,))
-            if exp in self._tax.language_names
-          ]
-          expanded = prepended + [lg for lg in expanded if lg not in prepended]
-          if len(dparts) >= 2 and primary_subtag_country is None:
-            dreg = dparts[1].upper()
-            if len(dreg) == 2 and dreg.isalpha():
-              dcc = "UK" if dreg == "GB" else dreg
-              if dcc in self._tax.country_names:
-                primary_subtag_country = dcc
-                if dcc in secondary_subtag_countries:
-                  secondary_subtag_countries.remove(dcc)
-
+    prim, expanded, prim_cc, sec_ccs = resolve_sd_primary_language(
+      station, valid_langs=self._tax.language_names
+    )
+    valid_ccs = self._tax.country_names
     return (
-      primary_lang,
-      tuple(expanded),
-      primary_subtag_country,
-      tuple(secondary_subtag_countries),
+      prim,
+      expanded,
+      prim_cc if prim_cc in valid_ccs else None,
+      tuple(cc for cc in sec_ccs if cc in valid_ccs),
     )
 
   def _build_preferences(
@@ -500,13 +506,11 @@ class SdLineupImporter:
     *,
     include_callsign_fallback: bool,
   ) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
-    work = name
-    for pat, repl in _BOILERPLATE_RES:
-      work = pat.sub(repl, work)
+    work = _BOILERPLATE_RE.sub(" ", name)
     work = re.sub(r"(?i)\bctv\s+two\b", "CTV 2", work)
     if re.match(r"(?i)^directv\s+\S+", work):
       cand = re.sub(r"(?i)^directv\s+", "", work).strip()
-      if len(_NON_ALPHA_RE.sub("", cand)) >= 3:
+      if len(ALNUM_STRIP_RE.sub("", cand.upper())) >= 3:
         work = cand
     raw_title = _clean_spaces(work)
 
@@ -528,24 +532,20 @@ class SdLineupImporter:
 
     for inner in _PAREN_RE.findall(raw_title):
       inner_c = _clean_spaces(inner)
-      if len(_NON_ALPHA_RE.sub("", inner_c)) >= 2 and not _PAREN_NOISE_RE.match(
-        inner_c
-      ):
+      if len(
+        ALNUM_STRIP_RE.sub("", inner_c.upper())
+      ) >= 2 and not _PAREN_NOISE_RE.match(inner_c):
         add_fb(inner_c, min_folded=2)
-
-    for base in (raw_title, outside_parens):
-      if "/" in base:
-        for part in base.split("/"):
-          add_fb(part)
-      if " - " in base:
-        for part in base.split(" - "):
-          add_fb(part)
-      if ": " in base:
-        add_fb(base.split(": ", 1)[0])
 
     for base in (raw_title, outside_parens):
       if not base:
         continue
+      for sep in ("/", " - "):
+        if sep in base:
+          for part in base.split(sep):
+            add_fb(part)
+      if ": " in base:
+        add_fb(base.split(": ", 1)[0])
       add_fb(re.sub(r"(?i)\binternational\b", "Internacional", base))
       add_fb(re.sub(r"(?i)\bfran[cç]ais\b", "French", base))
       add_fb(
@@ -556,10 +556,6 @@ class SdLineupImporter:
           base,
         )
       )
-
-    for base in (raw_title, outside_parens):
-      if not base:
-        continue
       add_fb(_TRAIL_FALLBACK_SUFFIX_RE.sub("", base))
 
     callsign_fallbacks: list[str] = []
@@ -592,32 +588,16 @@ class SdLineupImporter:
     sid = str(station["stationID"])
     name = str(station.get("name") or "").strip()
     callsign = str(station.get("callsign") or "").strip()
-    cs_alnum = _NON_ALPHA_RE.sub("", callsign.upper())
+    cs_alnum = ALNUM_STRIP_RE.sub("", callsign.upper())
     aff_raw = station.get("affiliate")
     affiliate = str(aff_raw).strip() if aff_raw else ""
 
-    if bool(station.get("isRadioStation")) or any(
-      pat.search(name) for pat in _NON_LINEAR_NAME_RES
-    ):
+    if bool(station.get("isRadioStation")) or _NON_LINEAR_NAME_RE.search(name):
       return MatchQuery(
         category_name=self.lineup_id,
         stream_name=name or callsign,
-        is_separator=False,
         dropped=True,
-        rule_id="sd_non_linear_drop",
-        matched_rules=("sd_non_linear_drop",),
-        raw_title="",
-        fallback_titles=(),
-        preferences=(),
-        primary_country=None,
-        primary_region=None,
-        primary_has_lang=False,
         ota_affiliates=False,
-        location_hints=(),
-        subdivision_hint=None,
-        timeshift=None,
-        direction_tags=(),
-        tech_tags=(),
         source_id=sid,
       )
 
@@ -631,10 +611,7 @@ class SdLineupImporter:
       expanded_langs,
       primary_subtag_country,
       secondary_subtag_countries,
-    ) = self._parse_languages(
-      list(station.get("broadcastLanguage") or ()),
-      list(station.get("descriptionLanguage") or ()),
-    )
+    ) = self._parse_languages(station)
     if (
       re.search(r"(?i)\b(?:en\s+)?espa[nñ]ol\b", name)
       and expanded_langs[0] != "spa"
@@ -707,10 +684,6 @@ class SdLineupImporter:
     return MatchQuery(
       category_name=self.lineup_id,
       stream_name=name or callsign,
-      is_separator=False,
-      dropped=False,
-      rule_id="sd_station",
-      matched_rules=("sd_station",),
       raw_title=raw_title,
       fallback_titles=fallback_titles,
       preferences=prefs,
@@ -720,7 +693,6 @@ class SdLineupImporter:
       ota_affiliates=is_ota,
       location_hints=location_hints,
       subdivision_hint=subdiv_hint,
-      timeshift=None,
       direction_tags=direction_tags,
       tech_tags=tech_tags,
       source_id=sid,
@@ -729,91 +701,3 @@ class SdLineupImporter:
       default_direction=self.default_direction,
       callsign_fallbacks=callsign_fallbacks,
     )
-
-
-_FORMAT_RANK: dict[str, int] = {
-  "PNG": 4,
-  "WEBP": 3,
-  "JPEG": 2,
-  "JPG": 2,
-  "SVG": 1,
-}
-_MONOCHROME_TAGS: frozenset[str] = frozenset({"white", "black", "dark", "gray"})
-_SD_CAT_ORDER: dict[str, int] = {
-  "dark": 3,
-  "light": 2,
-  "gray": 1,
-  "white": 0,
-}
-
-
-def select_station_logo(
-  raw_station: Mapping[str, Any] | None,
-  iptv_org_logos: Sequence[LogoInfo],
-  matched_feed_id: str | None,
-) -> str | None:
-  """Select highest-quality logo URL from SD `stationLogo[]` and `iptv-org`.
-
-  Prefers universal transparent raster formats (`PNG` > `WebP` > `JPEG` > `SVG`
-  fallback), full-color assets over monochrome variants, higher bounded
-  pixel area (`min(w, 512) * min(h, 512)`), exact feed matches, and
-  Gracenote CDN reliability on ties.
-  """
-  # Sort key: (in_use, fmt, not_mono, area, feed_exact, sd_tie, cat_rank)
-  candidates: list[tuple[tuple[int, int, int, int, int, int, int], str]] = []
-
-  for lg in iptv_org_logos:
-    url = lg.url.strip()
-    if not url.startswith(("http://", "https://")):
-      continue
-    fmt = lg.fmt.upper()
-    if not fmt:
-      low_path = url.split("?", 1)[0].lower()
-      if low_path.endswith(".png"):
-        fmt = "PNG"
-      elif low_path.endswith(".webp"):
-        fmt = "WEBP"
-      elif low_path.endswith((".jpg", ".jpeg")):
-        fmt = "JPEG"
-      elif low_path.endswith(".svg"):
-        fmt = "SVG"
-    fmt_rank = _FORMAT_RANK.get(fmt, 0)
-    in_use = 1 if lg.in_use else 0
-    is_mono = bool(set(lg.tags) & _MONOCHROME_TAGS)
-    not_mono = 0 if is_mono else 1
-    w = max(0, lg.width)
-    h = max(0, lg.height)
-    area = min(w, 512) * min(h, 512) if (w > 0 and h > 0) else 0
-    feed_exact = 1 if (matched_feed_id and lg.feed == matched_feed_id) else 0
-    candidates.append(
-      ((in_use, fmt_rank, not_mono, area, feed_exact, 0, 0), url)
-    )
-
-  if raw_station is not None:
-    raw_slogos = raw_station.get("stationLogo") or ()
-    slogos_seq: list[Mapping[str, Any]] = [
-      entry for entry in raw_slogos if isinstance(entry, Mapping)
-    ]
-    if not slogos_seq and isinstance(raw_station.get("logo"), Mapping):
-      slogos_seq = [raw_station["logo"]]
-
-    for entry in slogos_seq:
-      url = str(entry.get("URL") or "").strip()
-      if not url.startswith(("http://", "https://")):
-        continue
-      cat = str(entry.get("category") or "").strip().lower()
-      not_mono = 0 if cat in {"white", "gray"} else 1
-      cat_rank = _SD_CAT_ORDER.get(cat, 2)
-      w_raw = entry.get("width")
-      h_raw = entry.get("height")
-      w = int(w_raw) if isinstance(w_raw, (int, float)) else 360
-      h = int(h_raw) if isinstance(h_raw, (int, float)) else 270
-      area = min(max(w, 0), 512) * min(max(h, 0), 512)
-      candidates.append(
-        ((1, _FORMAT_RANK["PNG"], not_mono, area, 0, 1, cat_rank), url)
-      )
-
-  if not candidates:
-    return None
-  candidates.sort(key=lambda item: item[0], reverse=True)
-  return candidates[0][1]

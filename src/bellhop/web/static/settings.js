@@ -94,6 +94,17 @@ export const createSettingsController = (deps) => {
           </div>
         `
             : "";
+        const xtreamLogoThemeField = `
+      <div class="settings-field span-2" id="acct-xtream-logo-theme-field">
+        <label for="acct-xtream-logo-theme-select">Xtream API &amp; M3U Logo Style</label>
+        <select id="acct-xtream-logo-theme-select" aria-label="Xtream API & M3U Logo Style">
+          <option value="">Default (Dark Backgrounds)</option>
+          <option value="dark">Dark Backgrounds</option>
+          <option value="light">Light Backgrounds</option>
+        </select>
+        <span class="field-hint">Logo contrast served via /player_api.php, /get.php, and /xmltv.php for external players.</span>
+      </div>
+    `;
         const urls = info.player_urls;
         const xtreamEnabled = Boolean(urls.xtream_server_url);
         const urlsSection = xtreamEnabled
@@ -116,6 +127,7 @@ export const createSettingsController = (deps) => {
           <h3>Bellhop Xtream Stream Credentials</h3>
           <div class="settings-grid">
             ${xtreamLineupField}
+            ${xtreamLogoThemeField}
             ${renderCopyField("acct-xt-user", "Xtream Username", info.xtream_username)}
             ${renderCopyField("acct-xt-pass", "Xtream Password", info.xtream_password, {
             inputType: revealPassword ? "text" : "password",
@@ -173,6 +185,10 @@ export const createSettingsController = (deps) => {
         const lineupSelect = elSettingsBody.querySelector("#acct-xtream-lineup-select");
         if (lineupSelect) {
             lineupSelect.value = info.xtream_lineup || "";
+        }
+        const logoThemeSelect = elSettingsBody.querySelector("#acct-xtream-logo-theme-select");
+        if (logoThemeSelect) {
+            logoThemeSelect.value = info.xtream_logo_theme || "";
         }
     };
     const loadAccountIntoDrawer = async () => {
@@ -283,16 +299,15 @@ export const createSettingsController = (deps) => {
             btn.disabled = false;
         }
     };
-    const handleXtreamLineupChange = async (selectEl) => {
-        const prevValue = lastAccountInfo?.xtream_lineup || "";
+    const postAccountSelectUpdate = async (selectEl, { prevValue, endpoint, payloadKey, pendingMsg, errPrefix, formatSuccessMsg, }) => {
         const nextValue = selectEl.value.trim();
         selectEl.disabled = true;
-        setSettingsStatus("Updating Xtream API lineup…");
+        setSettingsStatus(pendingMsg);
         try {
-            const resp = await fetch("/api/account/lineup", {
+            const resp = await fetch(endpoint, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ lineup: nextValue || null }),
+                body: JSON.stringify({ [payloadKey]: nextValue || null }),
             });
             if (resp.status === 401) {
                 redirectToLogin();
@@ -301,24 +316,50 @@ export const createSettingsController = (deps) => {
             const data = (await resp.json().catch(() => ({})));
             if (!resp.ok || !data.xtream_username) {
                 selectEl.value = prevValue;
-                setSettingsStatus(data.error || `Failed to update Xtream lineup (HTTP ${resp.status})`, "error");
+                setSettingsStatus(data.error || `${errPrefix} (HTTP ${resp.status})`, "error");
                 return;
             }
-            renderAccountView(data);
-            const chosen = (data.available_lineups || []).find((lu) => lu.key === (data.effective_xtream_lineup || nextValue));
-            const label = data.xtream_lineup
-                ? chosen?.label || data.xtream_lineup
-                : `Server Default (${chosen?.label || data.effective_xtream_lineup || "Default"})`;
-            setSettingsStatus(`Xtream API lineup set to ${label}.`, "ok");
+            const fullData = data;
+            renderAccountView(fullData);
+            setSettingsStatus(formatSuccessMsg(fullData, nextValue), "ok");
         }
         catch (err) {
             selectEl.value = prevValue;
-            setSettingsStatus(`Network error updating lineup: ${errorMessage(err)}`, "error");
+            setSettingsStatus(`${errPrefix}: ${errorMessage(err)}`, "error");
         }
         finally {
             selectEl.disabled = false;
         }
     };
+    const handleXtreamLineupChange = (selectEl) => postAccountSelectUpdate(selectEl, {
+        prevValue: lastAccountInfo?.xtream_lineup || "",
+        endpoint: "/api/account/lineup",
+        payloadKey: "lineup",
+        pendingMsg: "Updating Xtream API lineup…",
+        errPrefix: "Failed to update Xtream lineup",
+        formatSuccessMsg: (data, nextValue) => {
+            const chosen = (data.available_lineups || []).find((lu) => lu.key === (data.effective_xtream_lineup || nextValue));
+            const label = data.xtream_lineup
+                ? chosen?.label || data.xtream_lineup
+                : `Server Default (${chosen?.label || data.effective_xtream_lineup || "Default"})`;
+            return `Xtream API lineup set to ${label}.`;
+        },
+    });
+    const handleXtreamLogoThemeChange = (selectEl) => postAccountSelectUpdate(selectEl, {
+        prevValue: lastAccountInfo?.xtream_logo_theme || "",
+        endpoint: "/api/account/logo-theme",
+        payloadKey: "logo_theme",
+        pendingMsg: "Updating Xtream API logo style…",
+        errPrefix: "Failed to update Xtream logo style",
+        formatSuccessMsg: (data) => {
+            const label = data.xtream_logo_theme === "light"
+                ? "Light Backgrounds"
+                : data.xtream_logo_theme === "dark"
+                    ? "Dark Backgrounds"
+                    : "Default (Dark Backgrounds)";
+            return `Xtream API logo style set to ${label}.`;
+        },
+    });
     const handlePasswordSubmit = async (form) => {
         const curInput = form.querySelector("#pwd-current");
         const newInput = form.querySelector("#pwd-new");
@@ -458,8 +499,13 @@ export const createSettingsController = (deps) => {
         });
         elSettingsBody.addEventListener("change", (e) => {
             const target = e.target;
-            if (target && target.id === "acct-xtream-lineup-select") {
+            if (!target)
+                return;
+            if (target.id === "acct-xtream-lineup-select") {
                 void handleXtreamLineupChange(target);
+            }
+            else if (target.id === "acct-xtream-logo-theme-select") {
+                void handleXtreamLogoThemeChange(target);
             }
         });
         elSettingsBody.addEventListener("submit", (e) => {

@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import aiohttp
 
@@ -23,18 +22,13 @@ from bellhop.pipeline.providers.base import (
   LineupProvider,
 )
 
-if TYPE_CHECKING:
-  from bellhop.pipeline.models import PipelineProgressCallback
-
 
 class SchedulesDirectLineupProvider(LineupProvider):
-  """Official Schedules Direct SD-JSON API lineup backend.
+  """Official Schedules Direct SD-JSON API lineup provider.
 
   Queries Gracenote TMS headends via `json.schedulesdirect.org/20141201` and
   returns the verbatim `metadata`, `stations[]`, and `map[]` payload.
   """
-
-  backend_name = "schedules_direct"
 
   def __init__(
     self,
@@ -61,10 +55,6 @@ class SchedulesDirectLineupProvider(LineupProvider):
       base_url=self.base_url,
       token_cache_path=self.token_cache_path,
     )
-
-  @property
-  def has_credentials(self) -> bool:
-    return self._sd.has_credentials
 
   async def _request(
     self,
@@ -95,10 +85,8 @@ class SchedulesDirectLineupProvider(LineupProvider):
     lineup_id: str,
     *,
     postal_code: str = "",
-    on_progress: PipelineProgressCallback | None = None,
   ) -> RawSdLineup:
     """Fetch raw SD `stations[]`, `map[]`, and `metadata` for `lineup_id`."""
-    _ = on_progress
     canonical_id = clean_sd_lineup_id(lineup_id)
     if not canonical_id:
       raise LineupBackendError(
@@ -160,31 +148,19 @@ class SchedulesDirectLineupProvider(LineupProvider):
       else f"{country_prefix} ({transport})"
     )
 
-    station_count = len(
-      [
-        st
-        for st in raw_stations
-        if isinstance(st, Mapping) and st.get("stationID")
-      ]
+    station_count = sum(
+      1
+      for st in raw_stations
+      if isinstance(st, Mapping) and st.get("stationID")
     )
-    meta_dict: dict[str, Any] = {
-      "backend": self.backend_name,
-      "transport": transport,
-      "modified": meta.get("modified", ""),
-      "raw_station_count": station_count,
-    }
     raw_payload: dict[str, Any] = {
       "metadata": dict(meta),
       "stations": [dict(st) for st in raw_stations if isinstance(st, Mapping)],
       "map": [dict(m) for m in raw_map if isinstance(m, Mapping)],
     }
-
-    return RawSdLineup(
-      lineup_id=canonical_id,
-      provider=provider_label,
-      market=market_label,
-      postal_prefix=postal_prefix,
-      retrieved_at=datetime.now(timezone.utc).isoformat(),
-      raw_payload=raw_payload,
-      metadata=meta_dict,
-    )
+    raw_lu = RawSdLineup.from_payload(canonical_id, raw_payload)
+    raw_lu.provider = provider_label
+    raw_lu.market = market_label
+    raw_lu.postal_prefix = postal_prefix
+    raw_lu.metadata["raw_station_count"] = station_count
+    return raw_lu

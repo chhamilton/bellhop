@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from bellhop.common.accounts import UserAccount, hash_web_password
+from bellhop.common.accounts import LogoTheme, UserAccount, hash_web_password
 from bellhop.common.file_utils import write_private_text
 from bellhop.pipeline.lineup_loader import compute_raw_sd_digest
 from bellhop.pipeline.lineup_retriever import (
@@ -44,6 +44,7 @@ def make_test_account(
   upstream_password: str = "up_pass",
   pipeline: bool = False,
   lineup_id: str | None = None,
+  logo_theme: LogoTheme | None = None,
 ) -> UserAccount:
   """Construct a validated `UserAccount` fixture with fast cached hashing."""
   pw_hash = (
@@ -65,6 +66,7 @@ def make_test_account(
     upstream_password=upstream_password,
     pipeline=pipeline,
     lineup_id=lineup_id,
+    logo_theme=logo_theme,
   )
 
 
@@ -360,7 +362,6 @@ def write_mock_sd_snapshot(
     "schema_version": LINEUP_SNAPSHOT_SCHEMA_VERSION,
     "saved_timestamp": ts,
     "lineup_id": parsed_id.raw_id,
-    "backend": "schedules_direct",
     "last_diff": {
       "added_chnos": [],
       "removed_chnos": [],
@@ -511,8 +512,6 @@ def make_test_matcher(
   extra_regions: Sequence[Mapping[str, Any]] = (),
   extra_subdivisions: Sequence[Mapping[str, Any]] = (),
   extra_cities: Sequence[Mapping[str, Any]] = (),
-  max_band3_step: int = 2,
-  enable_band2: bool = True,
   revision: str = "test-rev",
 ) -> ThreeBandMatcher:
   """Build a hermetic `ThreeBandMatcher` with full default language taxonomy."""
@@ -540,8 +539,6 @@ def make_test_matcher(
     raw_channels=[dict(c) for c in raw_channels],
     raw_feeds=[dict(f) for f in raw_feeds],
     raw_logos=[dict(lg) for lg in raw_logos],
-    max_band3_step=max_band3_step,
-    enable_band2=enable_band2,
     revision=revision,
   )
 

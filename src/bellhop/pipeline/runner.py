@@ -6,18 +6,37 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from bellhop.common.api_contracts import EpgStatusDict
-from bellhop.config import (
-  DEFAULT_SD_BASE_URL,
-  AppConfig,
+from bellhop.common.http_utils import (
+  ClientSessionFactory,
+  extract_explicit_private_origins,
 )
-from bellhop.epg.sync import build_epg_refresher_from_config
+from bellhop.common.ipc import (
+  IpcReloadAck,
+  PipelineLock,
+  notify_serve_reload,
+)
+from bellhop.config import AppConfig
+from bellhop.epg.sync import (
+  build_epg_refresher_from_config,
+  build_static_guide_store_from_bundles,
+)
+from bellhop.epg.xmltv import build_passthrough_xmltv_url
+from bellhop.logos import (
+  LogoCacheService,
+  LogoCandidate,
+  LogoSyncConfig,
+  LogoSyncStats,
+  collect_station_logo_candidates,
+  filter_iptv_org_logos,
+  merge_logo_candidates,
+)
 from bellhop.pipeline.catalog_fetcher import (
   CatalogFetchResult,
   fetch_daily_iptv_catalog,
@@ -26,6 +45,7 @@ from bellhop.pipeline.iptv_org import IptvOrgStore
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.lineup_retriever import (
   LineupRetrievalResult,
+  build_default_provider,
   retrieve_raw_lineup,
   save_projected_lineup_to_snapshot,
 )
@@ -42,12 +62,15 @@ from bellhop.pipeline.mapping_state import (
   validate_mapping_candidates,
 )
 from bellhop.pipeline.matching import (
+  LogoInfo,
   MatcherStrictError,
   RuleDiagnostic,
   SideACacheDocument,
+  SideACacheEntry,
   ThreeBandMatcher,
   apply_lineup_filters,
   compute_projection_digest,
+  load_side_a_cache,
   project_raw_sd_lineup,
   run_side_a_cached,
   run_side_b_cached,
@@ -59,14 +82,12 @@ from bellhop.pipeline.models import (
   ProbeResult,
 )
 from bellhop.pipeline.playlist import write_report
-from bellhop.pipeline.providers import (
-  LineupProvider,
-  SchedulesDirectLineupProvider,
-)
+from bellhop.pipeline.providers import LineupProvider
 from bellhop.pipeline.validator import ProgressCallback, StreamValidator
 from bellhop.pipeline.xtream_exporter import (
+  StagedXtreamExport,
   XtreamExportResult,
-  export_xtream_playlist_and_guide,
+  stage_xtream_playlist_and_guide,
 )
 from bellhop.xtream.client import fetch_xtream_account_info
 
@@ -83,37 +104,23 @@ ALL_PHASES: tuple[str, ...] = (
 PHASE_ALIASES: dict[str, tuple[str, ...]] = {
   "1": ("lineup",),
   "lineup": ("lineup",),
-  "retrieve-lineup": ("lineup",),
-  "retrieve_lineup": ("lineup",),
   "2": ("catalog",),
   "catalog": ("catalog",),
   "fetch": ("catalog",),
-  "fetch-catalog": ("catalog",),
-  "fetch_catalog": ("catalog",),
   "3": ("match",),
   "match": ("match",),
-  "rough-match": ("match",),
-  "rough_match": ("match",),
   "4": ("validate",),
   "validate": ("validate",),
   "validation": ("validate",),
-  "validate-candidates": ("validate",),
-  "validate_candidates": ("validate",),
   "5": ("export",),
-  "6": ("export",),
   "export": ("export",),
-  "outputs": ("export",),
   "xtream": ("export",),
   "epg": ("export",),
-  "export-xtream": ("export",),
-  "export_xtream": ("export",),
-  "m3u8": ("export",),
-  "playlist": ("export",),
-  "generate": ("export",),
   "all": ALL_PHASES,
 }
 
-REFRESH_TARGETS = frozenset({"lineup", "catalog", "epg", "all"})
+REFRESH_TARGETS = frozenset({"lineup", "catalog", "logos", "epg", "all"})
+_DEFAULT_REFRESH_SET = frozenset({"lineup", "catalog", "logos", "epg"})
 
 
 class PipelineConfigError(ValueError):
@@ -147,24 +154,25 @@ def parse_phase_tokens(
 def parse_refresh_targets(
   raw_values: list[str] | tuple[str, ...] | None,
 ) -> set[str]:
-  """Parse `--force-refresh` target tokens into {'lineup', 'catalog', 'epg'}."""
+  """Parse `--force-refresh` targets into valid refresh stage names."""
   if raw_values is None:
     return set()
   if len(raw_values) == 0:
-    return {"lineup", "catalog", "epg"}
+    return set(_DEFAULT_REFRESH_SET)
 
   targets: set[str] = set()
   for item in raw_values:
     for tok in item.split(","):
       cleaned = tok.strip().lower()
       if not cleaned or cleaned == "all":
-        return {"lineup", "catalog", "epg"}
+        return set(_DEFAULT_REFRESH_SET)
       if cleaned not in REFRESH_TARGETS:
         raise PipelineConfigError(
-          f"Unknown refresh target {tok!r}. Expected: lineup, catalog, epg, or all."
+          f"Unknown refresh target {tok!r}. "
+          "Expected: lineup, catalog, logos, epg, or all."
         )
       targets.add(cleaned)
-  return targets or {"lineup", "catalog", "epg"}
+  return targets or set(_DEFAULT_REFRESH_SET)
 
 
 def resolve_active_phases(
@@ -172,15 +180,22 @@ def resolve_active_phases(
   *,
   include_phases: list[str] | None = None,
   skip_phases: list[str] | None = None,
+  force_validate: bool = False,
 ) -> tuple[list[str], list[str]]:
   """Return `(active_phases, skipped_phases)` in canonical pipeline order."""
   skipped_req = set(parse_phase_tokens(skip_phases))
+  if force_validate and "validate" in skipped_req:
+    raise PipelineConfigError(
+      "Cannot combine `--validate` with `--skip validate`."
+    )
 
   if include_phases:
     base = parse_phase_tokens(include_phases)
+    if force_validate and "validate" not in base:
+      base = [p for p in ALL_PHASES if p in {*base, "validate"}]
   else:
     base = ["lineup", "catalog", "match"]
-    if config.validation.enabled:
+    if config.validation.enabled or force_validate:
       base.append("validate")
     base.append("export")
 
@@ -199,6 +214,9 @@ class PipelineRunOptions:
   force_refresh: set[str] = field(default_factory=set)
   reprobe_all: bool = False
   reset_mapping: bool = False
+  validate: bool = False
+  acquire_lock: bool = True
+  notify_serve: bool = True
 
 
 @dataclass(slots=True)
@@ -239,10 +257,12 @@ class PipelineRunResult:
   validation_skipped_reason: str | None = None
   report_path: Path | None = None
   xtream_result: XtreamExportResult | None = None
+  logo_sync_stats: LogoSyncStats | None = None
   epg_sync_status: EpgStatusDict | None = None
   lineup_runs: dict[str, LineupRunItem] = field(default_factory=dict)
   config_warnings: tuple[str, ...] = ()
   rule_diagnostics: tuple[RuleDiagnostic, ...] = ()
+  ipc_reload_ack: IpcReloadAck | None = None
 
 
 def _lineup_mapping_summary(
@@ -360,6 +380,119 @@ def _probe_redact_secret(config: AppConfig) -> str:
   return ""
 
 
+def _emit_progress(
+  on_progress: PipelineProgressCallback | None,
+  *,
+  stage: str,
+  message: str,
+  completed: int | None = None,
+  total: int | None = None,
+  detail: str = "",
+  finished: bool = False,
+) -> None:
+  if on_progress is not None:
+    on_progress(
+      PipelineProgressEvent(
+        stage=stage,
+        message=message,
+        completed=completed,
+        total=total,
+        detail=detail,
+        finished=finished,
+      )
+    )
+
+
+def _load_iptv_logos_by_channel(
+  store: IptvOrgStore | None,
+) -> dict[str, tuple[LogoInfo, ...]]:
+  active_store = store or IptvOrgStore()
+  if not active_store.has_dataset("logos"):
+    return {}
+  manifest_path = active_store.data_dir / "manifest.json"
+  manifest = active_store.load_manifest() if manifest_path.is_file() else None
+  by_cid: dict[str, list[LogoInfo]] = {}
+  for row in active_store.load_dataset("logos", manifest=manifest):
+    cid = str(row.get("channel") or "").strip()
+    url = str(row.get("url") or "").strip()
+    if not cid or not url:
+      continue
+    by_cid.setdefault(cid, []).append(
+      LogoInfo(
+        channel=cid,
+        feed=str(row.get("feed") or "").strip() or None,
+        in_use=bool(row.get("in_use", True)),
+        tags=tuple(str(t) for t in (row.get("tags") or ())),
+        width=int(row.get("width") or 0),
+        height=int(row.get("height") or 0),
+        fmt=str(row.get("format") or row.get("fmt") or "").strip().upper(),
+        url=url,
+      )
+    )
+  return {cid: tuple(items) for cid, items in by_cid.items()}
+
+
+def _collect_logo_candidates_for_lineups(
+  lineup_keys: Sequence[str],
+  raw_results: Mapping[str, LineupRetrievalResult],
+  items: Mapping[str, LineupRunItem],
+  *,
+  matcher: ThreeBandMatcher | None,
+  sa_entries: Mapping[str, SideACacheEntry],
+  iptv_store: IptvOrgStore | None,
+) -> dict[str, tuple[LogoCandidate, ...]]:
+  logos_by_cid = (
+    {} if matcher is not None else _load_iptv_logos_by_channel(iptv_store)
+  )
+  station_candidates: dict[str, tuple[LogoCandidate, ...]] = {}
+  for key in lineup_keys:
+    raw_stations = raw_results[key].raw_lineup.raw_payload.get("stations")
+    raw_st_by_sid: dict[str, Mapping[str, Any]] = {
+      str(st.get("stationID") or "").strip(): st
+      for st in (raw_stations if isinstance(raw_stations, list) else ())
+      if isinstance(st, Mapping)
+    }
+    for mapped in items[key].mappings:
+      if mapped.selected is None:
+        continue
+      ch = mapped.channel
+      st_key = ch.gracenote_station_id or ch.channel_id
+      if not st_key:
+        continue
+      st_dict = raw_st_by_sid.get(ch.gracenote_station_id or "")
+      sa_entry = (
+        sa_entries.get(ch.gracenote_station_id)
+        if ch.gracenote_station_id
+        else None
+      )
+      matched_fid = (
+        sa_entry.feed_id
+        if (sa_entry is not None and sa_entry.status == "matched")
+        else None
+      )
+      if ch.tvg_id:
+        iptv_logos: Sequence[LogoInfo] = (
+          matcher.logos_for_channel(ch.tvg_id, matched_fid)
+          if matcher is not None
+          else filter_iptv_org_logos(
+            logos_by_cid.get(ch.tvg_id, ()), matched_fid
+          )
+        )
+      else:
+        iptv_logos = ()
+      cands = collect_station_logo_candidates(
+        st_dict,
+        iptv_logos,
+        matched_fid,
+        fallback_stream_icon=mapped.selected.stream.stream_icon or "",
+      )
+      existing = station_candidates.get(st_key)
+      station_candidates[st_key] = (
+        cands if existing is None else merge_logo_candidates(existing, cands)
+      )
+  return station_candidates
+
+
 class PipelineRunner:
   """Executes selected pipeline phases against an `AppConfig`."""
 
@@ -370,180 +503,285 @@ class PipelineRunner:
     validator: StreamValidator | None = None,
     sd_provider: LineupProvider | None = None,
     iptv_org_store: IptvOrgStore | None = None,
+    logo_session_factory: ClientSessionFactory | None = None,
+    logo_service: LogoCacheService | None = None,
   ) -> None:
     self.config = config
     self._custom_validator = validator
     self._sd_provider = sd_provider
     self._iptv_org_store = iptv_org_store
+    self._logo_session_factory = logo_session_factory
+    self._logo_service = logo_service
 
-  async def run(
+  def _run_side_a_and_project(
     self,
-    options: PipelineRunOptions | None = None,
+    lineup_keys: Sequence[str],
+    raw_results: dict[str, LineupRetrievalResult],
+    items: dict[str, LineupRunItem],
     *,
-    on_validation_progress: ProgressCallback | None = None,
+    reset_mapping: bool,
+    dry_run: bool,
+    strict_check: bool = False,
     on_progress: PipelineProgressCallback | None = None,
-  ) -> PipelineRunResult:
-    opts = options or PipelineRunOptions()
-    active_phases, skipped_phases = resolve_active_phases(
-      self.config,
-      include_phases=opts.phases or None,
-      skip_phases=opts.skip_phases or None,
+  ) -> tuple[
+    ThreeBandMatcher,
+    SideACacheDocument,
+    bool,
+    list[CableLineup],
+    tuple[RuleDiagnostic, ...],
+  ]:
+    matcher = ThreeBandMatcher.from_store(self._iptv_org_store)
+    sd_ov_paths = _collect_sd_override_paths(self.config, lineup_keys)
+    side_a_doc, side_a_recomputed = run_side_a_cached(
+      [raw_results[k].raw_lineup for k in lineup_keys],
+      matcher=matcher,
+      cache_path=self.config.resolve_path(self.config.side_a_cache_path()),
+      sd_override_paths=sd_ov_paths,
+      force_recompute=reset_mapping,
+      dry_run=dry_run,
+      on_progress=on_progress,
     )
-
-    t0 = time.perf_counter()
-    started_iso = datetime.now(timezone.utc).isoformat()
-
-    lineup_keys = list(self.config.lineups.keys()) or ["default"]
-    default_key = (
-      self.config.default_lineup
-      if self.config.default_lineup in lineup_keys
-      else lineup_keys[0]
-    )
-    global_mpath = self.config.mapping_path_for()
-    items: dict[str, LineupRunItem] = {
-      k: LineupRunItem(
-        key=k,
-        label=(
-          self.config.lineups[k].label if k in self.config.lineups else ""
-        ),
-        mapping_path=global_mpath,
+    warnings = tuple(side_a_doc.diagnostics.warnings)
+    for diag in warnings:
+      logger.warning(
+        "%s rule diagnostic [%s]: %s", diag.source, diag.kind, diag.message
       )
-      for k in lineup_keys
-    }
+    if strict_check and self.config.strict and warnings:
+      raise MatcherStrictError(warnings)
 
-    catalog_res: CatalogFetchResult | None = None
-    probed_unique = 0
-    would_probe_slots = 0
-    validation_skipped_reason: str | None = None
-    epg_sync_status: EpgStatusDict | None = None
-
-    needs_lineup = bool(
-      set(active_phases) & {"lineup", "match", "validate", "export"}
-    )
-    needs_catalog = bool(set(active_phases) & {"catalog", "match", "validate"})
-
-    raw_results: dict[str, LineupRetrievalResult] = {}
-    rule_diagnostics: tuple[RuleDiagnostic, ...] = ()
-
-    # Phase (1): Raw Schedules Direct Lineup Retrieval
-    if needs_lineup:
-      force_lu = ("lineup" in active_phases) and (
-        "lineup" in opts.force_refresh
-      )
-      cache_dir = self.config.resolve_path(self.config.cache_dir)
-      lu_configs = [self.config.for_lineup(k).lineup for k in lineup_keys]
-      sd_cfg = next(
-        (
-          lu.schedules_direct
-          for lu in lu_configs
-          if lu.schedules_direct.username.strip()
-        ),
-        self.config.lineup.schedules_direct,
-      )
-      sd_auto_add = any(
-        lu.schedules_direct.auto_add_lineup for lu in lu_configs
-      )
-      shared_sd: LineupProvider = (
-        self._sd_provider
-        if self._sd_provider is not None
-        else SchedulesDirectLineupProvider(
-          username=sd_cfg.username,
-          password=sd_cfg.password,
-          base_url=DEFAULT_SD_BASE_URL,
-          token_cache_path=cache_dir / "sd_token.json",
-          auto_add_lineup=sd_auto_add,
-        )
-      )
-
-      if on_progress is not None:
-        on_progress(
-          PipelineProgressEvent(
-            stage="lineup",
-            message="Retrieving lineups",
-            completed=0,
-            total=len(lineup_keys),
-            detail="preparing",
-          )
-        )
-
-      for idx, key in enumerate(lineup_keys):
-        lu_cfg = self.config.for_lineup(key)
-        if on_progress is not None:
-          lu_lbl = lu_cfg.lineup.label or key
-          on_progress(
-            PipelineProgressEvent(
-              stage="lineup",
-              message="Retrieving lineups",
-              completed=idx,
-              total=len(lineup_keys),
-              detail=f"{lu_lbl} ({lu_cfg.lineup.lineup_id})",
-            )
-          )
-        lu_res = await retrieve_raw_lineup(
-          lu_cfg,
-          force_refresh=force_lu,
-          dry_run=opts.dry_run,
-          provider=shared_sd,
-          on_progress=on_progress,
-        )
-        raw_results[key] = lu_res
-        if "lineup" in active_phases:
-          items[key].lineup_result = lu_res
-
-      if on_progress is not None:
-        on_progress(
-          PipelineProgressEvent(
-            stage="lineup",
-            message="Retrieving lineups",
-            completed=len(lineup_keys),
-            total=len(lineup_keys),
-            detail=f"{len(lineup_keys)} lineup(s) ready",
-            finished=True,
-          )
-        )
-
-    # Phase (2): IPTV Catalog Fetch (fetched once across all lineups)
-    if needs_catalog:
-      force_cat = ("catalog" in active_phases) and (
-        "catalog" in opts.force_refresh
-      )
-      if on_progress is not None:
-        on_progress(
-          PipelineProgressEvent(
-            stage="catalog",
-            message="Fetching IPTV catalog",
-            detail="player_api.php",
-          )
-        )
-      catalog_res = await fetch_daily_iptv_catalog(
-        self.config,
-        force_refresh=force_cat,
-        dry_run=opts.dry_run,
-      )
-      if on_progress is not None:
-        src_note = "cached" if catalog_res.from_cache else "live"
-        on_progress(
-          PipelineProgressEvent(
-            stage="catalog",
-            message="Fetching IPTV catalog",
-            completed=1,
-            total=1,
-            detail=f"{len(catalog_res.catalog.streams):,} streams ({src_note})",
-            finished=True,
-          )
-        )
-
-    # Phase (3): Two-Sided Matching, Lineup Projection & Global Mapping Join
-    probes_path = self.config.resolve_path(self.config.stream_probes_path())
-    shared_probes: dict[int, ProbeResult] = load_stream_probe_cache(probes_path)
-    default_lu_id = (
-      raw_results[default_key].raw_lineup.lineup_id
-      if default_key in raw_results
-      else self.config.lineup.lineup_id
-    )
-    global_doc: MappingDocument | None = None
     all_lineups: list[CableLineup] = []
+    for key in lineup_keys:
+      lu_res = raw_results[key]
+      filtered = _project_and_filter_lineup(
+        lu_res,
+        self.config.for_lineup(key),
+        side_a=side_a_doc,
+        matcher=matcher,
+        reset_mapping=reset_mapping,
+        dry_run=dry_run,
+        on_progress=on_progress,
+      )
+      items[key].lineup = filtered
+      lu_res.lineup = filtered
+      all_lineups.append(filtered)
+    return matcher, side_a_doc, side_a_recomputed, all_lineups, warnings
 
+  async def _sync_and_apply_logos(
+    self,
+    lineup_keys: Sequence[str],
+    raw_results: Mapping[str, LineupRetrievalResult],
+    items: Mapping[str, LineupRunItem],
+    *,
+    matcher: ThreeBandMatcher | None,
+    side_a_doc: SideACacheDocument | None,
+    force_refresh: bool,
+    dry_run: bool,
+    prune: bool = False,
+    on_progress: PipelineProgressCallback | None = None,
+  ) -> tuple[LogoSyncStats | None, LogoCacheService | None]:
+    if side_a_doc is not None:
+      sa_entries: Mapping[str, SideACacheEntry] = side_a_doc.entries
+    else:
+      sa_cache = load_side_a_cache(
+        self.config.resolve_path(self.config.side_a_cache_path())
+      )
+      sa_entries = sa_cache.entries if sa_cache is not None else {}
+
+    station_candidates = _collect_logo_candidates_for_lineups(
+      lineup_keys,
+      raw_results,
+      items,
+      matcher=matcher,
+      sa_entries=sa_entries,
+      iptv_store=self._iptv_org_store,
+    )
+
+    if not station_candidates:
+      return None, None
+
+    logo_cfg = self.config.logos
+    active_svc = self._logo_service or LogoCacheService(
+      self.config.logos_dir(),
+      config=LogoSyncConfig(
+        enabled=logo_cfg.enabled,
+        refresh_days=logo_cfg.refresh_days,
+        retry_failed_hours=logo_cfg.retry_failed_hours,
+        concurrency=logo_cfg.concurrency,
+        per_host_concurrency=logo_cfg.per_host_concurrency,
+        timeout_sec=logo_cfg.timeout_sec,
+        max_dimension=logo_cfg.max_dimension,
+        svg_rasterize=logo_cfg.svg_rasterize,
+      ),
+      session_factory=self._logo_session_factory,
+    )
+
+    if logo_cfg.enabled:
+      _emit_progress(
+        on_progress,
+        stage="logos",
+        message="Syncing station logos",
+        completed=0,
+        total=len(station_candidates),
+        detail=f"{len(station_candidates)} stations",
+      )
+
+    def _on_logo_progress(done: int, total: int, _url: str) -> None:
+      _emit_progress(
+        on_progress,
+        stage="logos",
+        message="Syncing station logos",
+        completed=done,
+        total=total,
+        detail=f"{done}/{total} logo assets",
+      )
+
+    pairs, stats = await active_svc.sync_stations(
+      station_candidates,
+      force_refresh=force_refresh,
+      dry_run=dry_run,
+      prune=prune,
+      allow_private_origins=extract_explicit_private_origins(
+        [self.config.xtream.server_url]
+      ),
+      schedule_window=self.config.schedule_window(),
+      on_progress=_on_logo_progress if on_progress is not None else None,
+    )
+
+    for key in lineup_keys:
+      for mapped in items[key].mappings:
+        if mapped.selected is None:
+          continue
+        ch = mapped.channel
+        st_key = ch.gracenote_station_id or ch.channel_id
+        pair = pairs.get(st_key)
+        if pair is None:
+          continue
+        ch.logo = pair.dark_url or None
+        ch.logo_light = pair.light_url or pair.dark_url or None
+
+    if logo_cfg.enabled:
+      _emit_progress(
+        on_progress,
+        stage="logos",
+        message="Syncing station logos",
+        completed=stats.urls_considered,
+        total=stats.urls_considered,
+        detail=(
+          f"{stats.stations_with_local_logo}/{stats.stations_total} cached "
+          f"(new={stats.downloaded} reuse={stats.cache_hits})"
+        ),
+        finished=True,
+      )
+    return stats, active_svc
+
+  async def _run_phase_lineups(
+    self,
+    lineup_keys: Sequence[str],
+    items: Mapping[str, LineupRunItem],
+    active_phases: Sequence[str],
+    opts: PipelineRunOptions,
+    on_progress: PipelineProgressCallback | None,
+  ) -> dict[str, LineupRetrievalResult]:
+    force_lu = ("lineup" in active_phases) and ("lineup" in opts.force_refresh)
+    shared_sd: LineupProvider = (
+      self._sd_provider
+      if self._sd_provider is not None
+      else build_default_provider(self.config, lineup_keys)
+    )
+    _emit_progress(
+      on_progress,
+      stage="lineup",
+      message="Retrieving lineups",
+      completed=0,
+      total=len(lineup_keys),
+      detail="preparing",
+    )
+    raw_results: dict[str, LineupRetrievalResult] = {}
+    for idx, key in enumerate(lineup_keys):
+      lu_cfg = self.config.for_lineup(key)
+      lu_lbl = lu_cfg.lineup.label or key
+      _emit_progress(
+        on_progress,
+        stage="lineup",
+        message="Retrieving lineups",
+        completed=idx,
+        total=len(lineup_keys),
+        detail=f"{lu_lbl} ({lu_cfg.lineup.lineup_id})",
+      )
+      lu_res = await retrieve_raw_lineup(
+        lu_cfg,
+        force_refresh=force_lu,
+        dry_run=opts.dry_run,
+        provider=shared_sd,
+      )
+      raw_results[key] = lu_res
+      if "lineup" in active_phases:
+        items[key].lineup_result = lu_res
+    _emit_progress(
+      on_progress,
+      stage="lineup",
+      message="Retrieving lineups",
+      completed=len(lineup_keys),
+      total=len(lineup_keys),
+      detail=f"{len(lineup_keys)} lineup(s) ready",
+      finished=True,
+    )
+    return raw_results
+
+  async def _run_phase_catalog(
+    self,
+    active_phases: Sequence[str],
+    opts: PipelineRunOptions,
+    on_progress: PipelineProgressCallback | None,
+  ) -> CatalogFetchResult:
+    force_cat = ("catalog" in active_phases) and (
+      "catalog" in opts.force_refresh
+    )
+    _emit_progress(
+      on_progress,
+      stage="catalog",
+      message="Fetching IPTV catalog",
+      detail="player_api.php",
+    )
+    catalog_res = await fetch_daily_iptv_catalog(
+      self.config,
+      force_refresh=force_cat,
+      dry_run=opts.dry_run,
+    )
+    src_note = "cached" if catalog_res.from_cache else "live"
+    _emit_progress(
+      on_progress,
+      stage="catalog",
+      message="Fetching IPTV catalog",
+      completed=1,
+      total=1,
+      detail=f"{len(catalog_res.catalog.streams):,} streams ({src_note})",
+      finished=True,
+    )
+    return catalog_res
+
+  def _run_phase_match(
+    self,
+    lineup_keys: Sequence[str],
+    default_lu_id: str,
+    global_mpath: Path,
+    probes_path: Path,
+    shared_probes: dict[int, ProbeResult],
+    raw_results: dict[str, LineupRetrievalResult],
+    items: dict[str, LineupRunItem],
+    catalog_res: CatalogFetchResult | None,
+    active_phases: Sequence[str],
+    needs_lineup: bool,
+    opts: PipelineRunOptions,
+    on_progress: PipelineProgressCallback | None,
+  ) -> tuple[
+    MappingDocument | None,
+    list[CableLineup],
+    ThreeBandMatcher | None,
+    SideACacheDocument | None,
+    tuple[RuleDiagnostic, ...],
+  ]:
+    all_lineups: list[CableLineup] = []
     if "match" in active_phases:
       assert catalog_res is not None
       shared_validation: dict[int, tuple[str, ProbeResult | None]] = (
@@ -570,14 +808,17 @@ class PipelineRunner:
           if val[1] is not None and (not opts.reprobe_all or val[0] == "valid"):
             shared_probes.setdefault(sid, val[1])
 
-      matcher = ThreeBandMatcher.from_store(self._iptv_org_store)
-      sd_ov_paths = _collect_sd_override_paths(self.config, lineup_keys)
-      side_a_doc, side_a_recomputed = run_side_a_cached(
-        [raw_results[k].raw_lineup for k in lineup_keys],
-        matcher=matcher,
-        cache_path=self.config.resolve_path(self.config.side_a_cache_path()),
-        sd_override_paths=sd_ov_paths,
-        force_recompute=opts.reset_mapping,
+      (
+        matcher_obj,
+        side_a_obj,
+        side_a_recomputed,
+        all_lineups,
+        sa_warnings,
+      ) = self._run_side_a_and_project(
+        lineup_keys,
+        raw_results,
+        items,
+        reset_mapping=opts.reset_mapping,
         dry_run=opts.dry_run,
         on_progress=on_progress,
       )
@@ -593,7 +834,7 @@ class PipelineRunner:
       )
       side_b_doc, side_b_recomputed = run_side_b_cached(
         catalog_res.catalog.streams,
-        matcher=matcher,
+        matcher=matcher_obj,
         cache_path=self.config.resolve_path(self.config.side_b_cache_path()),
         preprocess_file=prep_file,
         overrides_file=prov_ov_file,
@@ -602,40 +843,26 @@ class PipelineRunner:
         on_progress=on_progress,
       )
 
-      rule_diagnostics = (
-        *side_a_doc.diagnostics.warnings,
-        *side_b_doc.diagnostics.warnings,
-      )
-      for diag in rule_diagnostics:
+      sb_warnings = tuple(side_b_doc.diagnostics.warnings)
+      for diag in sb_warnings:
         logger.warning(
           "%s rule diagnostic [%s]: %s", diag.source, diag.kind, diag.message
         )
+      rule_diagnostics: tuple[RuleDiagnostic, ...] = (
+        *sa_warnings,
+        *sb_warnings,
+      )
       if self.config.strict and rule_diagnostics:
         raise MatcherStrictError(rule_diagnostics)
-
-      for key in lineup_keys:
-        lu_res = raw_results[key]
-        filtered = _project_and_filter_lineup(
-          lu_res,
-          self.config.for_lineup(key),
-          side_a=side_a_doc,
-          matcher=matcher,
-          reset_mapping=opts.reset_mapping,
-          dry_run=opts.dry_run,
-          on_progress=on_progress,
-        )
-        items[key].lineup = filtered
-        lu_res.lineup = filtered
-        all_lineups.append(filtered)
 
       global_doc = reconcile_two_sided_mapping(
         existing_doc,
         all_lineups,
         catalog_res.catalog,
         self.config,
-        side_a=side_a_doc,
+        side_a=side_a_obj,
         side_b=side_b_doc,
-        matcher=matcher,
+        matcher=matcher_obj,
         side_a_recomputed=side_a_recomputed,
         side_b_recomputed=side_b_recomputed,
         shared_validation=shared_validation,
@@ -663,239 +890,256 @@ class PipelineRunner:
       for key in lineup_keys:
         items[key].mapping_doc = global_doc
         items[key].mapping_saved = saved_flag
-    else:
-      if needs_lineup:
-        needs_proj = bool(set(active_phases) & {"validate", "export"}) and any(
-          raw_results[k].lineup is None for k in lineup_keys
+      return global_doc, all_lineups, matcher_obj, side_a_obj, rule_diagnostics
+
+    opt_matcher: ThreeBandMatcher | None = None
+    opt_side_a: SideACacheDocument | None = None
+    opt_diags: tuple[RuleDiagnostic, ...] = ()
+    if needs_lineup:
+      needs_proj = bool(set(active_phases) & {"validate", "export"}) and any(
+        raw_results[k].lineup is None for k in lineup_keys
+      )
+      if needs_proj:
+        (
+          opt_matcher,
+          opt_side_a,
+          _sa_recomp,
+          all_lineups,
+          opt_diags,
+        ) = self._run_side_a_and_project(
+          lineup_keys,
+          raw_results,
+          items,
+          reset_mapping=opts.reset_mapping,
+          dry_run=opts.dry_run,
+          strict_check=True,
+          on_progress=on_progress,
         )
-        if needs_proj:
-          matcher = ThreeBandMatcher.from_store(self._iptv_org_store)
-          sd_ov_paths = _collect_sd_override_paths(self.config, lineup_keys)
-          side_a_doc, _recomp = run_side_a_cached(
-            [raw_results[k].raw_lineup for k in lineup_keys],
-            matcher=matcher,
-            cache_path=self.config.resolve_path(
-              self.config.side_a_cache_path()
-            ),
-            sd_override_paths=sd_ov_paths,
-            force_recompute=opts.reset_mapping,
-            dry_run=opts.dry_run,
-            on_progress=on_progress,
-          )
-          rule_diagnostics = tuple(side_a_doc.diagnostics.warnings)
-          for diag in rule_diagnostics:
-            logger.warning(
-              "%s rule diagnostic [%s]: %s",
-              diag.source,
-              diag.kind,
-              diag.message,
-            )
-          if self.config.strict and rule_diagnostics:
-            raise MatcherStrictError(rule_diagnostics)
-          for key in lineup_keys:
-            lu_res = raw_results[key]
-            filtered = _project_and_filter_lineup(
-              lu_res,
-              self.config.for_lineup(key),
-              side_a=side_a_doc,
-              matcher=matcher,
-              reset_mapping=opts.reset_mapping,
-              dry_run=opts.dry_run,
-              on_progress=on_progress,
+      else:
+        for key in lineup_keys:
+          lu_res = raw_results[key]
+          if lu_res.lineup is not None:
+            lu_cfg = self.config.for_lineup(key)
+            filtered = apply_lineup_filters(
+              lu_res.lineup,
+              excluded_channels=lu_cfg.lineup.excluded_channels,
+              exclude_audio=lu_cfg.lineup.exclude_audio,
             )
             items[key].lineup = filtered
             lu_res.lineup = filtered
             all_lineups.append(filtered)
-        else:
-          for key in lineup_keys:
-            lu_res = raw_results[key]
-            if lu_res.lineup is not None:
-              lu_cfg = self.config.for_lineup(key)
-              filtered = apply_lineup_filters(
-                lu_res.lineup,
-                excluded_channels=lu_cfg.lineup.excluded_channels,
-                exclude_audio=lu_cfg.lineup.exclude_audio,
-              )
-              items[key].lineup = filtered
-              lu_res.lineup = filtered
-              all_lineups.append(filtered)
 
-      if set(active_phases) & {"validate", "export"}:
-        if global_mpath.is_file():
-          global_doc = load_mapping_document(
-            global_mpath, lineup_id=default_lu_id
-          )
-        else:
-          raise FileNotFoundError(
-            f"Channel mapping state file not found at {global_mpath}. "
-            f"Run the `match` phase (or a full `bellhop run`) first."
-          )
-        for key in lineup_keys:
-          items[key].mapping_doc = global_doc
-
-    # Phase (4): Candidate-Only Stream Validation across unique global channels
-    if "validate" in active_phases:
-      assert global_doc is not None
-      only_changed = (
-        False if opts.reprobe_all else self.config.validation.only_changed
-      )
-      for sl in global_doc.channels.values():
-        if not sl.candidates:
-          continue
-        pref_cand = (
-          next(
-            (c for c in sl.candidates if c.stream_id == sl.preferred_stream_id),
-            None,
-          )
-          if sl.preferred_stream_id is not None
-          else None
+    global_doc_loaded: MappingDocument | None = None
+    if set(active_phases) & {"validate", "export"}:
+      if not global_mpath.is_file():
+        raise FileNotFoundError(
+          f"Channel mapping state file not found at {global_mpath}. "
+          f"Run the `match` phase (or a full `bellhop run`) first."
         )
-        if (
-          only_changed
-          and sl.preferred_source in {"validated", "pinned"}
-          and sl.change_status in {"unchanged", "candidates_updated"}
-          and pref_cand is not None
-          and pref_cand.validation_status != "unvalidated"
-        ):
-          continue
-        would_probe_slots += 1
+      global_doc_loaded = load_mapping_document(
+        global_mpath, lineup_id=default_lu_id
+      )
+      for key in lineup_keys:
+        items[key].mapping_doc = global_doc_loaded
+    return (
+      global_doc_loaded,
+      all_lineups,
+      opt_matcher,
+      opt_side_a,
+      opt_diags,
+    )
 
-      if not opts.dry_run:
-        account = catalog_res.catalog.account if catalog_res else None
-        xt = self.config.xtream
-        pipe_acct = self.config.pipeline_account
-        if (
-          self._custom_validator is None
-          and xt.seed_json is None
-          and bool(
-            xt.server_url
-            and pipe_acct is not None
-            and pipe_acct.upstream_username
-            and pipe_acct.upstream_password
-          )
-          and (catalog_res is None or catalog_res.from_cache)
-        ):
-          account = await fetch_xtream_account_info(
-            self.config, account=pipe_acct
-          )
-        if account is not None and account.status.strip().lower() not in {
-          "active",
-          "unknown",
-          "",
-        }:
-          validation_skipped_reason = (
-            f"Xtream account status is {account.status!r}"
-          )
-          active_phases = [p for p in active_phases if p != "validate"]
-          if "validate" not in skipped_phases:
-            skipped_phases = [*skipped_phases, "validate"]
-        elif would_probe_slots > 0:
-          active_validator = self._custom_validator or StreamValidator(
-            self.config, account
-          )
-          if not opts.reprobe_all:
-            for sid, pr in shared_probes.items():
-              active_validator._probe_cache.setdefault(sid, pr)
-          initial_cached_sids = set(active_validator._probe_cache)
+  async def _run_phase_validate(
+    self,
+    global_doc: MappingDocument,
+    all_lineups: list[CableLineup],
+    catalog_res: CatalogFetchResult | None,
+    shared_probes: dict[int, ProbeResult],
+    global_mpath: Path,
+    probes_path: Path,
+    lineup_keys: Sequence[str],
+    items: Mapping[str, LineupRunItem],
+    active_phases: list[str],
+    skipped_phases: list[str],
+    opts: PipelineRunOptions,
+    on_validation_progress: ProgressCallback | None,
+    on_progress: PipelineProgressCallback | None,
+  ) -> tuple[int, int, str | None, list[str], list[str]]:
+    only_changed = (
+      False if opts.reprobe_all else self.config.validation.only_changed
+    )
+    would_probe_slots = sum(
+      1
+      for sl in global_doc.channels.values()
+      if sl.needs_validation(only_changed=only_changed)
+    )
+    if opts.dry_run:
+      return 0, would_probe_slots, None, active_phases, skipped_phases
 
-          await validate_mapping_candidates(
-            global_doc,
-            all_lineups,
-            self.config,
-            account=account,
-            only_changed=only_changed,
-            on_channel_done=on_validation_progress,
-            on_progress=on_progress,
-            validator=active_validator,
-            checkpoint_path=global_mpath,
-          )
-          save_mapping_document(global_doc, global_mpath)
-          for key in lineup_keys:
-            items[key].mapping_saved = True
-          shared_probes.update(extract_probes_from_mapping(global_doc))
+    account = catalog_res.catalog.account if catalog_res else None
+    xt = self.config.xtream
+    pipe_acct = self.config.pipeline_account
+    if (
+      self._custom_validator is None
+      and xt.seed_json is None
+      and bool(
+        xt.server_url
+        and pipe_acct is not None
+        and pipe_acct.upstream_username
+        and pipe_acct.upstream_password
+      )
+      and (catalog_res is None or catalog_res.from_cache)
+    ):
+      account = await fetch_xtream_account_info(self.config, account=pipe_acct)
 
-          probed_unique = len(
-            set(active_validator._probe_cache) - initial_cached_sids
-          )
-          shared_probes.update(active_validator._probe_cache)
-          if shared_probes or self.config.is_multi_lineup_layout:
-            save_stream_probe_cache(
-              shared_probes,
-              probes_path,
-              redact_secret=_probe_redact_secret(self.config),
-            )
-        elif on_progress is not None:
-          on_progress(
-            PipelineProgressEvent(
-              stage="validate",
-              message="Validating streams",
-              completed=0,
-              total=0,
-              detail="all channels already validated",
-              finished=True,
-            )
-          )
+    if account is not None and account.status.strip().lower() not in {
+      "active",
+      "unknown",
+      "",
+    }:
+      reason = f"Xtream account status is {account.status!r}"
+      new_active = [p for p in active_phases if p != "validate"]
+      new_skipped = (
+        skipped_phases
+        if "validate" in skipped_phases
+        else [*skipped_phases, "validate"]
+      )
+      return 0, would_probe_slots, reason, new_active, new_skipped
 
-    for key in lineup_keys:
-      item = items[key]
-      if item.mapping_doc is not None and item.lineup is not None:
-        item.mappings = mapping_document_to_mapped_channels(
-          item.mapping_doc, item.lineup
+    probed_unique = 0
+    if would_probe_slots > 0:
+      active_validator = self._custom_validator or StreamValidator(
+        self.config, account
+      )
+      if not opts.reprobe_all:
+        for sid, pr in shared_probes.items():
+          active_validator._probe_cache.setdefault(sid, pr)
+      initial_cached_sids = set(active_validator._probe_cache)
+
+      await validate_mapping_candidates(
+        global_doc,
+        all_lineups,
+        self.config,
+        account=account,
+        only_changed=only_changed,
+        on_channel_done=on_validation_progress,
+        on_progress=on_progress,
+        validator=active_validator,
+        checkpoint_path=global_mpath,
+      )
+      save_mapping_document(global_doc, global_mpath)
+      for key in lineup_keys:
+        items[key].mapping_saved = True
+      shared_probes.update(extract_probes_from_mapping(global_doc))
+      probed_unique = len(
+        set(active_validator._probe_cache) - initial_cached_sids
+      )
+      shared_probes.update(active_validator._probe_cache)
+      if shared_probes or self.config.is_multi_lineup_layout:
+        save_stream_probe_cache(
+          shared_probes,
+          probes_path,
+          redact_secret=_probe_redact_secret(self.config),
         )
+    else:
+      _emit_progress(
+        on_progress,
+        stage="validate",
+        message="Validating streams",
+        completed=0,
+        total=0,
+        detail="all channels already validated",
+        finished=True,
+      )
+    return probed_unique, would_probe_slots, None, active_phases, skipped_phases
 
-    # Phase (5): Per-Lineup Reports & Xtream Bundles + Shared SQLite EPG Sync
-    if "export" in active_phases and not opts.dry_run:
-      raw_fallback = (
-        len(catalog_res.catalog.streams) if catalog_res is not None else 0
+  async def _sync_sqlite_epg_for_staged_exports(
+    self,
+    staged_exports: Mapping[str, StagedXtreamExport],
+    *,
+    default_key: str,
+    explicit_epg: bool,
+  ) -> EpgStatusDict:
+    static_store = build_static_guide_store_from_bundles(
+      {k: s.bundle_dict for k, s in staged_exports.items()},
+      default_key=default_key,
+      fallback_xmltv_url=build_passthrough_xmltv_url(
+        self.config, redact_secret=False
+      ),
+    )
+    refresher = build_epg_refresher_from_config(self.config, store=static_store)
+    try:
+      await asyncio.to_thread(refresher.hydrate_from_cache)
+      return await refresher.refresh_now(
+        force=explicit_epg,
+        reason="force_refresh" if explicit_epg else "pipeline",
       )
-      account = catalog_res.catalog.account if catalog_res is not None else None
-      should_verify_epg = (
-        self.config.epg.verify and validation_skipped_reason is None
-      )
+    finally:
+      await refresher.stop()
 
-      if self.config.is_multi_lineup_layout:
-        base_xtream_dir = self.config.resolve_path(
-          self.config.output.xtream_dir
-        )
-        base_report = self.config.resolve_path(self.config.output.report_path)
-        for stale_file in (
-          base_xtream_dir / "bellhop_xtream_playlist.json",
-          base_xtream_dir / "bellhop_xtream_guide.json",
-          base_report.parent / "bellhop.m3u8",
-        ):
-          with contextlib.suppress(OSError):
-            stale_file.unlink(missing_ok=True)
+  async def _run_phase_export(
+    self,
+    lineup_keys: Sequence[str],
+    default_key: str,
+    raw_results: Mapping[str, LineupRetrievalResult],
+    items: Mapping[str, LineupRunItem],
+    catalog_res: CatalogFetchResult | None,
+    matcher_obj: ThreeBandMatcher | None,
+    side_a_obj: SideACacheDocument | None,
+    active_phases: Sequence[str],
+    validation_skipped_reason: str | None,
+    opts: PipelineRunOptions,
+    on_progress: PipelineProgressCallback | None,
+  ) -> tuple[LogoSyncStats | None, EpgStatusDict | None, IpcReloadAck | None]:
+    logo_sync_stats, active_logo_svc = await self._sync_and_apply_logos(
+      lineup_keys,
+      raw_results,
+      items,
+      matcher=matcher_obj,
+      side_a_doc=side_a_obj,
+      force_refresh=("logos" in opts.force_refresh),
+      dry_run=opts.dry_run,
+      prune=False,
+      on_progress=on_progress,
+    )
+    raw_fallback = (
+      len(catalog_res.catalog.streams) if catalog_res is not None else 0
+    )
+    account = catalog_res.catalog.account if catalog_res is not None else None
+    should_verify_epg = (
+      self.config.epg.verify and validation_skipped_reason is None
+    )
+    explicit_epg = ("epg" in opts.force_refresh) or any(
+      tok.strip().lower() == "epg"
+      for item_tok in (opts.phases or [])
+      for tok in item_tok.split(",")
+    )
+    has_sd_epg = any(
+      bool(
+        lu_cfg.lineup.schedules_direct.username.strip()
+        and lu_cfg.lineup.schedules_direct.password.strip()
+      )
+      for lu_cfg in (self.config.for_lineup(k) for k in lineup_keys)
+    )
+    will_sync_epg = validation_skipped_reason is None and (
+      explicit_epg or (self.config.epg.verify and has_sd_epg)
+    )
+    export_total = len(lineup_keys) + (1 if will_sync_epg else 0)
+    epg_sync_status: EpgStatusDict | None = None
 
-      explicit_epg = ("epg" in opts.force_refresh) or any(
-        tok.strip().lower() == "epg"
-        for item_tok in (opts.phases or [])
-        for tok in item_tok.split(",")
-      )
-      has_sd_epg = any(
-        bool(
-          lu_cfg.lineup.schedules_direct.username.strip()
-          and lu_cfg.lineup.schedules_direct.password.strip()
-        )
-        for lu_cfg in (self.config.for_lineup(k) for k in lineup_keys)
-      )
-      will_sync_epg = validation_skipped_reason is None and (
-        explicit_epg or (self.config.epg.verify and has_sd_epg)
-      )
-      export_total = len(lineup_keys) + (1 if will_sync_epg else 0)
-
+    staged_exports: dict[str, StagedXtreamExport] = {}
+    try:
       for idx, key in enumerate(lineup_keys):
         lu_cfg = self.config.for_lineup(key)
         item = items[key]
-        if on_progress is not None:
-          on_progress(
-            PipelineProgressEvent(
-              stage="export",
-              message="Exporting bundles & EPG",
-              completed=idx,
-              total=export_total,
-              detail=item.label or key,
-            )
-          )
+        _emit_progress(
+          on_progress,
+          stage="export",
+          message="Exporting bundles & EPG",
+          completed=idx,
+          total=export_total,
+          detail=item.label or key,
+        )
         assert item.lineup is not None and item.mapping_doc is not None
         any_validated = any(
           sl.preferred_source == "validated"
@@ -920,62 +1164,251 @@ class PipelineRunner:
           ),
           mapping_summary=lu_summary,
         )
-        item.xtream_result = await export_xtream_playlist_and_guide(
+        staged = await stage_xtream_playlist_and_guide(
           item.lineup,
           item.mappings,
           lu_cfg,
           account=account,
           verify_epg=(should_verify_epg and idx == 0),
         )
+        staged_exports[key] = staged
+        item.xtream_result = staged.result
 
       if will_sync_epg:
-        if on_progress is not None:
-          on_progress(
-            PipelineProgressEvent(
-              stage="export",
-              message="Exporting bundles & EPG",
-              completed=len(lineup_keys),
-              total=export_total,
-              detail="syncing SQLite EPG cache",
-            )
-          )
-        refresher = build_epg_refresher_from_config(self.config)
-        await asyncio.to_thread(refresher.hydrate_from_cache)
-        epg_sync_status = await refresher.refresh_now(
-          force=explicit_epg,
-          reason="force_refresh" if explicit_epg else "pipeline",
+        _emit_progress(
+          on_progress,
+          stage="export",
+          message="Exporting bundles & EPG",
+          completed=len(lineup_keys),
+          total=export_total,
+          detail="syncing SQLite EPG cache",
         )
-        await refresher.stop()
+        epg_sync_status = await self._sync_sqlite_epg_for_staged_exports(
+          staged_exports,
+          default_key=default_key,
+          explicit_epg=explicit_epg,
+        )
 
-      if on_progress is not None:
-        if epg_sync_status is not None and epg_sync_status["state"] == "ok":
-          exp_detail = (
-            f"{len(lineup_keys)} lineup bundle(s), "
-            f"{epg_sync_status['program_count']:,} EPG listings"
+      # Instant atomic switchover across all staged lineup bundles
+      for staged in staged_exports.values():
+        staged.commit()
+
+      if self.config.is_multi_lineup_layout:
+        base_xtream_dir = self.config.resolve_path(
+          self.config.output.xtream_dir
+        )
+        with contextlib.suppress(OSError):
+          (base_xtream_dir / "bellhop_xtream_playlist.json").unlink(
+            missing_ok=True
           )
-        elif epg_sync_status is not None:
-          exp_detail = (
-            epg_sync_status["last_error"]
-            or f"{len(lineup_keys)} lineup bundle(s)"
-          )
-        else:
-          exp_detail = f"{len(lineup_keys)} lineup bundle(s)"
-        on_progress(
-          PipelineProgressEvent(
-            stage="export",
-            message="Exporting bundles & EPG",
-            completed=export_total,
-            total=export_total,
-            detail=exp_detail,
-            finished=True,
+    except BaseException:
+      for staged in staged_exports.values():
+        staged.cleanup()
+      raise
+
+    ipc_reload_ack: IpcReloadAck | None = None
+    if opts.notify_serve:
+      ipc_reload_ack = await notify_serve_reload(
+        self.config.serve_socket_path(),
+        source="pipeline",
+        phases=active_phases,
+        lineups=lineup_keys,
+      )
+
+    if active_logo_svc is not None and logo_sync_stats is not None:
+      logo_sync_stats.pruned_files = await asyncio.to_thread(
+        active_logo_svc.prune_deferred_orphans
+      )
+
+    if epg_sync_status is not None and epg_sync_status["state"] == "ok":
+      exp_detail = (
+        f"{len(lineup_keys)} lineup bundle(s), "
+        f"{epg_sync_status['program_count']:,} EPG listings"
+      )
+    elif epg_sync_status is not None:
+      exp_detail = (
+        epg_sync_status["last_error"] or f"{len(lineup_keys)} lineup bundle(s)"
+      )
+    else:
+      exp_detail = f"{len(lineup_keys)} lineup bundle(s)"
+    _emit_progress(
+      on_progress,
+      stage="export",
+      message="Exporting bundles & EPG",
+      completed=export_total,
+      total=export_total,
+      detail=exp_detail,
+      finished=True,
+    )
+    return logo_sync_stats, epg_sync_status, ipc_reload_ack
+
+  async def run(
+    self,
+    options: PipelineRunOptions | None = None,
+    *,
+    on_validation_progress: ProgressCallback | None = None,
+    on_progress: PipelineProgressCallback | None = None,
+  ) -> PipelineRunResult:
+    opts = options or PipelineRunOptions()
+    active_phases, skipped_phases = resolve_active_phases(
+      self.config,
+      include_phases=opts.phases or None,
+      skip_phases=opts.skip_phases or None,
+      force_validate=opts.validate,
+    )
+    with contextlib.ExitStack() as stack:
+      if active_phases and not opts.dry_run and opts.acquire_lock:
+        stack.enter_context(
+          PipelineLock(
+            self.config.pipeline_lock_path(),
+            metadata={"phases": active_phases},
           )
         )
+      return await self._run_unlocked(
+        opts,
+        active_phases=active_phases,
+        skipped_phases=skipped_phases,
+        on_validation_progress=on_validation_progress,
+        on_progress=on_progress,
+      )
+
+  async def _run_unlocked(
+    self,
+    opts: PipelineRunOptions,
+    *,
+    active_phases: list[str],
+    skipped_phases: list[str],
+    on_validation_progress: ProgressCallback | None = None,
+    on_progress: PipelineProgressCallback | None = None,
+  ) -> PipelineRunResult:
+    t0 = time.perf_counter()
+    started_iso = datetime.now(timezone.utc).isoformat()
+
+    lineup_keys = list(self.config.lineups.keys()) or ["default"]
+    default_key = (
+      self.config.default_lineup
+      if self.config.default_lineup in lineup_keys
+      else lineup_keys[0]
+    )
+    global_mpath = self.config.mapping_path_for()
+    items: dict[str, LineupRunItem] = {
+      k: LineupRunItem(
+        key=k,
+        label=(
+          self.config.lineups[k].label if k in self.config.lineups else ""
+        ),
+        mapping_path=global_mpath,
+      )
+      for k in lineup_keys
+    }
+
+    needs_lineup = bool(
+      set(active_phases) & {"lineup", "match", "validate", "export"}
+    )
+    needs_catalog = bool(set(active_phases) & {"catalog", "match", "validate"})
+
+    raw_results = (
+      await self._run_phase_lineups(
+        lineup_keys, items, active_phases, opts, on_progress
+      )
+      if needs_lineup
+      else {}
+    )
+    catalog_res = (
+      await self._run_phase_catalog(active_phases, opts, on_progress)
+      if needs_catalog
+      else None
+    )
+
+    probes_path = self.config.resolve_path(self.config.stream_probes_path())
+    shared_probes: dict[int, ProbeResult] = load_stream_probe_cache(probes_path)
+    default_lu_id = (
+      raw_results[default_key].raw_lineup.lineup_id
+      if default_key in raw_results
+      else self.config.lineup.lineup_id
+    )
+
+    (
+      global_doc,
+      all_lineups,
+      matcher_obj,
+      side_a_obj,
+      rule_diagnostics,
+    ) = self._run_phase_match(
+      lineup_keys,
+      default_lu_id,
+      global_mpath,
+      probes_path,
+      shared_probes,
+      raw_results,
+      items,
+      catalog_res,
+      active_phases,
+      needs_lineup,
+      opts,
+      on_progress,
+    )
+
+    probed_unique = 0
+    would_probe_slots = 0
+    validation_skipped_reason: str | None = None
+    if "validate" in active_phases:
+      assert global_doc is not None
+      (
+        probed_unique,
+        would_probe_slots,
+        validation_skipped_reason,
+        active_phases,
+        skipped_phases,
+      ) = await self._run_phase_validate(
+        global_doc,
+        all_lineups,
+        catalog_res,
+        shared_probes,
+        global_mpath,
+        probes_path,
+        lineup_keys,
+        items,
+        active_phases,
+        skipped_phases,
+        opts,
+        on_validation_progress,
+        on_progress,
+      )
+
+    for key in lineup_keys:
+      item = items[key]
+      if item.mapping_doc is not None and item.lineup is not None:
+        item.mappings = mapping_document_to_mapped_channels(
+          item.mapping_doc, item.lineup
+        )
+
+    logo_sync_stats: LogoSyncStats | None = None
+    epg_sync_status: EpgStatusDict | None = None
+    ipc_reload_ack: IpcReloadAck | None = None
+    if "export" in active_phases and not opts.dry_run:
+      (
+        logo_sync_stats,
+        epg_sync_status,
+        ipc_reload_ack,
+      ) = await self._run_phase_export(
+        lineup_keys,
+        default_key,
+        raw_results,
+        items,
+        catalog_res,
+        matcher_obj,
+        side_a_obj,
+        active_phases,
+        validation_skipped_reason,
+        opts,
+        on_progress,
+      )
 
     primary = items[default_key]
-    finished_iso = datetime.now(timezone.utc).isoformat()
     return PipelineRunResult(
       started_at=started_iso,
-      finished_at=finished_iso,
+      finished_at=datetime.now(timezone.utc).isoformat(),
       duration_sec=time.perf_counter() - t0,
       dry_run=opts.dry_run,
       executed_phases=active_phases,
@@ -994,8 +1427,10 @@ class PipelineRunner:
       validation_skipped_reason=validation_skipped_reason,
       report_path=primary.report_path,
       xtream_result=primary.xtream_result,
+      logo_sync_stats=logo_sync_stats,
       epg_sync_status=epg_sync_status,
       lineup_runs=items,
       config_warnings=self.config.config_warnings,
       rule_diagnostics=rule_diagnostics,
+      ipc_reload_ack=ipc_reload_ack,
     )

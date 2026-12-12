@@ -344,7 +344,6 @@ def test_subchannel_dial_encoding_sorting_and_normalizer_guards() -> None:
   assert by_chno[sub1].sd_chno is None
   assert by_chno[sub1].channel_number == "206.1"
   assert by_chno[sub2].channel_number == "206.2"
-  assert "sub1" not in by_chno[sub1].aliases
   assert by_chno[sub1].gracenote_station_id == "20003"
 
 
@@ -946,6 +945,10 @@ pipeline:
       label: "Beta Satellite"
       lineup_id: "USA-DITV500-X"
       collapse_sd_dupes: true
+  validation:
+    enabled: true
+  logos:
+    enabled: false
   epg:
     verify: false
 """,

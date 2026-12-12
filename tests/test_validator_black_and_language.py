@@ -179,7 +179,7 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
     )
 
   lineup = CableLineup(
-    lineup_id="TVG-9100000001",
+    lineup_id="CAN-0000001-X",
     provider="Bell Fibe TV",
     market="Montréal, QC",
     postal_prefix="H3B",
@@ -190,7 +190,6 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
         name="Canal Famille",
         group="French — Kids & Family",
         language="fr",
-        aliases=["Canal Famille"],
       ),
       # 1140: Top candidate #5001 has English audio (Yes TV!) -> must demote
       # #5001 for 1140 and pick #5002 (fra)!
@@ -199,7 +198,6 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
         name="Télétoon",
         group="French — Kids & Family",
         language="fr",
-        aliases=["Teletoon", "Telemagino"],
       ),
       # 1651: English channel sharing #5001 -> must ACCEPT #5001 (en == en) from
       # cache!
@@ -208,7 +206,6 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
         name="Yes TV",
         group="Broadcast & Networks",
         language="en",
-        aliases=["Yes TV", "Telemagino"],
       ),
       # 1120: Untagged audio ("und") on #6001 -> treated as neutral and
       # accepted!
@@ -217,7 +214,6 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
         name="Addik",
         group="French — Entertainment & Lifestyle",
         language="fr",
-        aliases=["Addik"],
       ),
       # 146: #7001 has muxer-stamped 'eng' audio while #7002 is dead (HTTP 502)
       # ->
@@ -227,7 +223,6 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
         name="Télé-Québec",
         group="French — Broadcast & General",
         language="fr",
-        aliases=["Télé-Québec"],
       ),
     ],
   )
@@ -275,7 +270,7 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
       server_url="http://panel.example:8080",
       stream_format="ts",
     ),
-    lineup=LineupConfig(lineup_id="TVG-9100000001"),
+    lineup=LineupConfig(lineup_id="CAN-0000001-X"),
     state=StateConfig(
       state_dir=Path("state"),
       mapping_path=Path("state/channel_mapping.json"),

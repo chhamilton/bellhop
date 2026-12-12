@@ -14,7 +14,11 @@ import re
 import secrets
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import quote
+
+LogoTheme = Literal["dark", "light"]
+VALID_LOGO_THEMES: frozenset[str] = frozenset({"dark", "light"})
 
 __all__ = [
   "SCRYPT_DKLEN",
@@ -25,9 +29,12 @@ __all__ = [
   "STREAM_CREDENTIAL_LENGTH",
   "MAX_WEB_PASSWORD_BYTES",
   "MAX_WEB_PASSWORD_CHARS",
+  "VALID_LOGO_THEMES",
+  "LogoTheme",
   "UserAccount",
   "build_upstream_stream_url",
   "build_upstream_xmltv_url",
+  "effective_logo_theme",
   "generate_stream_credential",
   "hash_web_password",
   "is_valid_password_hash",
@@ -37,6 +44,7 @@ __all__ = [
   "select_pipeline_accounts",
   "validate_accounts_collection",
   "validate_email",
+  "validate_logo_theme",
   "validate_new_web_password",
   "validate_stream_credential",
   "verify_dummy_web_password",
@@ -252,6 +260,30 @@ def password_hash_version(encoded_hash: str) -> str:
   return hashlib.sha256(encoded_hash.encode("utf-8")).hexdigest()[:12]
 
 
+def effective_logo_theme(value: str | None) -> LogoTheme:
+  """Normalize optional logo background preference to `'dark'` or `'light'`."""
+  return "light" if (value or "").strip().lower() == "light" else "dark"
+
+
+def validate_logo_theme(
+  raw: str | None, *, account_id: str = ""
+) -> LogoTheme | None:
+  """Validate optional per-account logo theme (`'dark'`, `'light'`, or None)."""
+  if raw is None:
+    return None
+  cleaned = raw.strip().lower()
+  if not cleaned:
+    return None
+  if cleaned == "dark":
+    return "dark"
+  if cleaned == "light":
+    return "light"
+  ctx = f" for account {account_id!r}" if account_id else ""
+  raise ValueError(
+    f"Invalid `logo_theme` {raw!r}{ctx}; expected 'dark', 'light', or null."
+  )
+
+
 def normalize_upstream_base_url(server_url: str) -> str:
   """Normalize an Xtream upstream base URL (`http://host[:port]`)."""
   base = server_url.strip().rstrip("/")
@@ -323,6 +355,7 @@ class UserAccount:
   upstream_password: str
   pipeline: bool = False
   lineup_id: str | None = None
+  logo_theme: LogoTheme | None = None
 
 
 def validate_accounts_collection(
@@ -406,6 +439,7 @@ def validate_accounts_collection(
     seen_up_users[up_user] = aid
 
     norm_lineup = acct.lineup_id.strip() if acct.lineup_id else None
+    norm_logo_theme = validate_logo_theme(acct.logo_theme, account_id=aid)
     normalized.append(
       UserAccount(
         account_id=aid,
@@ -417,6 +451,7 @@ def validate_accounts_collection(
         upstream_password=up_pass,
         pipeline=bool(acct.pipeline),
         lineup_id=norm_lineup or None,
+        logo_theme=norm_logo_theme,
       )
     )
 

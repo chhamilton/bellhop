@@ -7,15 +7,16 @@ from typing import Any
 
 import pytest
 
+from bellhop.logos import (
+  collect_station_logo_candidates,
+  pick_fallback_logo_url,
+)
 from bellhop.pipeline.matching.languages import (
   LanguageStripRegistry,
   compute_languages_digest,
   default_languages_data_dir,
 )
-from bellhop.pipeline.matching.lineup_importer import (
-  SdLineupImporter,
-  select_station_logo,
-)
+from bellhop.pipeline.matching.lineup_importer import SdLineupImporter
 from bellhop.pipeline.matching.models import (
   BindingHint,
   LogoInfo,
@@ -629,7 +630,8 @@ def test_three_band_matcher_sd_importer_and_logo_ranking() -> None:
   )
   assert "West" in q_dir.direction_tags and "HD" in q_dir.tech_tags
 
-  # Logo ranking: PNG color > monochrome/SVG, bounded area, feed exact, SD tie
+  # Logo ranking: strict tier (`sd > iptv_org > upstream`), PNG > SVG,
+  # non-monochrome > monochrome, feed exactness, bounded area.
   logos: list[Any] = [
     LogoInfo(
       channel="GolfChannel.us",
@@ -653,6 +655,16 @@ def test_three_band_matcher_sd_importer_and_logo_ranking() -> None:
     ),
     LogoInfo(
       channel="GolfChannel.us",
+      feed=None,
+      in_use=True,
+      tags=(),
+      width=512,
+      height=512,
+      fmt="PNG",
+      url="https://cdn.example/golf-generic.png",
+    ),
+    LogoInfo(
+      channel="GolfChannel.us",
       feed="East",
       in_use=True,
       tags=(),
@@ -663,26 +675,34 @@ def test_three_band_matcher_sd_importer_and_logo_ranking() -> None:
     ),
   ]
   assert (
-    select_station_logo(None, logos, "East")
+    pick_fallback_logo_url(collect_station_logo_candidates(None, logos, "East"))
     == "https://cdn.example/golf-color.png"
   )
-  # Feed-exact iptv-org PNG wins when matched_feed_id="East"; SD Gracenote
-  # `stationLogo` dark PNG wins ties when no feed-exact logo breaks the tie.
+  # When `feed_id=None`, feedless logos are preferred; SD Gracenote strictly
+  # outranks `iptv_org` regardless of area or `feed_exact`.
+  matcher.logos_by_ch["GolfChannel.us"] = list(logos)
+  assert [
+    lg.url for lg in matcher.logos_for_channel("GolfChannel.us", None)
+  ] == ["https://cdn.example/golf-generic.png"]
   sd_station = {
     "stationLogo": [
       {
         "URL": "https://sd.example/golf-sd.png",
-        "width": 512,
-        "height": 512,
+        "width": 360,
+        "height": 270,
         "category": "Dark",
       }
     ]
   }
   assert (
-    select_station_logo(sd_station, logos, "East")
-    == "https://cdn.example/golf-color.png"
+    pick_fallback_logo_url(
+      collect_station_logo_candidates(sd_station, logos, "East")
+    )
+    == "https://sd.example/golf-sd.png"
   )
   assert (
-    select_station_logo(sd_station, logos, None)
+    pick_fallback_logo_url(
+      collect_station_logo_candidates(sd_station, logos, None)
+    )
     == "https://sd.example/golf-sd.png"
   )

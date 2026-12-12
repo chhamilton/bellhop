@@ -25,6 +25,7 @@
     ui: Object.freeze({
       theme: "dark" as ThemeMode,
       lineup: "",
+      sidebarCollapsed: false,
     }),
   });
 
@@ -76,6 +77,10 @@
     uiObj["theme"] = isValidTheme(uiObj["theme"]) ? uiObj["theme"] : "dark";
     uiObj["lineup"] =
       typeof uiObj["lineup"] === "string" ? uiObj["lineup"].trim() : "";
+    uiObj["sidebarCollapsed"] =
+      typeof uiObj["sidebarCollapsed"] === "boolean"
+        ? uiObj["sidebarCollapsed"]
+        : false;
     merged["ui"] = uiObj;
     return merged as BellhopClientSettings;
   };
@@ -228,6 +233,15 @@
     return cleaned;
   };
 
+  const getSidebarCollapsed = (): boolean =>
+    Boolean(getValue("ui.sidebarCollapsed", false));
+
+  const setSidebarCollapsed = (collapsed: boolean): boolean => {
+    const resolved = Boolean(collapsed);
+    setValue("ui.sidebarCollapsed", resolved);
+    return resolved;
+  };
+
   const syncToggleButton = (btn: HTMLElement | null, theme: ThemeMode): void => {
     if (!btn) return;
     const isLight = theme === "light";
@@ -287,5 +301,7 @@
     bindThemeToggle,
     getLineup,
     setLineup,
+    getSidebarCollapsed,
+    setSidebarCollapsed,
   });
 })();

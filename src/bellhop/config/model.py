@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -14,11 +15,37 @@ from bellhop.common.accounts import (
 )
 from bellhop.common.export_bundle import LineupBundleSpec
 from bellhop.common.http_utils import DEFAULT_TRUSTED_PROXY_IPS
+from bellhop.common.ipc import PIPELINE_LOCK_FILENAME, SERVE_SOCKET_FILENAME
 from bellhop.common.logging_utils import LoggingConfig
 from bellhop.common.mailer import SmtpConfig
+from bellhop.common.schedule import (
+  DEFAULT_SCHEDULE_TIME,
+  ScheduleWindow,
+  compute_schedule_window,
+)
 
 DEFAULT_SD_BASE_URL = "https://json.schedulesdirect.org/20141201"
 LINEUP_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SAFE_LINEUP_FILENAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def sanitize_lineup_filename(lineup_id: str) -> str:
+  """Normalize an SD lineup ID into a filesystem-safe stem."""
+  return _SAFE_LINEUP_FILENAME_RE.sub("_", lineup_id.strip())
+
+
+def catalog_snapshot_path_for(
+  state_dir: Path, server_url: str, username: str
+) -> Path:
+  """Return expected Phase (2) provider catalog snapshot path."""
+  norm = server_url.strip().rstrip("/").lower()
+  for prefix in ("https://", "http://"):
+    if norm.startswith(prefix):
+      norm = norm[len(prefix) :]
+      break
+  ident = f"{norm}|{username}" if (norm or username) else "local_catalog"
+  digest = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:16]
+  return state_dir / "catalogs" / f"iptv_catalog_{digest}.json"
 
 
 def _mask(secret: str, redact: bool) -> str:
@@ -44,7 +71,7 @@ class XtreamConfig:
 class ValidationConfig:
   """Phase (4) live stream HTTP/MPEG-TS/HLS/ffprobe validation settings."""
 
-  enabled: bool = True
+  enabled: bool = False
   only_changed: bool = True
   concurrency: int = 2
   ignore_account_limit: bool = False
@@ -115,6 +142,20 @@ class OutputConfig:
 
 
 @dataclass(slots=True)
+class LogoConfig:
+  """Phase (5) self-hosted logo cache, inspection, & SVG rendering settings."""
+
+  enabled: bool = True
+  refresh_days: float = 30.0
+  retry_failed_hours: float = 24.0
+  concurrency: int = 6
+  per_host_concurrency: int = 2
+  timeout_sec: float = 10.0
+  max_dimension: int = 512
+  svg_rasterize: bool = True
+
+
+@dataclass(slots=True)
 class ServeWebConfig:
   """Web TV Guide server, cookie session, and reverse-proxy settings."""
 
@@ -172,6 +213,15 @@ EmailConfig = SmtpConfig
 
 
 @dataclass(slots=True)
+class ScheduleConfig:
+  """Daily background pipeline refresh schedule for `bellhop serve`."""
+
+  enabled: bool = True
+  time: str = DEFAULT_SCHEDULE_TIME
+  timezone: str | None = None
+
+
+@dataclass(slots=True)
 class AppConfig:
   """Complete validated application configuration for `bellhop`."""
 
@@ -188,9 +238,11 @@ class AppConfig:
   default_lineup: str = "default"
   lineups: dict[str, LineupConfig] = field(default_factory=dict)
   state: StateConfig = field(default_factory=StateConfig)
+  logos: LogoConfig = field(default_factory=LogoConfig)
   epg: EpgConfig = field(default_factory=EpgConfig)
   output: OutputConfig = field(default_factory=OutputConfig)
   serve: ServeConfig = field(default_factory=ServeConfig)
+  schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
   email: EmailConfig = field(default_factory=EmailConfig)
   log_dir: Path = Path("logs")
   logging: LoggingConfig = field(default_factory=LoggingConfig)
@@ -268,6 +320,32 @@ class AppConfig:
     """Return Side B provider match cache (`match_provider_cache.json`)."""
     return self.resolve_path(self.state.state_dir) / "match_provider_cache.json"
 
+  def logos_dir(self) -> Path:
+    """Return self-hosted inspected logo cache root (`cache/logos`)."""
+    return self.resolve_path(self.cache_dir) / "logos"
+
+  def lineup_snapshot_path(self, lineup_id: str) -> Path:
+    """Return Phase (1) raw SD snapshot path under `state/lineups/`."""
+    state_dir = self.resolve_path(self.state.state_dir)
+    return state_dir / "lineups" / f"{sanitize_lineup_filename(lineup_id)}.json"
+
+  def catalog_snapshot_path(self) -> Path:
+    """Return expected Phase (2) provider catalog snapshot path."""
+    pipe_acct = self.pipeline_account
+    return catalog_snapshot_path_for(
+      self.resolve_path(self.state.state_dir),
+      self.xtream.server_url,
+      pipe_acct.upstream_username if pipe_acct is not None else "",
+    )
+
+  def pipeline_lock_path(self) -> Path:
+    """Return cross-process `bellhop run` writer lock path."""
+    return self.resolve_path(self.state.state_dir) / PIPELINE_LOCK_FILENAME
+
+  def serve_socket_path(self) -> Path:
+    """Return `bellhop serve` Unix-domain IPC reload socket path."""
+    return self.resolve_path(self.cache_dir) / SERVE_SOCKET_FILENAME
+
   def report_path_for(self, key: str | None = None) -> Path:
     """Return diagnostics JSON report path for `key`."""
     target = self.resolve_lineup_key(key)
@@ -337,6 +415,18 @@ class AppConfig:
     p = Path(path)
     return p if p.is_absolute() else (self.project_root / p).resolve()
 
+  def schedule_window(
+    self, *, now: float | None = None
+  ) -> ScheduleWindow | None:
+    """Return active daily schedule window (`None` if scheduler disabled)."""
+    if not self.schedule.enabled:
+      return None
+    return compute_schedule_window(
+      self.schedule.time,
+      tz_name=self.schedule.timezone,
+      now=now,
+    )
+
   def _serialize_lineup_dict(
     self, lu: LineupConfig, *, redact_secrets: bool
   ) -> dict[str, Any]:
@@ -371,6 +461,7 @@ class AppConfig:
           "email": acct.email,
           "pipeline": acct.pipeline,
           "lineup_id": acct.lineup_id,
+          "logo_theme": acct.logo_theme,
           "web_password_hash": _mask(acct.web_password_hash, redact_secrets),
           "xtream_username": acct.xtream_username,
           "xtream_password": _mask(acct.xtream_password, redact_secrets),
@@ -409,21 +500,8 @@ class AppConfig:
         "mapping_path": str(self.state.mapping_path),
         "pinned_channel_streams": self.state.pinned_channel_streams,
       },
-      "validation": {
-        "enabled": self.validation.enabled,
-        "only_changed": self.validation.only_changed,
-        "concurrency": self.validation.concurrency,
-        "ignore_account_limit": self.validation.ignore_account_limit,
-        "inter_probe_delay_sec": self.validation.inter_probe_delay_sec,
-        "http_timeout_sec": self.validation.http_timeout_sec,
-        "min_bytes_to_read": self.validation.min_bytes_to_read,
-        "use_ffprobe": self.validation.use_ffprobe,
-        "ffprobe_timeout_sec": self.validation.ffprobe_timeout_sec,
-        "detect_black_screen": self.validation.detect_black_screen,
-        "black_sample_sec": self.validation.black_sample_sec,
-        "check_audio_language": self.validation.check_audio_language,
-        "max_candidates_per_channel": self.validation.max_candidates_per_channel,
-      },
+      "validation": asdict(self.validation),
+      "logos": asdict(self.logos),
       "epg": {
         "verify": self.epg.verify,
         "refresh_hours": self.epg.refresh_hours,
@@ -436,25 +514,10 @@ class AppConfig:
       "serve": {
         "host": self.serve.host,
         "port": self.serve.port,
-        "web": {
-          "enabled": self.serve.web.enabled,
-          "host": self.serve.web.host,
-          "port": self.serve.web.port,
-          "settle_ms": self.serve.web.settle_ms,
-          "session_ttl_hours": self.serve.web.session_ttl_hours,
-          "public_base_urls": list(self.serve.web.public_base_urls),
-          "trust_proxy_headers": self.serve.web.trust_proxy_headers,
-          "trusted_proxy_ips": list(self.serve.web.trusted_proxy_ips),
-        },
-        "xtream": {
-          "enabled": self.serve.xtream.enabled,
-          "host": self.serve.xtream.host,
-          "port": self.serve.xtream.port,
-          "public_host": self.serve.xtream.public_host,
-          "public_port": self.serve.xtream.public_port,
-          "server_protocol": self.serve.xtream.server_protocol,
-        },
+        "web": asdict(self.serve.web),
+        "xtream": asdict(self.serve.xtream),
       },
+      "schedule": asdict(self.schedule),
       "email": {
         "enabled": self.email.enabled,
         "smtp_host": self.email.smtp_host,

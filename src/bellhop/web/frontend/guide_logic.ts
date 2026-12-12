@@ -20,6 +20,7 @@ export interface HealthUpdateSnapshot {
 export interface LineupUpdatePollerOptions {
   intervalMs?: number;
   getKnownUpdatedAt: () => number | null;
+  getKnownEpgUpdatedAt?: () => number | null;
   fetchHealth: () => Promise<HealthUpdateSnapshot | null>;
   onUpdateDetected: (health: HealthUpdateSnapshot) => Promise<void> | void;
   onHealthChecked?: (health: HealthUpdateSnapshot) => void;
@@ -540,6 +541,16 @@ export const hasLineupUpdated = (
   return nextUpdatedAt !== knownUpdatedAt;
 };
 
+export const hasEpgUpdated = (
+  knownEpgUpdatedAt: number | null | undefined,
+  nextEpgUpdatedAt: number | null | undefined,
+): boolean => {
+  if (typeof nextEpgUpdatedAt !== "number" || nextEpgUpdatedAt <= 0) {
+    return false;
+  }
+  return nextEpgUpdatedAt !== (knownEpgUpdatedAt ?? null);
+};
+
 export const createLineupUpdatePoller = (
   opts: LineupUpdatePollerOptions,
 ): LineupUpdatePoller => {
@@ -559,12 +570,24 @@ export const createLineupUpdatePoller = (
     if (inFlight) return false;
     inFlight = true;
     try {
+      const knownLineupTs = opts.getKnownUpdatedAt();
+      const knownEpgTs = opts.getKnownEpgUpdatedAt
+        ? opts.getKnownEpgUpdatedAt()
+        : undefined;
       const health = await opts.fetchHealth();
       if (!health) return false;
       if (opts.onHealthChecked) {
         opts.onHealthChecked(health);
       }
-      if (hasLineupUpdated(opts.getKnownUpdatedAt(), health.lineup_updated_at)) {
+      const lineupChanged = hasLineupUpdated(
+        knownLineupTs,
+        health.lineup_updated_at,
+      );
+      const epgChanged =
+        knownLineupTs !== null &&
+        knownEpgTs !== undefined &&
+        hasEpgUpdated(knownEpgTs, health.epg_status?.last_updated ?? null);
+      if (lineupChanged || epgChanged) {
         await opts.onUpdateDetected(health);
         return true;
       }

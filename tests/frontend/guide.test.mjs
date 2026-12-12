@@ -19,6 +19,7 @@ import {
   formatChannelParam,
   formatTime,
   groupChannelsByCategory,
+  hasEpgUpdated,
   hasLineupUpdated,
   isValidTimezone,
   makeInitials,
@@ -321,6 +322,53 @@ test("createLineupUpdatePoller checks lightweight timestamp and only reloads whe
 
   poller.stop();
   assert.equal(clearedTimerId, 42);
+});
+
+test("createLineupUpdatePoller triggers reload when epg_status.last_updated advances", async () => {
+  assert.equal(hasEpgUpdated(null, null), false);
+  assert.equal(hasEpgUpdated(null, 0), false);
+  assert.equal(hasEpgUpdated(1700000100, 1700000100), false);
+  assert.equal(hasEpgUpdated(null, 1700000100), true);
+  assert.equal(hasEpgUpdated(1700000100, 1700000200), true);
+
+  let clientKnownTs = null;
+  let clientKnownEpg = null;
+  let serverLineupTs = 1700000000.0;
+  let serverEpgTs = 1700000100;
+  let reloads = 0;
+
+  const poller = createLineupUpdatePoller({
+    getKnownUpdatedAt: () => clientKnownTs,
+    getKnownEpgUpdatedAt: () => clientKnownEpg,
+    fetchHealth: async () => ({
+      lineup_updated_at: serverLineupTs,
+      epg_status: { last_updated: serverEpgTs, refreshing: false },
+    }),
+    onHealthChecked: (health) => {
+      clientKnownEpg = health.epg_status?.last_updated ?? null;
+    },
+    onUpdateDetected: async () => {
+      reloads += 1;
+    },
+  });
+
+  // Before initial lineup load (`clientKnownTs === null`), do not trigger reload.
+  assert.equal(await poller.checkNow(), false);
+  assert.equal(reloads, 0);
+
+  // Simulate initial lineup load completed.
+  clientKnownTs = serverLineupTs;
+  assert.equal(await poller.checkNow(), false);
+  assert.equal(reloads, 0);
+
+  // External EPG-only update advances `last_updated` without changing lineup ts.
+  serverEpgTs = 1700000250;
+  assert.equal(await poller.checkNow(), true);
+  assert.equal(reloads, 1);
+
+  // Next tick with same EPG timestamp does not reload again.
+  assert.equal(await poller.checkNow(), false);
+  assert.equal(reloads, 1);
 });
 
 test("timezone helpers prefer browser timezone, honor override, and fall back safely", () => {

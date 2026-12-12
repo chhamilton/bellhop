@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import collections
+from collections.abc import Mapping
 from typing import Any
 
+from bellhop.common.text_utils import ISO1_TO_ISO3
 from bellhop.pipeline.iptv_org import IptvOrgManifest, IptvOrgStore
-from bellhop.pipeline.matching.models import (
-  ISO_639_1_TO_3,
-  CityInfo,
-  folded_norm,
-)
+from bellhop.pipeline.matching.models import CityInfo, folded_norm
 
 
 class IptvOrgTaxonomy:
@@ -35,12 +33,10 @@ class IptvOrgTaxonomy:
       self._country_by_name[folded_norm(name)] = code
 
     self.region_countries: dict[str, frozenset[str]] = {}
-    self.region_names: dict[str, str] = {}
     self._region_by_name: dict[str, str] = {}
     for r in regions:
       code = str(r["code"]).upper()
       name = str(r["name"])
-      self.region_names[code] = name
       self.region_countries[code] = frozenset(
         str(x).upper() for x in r["countries"]
       )
@@ -48,7 +44,6 @@ class IptvOrgTaxonomy:
       self._region_by_name[folded_norm(name)] = code
 
     self.subdivision_country: dict[str, str] = {}
-    self.subdivision_names: dict[str, str] = {}
     self._subdiv_by_name: dict[tuple[str, str], str] = {}
     self._subdiv_by_short: dict[tuple[str, str], str] = {}
     for s in subdivisions:
@@ -56,14 +51,12 @@ class IptvOrgTaxonomy:
       cc = str(s["country"]).upper()
       name = str(s["name"])
       self.subdivision_country[code] = cc
-      self.subdivision_names[code] = name
       self._subdiv_by_name[(cc, name.casefold())] = code
       self._subdiv_by_name[(cc, folded_norm(name))] = code
       if "-" in code:
         short = code.split("-", 1)[1].casefold()
         self._subdiv_by_short[(cc, short)] = code
 
-    self.cities: dict[str, CityInfo] = {}
     self.city_country: dict[str, str] = {}
     self.city_subdivision: dict[str, str] = {}
     self.cities_by_folded_name: dict[str, list[CityInfo]] = (
@@ -75,7 +68,6 @@ class IptvOrgTaxonomy:
       sub = str(c["subdivision"] or "").upper()
       name = str(c["name"])
       info = CityInfo(code=code, country=cc, subdivision=sub, name=name)
-      self.cities[code] = info
       self.city_country[code] = cc
       self.city_subdivision[code] = sub
       fn = folded_norm(name)
@@ -120,45 +112,42 @@ class IptvOrgTaxonomy:
     manifest: IptvOrgManifest | None = (
       store.load_manifest() if verify_manifest else None
     )
-
-    def _load(name: str) -> list[dict[str, Any]]:
-      sha: str | None = None
-      if manifest is not None:
-        path = store.resolve_dataset_path(name)
-        sha = manifest.files.get(path.name) or manifest.files.get(name)
-      return store.load_dataset(name, verify_sha256=sha)
-
     return cls(
-      countries=_load("countries"),
-      regions=_load("regions"),
-      subdivisions=_load("subdivisions"),
-      cities=_load("cities"),
-      languages=_load("languages"),
+      countries=store.load_dataset("countries", manifest=manifest),
+      regions=store.load_dataset("regions", manifest=manifest),
+      subdivisions=store.load_dataset("subdivisions", manifest=manifest),
+      cities=store.load_dataset("cities", manifest=manifest),
+      languages=store.load_dataset("languages", manifest=manifest),
     )
+
+  @staticmethod
+  def _resolve_code_or_name(
+    value: str,
+    valid_codes: Mapping[str, Any],
+    by_name: Mapping[str, str],
+    *,
+    kind: str,
+  ) -> str:
+    v = value.strip()
+    up = v.upper()
+    if up in valid_codes:
+      return up
+    hit = by_name.get(v.casefold()) or by_name.get(folded_norm(v))
+    if hit:
+      return hit
+    raise ValueError(f"Unknown iptv-org {kind}: {value!r}")
 
   def resolve_country(self, value: str) -> str:
     """Resolve an ISO code or country name to canonical uppercase code."""
-    v = value.strip()
-    if v.upper() in self.country_names:
-      return v.upper()
-    hit = self._country_by_name.get(v.casefold()) or self._country_by_name.get(
-      folded_norm(v)
+    return self._resolve_code_or_name(
+      value, self.country_names, self._country_by_name, kind="country"
     )
-    if hit:
-      return hit
-    raise ValueError(f"Unknown iptv-org country: {value!r}")
 
   def resolve_region(self, value: str) -> str:
     """Resolve a region code or name to canonical uppercase code."""
-    v = value.strip()
-    if v.upper() in self.region_countries:
-      return v.upper()
-    hit = self._region_by_name.get(v.casefold()) or self._region_by_name.get(
-      folded_norm(v)
+    return self._resolve_code_or_name(
+      value, self.region_countries, self._region_by_name, kind="region"
     )
-    if hit:
-      return hit
-    raise ValueError(f"Unknown iptv-org region: {value!r}")
 
   def resolve_subdivision(self, value: str, country: str | None = None) -> str:
     """Resolve a subdivision code or name (`US-CA`, `CA`, `California`)."""
@@ -185,8 +174,8 @@ class IptvOrgTaxonomy:
     v = value.strip().lower()
     if v in self.language_names:
       return v
-    if v in ISO_639_1_TO_3 and ISO_639_1_TO_3[v] in self.language_names:
-      return ISO_639_1_TO_3[v]
+    if v in ISO1_TO_ISO3 and ISO1_TO_ISO3[v] in self.language_names:
+      return ISO1_TO_ISO3[v]
     hit = self._lang_by_name.get(v) or self._lang_by_name.get(
       folded_norm(value)
     )

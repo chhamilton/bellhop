@@ -16,10 +16,7 @@ Serialized JSON Layouts
      "callsign": "RDS",
      "tvg_id": "RDS.ca",
      "gracenote_station_id": "14873",
-     "logo": "https://.../rds-ca.png",
-     "regions": ["qc", "ca"],
-     "aliases": ["RDS", "Reseau des sports"],
-     "exclude": ["RDS 2", "RDS Info"]
+     "logo": "https://.../rds-ca.png"
    }
    ```
 2. `ProbeResultDict` (stored under `probe` on `CandidateRecord` in
@@ -58,6 +55,7 @@ from typing import Any, TypedDict
 
 from bellhop.common.dial import default_channel_number, resolve_channel_id
 from bellhop.common.http_utils import redact_url_secrets
+from bellhop.common.text_utils import opt_float, opt_int
 from bellhop.xtream.client import (
   XtreamAccountInfo as XtreamAccountInfo,
 )
@@ -80,9 +78,7 @@ class LineupChannelDict(TypedDict):
   tvg_id: str | None
   gracenote_station_id: str | None
   logo: str | None
-  regions: list[str]
-  aliases: list[str]
-  exclude: list[str]
+  logo_light: str | None
 
 
 class ProbeResultDict(TypedDict):
@@ -110,31 +106,9 @@ class ProbeResultDict(TypedDict):
   checked_at: str
 
 
-def _opt_int(val: object) -> int | None:
-  if val is None or isinstance(val, bool):
-    return None
-  if isinstance(val, (int, float, str)):
-    try:
-      return int(val)
-    except ValueError:
-      return None
-  return None
-
-
-def _opt_float(val: object) -> float | None:
-  if val is None or isinstance(val, bool):
-    return None
-  if isinstance(val, (int, float, str)):
-    try:
-      return float(val)
-    except ValueError:
-      return None
-  return None
-
-
 @dataclass(slots=True)
 class LineupChannel:
-  """Target slot in the emulated cable lineup (e.g., Bell Fibe Montréal)."""
+  """Target slot in the emulated TV lineup."""
 
   chno: int
   name: str
@@ -147,9 +121,7 @@ class LineupChannel:
   tvg_id: str | None = None
   gracenote_station_id: str | None = None
   logo: str | None = None
-  regions: list[str] = field(default_factory=lambda: ["ca"])
-  aliases: list[str] = field(default_factory=list)
-  exclude: list[str] = field(default_factory=list)
+  logo_light: str | None = None
 
   def __post_init__(self) -> None:
     self.channel_number = default_channel_number(self.chno, self.channel_number)
@@ -173,9 +145,7 @@ class LineupChannel:
       "tvg_id": self.tvg_id,
       "gracenote_station_id": self.gracenote_station_id,
       "logo": self.logo,
-      "regions": list(self.regions),
-      "aliases": list(self.aliases),
-      "exclude": list(self.exclude),
+      "logo_light": self.logo_light,
     }
 
   @classmethod
@@ -204,9 +174,9 @@ class LineupChannel:
         else None
       ),
       logo=str(entry["logo"]).strip() if entry.get("logo") else None,
-      regions=[str(r).lower() for r in entry.get("regions", ["ca"])],
-      aliases=[str(a) for a in entry.get("aliases", [entry["name"]])],
-      exclude=[str(x) for x in entry.get("exclude", [])],
+      logo_light=(
+        str(entry["logo_light"]).strip() if entry.get("logo_light") else None
+      ),
     )
 
 
@@ -219,8 +189,6 @@ class MatchCandidate:
   reasons: list[str] = field(default_factory=list)
   quality_tier: str = "unknown"
   has_native_epg: bool = False
-  is_rebrand: bool = False
-  is_high_confidence: bool = False
 
 
 @dataclass(slots=True)
@@ -300,7 +268,7 @@ class ProbeResult:
       stream_id=int(data["stream_id"]),
       url=str(data.get("url", "")),
       ok=bool(data.get("ok", False)),
-      http_status=_opt_int(data.get("http_status")),
+      http_status=opt_int(data.get("http_status")),
       content_type=str(data["content_type"])
       if data.get("content_type") is not None
       else None,
@@ -322,9 +290,9 @@ class ProbeResult:
       ],
       audio_language_mismatch=bool(data.get("audio_language_mismatch", False)),
       black_screen=bool(data.get("black_screen", False)),
-      width=_opt_int(data.get("width")),
-      height=_opt_int(data.get("height")),
-      fps=_opt_float(data.get("fps")),
+      width=opt_int(data.get("width")),
+      height=opt_int(data.get("height")),
+      fps=opt_float(data.get("fps")),
       error=str(data["error"]) if data.get("error") is not None else None,
       checked_at=str(data.get("checked_at", "")),
     )

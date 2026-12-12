@@ -17,7 +17,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from bellhop.common.dial import dial_major, dial_sort_key
-from bellhop.common.text_utils import compact_alnum
+from bellhop.common.text_utils import ISO1_TO_ISO3, ISO3_TO_ISO1, compact_alnum
 from bellhop.pipeline.iptv_org import normalize_country_iso2
 from bellhop.pipeline.matching.engine import ThreeBandMatcher
 from bellhop.pipeline.matching.side_caches import SideACacheEntry
@@ -68,59 +68,6 @@ SUBGENRE_DISPLAY: dict[str, str] = {
   "regional_broadcast": "Time-Shift & Regional",
   "lifestyle": "Lifestyle",
   "cooking": "Lifestyle",
-}
-
-ISO3_TO_ISO1_LANG: dict[str, str] = {
-  "eng": "en",
-  "fra": "fr",
-  "fre": "fr",
-  "spa": "es",
-  "ita": "it",
-  "ara": "ar",
-  "por": "pt",
-  "deu": "de",
-  "ger": "de",
-  "ell": "el",
-  "gre": "el",
-  "zho": "zh",
-  "cmn": "zh",
-  "yue": "zh",
-  "hin": "hi",
-  "pan": "pa",
-  "urd": "ur",
-  "tgl": "tl",
-  "rus": "ru",
-  "ukr": "uk",
-  "pol": "pl",
-  "ron": "ro",
-  "tur": "tr",
-  "vie": "vi",
-  "jpn": "ja",
-  "kor": "ko",
-}
-
-ISO1_TO_ISO3_LANG: dict[str, str] = {
-  "en": "eng",
-  "fr": "fra",
-  "es": "spa",
-  "it": "ita",
-  "ar": "ara",
-  "pt": "por",
-  "de": "deu",
-  "el": "ell",
-  "zh": "zho",
-  "hi": "hin",
-  "pa": "pan",
-  "ur": "urd",
-  "tl": "tgl",
-  "ru": "rus",
-  "uk": "ukr",
-  "pl": "pol",
-  "ro": "ron",
-  "tr": "tur",
-  "vi": "vie",
-  "ja": "jpn",
-  "ko": "kor",
 }
 
 LANG_DISPLAY_NAMES: dict[str, str] = {
@@ -253,10 +200,10 @@ def _normalize_iso3_lang(lang: str | None) -> str | None:
   low = lang.strip().lower()
   if not low:
     return None
-  if low in ISO1_TO_ISO3_LANG:
-    return ISO1_TO_ISO3_LANG[low]
-  if low in ISO3_TO_ISO1_LANG:
-    return ISO1_TO_ISO3_LANG.get(ISO3_TO_ISO1_LANG[low], low)
+  if low in ISO1_TO_ISO3:
+    return ISO1_TO_ISO3[low]
+  if low in ISO3_TO_ISO1:
+    return ISO1_TO_ISO3.get(ISO3_TO_ISO1[low], low)
   return low[:3] if len(low) >= 3 else None
 
 
@@ -356,7 +303,7 @@ def build_channel_leaves_and_enrich(
 
       if feed_langs:
         matched_iso3 = feed_langs[0]
-        matched_iso1 = ISO3_TO_ISO1_LANG.get(matched_iso3)
+        matched_iso1 = ISO3_TO_ISO1.get(matched_iso3)
         name_low = ch.name.lower()
         has_domestic_lang_hint = any(
           w in name_low
@@ -549,6 +496,29 @@ def _build_leaf_ic_tables(
   )
 
 
+def _best_axis_node(
+  compat_counts: Sequence[int],
+  ic_by_idx: Sequence[float],
+  all_nodes: Sequence[str],
+  known: int,
+  min_ratio: float,
+) -> tuple[str, float]:
+  best_node = "ANY"
+  best_bits = 0.0
+  if known <= 0:
+    return best_node, best_bits
+  for idx in range(1, len(all_nodes)):
+    compat = compat_counts[idx]
+    if compat == 0 or (compat / known) < min_ratio:
+      continue
+    ic = ic_by_idx[idx]
+    score = compat * ic - (known - compat) * 1.4 * ic
+    if score > best_bits:
+      best_node = all_nodes[idx]
+      best_bits = score
+  return best_node, best_bits
+
+
 def _solve_dial_mdl_dp(
   leaves: Sequence[ChannelTaxonomyLeaf],
   tables: _DialIcTables,
@@ -586,31 +556,12 @@ def _solve_dial_mdl_dp(
       if n >= 20 and length < 2:
         continue
 
-      best_l = "ANY"
-      best_l_bits = 0.0
-      if known_l > 0:
-        for li in range(1, num_langs):
-          compat = l_compat[li]
-          if compat == 0 or (compat / known_l) < 0.72:
-            continue
-          ic = tables.lang_ic_by_idx[li]
-          score = compat * ic - (known_l - compat) * 1.4 * ic
-          if score > best_l_bits:
-            best_l = tables.all_lang_nodes[li]
-            best_l_bits = score
-
-      best_g = "ANY"
-      best_g_bits = 0.0
-      if known_g > 0:
-        for gi in range(1, num_genres):
-          compat = g_compat[gi]
-          if compat == 0 or (compat / known_g) < 0.68:
-            continue
-          ic = tables.genre_ic_by_idx[gi]
-          score = compat * ic - (known_g - compat) * 1.4 * ic
-          if score > best_g_bits:
-            best_g = tables.all_genre_nodes[gi]
-            best_g_bits = score
+      best_l, best_l_bits = _best_axis_node(
+        l_compat, tables.lang_ic_by_idx, tables.all_lang_nodes, known_l, 0.72
+      )
+      best_g, best_g_bits = _best_axis_node(
+        g_compat, tables.genre_ic_by_idx, tables.all_genre_nodes, known_g, 0.68
+      )
 
       if best_g == "ANY" and (best_l == "ANY" or best_l in tables.major_langs):
         best_g_bits -= 1.5 * length

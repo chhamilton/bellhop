@@ -127,12 +127,12 @@ def test_export_bundle_reader_fallbacks_and_category_synthesis(
   assert from_split.categories[0].category_name == "English Networks"
   assert from_split.categories[0].channel_count == 1
 
-  # Legacy bundle takes precedence over split JSON, and primary over legacy
-  legacy_payload = {
-    "lineup_info": {"lineup_id": "LEGACY-ID", "provider": "Legacy"},
+  # Legacy bundle filename is ignored; primary overrides split JSON.
+  primary_payload = {
+    "lineup_info": {"lineup_id": "PRIMARY-ID", "provider": "Bellhop Primary"},
     "server_info": {"timezone": "America/Toronto"},
     "user_info": {"max_connections": "2", "allowed_output_formats": ["ts"]},
-    "epg_guide": {"xmltv_url": "http://legacy.example/xmltv.php"},
+    "epg_guide": {"xmltv_url": "http://primary.example/xmltv.php"},
     "live_categories": [{"category_id": "1", "category_name": "News"}],
     "live_streams": [
       {
@@ -145,23 +145,17 @@ def test_export_bundle_reader_fallbacks_and_category_synthesis(
     ],
   }
   (xtream_dir / "bell_fibe_xtream_playlist.json").write_text(
-    json.dumps(legacy_payload), encoding="utf-8"
+    json.dumps({"lineup_info": {"lineup_id": "IGNORED-ID"}}), encoding="utf-8"
   )
-  from_legacy = reader.read()
-  assert from_legacy.lineup_id == "LEGACY-ID"
-  assert from_legacy.allowed_output_formats == ("ts",)
-  assert from_legacy.xmltv_url == "http://legacy.example/xmltv.php"
-
-  primary_payload = dict(
-    legacy_payload,
-    lineup_info={"lineup_id": "PRIMARY-ID", "provider": "Bellhop Primary"},
-  )
+  assert reader.read().lineup_id == "UNINITIALIZED"
   (xtream_dir / "bellhop_xtream_playlist.json").write_text(
     json.dumps(primary_payload), encoding="utf-8"
   )
   from_primary = reader.read()
   assert from_primary.lineup_id == "PRIMARY-ID"
   assert from_primary.provider == "Bellhop Primary"
+  assert from_primary.allowed_output_formats == ("ts",)
+  assert from_primary.xmltv_url == "http://primary.example/xmltv.php"
 
 
 def test_bellhop_domain_layer_boundaries() -> None:
@@ -172,12 +166,14 @@ def test_bellhop_domain_layer_boundaries() -> None:
 
   allowed_deps: dict[str, set[str]] = {
     "common": set(),
+    "logos": {"common"},
     "config": {"common"},
     "epg": {"common", "config"},
-    "web": {"common", "epg"},
-    "xtream": {"common", "config", "epg"},
-    "pipeline": {"common", "config", "epg", "xtream"},
-    "serve": {"common", "config", "epg", "web", "xtream"},
+    "scheduler": {"common", "config"},
+    "web": {"common", "epg", "logos"},
+    "xtream": {"common", "config", "epg", "logos"},
+    "pipeline": {"common", "config", "epg", "logos", "xtream"},
+    "serve": {"common", "config", "epg", "logos", "scheduler", "web", "xtream"},
   }
 
   pkg_root = REPO_ROOT / "src" / "bellhop"

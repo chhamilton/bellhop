@@ -449,6 +449,76 @@ test("createPlayerController supports native HLS video playback and unknown chan
   }
 });
 
+test("createPlayerController hides pip-btn when document.pictureInPictureEnabled is false", () => {
+  const buttons = new Map();
+  for (const id of [
+    "close-player-btn",
+    "fullscreen-btn",
+    "prev-ch-btn",
+    "next-ch-btn",
+    "pip-btn",
+    "retry-stream-btn",
+    "switch-mode-btn",
+  ]) {
+    buttons.set(id, makeEl(id));
+  }
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  globalThis.window = {
+    location: { origin: "http://bellhop.local:8080" },
+  };
+  globalThis.document = {
+    activeElement: null,
+    fullscreenElement: null,
+    pictureInPictureEnabled: false,
+    body: { style: { overflow: "" } },
+    querySelectorAll: () => [],
+  };
+  try {
+    createPlayerController({
+      pageClientId: "tab-nopip",
+      state: {
+        channels: [],
+        filteredChannels: [],
+        activeChannel: null,
+        streamMode: "hls",
+        timezone: "UTC",
+      },
+      elOverlay: makeEl("player-overlay"),
+      elBackdrop: makeEl("backdrop"),
+      elPlayerStage: makeEl("stage"),
+      elVideo: makeEl("video"),
+      elUnmuteBtn: makeEl("unmute"),
+      elClickPlayBox: makeEl("click-play"),
+      elClickPlayBtn: makeEl("click-play-btn"),
+      elSpinner: makeEl("spinner"),
+      elStatusText: makeEl("status"),
+      elErrorBox: makeEl("err-box"),
+      elErrorText: makeEl("err-txt"),
+      elPlayerLogoWrap: makeEl("logo"),
+      elPlayerChno: makeEl("chno"),
+      elPlayerName: makeEl("name"),
+      elPlayerQuality: makeEl("qual"),
+      elPlayerLivePill: makeEl("live"),
+      elPlayerCategory: makeEl("cat"),
+      elPlayerNowTitle: makeEl("now-title"),
+      elPlayerNowTime: makeEl("now-time"),
+      elPlayerProgressWrap: makeEl("prog-wrap"),
+      elPlayerProgressBar: makeEl("prog-bar"),
+      elPlayerNowDesc: makeEl("now-desc"),
+      elPlayerUpcomingList: makeEl("upcoming"),
+      elSettingsOverlay: null,
+      requireEl: (id) => buttons.get(id),
+      syncUrlFromState: () => {},
+      syncModeButtons: () => {},
+    });
+    assert.equal(buttons.get("pip-btn").hidden, true);
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+  }
+});
+
 function makeTimeRanges(ranges = []) {
   return {
     get length() {
@@ -777,5 +847,205 @@ test("createPlayerController configures v1.8.2 liveSync, gates MPEG-TS pre-roll,
     globalThis.clearInterval = origClearInterval;
     globalThis.setTimeout = origSetTimeout;
     globalThis.clearTimeout = origClearTimeout;
+  }
+});
+
+test("createPlayerController targets video element for fullscreen, supports WebKit exit, and exits on fatal errors", async () => {
+  const buttons = new Map();
+  for (const id of [
+    "close-player-btn",
+    "fullscreen-btn",
+    "prev-ch-btn",
+    "next-ch-btn",
+    "pip-btn",
+    "retry-stream-btn",
+    "switch-mode-btn",
+  ]) {
+    buttons.set(id, makeEl(id));
+  }
+
+  let videoFsReqCount = 0;
+  let stageFsReqCount = 0;
+  let stdExitCount = 0;
+  let webkitDocExitCount = 0;
+  let webkitVideoEnterCount = 0;
+  let webkitVideoExitCount = 0;
+  let lastHlsInstance = null;
+
+  class FakeHls {
+    static isSupported() {
+      return true;
+    }
+    static Events = {
+      MANIFEST_PARSED: "manifestParsed",
+      ERROR: "hlsError",
+    };
+    constructor() {
+      this.handlers = new Map();
+      lastHlsInstance = this;
+    }
+    loadSource() {}
+    attachMedia() {}
+    on(ev, cb) {
+      this.handlers.set(ev, cb);
+    }
+    emit(ev, payload) {
+      const cb = this.handlers.get(ev);
+      if (cb) cb(ev, payload);
+    }
+    destroy() {}
+  }
+
+  const elVideo = makeEl("video");
+  elVideo.requestFullscreen = async () => {
+    videoFsReqCount += 1;
+    globalThis.document.fullscreenElement = elVideo;
+  };
+  const elPlayerStage = makeEl("stage");
+  elPlayerStage.requestFullscreen = async () => {
+    stageFsReqCount += 1;
+    globalThis.document.fullscreenElement = elPlayerStage;
+  };
+
+  const origWindow = globalThis.window;
+  const origDoc = globalThis.document;
+  const origFetch = globalThis.fetch;
+
+  globalThis.window = {
+    location: { origin: "http://bellhop.local:8080" },
+    mpegts: { isSupported: () => false },
+    Hls: FakeHls,
+  };
+  globalThis.document = {
+    activeElement: null,
+    fullscreenElement: null,
+    webkitFullscreenElement: null,
+    exitFullscreen: async () => {
+      stdExitCount += 1;
+      globalThis.document.fullscreenElement = null;
+    },
+    webkitExitFullscreen: async () => {
+      webkitDocExitCount += 1;
+      globalThis.document.webkitFullscreenElement = null;
+    },
+    body: { style: { overflow: "" } },
+    querySelectorAll: () => [],
+  };
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ programs: [] }),
+  });
+
+  try {
+    const state = {
+      channels: [
+        {
+          chno: 1108,
+          sd_chno: 108,
+          name: "RDS",
+          callsign: "RDS",
+          category_id: "2",
+          category_name: "Sports",
+          logo: "",
+          quality_tier: "FHD",
+          epg_id: "RDS.ca",
+          stream_url: "/api/stream/1108.ts",
+          hls_url: "/api/hls/1108/index.m3u8",
+          now_playing: null,
+          up_next: null,
+          schedule: [],
+        },
+      ],
+      filteredChannels: [],
+      activeChannel: null,
+      streamMode: "hls",
+      timezone: "UTC",
+    };
+
+    const ctrl = createPlayerController({
+      pageClientId: "tab-fs",
+      state,
+      elOverlay: makeEl("player-overlay"),
+      elBackdrop: makeEl("backdrop"),
+      elPlayerStage,
+      elVideo,
+      elUnmuteBtn: makeEl("unmute"),
+      elClickPlayBox: makeEl("click-play"),
+      elClickPlayBtn: makeEl("click-play-btn"),
+      elSpinner: makeEl("spinner"),
+      elStatusText: makeEl("status"),
+      elErrorBox: makeEl("err-box"),
+      elErrorText: makeEl("err-txt"),
+      elPlayerLogoWrap: makeEl("logo"),
+      elPlayerChno: makeEl("chno"),
+      elPlayerName: makeEl("name"),
+      elPlayerQuality: makeEl("qual"),
+      elPlayerLivePill: makeEl("live"),
+      elPlayerCategory: makeEl("cat"),
+      elPlayerNowTitle: makeEl("now-title"),
+      elPlayerNowTime: makeEl("now-time"),
+      elPlayerProgressWrap: makeEl("prog-wrap"),
+      elPlayerProgressBar: makeEl("prog-bar"),
+      elPlayerNowDesc: makeEl("now-desc"),
+      elPlayerUpcomingList: makeEl("upcoming"),
+      elSettingsOverlay: null,
+      requireEl: (id) => buttons.get(id),
+      syncUrlFromState: () => {},
+      syncModeButtons: () => {},
+    });
+
+    ctrl.openChannelOverlay(1108);
+
+    // 1. Standard Fullscreen API prefers elVideo over elPlayerStage and exits via document.exitFullscreen()
+    await ctrl.toggleFullscreen();
+    assert.equal(videoFsReqCount, 1);
+    assert.equal(stageFsReqCount, 0);
+    assert.equal(globalThis.document.fullscreenElement, elVideo);
+    await ctrl.toggleFullscreen();
+    assert.equal(stdExitCount, 1);
+    assert.equal(globalThis.document.fullscreenElement, null);
+
+    // 2. Fatal HLS error while fullscreen is active automatically exits fullscreen
+    await ctrl.toggleFullscreen();
+    assert.equal(globalThis.document.fullscreenElement, elVideo);
+    lastHlsInstance.emit(FakeHls.Events.ERROR, {
+      fatal: true,
+      details: "manifestLoadError",
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(stdExitCount, 2);
+    assert.equal(globalThis.document.fullscreenElement, null);
+
+    // 3. WebKit iOS video fullscreen enter & exit via webkitDisplayingFullscreen / webkitExitFullscreen
+    delete elVideo.requestFullscreen;
+    elVideo.webkitDisplayingFullscreen = false;
+    elVideo.webkitEnterFullscreen = () => {
+      webkitVideoEnterCount += 1;
+      elVideo.webkitDisplayingFullscreen = true;
+    };
+    elVideo.webkitExitFullscreen = () => {
+      webkitVideoExitCount += 1;
+      elVideo.webkitDisplayingFullscreen = false;
+    };
+
+    await ctrl.toggleFullscreen();
+    assert.equal(webkitVideoEnterCount, 1);
+    assert.equal(elVideo.webkitDisplayingFullscreen, true);
+    await ctrl.toggleFullscreen();
+    assert.equal(webkitVideoExitCount, 1);
+    assert.equal(elVideo.webkitDisplayingFullscreen, false);
+
+    // 4. document.webkitFullscreenElement exits via document.webkitExitFullscreen()
+    globalThis.document.webkitFullscreenElement = elVideo;
+    await ctrl.toggleFullscreen();
+    assert.equal(webkitDocExitCount, 1);
+    assert.equal(globalThis.document.webkitFullscreenElement, null);
+
+    await ctrl.closeOverlay();
+  } finally {
+    globalThis.window = origWindow;
+    globalThis.document = origDoc;
+    globalThis.fetch = origFetch;
   }
 });

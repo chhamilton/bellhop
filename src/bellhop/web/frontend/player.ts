@@ -196,6 +196,39 @@ export const createPlayerController = (
     elClickPlayBox.hidden = true;
   };
 
+  const isFullscreenActive = (): boolean => {
+    const webkitDoc = document as WebkitDocument;
+    return Boolean(
+      document.fullscreenElement ||
+        webkitDoc.webkitFullscreenElement ||
+        elVideo.webkitDisplayingFullscreen,
+    );
+  };
+
+  const exitActiveFullscreen = async (): Promise<void> => {
+    const webkitDoc = document as WebkitDocument;
+    try {
+      if (
+        document.fullscreenElement &&
+        typeof document.exitFullscreen === "function"
+      ) {
+        await document.exitFullscreen();
+      } else if (
+        webkitDoc.webkitFullscreenElement &&
+        typeof webkitDoc.webkitExitFullscreen === "function"
+      ) {
+        await webkitDoc.webkitExitFullscreen();
+      } else if (
+        elVideo.webkitDisplayingFullscreen &&
+        typeof elVideo.webkitExitFullscreen === "function"
+      ) {
+        elVideo.webkitExitFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen exit errors.
+    }
+  };
+
   const setPlayerStatus = (
     status: "connecting" | "live" | "error",
     message = "",
@@ -222,6 +255,9 @@ export const createPlayerController = (
       elErrorText.textContent =
         message || "Unable to play stream in current mode.";
       elErrorBox.hidden = false;
+      if (isFullscreenActive()) {
+        void exitActiveFullscreen();
+      }
     }
   };
 
@@ -599,12 +635,8 @@ export const createPlayerController = (
     updateUrl = true,
     replaceUrl = false,
   }: { updateUrl?: boolean; replaceUrl?: boolean } = {}): Promise<void> => {
-    if (document.fullscreenElement) {
-      try {
-        await document.exitFullscreen();
-      } catch {
-        // Ignore fullscreen exit errors.
-      }
+    if (isFullscreenActive()) {
+      await exitActiveFullscreen();
     }
     state.activeChannel = null;
     elOverlay.hidden = true;
@@ -621,13 +653,20 @@ export const createPlayerController = (
   };
 
   const toggleFullscreen = async (): Promise<void> => {
+    const webkitStage = elPlayerStage as WebkitHTMLElement;
     try {
-      if (document.fullscreenElement) {
-        await document.exitFullscreen();
-      } else if (elPlayerStage.requestFullscreen) {
-        await elPlayerStage.requestFullscreen();
-      } else if (elVideo.webkitEnterFullscreen) {
+      if (isFullscreenActive()) {
+        await exitActiveFullscreen();
+      } else if (typeof elVideo.requestFullscreen === "function") {
+        await elVideo.requestFullscreen();
+      } else if (typeof elVideo.webkitRequestFullscreen === "function") {
+        await elVideo.webkitRequestFullscreen();
+      } else if (typeof elVideo.webkitEnterFullscreen === "function") {
         elVideo.webkitEnterFullscreen();
+      } else if (typeof elPlayerStage.requestFullscreen === "function") {
+        await elPlayerStage.requestFullscreen();
+      } else if (typeof webkitStage.webkitRequestFullscreen === "function") {
+        await webkitStage.webkitRequestFullscreen();
       }
     } catch {
       // Ignore fullscreen permission errors.
@@ -684,7 +723,16 @@ export const createPlayerController = (
   requireEl<HTMLElement>("next-ch-btn").addEventListener("click", () =>
     stepChannel(1),
   );
-  requireEl<HTMLElement>("pip-btn").addEventListener("click", async () => {
+  const pipBtn = requireEl<HTMLElement>("pip-btn");
+  const pipUnsupported =
+    ("pictureInPictureEnabled" in document &&
+      !document.pictureInPictureEnabled) ||
+    (typeof HTMLVideoElement !== "undefined" &&
+      typeof elVideo.requestPictureInPicture !== "function");
+  if (pipUnsupported) {
+    pipBtn.hidden = true;
+  }
+  pipBtn.addEventListener("click", async () => {
     try {
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture();

@@ -23,6 +23,8 @@ from bellhop.config import (
   XtreamConfig,
   load_config,
 )
+from bellhop.epg.db import EpgDatabase
+from bellhop.epg.sync import BundleGuideChannel, BundleGuideSnapshot
 from bellhop.epg.xmltv import build_passthrough_xmltv_url, verify_epg_endpoint
 from tests.conftest import TEST_PASSWORD_HASH, make_test_account
 from tests.http_mock import MockHttpServer
@@ -679,13 +681,13 @@ accounts:
     encoding="utf-8",
   )
 
-  prep_path = tmp_path / "strong8k_preprocess.yaml"
+  prep_path = tmp_path / "sample_iptv_preprocess.yaml"
   prep_path.write_text(
-    'name: "strong8k"\nversion: 2\nrules: []\n', encoding="utf-8"
+    'name: "sample_iptv"\nversion: 2\nrules: []\n', encoding="utf-8"
   )
-  ov_path = tmp_path / "strong8k_overrides.yaml"
+  ov_path = tmp_path / "sample_iptv_overrides.yaml"
   ov_path.write_text(
-    'version: 1\nplaylist: "strong8k"\noverrides: []\n', encoding="utf-8"
+    'version: 1\nplaylist: "sample_iptv"\noverrides: []\n', encoding="utf-8"
   )
 
   cfg_path = tmp_path / "config.yaml"
@@ -693,24 +695,24 @@ accounts:
     """\
 credentials_file: "credentials.yaml"
 upstream_xtream:
-  name: "strong8k"
+  name: "sample_iptv"
   server_url: "http://provider.example:8080"
-  preprocess_file: "strong8k_preprocess.yaml"
-  overrides_file: "strong8k_overrides.yaml"
+  preprocess_file: "sample_iptv_preprocess.yaml"
+  overrides_file: "sample_iptv_overrides.yaml"
 """,
     encoding="utf-8",
   )
 
   loaded = load_config(cfg_path, persist_credential_updates=False)
-  assert loaded.xtream.name == "strong8k"
-  assert loaded.xtream.preprocess_file == Path("strong8k_preprocess.yaml")
-  assert loaded.xtream.overrides_file == Path("strong8k_overrides.yaml")
+  assert loaded.xtream.name == "sample_iptv"
+  assert loaded.xtream.preprocess_file == Path("sample_iptv_preprocess.yaml")
+  assert loaded.xtream.overrides_file == Path("sample_iptv_overrides.yaml")
   assert loaded.resolve_path(loaded.xtream.preprocess_file) == prep_path
   assert loaded.resolve_path(loaded.xtream.overrides_file) == ov_path
   redacted_xt = loaded.to_dict(redact_secrets=True)["xtream"]
-  assert redacted_xt["name"] == "strong8k"
-  assert redacted_xt["preprocess_file"] == "strong8k_preprocess.yaml"
-  assert redacted_xt["overrides_file"] == "strong8k_overrides.yaml"
+  assert redacted_xt["name"] == "sample_iptv"
+  assert redacted_xt["preprocess_file"] == "sample_iptv_preprocess.yaml"
+  assert redacted_xt["overrides_file"] == "sample_iptv_overrides.yaml"
 
   for bad_block in (
     "  preprocess:\n    version: 2\n",
@@ -895,3 +897,99 @@ pipeline:
   )
   with pytest.raises(ValueError, match="numbering_mode"):
     load_config(strict_cfg, persist_credential_updates=False)
+
+
+def test_logo_config_account_theme_and_xmltv_logo_resolver(
+  tmp_path: Path,
+) -> None:
+  """Verify `pipeline.logos`, `accounts.*.logo_theme`, & XMLTV icon hook."""
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  admin:
+    email: "admin@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    logo_theme: "LIGHT"
+    upstream_username: "up_admin"
+    upstream_password: "up_password"
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    """\
+credentials_file: "credentials.yaml"
+strict: true
+paths:
+  cache_dir: "cache"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+  logos:
+    enabled: true
+    refresh_days: 14.0
+    max_dimension: 256
+    svg_rasterize: false
+""",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path, persist_credential_updates=False)
+  assert cfg.logos.refresh_days == 14.0
+  assert cfg.logos.max_dimension == 256
+  assert cfg.logos.svg_rasterize is False
+  assert cfg.accounts[0].logo_theme == "light"
+  assert cfg.logos_dir() == (tmp_path / "cache" / "logos").resolve()
+
+  mgr = ConfigManager(cfg_path)
+  assert mgr.set_account_logo_theme("admin", "dark").logo_theme == "dark"
+  assert mgr.set_account_logo_theme("admin", None).logo_theme is None
+  with pytest.raises(ValueError, match="logo_theme"):
+    mgr.set_account_logo_theme("admin", "sepia")
+
+  bad_strict = tmp_path / "bad_strict.yaml"
+  bad_strict.write_text(
+    """\
+credentials_file: "credentials.yaml"
+strict: true
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+  logos:
+    unknown_logo_flag: true
+""",
+    encoding="utf-8",
+  )
+  with pytest.raises(ValueError, match="unknown_logo_flag"):
+    load_config(bad_strict, persist_credential_updates=False)
+
+  db = EpgDatabase(tmp_path / "epg.sqlite3")
+  try:
+    ch = BundleGuideChannel(
+      chno=1101,
+      sd_chno=101,
+      name="RDI",
+      callsign="RDI",
+      logo="/logos/dark111111111111.png",
+      logo_light="/logos/light22222222222.png",
+      language="fr",
+      epg_channel_id="ICIRDI.ca",
+      channel_id="10101",
+    )
+    snap = BundleGuideSnapshot(
+      lineup_id="CAN-0000001-X",
+      provider="Bell",
+      market="MTL",
+      postal_prefix="H3B",
+      xmltv_url="",
+      channels=[ch],
+    )
+    xml_light = b"".join(
+      db.iter_xmltv_chunks(
+        snap,
+        logo_resolver=lambda c: getattr(c, "logo_light", "") or c.logo,
+      )
+    ).decode("utf-8")
+    assert '<icon src="/logos/light22222222222.png"/>' in xml_light
+  finally:
+    db.close()

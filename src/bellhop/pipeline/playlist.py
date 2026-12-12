@@ -5,7 +5,7 @@ Diagnostics Report Schema (`output/lineup_report.json`)
 ```json
 {
   "generated_at": "2026-11-19T00:00:00+00:00",
-  "lineup_id": "CAN-BELLFIBE-MTL-X",
+  "lineup_id": "CAN-0000001-X",
   "provider": "Sample Fiber TV",
   "market": "Sample Market",
   "postal_prefix": "",
@@ -37,10 +37,9 @@ Diagnostics Report Schema (`output/lineup_report.json`)
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -50,7 +49,7 @@ from bellhop.common.dial import (
   dial_major,
   dial_sort_key,
 )
-from bellhop.common.file_utils import write_private_text
+from bellhop.common.file_utils import write_private_json
 from bellhop.config import AppConfig, UserAccount
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.models import (
@@ -221,13 +220,7 @@ class GroupCoverageStats:
     return "unmatched"
 
   def to_dict(self) -> dict[str, int]:
-    return {
-      "total": self.total,
-      "active": self.active,
-      "native_epg": self.native_epg,
-      "failed_validation": self.failed_validation,
-      "unmatched": self.unmatched,
-    }
+    return asdict(self)
 
 
 @dataclass(slots=True)
@@ -257,16 +250,7 @@ class ReportCandidateInfo:
     )
 
   def to_dict(self) -> dict[str, Any]:
-    return {
-      "stream_id": self.stream_id,
-      "name": self.name,
-      "category_name": self.category_name,
-      "epg_channel_id": self.epg_channel_id,
-      "has_native_epg": self.has_native_epg,
-      "quality_tier": self.quality_tier,
-      "score": self.score,
-      "reasons": self.reasons,
-    }
+    return asdict(self)
 
 
 @dataclass(slots=True)
@@ -327,20 +311,7 @@ class ReportSummaryStats:
   coverage_percent: float
 
   def to_dict(self) -> dict[str, Any]:
-    return {
-      "total_catalog_streams": self.total_catalog_streams,
-      "total_lineup_channels": self.total_lineup_channels,
-      "total_dial_positions": self.total_dial_positions,
-      "candidates_matched": self.candidates_matched,
-      "active_channels_emitted": self.active_channels_emitted,
-      "active_dial_positions_emitted": self.active_dial_positions_emitted,
-      "active_with_native_epg": self.active_with_native_epg,
-      "native_epg_percent": self.native_epg_percent,
-      "quality_distribution": self.quality_distribution,
-      "failed_validation": self.failed_validation,
-      "unmatched": self.unmatched,
-      "coverage_percent": self.coverage_percent,
-    }
+    return asdict(self)
 
 
 @dataclass(slots=True)
@@ -532,5 +503,5 @@ def write_report(
     validation_skipped=validation_skipped,
     mapping_summary=mapping_summary,
   )
-  write_private_text(dest, json.dumps(payload, indent=2, ensure_ascii=False))
+  write_private_json(dest, payload)
   return dest

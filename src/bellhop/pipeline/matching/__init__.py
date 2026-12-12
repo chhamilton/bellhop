@@ -12,7 +12,6 @@ from bellhop.pipeline.matching.languages import (
 from bellhop.pipeline.matching.lineup_importer import (
   SdLineupImporter,
   infer_direction_from_stations,
-  select_station_logo,
 )
 from bellhop.pipeline.matching.models import (
   MATCHER_ALGO_VERSION,
@@ -25,7 +24,6 @@ from bellhop.pipeline.matching.models import (
   MatcherStrictError,
   MatchQuery,
   MatchResult,
-  ParsedStream,
   RuleDiagnostic,
   SideDiagnostics,
   callsign_keys,
@@ -76,7 +74,6 @@ __all__ = [
   "MatchResult",
   "MatcherStrictError",
   "OverrideRule",
-  "ParsedStream",
   "PlaylistOverrides",
   "PlaylistPreprocessor",
   "PreprocessorRule",
@@ -109,5 +106,4 @@ __all__ = [
   "run_side_b_cached",
   "save_side_a_cache",
   "save_side_b_cache",
-  "select_station_logo",
 ]

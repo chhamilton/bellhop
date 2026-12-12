@@ -11,7 +11,13 @@ function flushMicrotasks() {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-function buildAppHarness({ search = "", fetchImpl } = {}) {
+function buildAppHarness({
+  search = "",
+  fetchImpl,
+  mobile = false,
+  initialSidebarCollapsed = false,
+  tlColWidth = "255px",
+} = {}) {
   const doc = new FakeDocument();
   const reg = (tag, id, attrs = {}) => {
     const el = doc.createElement(tag);
@@ -25,6 +31,25 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
     doc.register(el);
     return el;
   };
+
+  const workspace = reg("div", "workspace", { className: "workspace" });
+  const sidebarBackdrop = reg("div", "sidebar-backdrop", {
+    className: "sidebar-backdrop",
+    hidden: true,
+  });
+  const categorySidebar = reg("aside", "category-sidebar", {
+    className: "category-sidebar",
+  });
+  const sidebarToggleBtn = reg("button", "sidebar-toggle-btn", {
+    className: "action-btn sidebar-toggle-btn",
+  });
+  const sidebarToggleLabel = reg("span", "sidebar-toggle-label", {
+    textContent: "Categories",
+  });
+  sidebarToggleBtn.appendChild(sidebarToggleLabel);
+  const sidebarCloseBtn = reg("button", "sidebar-close-btn", {
+    className: "modal-close-btn sidebar-close-btn",
+  });
 
   const guideMain = reg("main", "guide-main");
   const lineupTitle = reg("h1", "lineup-title");
@@ -133,13 +158,13 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
   settingsOverlay.appendChild(settingsCloseBtn);
 
   for (const el of [
+    sidebarToggleBtn,
     lineupTitle,
     lineupBadge,
     channelCounter,
     liveClock,
     searchInput,
     searchClear,
-    categoryList,
     cardsView,
     timelineView,
     timelineHeader,
@@ -147,8 +172,6 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
     emptyState,
     resetFiltersBtn,
     hideEmptyBtn,
-    refreshBtn,
-    logoutBtn,
     themeBtn,
     viewCardsBtn,
     viewGridBtn,
@@ -156,9 +179,17 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
   ]) {
     guideMain.appendChild(el);
   }
+  categorySidebar.appendChild(sidebarCloseBtn);
+  categorySidebar.appendChild(lineupSwitcherWrap);
+  categorySidebar.appendChild(categoryList);
+  categorySidebar.appendChild(refreshBtn);
+  categorySidebar.appendChild(logoutBtn);
+  workspace.appendChild(sidebarBackdrop);
+  workspace.appendChild(categorySidebar);
+  workspace.appendChild(guideMain);
   timelineView.appendChild(timelineHeader);
   timelineView.appendChild(timelineBody);
-  doc.body.appendChild(guideMain);
+  doc.body.appendChild(workspace);
   doc.body.appendChild(overlay);
   doc.body.appendChild(settingsOverlay);
 
@@ -170,6 +201,23 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
   const historyCalls = [];
   let themeBound = null;
   let savedLineup = "";
+  let savedSidebarCollapsed = initialSidebarCollapsed;
+  let isMobile = mobile;
+  let currentTlColWidth = tlColWidth;
+  const themeListeners = new Set();
+  const mediaListeners = new Set();
+  const mobileMql = {
+    media: "(max-width: 900px)",
+    get matches() {
+      return isMobile;
+    },
+    addEventListener(type, fn) {
+      if (type === "change") mediaListeners.add(fn);
+    },
+    removeEventListener(type, fn) {
+      if (type === "change") mediaListeners.delete(fn);
+    },
+  };
 
   const win = {
     location: {
@@ -195,10 +243,23 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
         historyCalls.push(["push", url]);
       },
     },
+    matchMedia(query) {
+      if (query === "(max-width: 900px)") return mobileMql;
+      return {
+        media: query,
+        matches: false,
+        addEventListener() {},
+        removeEventListener() {},
+      };
+    },
     BellhopUpdateCheckIntervalMs: 60000,
     BellhopSettings: {
       bindThemeToggle(btn) {
         themeBound = btn;
+      },
+      subscribe(fn) {
+        themeListeners.add(fn);
+        return () => themeListeners.delete(fn);
       },
       getLineup() {
         return savedLineup;
@@ -207,9 +268,16 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
         savedLineup = key;
         return key;
       },
+      getSidebarCollapsed() {
+        return savedSidebarCollapsed;
+      },
+      setSidebarCollapsed(collapsed) {
+        savedSidebarCollapsed = Boolean(collapsed);
+        return savedSidebarCollapsed;
+      },
     },
     getComputedStyle: () => ({
-      getPropertyValue: () => "255px",
+      getPropertyValue: () => currentTlColWidth,
     }),
     setInterval(fn, ms) {
       const id = nextTimerId++;
@@ -253,7 +321,35 @@ function buildAppHarness({ search = "", fetchImpl } = {}) {
     locationsReplaced,
     historyCalls,
     getThemeBound: () => themeBound,
+    triggerTheme: (theme) => {
+      doc.documentElement.dataset.theme = theme;
+      for (const fn of themeListeners) {
+        fn({
+          version: 1,
+          ui: {
+            theme,
+            lineup: savedLineup,
+            sidebarCollapsed: savedSidebarCollapsed,
+          },
+        });
+      }
+    },
+    setMobile: (nextMobile) => {
+      isMobile = Boolean(nextMobile);
+      for (const fn of [...mediaListeners]) {
+        fn({ matches: isMobile });
+      }
+    },
+    setTlColWidth: (nextWidth) => {
+      currentTlColWidth = String(nextWidth);
+    },
     els: {
+      workspace,
+      categorySidebar,
+      sidebarBackdrop,
+      sidebarToggleBtn,
+      sidebarToggleLabel,
+      sidebarCloseBtn,
       guideMain,
       lineupTitle,
       lineupBadge,
@@ -1060,4 +1156,204 @@ test("app.js defaults guide clock, cards, and timeline to browser timezone inste
   } finally {
     Intl.DateTimeFormat.prototype.resolvedOptions = origResolvedOptions;
   }
+});
+
+test("app.js swaps rendered channel logo variants live when theme changes", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const sample = sampleLineupPayload(nowSec);
+  sample.channels[0].logo = "/logos/dark000000000001.png";
+  sample.channels[0].logo_light = "/logos/light00000000002.png";
+  const harness = buildAppHarness({
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/status") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ auth_required: true, authenticated: true }),
+        };
+      }
+      if (url.startsWith("/api/lineup")) {
+        return { ok: true, status: 200, json: async () => sample };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  await harness.runWithGlobals(async () => {
+    const appHandle = initGuideApp();
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+      const imgs = harness.els.cardsView.querySelectorAll("img[data-logo-dark]");
+      assert.ok(imgs.length >= 1);
+      assert.equal(imgs[0].src, "/logos/dark000000000001.png");
+
+      harness.triggerTheme("light");
+      assert.equal(imgs[0].src, "/logos/light00000000002.png");
+
+      harness.triggerTheme("dark");
+      assert.equal(imgs[0].src, "/logos/dark000000000001.png");
+    } finally {
+      appHandle.destroy();
+    }
+  });
+});
+
+test("app.js toggles collapsible desktop sidebar and persists state via BellhopSettings", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const harness = buildAppHarness({
+    initialSidebarCollapsed: true,
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => ({ auth_required: false, authenticated: true }) };
+      }
+      if (url.startsWith("/api/lineup")) {
+        return { ok: true, status: 200, json: async () => sampleLineupPayload(nowSec) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  await harness.runWithGlobals(async () => {
+    const appHandle = initGuideApp();
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(harness.els.workspace.classList.contains("is-sidebar-collapsed"), true);
+      assert.equal(harness.els.sidebarToggleBtn.getAttribute("aria-expanded"), "false");
+      assert.equal(harness.els.categorySidebar.getAttribute("aria-hidden"), "true");
+
+      await harness.els.sidebarToggleBtn.dispatch("click");
+      assert.equal(harness.win.BellhopSettings.getSidebarCollapsed(), false);
+      assert.equal(harness.els.workspace.classList.contains("is-sidebar-collapsed"), false);
+      assert.equal(harness.els.sidebarToggleBtn.getAttribute("aria-expanded"), "true");
+      assert.equal(harness.els.categorySidebar.getAttribute("aria-hidden"), null);
+
+      await harness.els.sidebarToggleBtn.dispatch("click");
+      assert.equal(harness.win.BellhopSettings.getSidebarCollapsed(), true);
+      assert.equal(harness.els.workspace.classList.contains("is-sidebar-collapsed"), true);
+      assert.equal(harness.els.sidebarToggleBtn.getAttribute("aria-expanded"), "false");
+    } finally {
+      appHandle.destroy();
+    }
+  });
+});
+
+test("app.js manages mobile overlay drawer, Escape/backdrop close, category auto-close, and lineup switch", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const harness = buildAppHarness({
+    mobile: true,
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => ({ auth_required: false, authenticated: true }) };
+      }
+      if (url.startsWith("/api/lineup")) {
+        const isDtv = String(url).includes("lineup=directv_vt");
+        const base = sampleLineupPayload(nowSec);
+        base.active_lineup = isDtv ? "directv_vt" : "bell_fibe";
+        base.available_lineups = [
+          { key: "bell_fibe", label: "Bell Fibe", lineup_id: "CAN-X", provider: "Bell", market: "MTL", channel_count: 3, is_default: true },
+          { key: "directv_vt", label: "DirecTV", lineup_id: "USA-X", provider: "DIRECTV", market: "Metro", channel_count: 3, is_default: false },
+        ];
+        return { ok: true, status: 200, json: async () => base };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  await harness.runWithGlobals(async () => {
+    const appHandle = initGuideApp();
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      // Mobile starts collapsed even if desktop isn't, backdrop hidden.
+      assert.equal(harness.els.workspace.classList.contains("is-drawer-open"), false);
+      assert.equal(harness.els.workspace.classList.contains("is-sidebar-collapsed"), false);
+      assert.equal(harness.els.sidebarBackdrop.hidden, true);
+      assert.equal(harness.els.sidebarToggleBtn.getAttribute("aria-expanded"), "false");
+
+      // Open drawer via toggle button.
+      harness.els.sidebarToggleBtn.focus();
+      await harness.els.sidebarToggleBtn.dispatch("click");
+      assert.equal(harness.els.workspace.classList.contains("is-drawer-open"), true);
+      assert.equal(harness.els.sidebarBackdrop.hidden, false);
+      assert.equal(harness.els.categorySidebar.getAttribute("role"), "dialog");
+      assert.equal(harness.els.categorySidebar.getAttribute("aria-modal"), "true");
+      assert.equal(harness.doc.activeElement, harness.els.sidebarCloseBtn);
+
+      // Escape dismisses drawer and restores focus to toggle button.
+      const escEv = await harness.win.dispatch("keydown", { key: "Escape", target: harness.els.sidebarCloseBtn });
+      assert.equal(escEv.defaultPrevented, true);
+      assert.equal(harness.els.workspace.classList.contains("is-drawer-open"), false);
+      assert.equal(harness.els.sidebarBackdrop.hidden, true);
+      assert.equal(harness.doc.activeElement, harness.els.sidebarToggleBtn);
+
+      // Re-open, switch lineup -> drawer stays open so new categories remain visible.
+      await harness.els.sidebarToggleBtn.dispatch("click");
+      harness.els.lineupSelect.value = "directv_vt";
+      await harness.els.lineupSelect.dispatch("change");
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(harness.els.workspace.classList.contains("is-drawer-open"), true);
+
+      // Selecting a category updates toggle label and auto-closes drawer.
+      const cat2Btn = harness.els.categoryList.querySelector('[data-cat="2"]');
+      await harness.els.categoryList.dispatch("click", { target: cat2Btn });
+      assert.equal(harness.els.workspace.classList.contains("is-drawer-open"), false);
+      assert.equal(harness.els.sidebarToggleLabel.textContent, "Sports");
+      assert.equal(harness.els.sidebarToggleBtn.classList.contains("has-active-filter"), true);
+
+      // Opening again and clicking backdrop dismisses drawer.
+      await harness.els.sidebarToggleBtn.dispatch("click");
+      assert.equal(harness.els.workspace.classList.contains("is-drawer-open"), true);
+      await harness.els.sidebarBackdrop.dispatch("click");
+      assert.equal(harness.els.workspace.classList.contains("is-drawer-open"), false);
+
+      // Expanding viewport past mobile breakpoint clears mobile drawer state.
+      await harness.els.sidebarToggleBtn.dispatch("click");
+      assert.equal(harness.els.workspace.classList.contains("is-drawer-open"), true);
+      harness.setMobile(false);
+      assert.equal(harness.els.workspace.classList.contains("is-drawer-open"), false);
+    } finally {
+      appHandle.destroy();
+    }
+  });
+});
+
+test("app.js re-renders timeline geometry on debounced viewport resize when --tl-col-width changes", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const harness = buildAppHarness({
+    search: "?view=grid",
+    tlColWidth: "255px",
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => ({ auth_required: false, authenticated: true }) };
+      }
+      if (url.startsWith("/api/lineup")) {
+        return { ok: true, status: 200, json: async () => sampleLineupPayload(nowSec) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  await harness.runWithGlobals(async () => {
+    const appHandle = initGuideApp();
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      // At 255px column width and 8*240=1920px track, total row width is 2175px.
+      assert.ok(harness.els.timelineBody.innerHTML.includes("width:2175px"));
+
+      harness.setTlColWidth("124px");
+      await harness.win.dispatch("resize");
+      await new Promise((resolve) => setTimeout(resolve, 160));
+
+      // After debounced resize, total row width recomputes to 124 + 1920 = 2044px.
+      assert.ok(harness.els.timelineBody.innerHTML.includes("width:2044px"));
+    } finally {
+      appHandle.destroy();
+    }
+  });
 });

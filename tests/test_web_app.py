@@ -11,7 +11,11 @@ import pytest
 from aiohttp import web
 from yarl import URL
 
-from bellhop.common.accounts import hash_web_password
+from bellhop.common.accounts import (
+  UserAccount,
+  hash_web_password,
+  validate_logo_theme,
+)
 from bellhop.common.http_utils import DEFAULT_CLIENT_MAX_SIZE, start_site
 from bellhop.epg.db import EpgDatabase
 from bellhop.epg.refresh import (
@@ -1089,7 +1093,7 @@ def test_epg_priority_fallback_and_weighted_interval_deoverlapping(
   xt_dir.mkdir(parents=True, exist_ok=True)
 
   bundle = {
-    "meta": {"lineup_id": "TVG-9100000001", "provider": "Bell Fibe TV"},
+    "meta": {"lineup_id": "CAN-0000001-X", "provider": "Bell Fibe TV"},
     "categories": [{"category_id": "1", "category_name": "Movies (1306–1307)"}],
     "live_streams": [
       {
@@ -1812,3 +1816,130 @@ async def test_expired_hls_lease_and_active_lineup_chno_precedence(
     finally:
       await runner.cleanup()
       await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_web_app_logos_route_and_account_logo_theme(
+  tmp_path: Path,
+) -> None:
+  """Verify `/logos/` assets, `logo_light`, & `POST /api/account/logo-theme`."""
+  import hashlib
+
+  logos_dir = tmp_path / "cache" / "logos"
+  assets_dir = logos_dir / "assets"
+  assets_dir.mkdir(parents=True)
+  dark_png = b"\x89PNG\r\n\x1a\ndark_logo_bytes"
+  light_png = b"\x89PNG\r\n\x1a\nlight_logo_bytes"
+  dark_hash = hashlib.sha256(dark_png).hexdigest()[:16]
+  light_hash = hashlib.sha256(light_png).hexdigest()[:16]
+  (assets_dir / f"{dark_hash}.png").write_bytes(dark_png)
+  (assets_dir / f"{light_hash}.png").write_bytes(light_png)
+
+  xt_dir = tmp_path / "xtream"
+  xt_dir.mkdir(parents=True)
+  (xt_dir / "bellhop_xtream_playlist.json").write_text(
+    json.dumps(
+      {
+        "lineup_info": {"lineup_id": "CAN-1", "provider": "Cable"},
+        "live_categories": [{"category_id": "1", "category_name": "News"}],
+        "live_streams": [
+          {
+            "num": 1101,
+            "name": "CBC HD",
+            "stream_id": 410101,
+            "stream_icon": f"/logos/{dark_hash}.png",
+            "stream_icon_light": f"/logos/{light_hash}.png",
+            "epg_channel_id": "CBMT.ca",
+            "category_id": "1",
+          }
+        ],
+      }
+    ),
+    encoding="utf-8",
+  )
+  store = LineupGuideStore(xt_dir)
+
+  acct_box = [
+    make_test_account(
+      account_id="admin",
+      email="admin@example.com",
+      web_password_hash=hash_web_password("secret"),
+    )
+  ]
+
+  def _set_logo_theme(account_id: str, value: str | None) -> UserAccount:
+    norm = validate_logo_theme(value)
+    assert account_id == "admin"
+    cur = acct_box[0]
+    from dataclasses import replace
+
+    updated = replace(cur, logo_theme=norm)
+    acct_box[0] = updated
+    return updated
+
+  auth = WebAuthManager(
+    WebAuthConfig(
+      accounts=acct_box,
+      accounts_provider=lambda: acct_box,
+      secret_file=tmp_path / "session.key",
+    )
+  )
+  app = WebGuideApp(
+    store,
+    auth=auth,
+    logos_dir=logos_dir,
+    account_logo_theme_setter=_set_logo_theme,
+  )
+  await app.startup()
+  runner, port = await start_site(app.build_app(), "127.0.0.1", 0)
+  try:
+    async with new_test_session(f"http://127.0.0.1:{port}") as client:
+      # Unauthenticated `/logos/<hash>.png` & 304 support
+      async with client.get(f"/logos/{dark_hash}.png") as r_img:
+        assert r_img.status == 200
+        assert r_img.headers["Content-Type"].startswith("image/png")
+        assert await r_img.read() == dark_png
+      async with client.get(
+        f"/logos/{dark_hash}.png",
+        headers={"If-None-Match": f'"{dark_hash}"'},
+      ) as r_304:
+        assert r_304.status == 304
+
+      async with client.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": "secret"},
+      ) as r_login:
+        assert r_login.status == 200
+
+      async with client.get("/api/lineup") as r_lu:
+        assert r_lu.status == 200
+        ch0 = (await r_lu.json())["channels"][0]
+        assert ch0["logo"] == f"/logos/{dark_hash}.png"
+        assert ch0["logo_light"] == f"/logos/{light_hash}.png"
+
+      async with client.get("/api/account") as r_acct:
+        acct_data = await r_acct.json()
+        assert acct_data["xtream_logo_theme"] is None
+        assert acct_data["effective_xtream_logo_theme"] == "dark"
+
+      async with client.post(
+        "/api/account/logo-theme", json={"logo_theme": "light"}
+      ) as r_light:
+        assert r_light.status == 200
+        payload = await r_light.json()
+        assert payload["xtream_logo_theme"] == "light"
+        assert payload["effective_xtream_logo_theme"] == "light"
+
+      async with client.post(
+        "/api/account/logo-theme", json={"logo_theme": None}
+      ) as r_reset:
+        assert r_reset.status == 200
+        assert (await r_reset.json())["effective_xtream_logo_theme"] == "dark"
+
+      async with client.post(
+        "/api/account/logo-theme", json={"logo_theme": "invalid"}
+      ) as r_bad:
+        assert r_bad.status == 400
+  finally:
+    await runner.cleanup()
+    await app.shutdown()

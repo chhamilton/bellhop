@@ -9,12 +9,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 
-from bellhop.common.accounts import UserAccount
+from bellhop.common.accounts import (
+  LogoTheme,
+  UserAccount,
+  effective_logo_theme,
+)
 from bellhop.common.export_bundle import MultiExportBundleReader
 from bellhop.common.http_utils import (
   ClientSessionFactory,
@@ -23,6 +28,7 @@ from bellhop.common.http_utils import (
   resolve_bind_host,
   start_site,
 )
+from bellhop.common.ipc import ServeIpcServer
 from bellhop.common.mailer import (
   EmailSenderProtocol,
   MailerConfigError,
@@ -34,13 +40,25 @@ from bellhop.config import (
   AppConfig,
   ConfigManager,
 )
-from bellhop.epg.models import DEFAULT_LINEUP_KEY, GuideSnapshotProto
+from bellhop.epg.models import (
+  DEFAULT_LINEUP_KEY,
+  GuideChannelProto,
+  GuideSnapshotProto,
+  MultiGuideStoreProto,
+)
 from bellhop.epg.refresh import EpgRefreshService, EpgRefreshStatus
 from bellhop.epg.sync import (
   ExportBundleGuideStore,
   build_epg_refresher_from_config,
 )
 from bellhop.epg.xmltv import build_passthrough_xmltv_url
+from bellhop.logos import add_logo_routes, resolve_logo_url
+from bellhop.scheduler import (
+  PipelineScheduler,
+)
+from bellhop.scheduler import (
+  check_startup_data_freshness as check_startup_data_freshness,
+)
 from bellhop.web.auth import WebAuthConfig, WebAuthManager
 from bellhop.web.server import WebGuideApp
 from bellhop.web.store import LineupGuideStore
@@ -52,6 +70,109 @@ from bellhop.xtream.server import (
 logger = logging.getLogger("bellhop.serve")
 
 _Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
+
+
+def _resolve_guide_channel_logo(
+  ch: GuideChannelProto, *, logo_base_url: str, logo_theme: LogoTheme
+) -> str:
+  """Select and absolutize dark or light logo URL for XMLTV `<icon>`."""
+  raw_light = getattr(ch, "logo_light", "")
+  light = raw_light if isinstance(raw_light, str) else ""
+  dark = ch.logo
+  selected = (
+    (light or dark)
+    if effective_logo_theme(logo_theme) == "light"
+    else (dark or light)
+  )
+  return resolve_logo_url(selected, base_url=logo_base_url)
+
+
+def _build_epg_providers(
+  epg_refresher: EpgRefreshService,
+  web_store: LineupGuideStore | None,
+  headless_store: ExportBundleGuideStore | None,
+) -> tuple[
+  Callable[[str, str, LogoTheme], Awaitable[Iterator[bytes] | None]],
+  Callable[[int, str, str, int, str], Awaitable[list[dict[str, Any]]]],
+]:
+  async def _provide_xmltv_chunks(
+    lineup_key: str = DEFAULT_LINEUP_KEY,
+    logo_base_url: str = "",
+    logo_theme: LogoTheme = "dark",
+  ) -> Iterator[bytes] | None:
+    epg_refresher.trigger_background_if_needed(reason_prefix="xmltv")
+    snap: GuideSnapshotProto
+    if web_store is not None:
+      snap = await web_store.async_get_snapshot(lineup_key=lineup_key)
+    elif headless_store is not None:
+      all_snaps = await asyncio.to_thread(headless_store.get_all_snapshots)
+      snap = all_snaps.get(lineup_key) or next(iter(all_snaps.values()))
+    else:
+      snap = await asyncio.to_thread(epg_refresher.store.get_snapshot)
+    now_epoch = epg_refresher.current_epoch()
+    await asyncio.to_thread(epg_refresher.sync_external_if_needed, now_epoch)
+    cov = epg_refresher.db.cached_coverage_stats(now_ts=now_epoch)
+    if cov.active_programs == 0 and epg_refresher.db.db_path.is_file():
+      cov = await asyncio.to_thread(
+        epg_refresher.db.coverage_stats, now_ts=now_epoch
+      )
+    if cov.active_programs > 0:
+      return epg_refresher.db.iter_xmltv_chunks(
+        snap,
+        logo_resolver=lambda ch: _resolve_guide_channel_logo(
+          ch, logo_base_url=logo_base_url, logo_theme=logo_theme
+        ),
+      )
+    return None
+
+  async def _provide_short_epg(
+    chno: int,
+    epg_channel_id: str,
+    language: str,
+    limit: int,
+    channel_id: str = "",
+  ) -> list[dict[str, Any]]:
+    epg_refresher.trigger_background_if_needed(reason_prefix="short_epg")
+    now_epoch = epg_refresher.current_epoch()
+
+    def _load_short() -> list[dict[str, Any]]:
+      epg_refresher.sync_external_if_needed(now_epoch)
+      return epg_refresher.db.query_xtream_epg_listings(
+        channel_id=channel_id,
+        chno=chno,
+        epg_channel_id=epg_channel_id,
+        language=language,
+        now_ts=now_epoch,
+        limit=limit,
+      )
+
+    return await asyncio.to_thread(_load_short)
+
+  return _provide_xmltv_chunks, _provide_short_epg
+
+
+def _make_email_sender_provider(
+  mgr: ConfigManager,
+) -> Callable[[], EmailSenderProtocol | None]:
+  """Build a cached outbound mailer supplier keyed on `mgr.get().email`."""
+  cached_email_cfg: SmtpConfig | None = None
+  cached_mailer: SmtpMailer | None = None
+
+  def _provider() -> EmailSenderProtocol | None:
+    nonlocal cached_email_cfg, cached_mailer
+    cur_cfg = mgr.get().email
+    if not cur_cfg.enabled:
+      return None
+    try:
+      cur_cfg.validate(require_enabled=True)
+    except MailerConfigError:
+      return None
+    if cached_mailer is None or cached_email_cfg != cur_cfg:
+      cached_email_cfg = cur_cfg
+      cached_mailer = SmtpMailer(cur_cfg)
+    return cached_mailer
+
+  return _provider
 
 
 class UnifiedServeServer:
@@ -78,6 +199,9 @@ class UnifiedServeServer:
     xtream_port: int = 8080,
     server_protocol: str = "http",
     separate_listeners: bool = False,
+    logos_dir: Path | None = None,
+    ipc_socket_path: Path | None = None,
+    scheduler: PipelineScheduler | None = None,
   ) -> None:
     self.web_app: WebGuideApp | None = web_app
     self.xtream_app = xtream_app
@@ -93,8 +217,12 @@ class UnifiedServeServer:
     self.xtream_port = xtream_port
     self.server_protocol = server_protocol
     self._force_separate = separate_listeners
+    self.logos_dir = logos_dir.resolve() if logos_dir is not None else None
+    self.ipc_socket_path = ipc_socket_path
+    self.scheduler: PipelineScheduler | None = scheduler
 
     self._runners: list[web.AppRunner] = []
+    self._ipc_server: ServeIpcServer | None = None
     self._web_bound_port: int | None = None
     self._xtream_bound_port: int | None = None
 
@@ -115,6 +243,7 @@ class UnifiedServeServer:
     )
     xtream_dir = config.resolve_path(config.output.xtream_dir)
     cache_dir = config.resolve_path(config.cache_dir)
+    logos_dir = config.logos_dir()
 
     def _accounts_provider() -> tuple[UserAccount, ...]:
       return mgr.get().accounts
@@ -126,22 +255,7 @@ class UnifiedServeServer:
     def _fallback_xmltv_url_provider() -> str:
       return build_passthrough_xmltv_url(mgr.get(), redact_secret=False)
 
-    cached_email_cfg: SmtpConfig | None = None
-    cached_mailer: SmtpMailer | None = None
-
-    def _email_sender_provider() -> EmailSenderProtocol | None:
-      nonlocal cached_email_cfg, cached_mailer
-      cur_cfg = mgr.get().email
-      if not cur_cfg.enabled:
-        return None
-      try:
-        cur_cfg.validate(require_enabled=True)
-      except MailerConfigError:
-        return None
-      if cached_mailer is None or cached_email_cfg != cur_cfg:
-        cached_email_cfg = cur_cfg
-        cached_mailer = SmtpMailer(cur_cfg)
-      return cached_mailer
+    email_sender_supplier = _make_email_sender_provider(mgr)
 
     def _public_base_urls_provider() -> tuple[str, ...]:
       return tuple(mgr.get().serve.web.public_base_urls)
@@ -172,73 +286,28 @@ class UnifiedServeServer:
         xtream_dir,
         multi_reader=shared_reader,
       )
-      epg_refresher = build_epg_refresher_from_config(
-        config,
-        web_store,
-        session_factory=epg_session_factory or session_factory,
-        enabled=True,
-        sd_base_url=sd_base_url,
-        xmltv_url_provider=_fallback_xmltv_url_provider,
-      )
+      guide_store: MultiGuideStoreProto = web_store
+      epg_enabled = True
     else:
       headless_store = ExportBundleGuideStore(
         xtream_dir,
         multi_reader=shared_reader,
       )
-      epg_refresher = build_epg_refresher_from_config(
-        config,
-        headless_store,
-        session_factory=epg_session_factory or session_factory,
-        enabled=config.serve.xtream.enabled,
-        sd_base_url=sd_base_url,
-        xmltv_url_provider=_fallback_xmltv_url_provider,
-      )
+      guide_store = headless_store
+      epg_enabled = config.serve.xtream.enabled
 
-    async def _provide_xmltv_chunks(
-      lineup_key: str = DEFAULT_LINEUP_KEY,
-    ) -> Iterator[bytes] | None:
-      epg_refresher.trigger_background_if_needed(reason_prefix="xmltv")
-      snap: GuideSnapshotProto
-      if web_store is not None:
-        snap = await web_store.async_get_snapshot(lineup_key=lineup_key)
-      elif headless_store is not None:
-        all_snaps = await asyncio.to_thread(headless_store.get_all_snapshots)
-        snap = all_snaps.get(lineup_key) or next(iter(all_snaps.values()))
-      else:
-        snap = await asyncio.to_thread(epg_refresher.store.get_snapshot)
-      now_epoch = epg_refresher.current_epoch()
-      await asyncio.to_thread(epg_refresher.sync_external_if_needed, now_epoch)
-      cov = epg_refresher.db.cached_coverage_stats(now_ts=now_epoch)
-      if cov.active_programs == 0 and epg_refresher.db.db_path.is_file():
-        cov = await asyncio.to_thread(
-          epg_refresher.db.coverage_stats, now_ts=now_epoch
-        )
-      if cov.active_programs > 0:
-        return epg_refresher.db.iter_xmltv_chunks(snap)
-      return None
+    epg_refresher = build_epg_refresher_from_config(
+      config,
+      guide_store,
+      session_factory=epg_session_factory or session_factory,
+      enabled=epg_enabled,
+      sd_base_url=sd_base_url,
+      xmltv_url_provider=_fallback_xmltv_url_provider,
+    )
 
-    async def _provide_short_epg(
-      chno: int,
-      epg_channel_id: str,
-      language: str,
-      limit: int,
-      channel_id: str = "",
-    ) -> list[dict[str, Any]]:
-      epg_refresher.trigger_background_if_needed(reason_prefix="short_epg")
-      now_epoch = epg_refresher.current_epoch()
-
-      def _load_short() -> list[dict[str, Any]]:
-        epg_refresher.sync_external_if_needed(now_epoch)
-        return epg_refresher.db.query_xtream_epg_listings(
-          channel_id=channel_id,
-          chno=chno,
-          epg_channel_id=epg_channel_id,
-          language=language,
-          now_ts=now_epoch,
-          limit=limit,
-        )
-
-      return await asyncio.to_thread(_load_short)
+    provide_xmltv_chunks, provide_short_epg = _build_epg_providers(
+      epg_refresher, web_store, headless_store
+    )
 
     epg_active = epg_refresher.config.enabled and epg_refresher.is_configured
     xtream_app = XtreamPassthroughServer(
@@ -255,8 +324,9 @@ class UnifiedServeServer:
       server_protocol=config.serve.xtream.server_protocol,
       trust_proxy_headers=config.serve.web.trust_proxy_headers,
       trusted_proxy_ips=config.serve.web.trusted_proxy_ips,
-      epg_xmltv_chunks_provider=_provide_xmltv_chunks if epg_active else None,
-      epg_short_provider=_provide_short_epg if epg_active else None,
+      logos_dir=logos_dir,
+      epg_xmltv_chunks_provider=provide_xmltv_chunks if epg_active else None,
+      epg_short_provider=provide_short_epg if epg_active else None,
     )
 
     web_app: WebGuideApp | None = None
@@ -287,10 +357,12 @@ class UnifiedServeServer:
         password_resetter=mgr.set_account_web_password,
         stream_creds_regenerator=mgr.regenerate_account_stream_credentials,
         account_lineup_setter=mgr.set_account_xtream_lineup,
+        account_logo_theme_setter=mgr.set_account_logo_theme,
+        logos_dir=logos_dir,
         email_sender=email_sender,
         email_sender_provider=None
         if email_sender is not None
-        else _email_sender_provider,
+        else email_sender_supplier,
         public_base_urls=config.serve.web.public_base_urls,
         public_base_urls_provider=_public_base_urls_provider,
         server_protocol=config.serve.xtream.server_protocol,
@@ -309,6 +381,9 @@ class UnifiedServeServer:
       xtream_port=config.serve.xtream_port,
       server_protocol=config.serve.xtream.server_protocol,
       separate_listeners=separate_listeners,
+      logos_dir=logos_dir,
+      ipc_socket_path=config.serve_socket_path(),
+      scheduler=PipelineScheduler(mgr),
     )
 
   @property
@@ -382,13 +457,120 @@ class UnifiedServeServer:
       self.web_app.add_routes(app)
     if serve_xtream:
       self.xtream_app.add_routes(app, include_health=False)
+    if self.logos_dir is not None:
+      add_logo_routes(app, self.logos_dir)
     return app
+
+  def _primary_web_updated_at(
+    self, snapshots: Mapping[str, Any] | None
+  ) -> float:
+    if not snapshots or not self.web_enabled or self.web_app is None:
+      return 0.0
+    default_key = self.web_app.store.default_lineup_key()
+    primary = snapshots.get(default_key) or next(iter(snapshots.values()))
+    return float(primary.loaded_at)
+
+  async def reload_from_disk(
+    self,
+    *,
+    source: str = "ipc",
+    phases: Sequence[str] = (),
+    lineups: Sequence[str] = (),
+  ) -> dict[str, Any]:
+    """Reload configuration, export bundles, and SQLite EPG state from disk."""
+    _ = lineups
+    if self.config_manager is not None:
+      await asyncio.to_thread(self.config_manager.get)
+
+    lineup_updated_at = 0.0
+    reloaded_lineups: list[str] = []
+
+    if self.web_enabled and self.web_app is not None:
+      web_snaps = await asyncio.to_thread(
+        self.web_app.store.get_all_snapshots, force_reload=True
+      )
+      reloaded_lineups = list(web_snaps.keys())
+      lineup_updated_at = self._primary_web_updated_at(web_snaps)
+
+    xt_snaps = await asyncio.to_thread(
+      self.xtream_app.store.get_all_snapshots, force_reload=True
+    )
+    if not reloaded_lineups:
+      reloaded_lineups = list(xt_snaps.keys())
+    if lineup_updated_at <= 0.0 and xt_snaps:
+      lineup_updated_at = next(iter(xt_snaps.values())).loaded_at
+
+    epg_programs = 0
+    epg_active_programs = 0
+    if self.epg_refresher is not None:
+      if not self.web_enabled and isinstance(
+        self.epg_refresher.store, MultiGuideStoreProto
+      ):
+        await asyncio.to_thread(
+          self.epg_refresher.store.get_all_snapshots, force_reload=True
+        )
+      now_ts = int(self.epg_refresher.current_epoch())
+      await asyncio.to_thread(
+        self.epg_refresher.sync_external_if_needed, now_ts
+      )
+      if self.web_enabled and self.web_app is not None:
+        refreshed_ts = self._primary_web_updated_at(
+          self.web_app.store.cached_snapshots()
+        )
+        if refreshed_ts > 0.0:
+          lineup_updated_at = refreshed_ts
+      self.epg_refresher.trigger_background_if_needed(
+        reason_prefix="ipc_reload"
+      )
+      epg_st = self.epg_refresher.status_dict(now_ts=now_ts)
+      epg_programs = int(epg_st["program_count"])
+      epg_active_programs = int(epg_st["active_program_count"])
+
+    logger.info(
+      "IPC reload from %s completed (lineups=%s, epg_programs=%d, phases=%s).",
+      source,
+      ",".join(reloaded_lineups) or "default",
+      epg_programs,
+      ",".join(phases) or "none",
+    )
+    return {
+      "ok": True,
+      "op": "reload",
+      "reloaded_lineups": reloaded_lineups,
+      "epg_programs": epg_programs,
+      "epg_active_programs": epg_active_programs,
+      "lineup_updated_at": lineup_updated_at,
+    }
+
+  async def _handle_ipc_request(
+    self, payload: dict[str, Any]
+  ) -> dict[str, Any]:
+    op = str(payload.get("op") or "").strip().lower()
+    if op == "reload":
+      source = str(payload.get("source") or "ipc")
+      raw_phases = payload.get("phases")
+      raw_lineups = payload.get("lineups")
+      phases = (
+        [str(p) for p in raw_phases] if isinstance(raw_phases, list) else []
+      )
+      lineups = (
+        [str(k) for k in raw_lineups] if isinstance(raw_lineups, list) else []
+      )
+      return await self.reload_from_disk(
+        source=source, phases=phases, lineups=lineups
+      )
+    return {"ok": False, "error": f"Unsupported IPC operation {op!r}."}
 
   async def start(self) -> UnifiedServeServer:
     if not self.web_enabled and not self.xtream_enabled:
       raise ValueError(
         "At least one of `serve.web.enabled` or `serve.xtream.enabled` must be true."
       )
+
+    if self.config_manager is not None:
+      cfg = await asyncio.to_thread(self.config_manager.get)
+      for warning in await asyncio.to_thread(check_startup_data_freshness, cfg):
+        logger.warning("%s", warning)
 
     if self.web_enabled and self.web_app is not None:
       await self.web_app.startup()
@@ -438,9 +620,24 @@ class UnifiedServeServer:
           xt_bound,
         )
 
+    if self.ipc_socket_path is not None:
+      ipc_srv = ServeIpcServer(self.ipc_socket_path, self._handle_ipc_request)
+      if await ipc_srv.start():
+        self._ipc_server = ipc_srv
+        logger.info("Bellhop IPC socket listening at %s.", self.ipc_socket_path)
+
+    if self.scheduler is not None:
+      await self.scheduler.start()
+
     return self
 
   async def stop(self) -> None:
+    if self.scheduler is not None:
+      await self.scheduler.stop()
+    if self._ipc_server is not None:
+      ipc_srv = self._ipc_server
+      self._ipc_server = None
+      await ipc_srv.stop()
     runners = list(self._runners)
     self._runners = []
     self._web_bound_port = None

@@ -23,9 +23,12 @@ import {
 } from "./guide_logic.js";
 import { createPlayerController } from "./player.js";
 import {
+  readTimelineStickyColWidthPx,
   renderCardsSectionsHtml,
   renderCategoriesHtml,
   renderTimelineViewDom,
+  restoreFocus,
+  syncRenderedLogoThemes,
   trapFocusInContainer,
   updateLiveProgressInPlace,
 } from "./render.js";
@@ -106,6 +109,16 @@ export const initGuideApp = (): GuideAppHandle => {
     err instanceof Error ? err.message : String(err);
 
   // Core Guide DOM
+  const elWorkspace = document.getElementById("workspace");
+  const elSidebar = document.getElementById("category-sidebar");
+  const elSidebarBackdrop = document.getElementById("sidebar-backdrop");
+  const elSidebarToggleBtn = document.getElementById(
+    "sidebar-toggle-btn",
+  ) as HTMLButtonElement | null;
+  const elSidebarToggleLabel = document.getElementById("sidebar-toggle-label");
+  const elSidebarCloseBtn = document.getElementById(
+    "sidebar-close-btn",
+  ) as HTMLButtonElement | null;
   const elGuideMain = requireEl<HTMLElement>("guide-main");
   const elLineupTitle = requireEl<HTMLElement>("lineup-title");
   const elLineupBadge = requireEl<HTMLElement>("lineup-id-badge");
@@ -256,7 +269,10 @@ export const initGuideApp = (): GuideAppHandle => {
     window.location.replace(`/login${q}`);
   };
 
+  let lastTimelineStickyWidthPx = readTimelineStickyColWidthPx();
+
   const renderTimeline = (): void => {
+    lastTimelineStickyWidthPx = readTimelineStickyColWidthPx();
     const groups = groupChannelsByCategory(
       state.filteredChannels,
       state.categories,
@@ -270,6 +286,94 @@ export const initGuideApp = (): GuideAppHandle => {
       timelineOffsetSec: state.timelineOffsetSec,
       nowSec: Math.floor(Date.now() / 1000),
     });
+  };
+
+  // Responsive collapsible sidebar (desktop push + mobile overlay drawer).
+  const mobileMediaQuery =
+    typeof window.matchMedia === "function"
+      ? window.matchMedia("(max-width: 900px)")
+      : null;
+  const isMobileViewport = (): boolean => Boolean(mobileMediaQuery?.matches);
+  let desktopSidebarCollapsed = Boolean(
+    window.BellhopSettings?.getSidebarCollapsed?.(),
+  );
+  let mobileDrawerOpen = false;
+  let sidebarTriggerEl: HTMLElement | null = null;
+
+  const syncSidebarUi = (): void => {
+    const mobile = isMobileViewport();
+    const isOpen = mobile ? mobileDrawerOpen : !desktopSidebarCollapsed;
+
+    elWorkspace?.classList.toggle(
+      "is-sidebar-collapsed",
+      !mobile && desktopSidebarCollapsed,
+    );
+    elWorkspace?.classList.toggle("is-drawer-open", mobile && mobileDrawerOpen);
+    if (elSidebarBackdrop) {
+      elSidebarBackdrop.hidden = !(mobile && mobileDrawerOpen);
+    }
+    if (elSidebar) {
+      if (mobile && mobileDrawerOpen) {
+        elSidebar.setAttribute("role", "dialog");
+        elSidebar.setAttribute("aria-modal", "true");
+        elSidebar.removeAttribute("aria-hidden");
+      } else {
+        elSidebar.removeAttribute("role");
+        elSidebar.removeAttribute("aria-modal");
+        if (isOpen) {
+          elSidebar.removeAttribute("aria-hidden");
+        } else {
+          elSidebar.setAttribute("aria-hidden", "true");
+        }
+      }
+    }
+    if (elSidebarToggleBtn) {
+      elSidebarToggleBtn.setAttribute(
+        "aria-expanded",
+        isOpen ? "true" : "false",
+      );
+      elSidebarToggleBtn.classList.toggle("is-collapsed", !isOpen);
+      elSidebarToggleBtn.classList.toggle(
+        "has-active-filter",
+        state.selectedCategory !== "all",
+      );
+    }
+    if (elSidebarToggleLabel) {
+      const activeCatObj =
+        state.selectedCategory !== "all"
+          ? state.categories.find(
+              (c) => c.category_id === state.selectedCategory,
+            )
+          : null;
+      elSidebarToggleLabel.textContent = activeCatObj
+        ? activeCatObj.category_name
+        : "Categories";
+    }
+  };
+
+  const openMobileDrawer = (): void => {
+    sidebarTriggerEl = document.activeElement as HTMLElement | null;
+    mobileDrawerOpen = true;
+    syncSidebarUi();
+    const activeCatBtn =
+      elCategoryList.querySelector<HTMLElement>(".cat-item.active");
+    const focusTarget =
+      elSidebarCloseBtn && !elSidebarCloseBtn.hidden
+        ? elSidebarCloseBtn
+        : activeCatBtn;
+    focusTarget?.focus();
+  };
+
+  const closeMobileDrawer = ({
+    restore = true,
+  }: { restore?: boolean } = {}): void => {
+    if (!mobileDrawerOpen) return;
+    mobileDrawerOpen = false;
+    syncSidebarUi();
+    if (restore) {
+      restoreFocus(sidebarTriggerEl, elSidebarToggleBtn);
+    }
+    sidebarTriggerEl = null;
   };
 
   const applyFiltersAndRender = (): void => {
@@ -346,6 +450,7 @@ export const initGuideApp = (): GuideAppHandle => {
         }
       }
     }
+    syncSidebarUi();
   };
 
   const withLineupQuery = (basePath: string): string => {
@@ -555,6 +660,7 @@ export const initGuideApp = (): GuideAppHandle => {
 
   const triggerEpgRefresh = async (): Promise<void> => {
     const labelSpan = elRefreshBtn.querySelector("span");
+    const origLabel = labelSpan?.textContent || "Refresh EPG";
     elRefreshBtn.disabled = true;
     if (labelSpan) labelSpan.textContent = "Updating…";
     try {
@@ -562,10 +668,47 @@ export const initGuideApp = (): GuideAppHandle => {
     } catch {
       // Still reload lineup below even if remote refresh fails.
     } finally {
-      if (labelSpan) labelSpan.textContent = "Refresh";
+      if (labelSpan) labelSpan.textContent = origLabel;
     }
     await loadLineup();
   };
+
+  if (elSidebarToggleBtn) {
+    elSidebarToggleBtn.addEventListener("click", () => {
+      if (isMobileViewport()) {
+        if (mobileDrawerOpen) {
+          closeMobileDrawer();
+        } else {
+          openMobileDrawer();
+        }
+        return;
+      }
+      desktopSidebarCollapsed = !desktopSidebarCollapsed;
+      window.BellhopSettings?.setSidebarCollapsed?.(desktopSidebarCollapsed);
+      syncSidebarUi();
+    });
+  }
+
+  if (elSidebarCloseBtn) {
+    elSidebarCloseBtn.addEventListener("click", () => {
+      closeMobileDrawer();
+    });
+  }
+
+  if (elSidebarBackdrop) {
+    elSidebarBackdrop.addEventListener("click", () => {
+      closeMobileDrawer();
+    });
+  }
+
+  const onMobileMediaChange = (): void => {
+    if (!isMobileViewport() && mobileDrawerOpen) {
+      mobileDrawerOpen = false;
+      sidebarTriggerEl = null;
+    }
+    syncSidebarUi();
+  };
+  mobileMediaQuery?.addEventListener?.("change", onMobileMediaChange);
 
   // Guide filter & view listeners
   elSearchInput.addEventListener("input", () => {
@@ -594,6 +737,9 @@ export const initGuideApp = (): GuideAppHandle => {
     state.selectedCategory = cat;
     syncUrlFromState();
     applyFiltersAndRender();
+    if (isMobileViewport() && mobileDrawerOpen) {
+      closeMobileDrawer({ restore: false });
+    }
   });
 
   if (elHideEmptyEpgBtn) {
@@ -841,6 +987,16 @@ export const initGuideApp = (): GuideAppHandle => {
       return;
     }
 
+    if (isMobileViewport() && mobileDrawerOpen && elSidebar) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeMobileDrawer();
+      } else if (e.key === "Tab") {
+        trapFocusInContainer(elSidebar, e);
+      }
+      return;
+    }
+
     if (e.key === "/" && !inInput) {
       e.preventDefault();
       elSearchInput.focus();
@@ -883,6 +1039,7 @@ export const initGuideApp = (): GuideAppHandle => {
     intervalMs:
       window.BellhopUpdateCheckIntervalMs ?? DEFAULT_UPDATE_CHECK_INTERVAL_MS,
     getKnownUpdatedAt: () => state.lineupUpdatedAt,
+    getKnownEpgUpdatedAt: () => state.epgStatus?.last_updated ?? null,
     fetchHealth: async () => {
       const resp = await fetch(withLineupQuery("/api/health"));
       if (resp.status === 401) {
@@ -913,18 +1070,50 @@ export const initGuideApp = (): GuideAppHandle => {
   };
   document.addEventListener("visibilitychange", onVisibilityChange);
 
+  let resizeTimerId: ReturnType<typeof setTimeout> | null = null;
+  const onViewportResize = (): void => {
+    if (resizeTimerId !== null) {
+      clearTimeout(resizeTimerId);
+    }
+    resizeTimerId = setTimeout(() => {
+      resizeTimerId = null;
+      const nextStickyWidthPx = readTimelineStickyColWidthPx();
+      if (nextStickyWidthPx === lastTimelineStickyWidthPx) return;
+      lastTimelineStickyWidthPx = nextStickyWidthPx;
+      if (state.viewMode === "grid" && state.filteredChannels.length > 0) {
+        renderTimeline();
+      }
+    }, 120);
+  };
+  window.addEventListener("resize", onViewportResize);
+  window.addEventListener("orientationchange", onViewportResize);
+
+  const unsubThemeLogos =
+    window.BellhopSettings?.subscribe?.((next) => {
+      const nextTheme: ThemeMode =
+        next.ui.theme === "light" ? "light" : "dark";
+      syncRenderedLogoThemes(document, nextTheme);
+      desktopSidebarCollapsed = Boolean(next.ui.sidebarCollapsed);
+      syncSidebarUi();
+    }) ?? null;
   if (window.BellhopSettings && elThemeToggleBtn) {
     window.BellhopSettings.bindThemeToggle(elThemeToggleBtn);
   }
   state.pendingChannel = readStateFromUrl();
   syncControlsFromState();
+  syncSidebarUi();
   updateClock();
   void checkAuthStatus();
   void settings.checkSettingsAvailability();
   void loadLineup();
 
   const destroy = (): void => {
+    unsubThemeLogos?.();
     window.clearInterval(tickTimerId);
+    if (resizeTimerId !== null) {
+      clearTimeout(resizeTimerId);
+      resizeTimerId = null;
+    }
     if (state.epgPollTimer !== null) {
       window.clearInterval(state.epgPollTimer);
       state.epgPollTimer = null;
@@ -934,6 +1123,9 @@ export const initGuideApp = (): GuideAppHandle => {
     document.removeEventListener("error", onDocumentImageError, true);
     window.removeEventListener("keydown", onWindowKeydown);
     window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("resize", onViewportResize);
+    window.removeEventListener("orientationchange", onViewportResize);
+    mobileMediaQuery?.removeEventListener?.("change", onMobileMediaChange);
     document.removeEventListener("visibilitychange", onVisibilityChange);
   };
 

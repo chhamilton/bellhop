@@ -6,9 +6,10 @@ Used by both `bellhop.pipeline.runner` (`bellhop run`) and `bellhop.serve`
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from bellhop.common.dial import dial_sort_key, resolve_channel_id
 from bellhop.common.export_bundle import (
@@ -22,6 +23,7 @@ from bellhop.common.export_bundle import (
 from bellhop.common.http_utils import ClientSessionFactory
 from bellhop.config import DEFAULT_SD_BASE_URL, AppConfig
 from bellhop.epg.models import (
+  DEFAULT_LINEUP_KEY,
   GuideStoreProto,
   _compute_raw_guide_fingerprint,
 )
@@ -39,8 +41,9 @@ class BundleGuideChannel:
   name: str
   callsign: str | None
   logo: str
-  language: str
-  epg_channel_id: str
+  logo_light: str = ""
+  language: str = ""
+  epg_channel_id: str = ""
   epg_aliases: tuple[str, ...] = ()
   gracenote_station_id: str = ""
   channel_number: str = ""
@@ -124,16 +127,21 @@ class ExportBundleGuideStore:
   def fallback_xmltv_url(self, value: str) -> None:
     self._cache.fallback_xmltv_url = value
 
-  def _bundle_to_snapshot(
-    self, bundle: ExportBundleData
+  @staticmethod
+  def bundle_to_snapshot(
+    bundle: ExportBundleData, *, overlay_url: str = ""
   ) -> BundleGuideSnapshot:
+    """Convert an `ExportBundleData` record into a `BundleGuideSnapshot`."""
     channels = [
       BundleGuideChannel(
         chno=rec.num,
         sd_chno=rec.sd_chno,
         name=rec.name,
         callsign=rec.callsign,
-        logo=rec.stream_icon,
+        logo=rec.stream_icon_dark or rec.stream_icon,
+        logo_light=(
+          rec.stream_icon_light or rec.stream_icon_dark or rec.stream_icon
+        ),
         language=rec.language,
         epg_channel_id=rec.epg_channel_id,
         epg_aliases=rec.epg_aliases,
@@ -149,13 +157,18 @@ class ExportBundleGuideStore:
       provider=bundle.provider,
       market=bundle.market,
       postal_prefix=bundle.postal_prefix,
-      xmltv_url=bundle.xmltv_url or self._overlay_url,
+      xmltv_url=bundle.xmltv_url or overlay_url,
       channels=channels,
     )
     snap.build_epg_channel_lookup()
     snap.build_epg_candidate_chains()
     _ = snap.guide_fingerprint
     return snap
+
+  def _bundle_to_snapshot(
+    self, bundle: ExportBundleData
+  ) -> BundleGuideSnapshot:
+    return self.bundle_to_snapshot(bundle, overlay_url=self._overlay_url)
 
   def cached_snapshots(self) -> dict[str, BundleGuideSnapshot] | None:
     """Return in-memory snapshots without triggering disk I/O."""
@@ -178,6 +191,74 @@ class ExportBundleGuideStore:
           snap if snap.xmltv_url else replace(snap, xmltv_url=xmltv_url)
         )
       )
+
+
+class StaticGuideStore:
+  """In-memory multi-lineup `GuideStoreProto` used for pre-flip EPG sync."""
+
+  def __init__(
+    self,
+    snapshots: Mapping[str, BundleGuideSnapshot],
+    *,
+    default_key: str = DEFAULT_LINEUP_KEY,
+    fallback_xmltv_url: str = "",
+  ) -> None:
+    self._snapshots: dict[str, BundleGuideSnapshot] = dict(snapshots)
+    self._default_key = (
+      default_key
+      if default_key in self._snapshots
+      else (
+        next(iter(self._snapshots)) if self._snapshots else DEFAULT_LINEUP_KEY
+      )
+    )
+    self.fallback_xmltv_url = fallback_xmltv_url.strip()
+
+  def cached_snapshots(self) -> dict[str, BundleGuideSnapshot]:
+    return dict(self._snapshots)
+
+  def get_all_snapshots(
+    self, *, force_reload: bool = False
+  ) -> dict[str, BundleGuideSnapshot]:
+    _ = force_reload
+    return dict(self._snapshots)
+
+  def get_snapshot(self, *, force_reload: bool = False) -> BundleGuideSnapshot:
+    _ = force_reload
+    if self._default_key in self._snapshots:
+      return self._snapshots[self._default_key]
+    if self._snapshots:
+      return next(iter(self._snapshots.values()))
+    return BundleGuideSnapshot(xmltv_url=self.fallback_xmltv_url)
+
+  def touch_epg_revision(self, *, xmltv_url: str = "") -> None:
+    cleaned = xmltv_url.strip()
+    if cleaned:
+      self.fallback_xmltv_url = cleaned
+      self._snapshots = {
+        key: (snap if snap.xmltv_url else replace(snap, xmltv_url=cleaned))
+        for key, snap in self._snapshots.items()
+      }
+
+
+def build_static_guide_store_from_bundles(
+  bundles: Mapping[str, Mapping[str, Any]],
+  *,
+  default_key: str = DEFAULT_LINEUP_KEY,
+  fallback_xmltv_url: str = "",
+) -> StaticGuideStore:
+  """Build a `StaticGuideStore` directly from staged in-memory bundle dicts."""
+  snaps = {
+    key: ExportBundleGuideStore.bundle_to_snapshot(
+      ExportBundleReader.parse_bundle_dict(
+        raw_bundle, fallback_xmltv_url=fallback_xmltv_url
+      ),
+      overlay_url=fallback_xmltv_url,
+    )
+    for key, raw_bundle in bundles.items()
+  }
+  return StaticGuideStore(
+    snaps, default_key=default_key, fallback_xmltv_url=fallback_xmltv_url
+  )
 
 
 def build_epg_refresher_from_config(
@@ -211,22 +292,15 @@ def build_epg_refresher_from_config(
   epg_db_file = cache_dir / "epg.sqlite3"
   fallback_xmltv_url = build_passthrough_xmltv_url(config, redact_secret=False)
   if store is None:
-    specs = config.lineup_bundle_specs()
-    if len(specs) > 1 or config.is_multi_lineup_layout:
-      multi_reader = MultiExportBundleReader(
-        specs,
-        fallback_xmltv_url=fallback_xmltv_url,
-        default_xtream_dir=config.resolve_path(config.output.xtream_dir),
-      )
-      store = ExportBundleGuideStore(
-        fallback_xmltv_url=fallback_xmltv_url,
-        multi_reader=multi_reader,
-      )
-    else:
-      store = ExportBundleGuideStore(
-        config.resolve_path(config.output.xtream_dir),
-        fallback_xmltv_url=fallback_xmltv_url,
-      )
+    multi_reader = MultiExportBundleReader(
+      config.lineup_bundle_specs(),
+      fallback_xmltv_url=fallback_xmltv_url,
+      default_xtream_dir=config.resolve_path(config.output.xtream_dir),
+    )
+    store = ExportBundleGuideStore(
+      fallback_xmltv_url=fallback_xmltv_url,
+      multi_reader=multi_reader,
+    )
 
   preferred_ids = tuple(
     dict.fromkeys(

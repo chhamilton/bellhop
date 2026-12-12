@@ -3,8 +3,8 @@
 #
 # Mount points inside the container:
 #   /config       -> config.yaml and credentials.yaml
-#   /data/state   -> lineup & catalog snapshots and channel_mapping.json
-#   /data/cache   -> SQLite EPG store (epg.sqlite3), sd_token.json, & session_secret.key
+#   /data/state   -> lineup & catalog snapshots, side caches, channel_mapping.json, & pipeline.lock
+#   /data/cache   -> SQLite EPG store (epg.sqlite3), logos/, serve.sock, sd_token.json, & session_secret.key
 #   /data/output  -> lineup_report.json and xtream/*.json
 #   /data/logs    -> optional error.log, access.log, and audit.log (for fail2ban/logrotate)
 
@@ -62,8 +62,8 @@ pipeline:
     refresh_days: 30.0
     collapse_sd_dupes: true
     exclude_audio: false
-    # Per-lineup pin map accepts dial ints (1204), fractional subchannels ("206.1"), or station IDs ("58646").
-    # Top-level `pipeline.pinned_streams` accepts station-ID strings only (`"58646": 12345`).
+    # Per-lineup pin map accepts dial ints (1204), fractional subchannels ("206.1"), or prefixed station IDs ("sd:58646" / "gn:58646").
+    # Top-level `pipeline.pinned_streams` accepts station-ID strings (`"58646": 12345`).
     pinned_streams: {}
     excluded_channels: []
     schedules_direct:
@@ -72,7 +72,8 @@ pipeline:
       overrides_file: null
 
   validation:
-    enabled: true
+    # Opt-in live stream probing (consumes the `pipeline: true` tuner; override via `--validate`).
+    enabled: false
     only_changed: true
     concurrency: 2
     ignore_account_limit: false
@@ -85,6 +86,16 @@ pipeline:
     black_sample_sec: 1.5
     check_audio_language: true
     max_candidates_per_channel: 5
+
+  logos:
+    enabled: true
+    refresh_days: 30.0
+    retry_failed_hours: 24.0
+    concurrency: 6
+    per_host_concurrency: 2
+    timeout_sec: 10.0
+    max_dimension: 512
+    svg_rasterize: true
 
   epg:
     verify: true
@@ -107,3 +118,8 @@ logging:
   error: "stderr"
   access: "none"
   audit: "stderr"
+
+schedule:
+  enabled: true
+  time: "04:00"
+  timezone: null

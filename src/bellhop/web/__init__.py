@@ -13,17 +13,17 @@ from bellhop.web.auth import (
   WebAuthManager,
   sanitize_next_url,
 )
-from bellhop.web.server import (
-  ActiveTunerSession,
-  TunerSessionManager,
-  WebGuideApp,
-  rewrite_hls_manifest,
-)
+from bellhop.web.server import WebGuideApp
 from bellhop.web.store import (
   GuideCategory,
   LineupGuideStore,
   LineupSnapshot,
   WebChannel,
+)
+from bellhop.web.tuner import (
+  ActiveTunerSession,
+  TunerSessionManager,
+  rewrite_hls_manifest,
 )
 
 __all__ = [

@@ -85,12 +85,57 @@ export const readTimelineStickyColWidthPx = (): number => {
   }
 };
 
-export const renderLogoHtml = (ch: PublicChannel): string => {
+export const currentUiTheme = (): ThemeMode => {
+  if (
+    typeof document !== "undefined" &&
+    document.documentElement?.dataset["theme"] === "light"
+  ) {
+    return "light";
+  }
+  if (
+    typeof window !== "undefined" &&
+    window.BellhopSettings?.getTheme?.() === "light"
+  ) {
+    return "light";
+  }
+  return "dark";
+};
+
+export const resolveChannelLogo = (
+  ch: Pick<PublicChannel, "logo" | "logo_light">,
+  theme: ThemeMode = currentUiTheme(),
+): string =>
+  theme === "light" ? ch.logo_light || ch.logo : ch.logo || ch.logo_light;
+
+export const syncRenderedLogoThemes = (
+  root: ParentNode,
+  theme: ThemeMode,
+): void => {
+  root
+    .querySelectorAll<HTMLImageElement>("img[data-logo-dark]")
+    .forEach((img) => {
+      const next =
+        theme === "light"
+          ? img.dataset["logoLight"] || img.dataset["logoDark"] || ""
+          : img.dataset["logoDark"] || img.dataset["logoLight"] || "";
+      if (next && img.getAttribute("src") !== next) {
+        img.setAttribute("src", next);
+      }
+    });
+};
+
+export const renderLogoHtml = (
+  ch: PublicChannel,
+  theme: ThemeMode = currentUiTheme(),
+): string => {
   const fallback = escapeHtml(makeInitials(ch.callsign || ch.name));
-  if (!ch.logo) {
+  const darkLogo = ch.logo || ch.logo_light || "";
+  const lightLogo = ch.logo_light || ch.logo || "";
+  const src = resolveChannelLogo({ logo: darkLogo, logo_light: lightLogo }, theme);
+  if (!src) {
     return `<span class="logo-fallback">${fallback}</span>`;
   }
-  return `<img src="${escapeHtml(ch.logo)}" alt="${escapeHtml(ch.name)}" loading="lazy" data-logo-fallback="${fallback}" />`;
+  return `<img src="${escapeHtml(src)}" alt="${escapeHtml(ch.name)}" loading="lazy" data-logo-dark="${escapeHtml(darkLogo)}" data-logo-light="${escapeHtml(lightLogo)}" data-logo-fallback="${fallback}" />`;
 };
 
 export const renderCategoriesHtml = (
@@ -110,6 +155,7 @@ export const renderCategoriesHtml = (
 export const renderCardHtml = (
   ch: PublicChannel,
   timezone: string,
+  theme: ThemeMode = currentUiTheme(),
 ): string => {
   const qTier =
     ch.quality_tier && ch.quality_tier !== "unknown"
@@ -150,7 +196,7 @@ export const renderCardHtml = (
   return `
     <article class="channel-card" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="Watch ${escapeHtml(ch.name)}">
       <div class="card-top">
-        <div class="logo-tile">${renderLogoHtml(ch)}</div>
+        <div class="logo-tile">${renderLogoHtml(ch, theme)}</div>
         <div class="card-ident">
           <div class="card-title-row">
             <span class="chno-pill">${escapeHtml(formatChannelNumber(ch))}</span>
@@ -169,11 +215,12 @@ export const renderCardHtml = (
 export const renderCardsSectionsHtml = (
   groups: readonly ChannelCategoryGroup[],
   timezone: string,
+  theme: ThemeMode = currentUiTheme(),
 ): string => {
   let html = "";
   for (const grp of groups) {
     const cardsHtml = grp.channels
-      .map((ch) => renderCardHtml(ch, timezone))
+      .map((ch) => renderCardHtml(ch, timezone, theme))
       .join("");
     html += `
       <div class="category-section">
@@ -196,6 +243,7 @@ export const renderTimelineViewDom = (opts: {
   timezone: string;
   timelineOffsetSec: number;
   nowSec: number;
+  theme?: ThemeMode;
 }): void => {
   const {
     elTimelineView,
@@ -205,6 +253,7 @@ export const renderTimelineViewDom = (opts: {
     timezone,
     timelineOffsetSec,
     nowSec,
+    theme = currentUiTheme(),
   } = opts;
   const prevScrollLeft = elTimelineView.scrollLeft;
   const prevScrollTop = elTimelineView.scrollTop;
@@ -300,7 +349,7 @@ export const renderTimelineViewDom = (opts: {
         <div class="tl-row">
           <div class="tl-ch-cell" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="Watch ${escapeHtml(ch.name)} (channel ${escapeHtml(chLabel)})" title="${escapeHtml(`${chLabel} ${ch.name}`)}">
             <span class="tl-ch-num">${escapeHtml(chLabel)}</span>
-            <div class="tl-logo">${renderLogoHtml(ch)}</div>
+            <div class="tl-logo">${renderLogoHtml(ch, theme)}</div>
             <div class="tl-ch-meta">
               <div class="tl-ch-name">${escapeHtml(ch.name)}</div>
               <div class="tl-ch-sub">${subLabel}</div>

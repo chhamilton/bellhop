@@ -89,6 +89,7 @@ class WebChannel:
   has_native_epg: bool
   stream_id: int
   direct_source: str
+  logo_light: str = ""
   fallback_sources: list[str] = field(default_factory=list)
   fallback_stream_ids: tuple[int, ...] = ()
   epg_aliases: tuple[str, ...] = ()
@@ -146,6 +147,7 @@ class WebChannel:
       "name": self.name,
       "callsign": self.callsign,
       "logo": self.logo,
+      "logo_light": self.logo_light or self.logo,
       "category_id": self.category_id,
       "category_name": self.category_name,
       "language": self.language,
@@ -311,12 +313,15 @@ class LineupGuideStore:
     channels_by_id: dict[str, WebChannel] = {}
 
     for rec in bundle_data.streams:
+      logo_dark = rec.stream_icon_dark or rec.stream_icon
+      logo_light = rec.stream_icon_light or logo_dark
       web_ch = WebChannel(
         chno=rec.num,
         sd_chno=rec.sd_chno,
         name=rec.name,
         callsign=rec.callsign,
-        logo=rec.stream_icon,
+        logo=logo_dark,
+        logo_light=logo_light,
         category_id=rec.category_id,
         category_name=rec.category_name,
         language=rec.language or "en",

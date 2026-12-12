@@ -147,13 +147,7 @@ class IptvOrgStore:
 
   def is_available(self) -> bool:
     """Return True if both `channels` and `feeds` datasets exist on disk."""
-    for name in ("channels", "feeds"):
-      if not (
-        (self._data_dir / f"{name}.json.gz").is_file()
-        or (self._data_dir / f"{name}.json").is_file()
-      ):
-        return False
-    return True
+    return self.has_dataset("channels") and self.has_dataset("feeds")
 
   def has_dataset(self, name: str) -> bool:
     """Return True if dataset `name` exists on disk as `.json.gz` or `.json`."""
@@ -232,21 +226,27 @@ class IptvOrgStore:
     self,
     name: str,
     *,
+    manifest: IptvOrgManifest | None = None,
     verify_sha256: str | None = None,
   ) -> list[dict[str, Any]]:
     """Load one `.json.gz` or `.json` dataset list from `self.data_dir`."""
     path = self.resolve_dataset_path(name)
+    expected_hash = (
+      self._expected_hash_for(manifest, path, name)
+      if manifest is not None
+      else verify_sha256
+    )
     try:
       raw_bytes = path.read_bytes()
     except OSError as exc:
       raise IptvOrgError(f"Failed reading {path}: {exc}") from exc
 
-    if verify_sha256 is not None:
+    if expected_hash is not None:
       actual_hash = hashlib.sha256(raw_bytes).hexdigest()
-      if actual_hash != verify_sha256:
+      if actual_hash != expected_hash:
         raise IptvOrgError(
           f"SHA-256 mismatch for {path}: "
-          f"expected {verify_sha256}, got {actual_hash}"
+          f"expected {expected_hash}, got {actual_hash}"
         )
 
     try:

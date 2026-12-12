@@ -70,8 +70,6 @@ def _slot_by_chno(doc: MappingDocument, chno: int) -> ChannelMappingSlot:
 
 
 class _StubSdProvider(LineupProvider):
-  backend_name = "schedules_direct"
-
   def __init__(self, payload: dict[str, object]) -> None:
     self.payload = payload
     self.calls = 0
@@ -81,9 +79,8 @@ class _StubSdProvider(LineupProvider):
     lineup_id: str,
     *,
     postal_code: str = "",
-    on_progress: object | None = None,
   ) -> RawSdLineup:
-    _ = postal_code, on_progress
+    _ = postal_code
     self.calls += 1
     return RawSdLineup.from_payload(lineup_id, self.payload)
 
@@ -256,8 +253,6 @@ def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg(
     tvg_id="CFJP.ca",
     group="Francophone",
     language="fr",
-    regions=["montreal", "qc", "ca"],
-    aliases=["Noovo Montreal", "Noovo", "V Montreal"],
   )
   ch_se4 = LineupChannel(
     chno=1164,
@@ -266,9 +261,6 @@ def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg(
     tvg_id="SuperEcran4.ca",
     group="Cinéma",
     language="fr",
-    regions=["qc", "ca"],
-    aliases=["Super Ecran 4"],
-    exclude=["1", "2", "3"],
   )
   ch_telemag = LineupChannel(
     chno=1119,
@@ -277,8 +269,6 @@ def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg(
     tvg_id="TeleMag.ca",
     group="Francophone",
     language="fr",
-    regions=["qc", "ca"],
-    aliases=["Tele-Mag", "Telemag"],
   )
 
   streams = [
@@ -403,6 +393,124 @@ def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg(
   assert se4_cands[0].stream.stream_id == 412881
 
 
+def test_join_two_sided_prefers_primary_name_over_alt_and_band3_on_tie(
+  tmp_path: Path,
+) -> None:
+  iptv_dir = make_mini_iptv_org_dir(
+    tmp_path / "iptv_precision",
+    extra_channels=[
+      {
+        "id": "CartoonNetwork.ca",
+        "name": "Cartoon Network",
+        "alt_names": ["Teletoon"],
+        "country": "CA",
+      },
+      {
+        "id": "Boomerang.ca",
+        "name": "Boomerang",
+        "alt_names": ["Cartoon Network Classic"],
+        "country": "CA",
+      },
+    ],
+    extra_feeds=[
+      {
+        "channel": "CartoonNetwork.ca",
+        "id": "SD",
+        "name": "SD",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["eng"],
+      },
+      {
+        "channel": "Boomerang.ca",
+        "id": "SD",
+        "name": "SD",
+        "is_main": True,
+        "broadcast_area": ["c/CA"],
+        "languages": ["eng"],
+      },
+    ],
+  )
+  matcher = ThreeBandMatcher.from_store(IptvOrgStore(iptv_dir))
+
+  ch_cn = LineupChannel(
+    chno=555,
+    name="Cartoon Network Canada",
+    group="Kids",
+    language="en",
+    channel_id="17563",
+    gracenote_station_id="17563",
+    callsign="CRTSP",
+  )
+  ch_boom = LineupChannel(
+    chno=556,
+    name="Boomerang Canada",
+    group="Kids",
+    language="en",
+    channel_id="17564",
+    gracenote_station_id="17564",
+    callsign="BOOM",
+  )
+  side_a = SideACacheDocument(
+    fingerprint="sa-precision",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      "17563": SideACacheEntry(
+        station_id="17563",
+        status="matched",
+        channel_id="CartoonNetwork.ca",
+        feed_id="SD",
+      ),
+      "17564": SideACacheEntry(
+        station_id="17564",
+        status="matched",
+        channel_id="Boomerang.ca",
+        feed_id="SD",
+      ),
+    },
+  )
+
+  # Lower stream_id uses alt_name ("Teletoon") and Band3 ("Tele Toon East"),
+  # while equal-quality primary-name stream has a higher stream_id.
+  streams = [
+    XtreamStream(stream_id=10, name="CA EN: TELETOON"),
+    XtreamStream(stream_id=20, name="CA: TELE TOON EAST"),
+    XtreamStream(stream_id=30, name="CA: CARTOON NETWORK"),
+    # Higher quality tier (+5 HD vs unknown) still beats unknown primary.
+    XtreamStream(stream_id=40, name="CA EN: CARTOON NETWORK CLASSIC HD"),
+    XtreamStream(stream_id=50, name="CA: BOOMERANG"),
+  ]
+  side_b, _ = run_side_b_cached(
+    streams, matcher=matcher, cache_path=tmp_path / "sb_precision.json"
+  )
+  assert side_b.entries[("", "CA EN: TELETOON")].step == "L1_exact_alt_active"
+  assert side_b.entries[("", "CA: CARTOON NETWORK")].step == (
+    "L0_exact_primary_active"
+  )
+  assert (side_b.entries[("", "CA: TELE TOON EAST")].band or "").startswith(
+    "Band3"
+  )
+
+  joined = join_two_sided_candidates(
+    [ch_cn, ch_boom],
+    streams,
+    side_a=side_a,
+    side_b=side_b,
+    matcher=matcher,
+    effective_pins={},
+    invalid_by_cid={},
+    globally_invalid_ids=set(),
+    prior_validation={},
+  )
+  assert [c.stream.stream_id for c in joined["17563"]] == [30, 10, 20]
+  assert "match:primary" in joined["17563"][0].reasons
+  assert "match:alt" in joined["17563"][1].reasons
+  assert "match:band3" in joined["17563"][2].reasons
+  assert joined["17564"][0].stream.stream_id == 40
+
+
 def _build_incremental_env(
   tmp_path: Path,
 ) -> tuple[ThreeBandMatcher, SideACacheDocument]:
@@ -480,8 +588,6 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         group="Sports",
         language="fr",
         gracenote_station_id="1108",
-        regions=["qc", "ca"],
-        aliases=["RDS"],
       ),
       LineupChannel(
         chno=1201,
@@ -489,8 +595,6 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         group="EN",
         language="en",
         gracenote_station_id="1201",
-        regions=["montreal", "ca"],
-        aliases=["CTV Montreal", "CTV"],
       ),
       LineupChannel(
         chno=1402,
@@ -498,8 +602,6 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         group="Sports",
         language="en",
         gracenote_station_id="1402",
-        regions=["ca"],
-        aliases=["TSN 2", "TSN2"],
       ),
     ],
   )
@@ -579,8 +681,6 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         group="Sports",
         language="fr",
         gracenote_station_id="1108",
-        regions=["qc", "ca"],
-        aliases=["RDS"],
       ),
       LineupChannel(
         chno=1115,
@@ -588,8 +688,6 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         group="News",
         language="fr",
         gracenote_station_id="1115",
-        regions=["qc", "ca"],
-        aliases=["LCN"],
       ),
       LineupChannel(
         chno=1402,
@@ -597,8 +695,6 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
         group="Sports",
         language="en",
         gracenote_station_id="1402",
-        regions=["ca"],
-        aliases=["TSN 2", "TSN2"],
       ),
     ],
   )
@@ -670,8 +766,6 @@ async def test_candidate_only_validation_and_native_epg_m3u8(
         tvg_id="ICITeleMontreal.ca",
         group="Francophone",
         language="fr",
-        regions=["montreal", "qc", "ca"],
-        aliases=["ICI Montreal", "Radio-Canada"],
       )
     ],
   )

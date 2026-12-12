@@ -413,6 +413,7 @@ class EpgRefreshService:
       return False, "unconfigured"
 
     now = int(self._clock()) if now_ts is None else now_ts
+    self.sync_external_if_needed(now)
     try:
       eff_snaps = snaps if snaps is not None else self._load_snapshots()
     except (OSError, ValueError) as exc:

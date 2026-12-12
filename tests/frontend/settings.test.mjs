@@ -560,3 +560,104 @@ test("createSettingsController renders disabled notice when xtream_server_url is
     globalThis.fetch = origFetch;
   }
 });
+
+test("createSettingsController renders and updates Xtream API logo style selector", async () => {
+  const doc = new FakeDocument();
+  const elPlayerOverlay = doc.createElement("div");
+  elPlayerOverlay.hidden = true;
+  const elSettingsOverlay = doc.createElement("div");
+  elSettingsOverlay.hidden = true;
+  const elSettingsBody = doc.createElement("div");
+  const elSettingsStatus = doc.createElement("div");
+  elSettingsOverlay.appendChild(elSettingsBody);
+  elSettingsOverlay.appendChild(elSettingsStatus);
+  doc.body.appendChild(elPlayerOverlay);
+  doc.body.appendChild(elSettingsOverlay);
+
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origFetch = globalThis.fetch;
+
+  let currentLogoTheme = null;
+  const postedLogoThemes = [];
+  globalThis.document = doc;
+  globalThis.window = {
+    setTimeout(fn) {
+      fn();
+      return 1;
+    },
+    confirm: () => true,
+  };
+  globalThis.fetch = async (url, init = {}) => {
+    if (url === "/api/account/logo-theme" && init.method === "POST") {
+      const parsed = JSON.parse(init.body);
+      postedLogoThemes.push(parsed.logo_theme);
+      if (parsed.logo_theme === "invalid") {
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({ error: "Invalid logo_theme." }),
+        };
+      }
+      currentLogoTheme = parsed.logo_theme;
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        account_id: "alice",
+        email: "alice@example.com",
+        xtream_username: "ab12cd34",
+        xtream_password: "ef56gh78",
+        xtream_logo_theme: currentLogoTheme,
+        effective_xtream_logo_theme: currentLogoTheme || "dark",
+        player_urls: {
+          xtream_server_url: "http://127.0.0.1:8080",
+          m3u_url: "http://127.0.0.1:8080/get.php?username=ab12cd34&password=ef56gh78&type=m3u_plus&output=ts",
+          m3u_hls_url: "http://127.0.0.1:8080/get.php?username=ab12cd34&password=ef56gh78&type=m3u_plus&output=hls",
+          xmltv_url: "http://127.0.0.1:8080/xmltv.php?username=ab12cd34&password=ef56gh78",
+        },
+      }),
+    };
+  };
+
+  try {
+    const ctrl = createSettingsController({
+      elPlayerOverlay,
+      elSettingsBtn: doc.createElement("button"),
+      elSettingsOverlay,
+      elSettingsBackdrop: null,
+      elSettingsCloseBtn: null,
+      elSettingsEmailBadge: null,
+      elSettingsBody,
+      elSettingsStatus,
+      elSettingsReloadBtn: null,
+      redirectToLogin: () => {},
+    });
+    await ctrl.openSettingsDrawer();
+    const sel = doc.getElementById("acct-xtream-logo-theme-select");
+    assert.ok(sel !== null);
+    assert.equal(sel.value, "");
+
+    sel.value = "light";
+    await elSettingsBody.dispatch("change", { target: sel });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(postedLogoThemes, ["light"]);
+    assert.equal(
+      doc.getElementById("acct-xtream-logo-theme-select").value,
+      "light",
+    );
+    assert.equal(elSettingsStatus.className, "settings-status is-ok");
+
+    const selErr = doc.getElementById("acct-xtream-logo-theme-select");
+    selErr.value = "invalid";
+    await elSettingsBody.dispatch("change", { target: selErr });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(selErr.value, "light");
+    assert.equal(elSettingsStatus.className, "settings-status is-error");
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.fetch = origFetch;
+  }
+});

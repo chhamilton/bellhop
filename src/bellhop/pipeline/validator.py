@@ -27,7 +27,10 @@ from bellhop.common.http_utils import (
   redact_url_secrets,
   validate_upstream_url,
 )
-from bellhop.common.text_utils import is_offline_placeholder_url
+from bellhop.common.text_utils import (
+  ISO_LANG_TO_ISO1,
+  is_offline_placeholder_url,
+)
 from bellhop.config import AppConfig, UserAccount
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.models import (
@@ -64,67 +67,6 @@ UNDETERMINED_LANG_CODES = frozenset(
   }
 )
 
-ISO_LANG_TO_CANONICAL: dict[str, str] = {
-  "eng": "en",
-  "en": "en",
-  "fra": "fr",
-  "fre": "fr",
-  "fr": "fr",
-  "spa": "es",
-  "es": "es",
-  "ita": "it",
-  "it": "it",
-  "ara": "ar",
-  "ar": "ar",
-  "por": "pt",
-  "pt": "pt",
-  "deu": "de",
-  "ger": "de",
-  "de": "de",
-  "ell": "el",
-  "gre": "el",
-  "el": "el",
-  "zho": "zh",
-  "chi": "zh",
-  "cmn": "zh",
-  "yue": "zh",
-  "zh": "zh",
-  "hin": "hi",
-  "hi": "hi",
-  "pan": "pa",
-  "pa": "pa",
-  "urd": "ur",
-  "ur": "ur",
-  "tgl": "tl",
-  "fil": "tl",
-  "tl": "tl",
-  "rus": "ru",
-  "ru": "ru",
-  "ukr": "uk",
-  "uk": "uk",
-  "pol": "pl",
-  "pl": "pl",
-  "ron": "ro",
-  "rum": "ro",
-  "ro": "ro",
-  "tur": "tr",
-  "tr": "tr",
-  "vie": "vi",
-  "vi": "vi",
-  "jpn": "ja",
-  "ja": "ja",
-  "kor": "ko",
-  "ko": "ko",
-  "nld": "nl",
-  "dut": "nl",
-  "nl": "nl",
-  "heb": "he",
-  "he": "he",
-  "fas": "fa",
-  "per": "fa",
-  "fa": "fa",
-}
-
 ProgressCallback = Callable[[MappedChannel, int, int], None]
 
 
@@ -135,8 +77,8 @@ def normalize_audio_language_code(raw_lang: str | None) -> str | None:
   token = re.split(r"[-_]", raw_lang.strip().lower(), maxsplit=1)[0].strip()
   if not token or token in UNDETERMINED_LANG_CODES:
     return None
-  if token in ISO_LANG_TO_CANONICAL:
-    return ISO_LANG_TO_CANONICAL[token]
+  if token in ISO_LANG_TO_ISO1:
+    return ISO_LANG_TO_ISO1[token]
   if len(token) in (2, 3) and token.isalpha():
     return token
   return None

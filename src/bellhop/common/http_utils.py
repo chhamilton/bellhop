@@ -332,6 +332,7 @@ async def open_upstream_url(
   raw_url: str,
   *,
   allowed_private_origins: Collection[tuple[str, int]] = (),
+  headers: Mapping[str, str] | None = None,
   max_redirects: int = MAX_UPSTREAM_REDIRECTS,
 ) -> AsyncIterator[aiohttp.ClientResponse]:
   """Open `raw_url` via `client`, validating every redirect hop for SSRF."""
@@ -346,7 +347,7 @@ async def open_upstream_url(
         current_url,
         allowed_private_origins=normalized_allowed,
       )
-      resp = await client.get(target, allow_redirects=False)
+      resp = await client.get(target, headers=headers, allow_redirects=False)
       loc = (resp.headers.get("Location") or "").strip()
       if resp.status in (301, 302, 303, 307, 308) and loc:
         base_for_join = str(resp.url)

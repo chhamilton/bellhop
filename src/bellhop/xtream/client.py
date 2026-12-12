@@ -13,20 +13,10 @@ import aiohttp
 
 from bellhop.common.accounts import UserAccount
 from bellhop.common.http_utils import redact_url_secrets
+from bellhop.common.text_utils import opt_int
 from bellhop.config import AppConfig, XtreamConfig
 
 DEFAULT_USER_AGENT = "Bellhop/0.1 (VLC/3.0.20 LibVLC/3.0.20)"
-
-
-def _opt_int(val: object) -> int | None:
-  if val is None or isinstance(val, bool):
-    return None
-  if isinstance(val, (int, float, str)):
-    try:
-      return int(val)
-    except ValueError:
-      return None
-  return None
 
 
 @dataclass(slots=True)
@@ -63,8 +53,8 @@ class XtreamAccountInfo:
     else:
       formats = ["ts", "m3u8"]
 
-    active_cons = _opt_int(user.get("active_cons"))
-    max_cons = _opt_int(user.get("max_connections"))
+    active_cons = opt_int(user.get("active_cons"))
+    max_cons = opt_int(user.get("max_connections"))
     port_val = server.get("port")
 
     return cls(

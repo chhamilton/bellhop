@@ -3,15 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import hashlib
-import hmac
 import html as _html
 import json
 import logging
 import mimetypes
-import re
-import secrets
 import time
 from collections.abc import (
   Awaitable,
@@ -21,11 +16,10 @@ from collections.abc import (
   Mapping,
   Sequence,
 )
-from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -33,6 +27,8 @@ from aiohttp import web
 from bellhop.common.accounts import (
   UserAccount,
   build_upstream_stream_url,
+  effective_logo_theme,
+  validate_logo_theme,
   validate_new_web_password,
 )
 from bellhop.common.api_contracts import (
@@ -72,13 +68,6 @@ from bellhop.common.http_utils import (
   redact_url_secrets,
   redirect_response,
   resolve_request_client_ip,
-  validate_upstream_url,
-)
-from bellhop.common.http_utils import (
-  build_access_urls as _build_access_urls,
-)
-from bellhop.common.http_utils import (
-  resolve_bind_host as _resolve_bind_host,
 )
 from bellhop.common.logging_utils import emit_audit_event
 from bellhop.common.mailer import EmailSenderProtocol
@@ -88,6 +77,7 @@ from bellhop.epg.refresh import (
   EpgRefreshService,
   EpgRefreshStatus,
 )
+from bellhop.logos import add_logo_routes
 from bellhop.web.auth import (
   GENERIC_PASSWORD_RESET_MESSAGE,
   PASSWORD_RESET_TTL_SEC,
@@ -104,15 +94,28 @@ from bellhop.web.store import (
   PublicChannelDict,
   WebChannel,
 )
+from bellhop.web.tuner import (
+  ActiveTunerSession as ActiveTunerSession,
+)
+from bellhop.web.tuner import (
+  HlsRelayState,
+)
+from bellhop.web.tuner import (
+  TunerSessionManager as TunerSessionManager,
+)
+from bellhop.web.tuner import (
+  rewrite_hls_manifest as rewrite_hls_manifest,
+)
+from bellhop.web.tuner import (
+  to_hls_url as _to_hls_url,
+)
 
 __all__ = [
   "ActiveTunerSession",
   "TunerActiveInfoDict",
   "TunerSessionManager",
   "WebGuideApp",
-  "build_access_urls",
   "detect_device_ip",
-  "resolve_bind_host",
   "rewrite_hls_manifest",
 ]
 
@@ -121,13 +124,8 @@ logger = logging.getLogger("bellhop.web")
 _Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 UPSTREAM_USER_AGENT = "VLC/3.0.20 LibVLC/3.0.20"
-HLS_URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-HLS_ASSET_TTL_SEC = 300.0
-HLS_MAX_ASSETS = 1024
-HLS_SESSION_LEASE_SEC = 20.0
 DEFAULT_WRITE_TIMEOUT_SEC = 10.0
-_PREEMPTED_HLS_TTL_SEC = 120.0
 RESET_REQUEST_IP_MAX = 5
 RESET_REQUEST_IP_WINDOW_SEC = 300.0
 RESET_ACCOUNT_COOLDOWN_SEC = 60.0
@@ -143,353 +141,6 @@ _REQ_ACCOUNT_KEY: web.RequestKey[UserAccount] = web.RequestKey(
 _REQ_COOKIE_ROTATED_KEY: web.RequestKey[bool] = web.RequestKey(
   "bellhop_cookie_rotated", bool
 )
-
-
-def _to_hls_url(direct_source: str) -> str:
-  if ".m3u8" in direct_source.lower():
-    return direct_source
-  if re.search(r"\.ts(?:\?|$)", direct_source, flags=re.IGNORECASE):
-    return re.sub(
-      r"\.ts(\?.*)?$", r".m3u8\1", direct_source, flags=re.IGNORECASE
-    )
-  return f"{direct_source.rstrip('/')}.m3u8"
-
-
-def rewrite_hls_manifest(
-  manifest_text: str,
-  base_url: str,
-  channel_ref: str | int,
-  *,
-  register_asset: Callable[[str], str],
-) -> str:
-  """Rewrite relative and absolute URIs in an M3U8 manifest to tokens."""
-  out_lines: list[str] = []
-  ref_q = quote(str(channel_ref), safe="")
-
-  def _proxy_uri(raw_uri: str) -> str | None:
-    resolved = urljoin(base_url, raw_uri.strip())
-    tok = register_asset(resolved)
-    if not tok:
-      return None
-    return f"/api/hls/{ref_q}/asset?u={tok}"
-
-  for raw_line in manifest_text.splitlines():
-    stripped = raw_line.strip()
-    if not stripped:
-      out_lines.append("")
-      continue
-    if stripped.startswith("#"):
-      if 'URI="' in stripped:
-        blocked = False
-
-        def _replace_attr(m: re.Match[str]) -> str:
-          nonlocal blocked
-          proxied = _proxy_uri(m.group(1))
-          if proxied is None:
-            blocked = True
-            return m.group(0)
-          return f'URI="{proxied}"'
-
-        rewritten_tag = HLS_URI_ATTR_RE.sub(_replace_attr, stripped)
-        if blocked:
-          continue
-        out_lines.append(rewritten_tag)
-      else:
-        out_lines.append(stripped)
-      continue
-    proxied_line = _proxy_uri(stripped)
-    if proxied_line is None:
-      continue
-    out_lines.append(proxied_line)
-
-  return "\n".join(out_lines) + "\n"
-
-
-@dataclass(slots=True)
-class ActiveTunerSession:
-  """Live-stream relay session currently holding the single upstream tuner."""
-
-  session_id: int
-  chno: int
-  channel_name: str
-  mode: str
-  started_at: float
-  channel_id: str = ""
-  client_id: str = ""
-  tune_token: str = ""
-  lease_expires_at: float | None = None
-  cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
-  closed_event: asyncio.Event = field(default_factory=asyncio.Event)
-  task: asyncio.Task[Any] | None = None
-
-  def __post_init__(self) -> None:
-    if not self.channel_id:
-      self.channel_id = f"ch-{self.chno}"
-
-  def is_expired(self, now: float) -> bool:
-    return self.closed_event.is_set() or (
-      self.lease_expires_at is not None and now >= self.lease_expires_at
-    )
-
-
-class TunerSessionManager:
-  """Coordinate single-tuner handoffs for `max_connections=1` streams."""
-
-  def __init__(
-    self,
-    settle_sec: float = 0.18,
-    *,
-    clock: Callable[[], float] = time.time,
-  ) -> None:
-    self.settle_sec = max(0.0, settle_sec)
-    self._clock = clock
-    self._lock = asyncio.Lock()
-    self._seq = 0
-    self._wait_ticket = 0
-    self._pending_settle = False
-    self._active: ActiveTunerSession | None = None
-    self._preempted_hls_tunes: dict[tuple[str, str, str], float] = {}
-
-  def _prune_preempted_locked(self, now: float) -> None:
-    for key, exp in list(self._preempted_hls_tunes.items()):
-      if exp <= now:
-        self._preempted_hls_tunes.pop(key, None)
-
-  @staticmethod
-  def _cancelled_dummy(
-    *,
-    chno: int,
-    channel_id: str = "",
-    channel_name: str,
-    mode: str,
-    client_id: str,
-    now: float,
-  ) -> ActiveTunerSession:
-    dummy = ActiveTunerSession(
-      session_id=0,
-      chno=chno,
-      channel_id=channel_id,
-      channel_name=channel_name,
-      mode=mode,
-      started_at=now,
-      client_id=client_id,
-    )
-    dummy.cancel_event.set()
-    dummy.closed_event.set()
-    return dummy
-
-  @property
-  def active_info(self) -> TunerActiveInfoDict | None:
-    s = self._active
-    if s is None or s.is_expired(self._clock()):
-      return None
-    return {
-      "session_id": s.session_id,
-      "channel_id": s.channel_id,
-      "chno": s.chno,
-      "channel_name": s.channel_name,
-      "mode": s.mode,
-      "uptime_sec": round(max(0.0, self._clock() - s.started_at), 1),
-    }
-
-  async def preempt_and_acquire(
-    self,
-    chno: int,
-    channel_name: str,
-    mode: str = "mpegts",
-    task: asyncio.Task[Any] | None = None,
-    client_id: str = "",
-    *,
-    channel_id: str = "",
-    tune_token: str = "",
-    lease_ttl_sec: float | None = None,
-    is_disconnected: Callable[[], bool] | None = None,
-    on_preempt: Callable[[], None] | None = None,
-  ) -> ActiveTunerSession:
-    eff_cid = channel_id or f"ch-{chno}"
-    self._wait_ticket += 1
-    my_ticket = self._wait_ticket
-    async with self._lock:
-      await self._close_active_locked()
-      if on_preempt is not None:
-        on_preempt()
-      if my_ticket != self._wait_ticket or (
-        is_disconnected is not None and is_disconnected()
-      ):
-        return self._cancelled_dummy(
-          chno=chno,
-          channel_id=eff_cid,
-          channel_name=channel_name,
-          mode=mode,
-          client_id=client_id,
-          now=self._clock(),
-        )
-      if self._pending_settle and self.settle_sec > 0:
-        self._pending_settle = False
-        await asyncio.sleep(self.settle_sec)
-        if my_ticket != self._wait_ticket or (
-          is_disconnected is not None and is_disconnected()
-        ):
-          return self._cancelled_dummy(
-            chno=chno,
-            channel_id=eff_cid,
-            channel_name=channel_name,
-            mode=mode,
-            client_id=client_id,
-            now=self._clock(),
-          )
-      self._pending_settle = False
-      self._seq += 1
-      now = self._clock()
-      session = ActiveTunerSession(
-        session_id=self._seq,
-        chno=chno,
-        channel_id=eff_cid,
-        channel_name=channel_name,
-        mode=mode,
-        started_at=now,
-        client_id=client_id,
-        tune_token=tune_token,
-        lease_expires_at=(
-          now + lease_ttl_sec if lease_ttl_sec is not None else None
-        ),
-        task=task,
-      )
-      self._active = session
-      return session
-
-  async def acquire_or_renew_hls(
-    self,
-    *,
-    chno: int,
-    channel_name: str,
-    channel_id: str = "",
-    client_id: str = "",
-    tune_token: str = "",
-    lease_ttl_sec: float = HLS_SESSION_LEASE_SEC,
-    task: asyncio.Task[Any] | None = None,
-    is_disconnected: Callable[[], bool] | None = None,
-    on_preempt: Callable[[str], None] | None = None,
-  ) -> tuple[ActiveTunerSession | None, bool]:
-    """Acquire or renew an HLS lease without preempting a newer viewer."""
-    eff_cid = channel_id or f"ch-{chno}"
-    self._wait_ticket += 1
-    my_ticket = self._wait_ticket
-    async with self._lock:
-      now = self._clock()
-      self._prune_preempted_locked(now)
-      if (
-        tune_token
-        and (client_id, eff_cid, tune_token) in self._preempted_hls_tunes
-      ):
-        return None, False
-      cur = self._active
-      if (
-        cur is not None
-        and not cur.is_expired(now)
-        and cur.mode == "hls"
-        and cur.channel_id == eff_cid
-        and cur.client_id == client_id
-        and cur.tune_token == tune_token
-      ):
-        cur.lease_expires_at = now + lease_ttl_sec
-        cur.task = task
-        return cur, False
-
-      await self._close_active_locked()
-      if on_preempt is not None:
-        on_preempt(eff_cid)
-      if my_ticket != self._wait_ticket or (
-        is_disconnected is not None and is_disconnected()
-      ):
-        return None, False
-      if self._pending_settle and self.settle_sec > 0:
-        self._pending_settle = False
-        await asyncio.sleep(self.settle_sec)
-        if my_ticket != self._wait_ticket or (
-          is_disconnected is not None and is_disconnected()
-        ):
-          return None, False
-      self._pending_settle = False
-      self._seq += 1
-      now = self._clock()
-      session = ActiveTunerSession(
-        session_id=self._seq,
-        chno=chno,
-        channel_id=eff_cid,
-        channel_name=channel_name,
-        mode="hls",
-        started_at=now,
-        client_id=client_id,
-        tune_token=tune_token,
-        lease_expires_at=now + lease_ttl_sec,
-        task=task,
-      )
-      self._active = session
-      return session, True
-
-  def touch_hls_lease(
-    self,
-    channel_id: str | int,
-    *,
-    lease_ttl_sec: float = HLS_SESSION_LEASE_SEC,
-  ) -> bool:
-    """Extend active HLS lease; return `False` if expired or preempted."""
-    s = self._active
-    now = self._clock()
-    if s is None or s.is_expired(now):
-      return False
-    eff_cid = f"ch-{channel_id}" if isinstance(channel_id, int) else channel_id
-    if s.mode != "hls" or s.channel_id != eff_cid:
-      return False
-    s.lease_expires_at = now + lease_ttl_sec
-    return True
-
-  async def release_all(self, *, client_id: str | None = None) -> bool:
-    async with self._lock:
-      now = self._clock()
-      if (
-        client_id
-        and self._active is not None
-        and not self._active.is_expired(now)
-        and self._active.client_id
-        and self._active.client_id != client_id
-      ):
-        return False
-      return await self._close_active_locked()
-
-  async def mark_closed(self, session: ActiveTunerSession) -> None:
-    session.closed_event.set()
-    if self._active is session:
-      self._active = None
-
-  async def _close_active_locked(self) -> bool:
-    now = self._clock()
-    self._prune_preempted_locked(now)
-    prev = self._active
-    if prev is None or prev.closed_event.is_set():
-      self._active = None
-      return False
-    if prev.lease_expires_at is not None and now >= prev.lease_expires_at:
-      prev.closed_event.set()
-      self._active = None
-      return False
-
-    if prev.mode == "hls" and prev.tune_token:
-      self._preempted_hls_tunes[
-        (prev.client_id, prev.channel_id, prev.tune_token)
-      ] = now + _PREEMPTED_HLS_TTL_SEC
-    prev.cancel_event.set()
-    if prev.task is not None and not prev.task.done():
-      prev.task.cancel()
-    if prev.mode == "hls" and (prev.task is None or prev.task.done()):
-      prev.closed_event.set()
-    else:
-      with contextlib.suppress(asyncio.TimeoutError):
-        await asyncio.wait_for(prev.closed_event.wait(), timeout=1.5)
-    self._active = None
-    self._pending_settle = True
-    return True
 
 
 class WebGuideApp:
@@ -524,6 +175,9 @@ class WebGuideApp:
     stream_creds_regenerator: Callable[[str], UserAccount] | None = None,
     account_lineup_setter: Callable[[str, str | None], UserAccount]
     | None = None,
+    account_logo_theme_setter: Callable[[str, str | None], UserAccount]
+    | None = None,
+    logos_dir: Path | None = None,
     email_sender: EmailSenderProtocol | None = None,
     email_sender_provider: Callable[[], EmailSenderProtocol | None]
     | None = None,
@@ -572,6 +226,8 @@ class WebGuideApp:
     self._password_resetter = password_resetter
     self._stream_creds_regenerator = stream_creds_regenerator
     self._account_lineup_setter = account_lineup_setter
+    self._account_logo_theme_setter = account_logo_theme_setter
+    self.logos_dir = logos_dir
     self._email_sender = email_sender
     self._email_sender_provider = email_sender_provider
     self._public_base_urls: tuple[str, ...] = normalize_public_base_urls(
@@ -589,13 +245,7 @@ class WebGuideApp:
       session_factory or default_session_factory
     )
     self._client: aiohttp.ClientSession | None = None
-    # Per-account HLS edge cache: (account_id, channel_id) -> (url, ts)
-    self._hls_edge_urls: dict[tuple[str, str], tuple[str, float]] = {}
-    self._hls_owner_clients: dict[str, str] = {}
-    self._hls_secret: bytes = secrets.token_bytes(32)
-    # Opaque server-side HLS asset table:
-    # token -> (account_id, channel_id, resolved_url, expires_at)
-    self._hls_assets: dict[str, tuple[str, str, str, float]] = {}
+    self._hls = HlsRelayState(clock=clock)
 
   def tuner_for(self, account_id: str) -> TunerSessionManager:
     """Return the dedicated single-tuner coordinator for `account_id`."""
@@ -690,6 +340,9 @@ class WebGuideApp:
     ):
       r.add_get(path, self._public_asset_handler(asset))
 
+    if self.logos_dir is not None:
+      add_logo_routes(app, self.logos_dir)
+
     # Public authentication endpoints.
     r.add_get("/login", self._handle_login_page)
     r.add_get("/reset-password", self._handle_reset_password_page)
@@ -710,6 +363,9 @@ class WebGuideApp:
       protect(self._handle_account_regenerate_creds),
     )
     r.add_post("/api/account/lineup", protect(self._handle_account_lineup))
+    r.add_post(
+      "/api/account/logo-theme", protect(self._handle_account_logo_theme)
+    )
     r.add_get("/api/health", protect(self._handle_health))
     r.add_post("/api/epg/refresh", protect(self._handle_epg_refresh))
     r.add_post("/api/tuner/release", protect(self._handle_tuner_release))
@@ -1046,6 +702,72 @@ class WebGuideApp:
       )
 
   @staticmethod
+  def _reject_simple_content_type(request: web.Request) -> web.Response | None:
+    ctype = (
+      (request.headers.get("Content-Type") or "")
+      .split(";", 1)[0]
+      .strip()
+      .lower()
+    )
+    if ctype in {
+      "application/x-www-form-urlencoded",
+      "multipart/form-data",
+      "text/plain",
+    }:
+      return json_response(
+        {"error": "Expected application/json"},
+        status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+      )
+    return None
+
+  @staticmethod
+  def _throttled_response(
+    *,
+    client_ip: str,
+    retry_after: int,
+    event: str,
+    surface: str,
+    message: str,
+    account_id: str = "",
+    extra: Mapping[str, Any] | None = None,
+  ) -> web.Response:
+    emit_audit_event(
+      outcome="fail",
+      event=event,
+      surface=surface,
+      ip=client_ip,
+      account_id=account_id,
+    )
+    payload: dict[str, Any] = dict(extra) if extra is not None else {}
+    payload["error"] = message
+    return json_response(
+      payload,
+      status=HTTPStatus.TOO_MANY_REQUESTS,
+      headers={"Retry-After": str(retry_after)},
+    )
+
+  def _issue_session_cookie(
+    self,
+    request: web.Request,
+    account: UserAccount,
+    *,
+    now_ts: int | None = None,
+    revoke_existing: bool = False,
+  ) -> tuple[SessionInfo, dict[str, str]]:
+    if revoke_existing:
+      self.auth.revoke_session_from_headers(request.headers, now_ts=now_ts)
+    if now_ts is not None:
+      token, session = self.auth.create_session_token(account, now_ts=now_ts)
+    else:
+      token, session = self.auth.create_session_token(account)
+    set_cookie = {
+      "Set-Cookie": self.auth.build_set_cookie_header(
+        token, secure=self._is_https_request(request)
+      )
+    }
+    return session, set_cookie
+
+  @staticmethod
   async def _read_json_object(
     request: web.Request,
   ) -> tuple[dict[str, Any] | None, web.Response | None]:
@@ -1165,20 +887,22 @@ class WebGuideApp:
 
     retry_after = self.login_limiter.check(client_ip)
     if retry_after > 0:
+      msg = f"Too many failed sign-in attempts. Retry in {retry_after}s."
+      if is_json:
+        return self._throttled_response(
+          client_ip=client_ip,
+          retry_after=retry_after,
+          event="auth_throttled",
+          surface="web_login",
+          message=msg,
+          extra={"authenticated": False},
+        )
       emit_audit_event(
         outcome="fail",
         event="auth_throttled",
         surface="web_login",
         ip=client_ip,
       )
-      retry_hdr = {"Retry-After": str(retry_after)}
-      msg = f"Too many failed sign-in attempts. Retry in {retry_after}s."
-      if is_json:
-        return json_response(
-          {"authenticated": False, "error": msg},
-          status=HTTPStatus.TOO_MANY_REQUESTS,
-          headers=retry_hdr,
-        )
       return bytes_response(
         render_login_page_html(
           next_url=next_url,
@@ -1187,7 +911,7 @@ class WebGuideApp:
         ),
         "text/html; charset=utf-8",
         status=HTTPStatus.TOO_MANY_REQUESTS,
-        headers=retry_hdr,
+        headers={"Retry-After": str(retry_after)},
       )
 
     acct = await asyncio.to_thread(self.auth.authenticate, email, password)
@@ -1223,12 +947,7 @@ class WebGuideApp:
       account_id=acct.account_id,
     )
 
-    token, session = self.auth.create_session_token(acct)
-    set_cookie = {
-      "Set-Cookie": self.auth.build_set_cookie_header(
-        token, secure=self._is_https_request(request)
-      )
-    }
+    session, set_cookie = self._issue_session_cookie(request, acct)
     if is_json:
       return json_response(
         {
@@ -1298,20 +1017,12 @@ class WebGuideApp:
     now_mono = float(self._clock())
     retry_after = self.reset_request_limiter.check(client_ip, now=now_mono)
     if retry_after > 0:
-      emit_audit_event(
-        outcome="fail",
+      return self._throttled_response(
+        client_ip=client_ip,
+        retry_after=retry_after,
         event="reset_throttled",
         surface="web_forgot_password",
-        ip=client_ip,
-      )
-      return json_response(
-        {
-          "error": (
-            f"Too many password reset requests. Retry in {retry_after}s."
-          )
-        },
-        status=HTTPStatus.TOO_MANY_REQUESTS,
-        headers={"Retry-After": str(retry_after)},
+        message=f"Too many password reset requests. Retry in {retry_after}s.",
       )
     self.reset_request_limiter.record_failure(client_ip, now=now_mono)
 
@@ -1382,20 +1093,12 @@ class WebGuideApp:
     rst_scope = "rst"
     retry_after = self.login_limiter.check(client_ip, scope=rst_scope)
     if retry_after > 0:
-      emit_audit_event(
-        outcome="fail",
+      return self._throttled_response(
+        client_ip=client_ip,
+        retry_after=retry_after,
         event="auth_throttled",
         surface="web_reset",
-        ip=client_ip,
-      )
-      return json_response(
-        {
-          "error": (
-            f"Too many password reset attempts. Retry in {retry_after}s."
-          )
-        },
-        status=HTTPStatus.TOO_MANY_REQUESTS,
-        headers={"Retry-After": str(retry_after)},
+        message=f"Too many password reset attempts. Retry in {retry_after}s.",
       )
 
     clean_token = raw_token.strip()
@@ -1441,9 +1144,8 @@ class WebGuideApp:
       ip=client_ip,
       account_id=updated.account_id,
     )
-    self.auth.revoke_session_from_headers(request.headers, now_ts=now_ts)
-    new_session_tok, new_session = self.auth.create_session_token(
-      updated, now_ts=now_ts
+    new_session, set_cookie = self._issue_session_cookie(
+      request, updated, now_ts=now_ts, revoke_existing=True
     )
     res_payload: ResetPasswordResponseDict = {
       "ok": True,
@@ -1452,14 +1154,7 @@ class WebGuideApp:
       "email": new_session.email,
       "expires_at": new_session.expires_at,
     }
-    return json_response(
-      res_payload,
-      headers={
-        "Set-Cookie": self.auth.build_set_cookie_header(
-          new_session_tok, secure=self._is_https_request(request)
-        )
-      },
-    )
+    return json_response(res_payload, headers=set_cookie)
 
   # ---------------------------------------------------------------------------
   # Authenticated UI & API handlers
@@ -1529,6 +1224,8 @@ class WebGuideApp:
       "effective_xtream_lineup": self.store.resolve_lineup_key(
         account.lineup_id
       ),
+      "xtream_logo_theme": account.logo_theme,
+      "effective_xtream_logo_theme": effective_logo_theme(account.logo_theme),
       "available_lineups": options,
       "player_urls": self._build_player_urls(request, account),
     }
@@ -1564,21 +1261,13 @@ class WebGuideApp:
     pwd_scope = f"pwd:{session.account_id}"
     retry_after = self.login_limiter.check(client_ip, scope=pwd_scope)
     if retry_after > 0:
-      emit_audit_event(
-        outcome="fail",
+      return self._throttled_response(
+        client_ip=client_ip,
+        retry_after=retry_after,
         event="auth_throttled",
         surface="web_password",
-        ip=client_ip,
         account_id=session.account_id,
-      )
-      return json_response(
-        {
-          "error": (
-            f"Too many failed password attempts. Retry in {retry_after}s."
-          )
-        },
-        status=HTTPStatus.TOO_MANY_REQUESTS,
-        headers={"Retry-After": str(retry_after)},
+        message=f"Too many failed password attempts. Retry in {retry_after}s.",
       )
 
     try:
@@ -1607,40 +1296,21 @@ class WebGuideApp:
       account_id=updated.account_id,
     )
     now_ts = int(self._clock())
-    self.auth.revoke_session_from_headers(request.headers, now_ts=now_ts)
-    new_tok, _ = self.auth.create_session_token(updated, now_ts=now_ts)
+    _new_session, set_cookie = self._issue_session_cookie(
+      request, updated, now_ts=now_ts, revoke_existing=True
+    )
     request[_REQ_COOKIE_ROTATED_KEY] = True
     res_payload: PasswordChangeResponseDict = {
       "ok": True,
       "email": updated.email,
     }
-    return json_response(
-      res_payload,
-      headers={
-        "Set-Cookie": self.auth.build_set_cookie_header(
-          new_tok, secure=self._is_https_request(request)
-        )
-      },
-    )
+    return json_response(res_payload, headers=set_cookie)
 
   async def _handle_account_regenerate_creds(
     self, request: web.Request
   ) -> web.StreamResponse:
-    ctype = (
-      (request.headers.get("Content-Type") or "")
-      .split(";", 1)[0]
-      .strip()
-      .lower()
-    )
-    if ctype in {
-      "application/x-www-form-urlencoded",
-      "multipart/form-data",
-      "text/plain",
-    }:
-      return json_response(
-        {"error": "Expected application/json"},
-        status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-      )
+    if (rejected := self._reject_simple_content_type(request)) is not None:
+      return rejected
     if self._stream_creds_regenerator is None:
       return json_response(
         {"error": "Credential regeneration is not enabled in this mode."},
@@ -1662,42 +1332,70 @@ class WebGuideApp:
     )
     return json_response(await self._account_info_payload(request, updated))
 
-  async def _handle_account_lineup(
-    self, request: web.Request
+  async def _handle_account_setting_update(
+    self,
+    request: web.Request,
+    *,
+    field: str,
+    setter: Callable[[str, str | None], UserAccount] | None,
+    disabled_msg: str,
+    validate: Callable[[str], str | None],
   ) -> web.StreamResponse:
-    if self._account_lineup_setter is None:
+    if setter is None:
       return json_response(
-        {"error": "Lineup selection is not writable in this mode."},
-        status=HTTPStatus.NOT_IMPLEMENTED,
+        {"error": disabled_msg}, status=HTTPStatus.NOT_IMPLEMENTED
       )
     payload, err_resp = await self._read_json_object(request)
     if err_resp is not None:
       return err_resp
     assert payload is not None
-    raw_lineup = payload.get("lineup")
-    if raw_lineup is not None and not isinstance(raw_lineup, str):
+    raw_val = payload.get(field)
+    if raw_val is not None and not isinstance(raw_val, str):
       return json_response(
-        {"error": "`lineup` must be a string or null."},
+        {"error": f"`{field}` must be a string or null."},
         status=HTTPStatus.BAD_REQUEST,
       )
-    cleaned = raw_lineup.strip() if isinstance(raw_lineup, str) else ""
-    if cleaned:
-      options = await self.store.async_list_lineup_options()
-      valid_keys = {opt["key"] for opt in options}
-      if cleaned not in valid_keys:
-        return json_response(
-          {"error": f"Unknown lineup {cleaned!r}."},
-          status=HTTPStatus.BAD_REQUEST,
-        )
-    target: str | None = cleaned or None
+    cleaned = raw_val.strip() if isinstance(raw_val, str) else ""
+    try:
+      target = validate(cleaned)
+    except ValueError as exc:
+      return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
     session, _account = self._require_request_context(request)
     try:
-      updated = await asyncio.to_thread(
-        self._account_lineup_setter, session.account_id, target
-      )
+      updated = await asyncio.to_thread(setter, session.account_id, target)
     except (ValueError, KeyError) as exc:
       return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
     return json_response(await self._account_info_payload(request, updated))
+
+  async def _handle_account_lineup(
+    self, request: web.Request
+  ) -> web.StreamResponse:
+    options = await self.store.async_list_lineup_options()
+    valid_keys = {opt["key"] for opt in options}
+
+    def _validate_lineup(cleaned: str) -> str | None:
+      if cleaned and cleaned not in valid_keys:
+        raise ValueError(f"Unknown lineup {cleaned!r}.")
+      return cleaned or None
+
+    return await self._handle_account_setting_update(
+      request,
+      field="lineup",
+      setter=self._account_lineup_setter,
+      disabled_msg="Lineup selection is not writable in this mode.",
+      validate=_validate_lineup,
+    )
+
+  async def _handle_account_logo_theme(
+    self, request: web.Request
+  ) -> web.StreamResponse:
+    return await self._handle_account_setting_update(
+      request,
+      field="logo_theme",
+      setter=self._account_logo_theme_setter,
+      disabled_msg="Logo style selection is not writable in this mode.",
+      validate=validate_logo_theme,
+    )
 
   def epg_status(self, *, now_ts: int | None = None) -> EpgStatusDict:
     """Return current runtime EPG refresh and coverage status."""
@@ -1708,10 +1406,14 @@ class WebGuideApp:
   async def _handle_health(self, request: web.Request) -> web.StreamResponse:
     session, _account = self._require_request_context(request)
     lkey = self._requested_lineup_key(request)
+    now_ts = int(self._clock())
+    if self.epg_refresher is not None:
+      await asyncio.to_thread(
+        self.epg_refresher.sync_external_if_needed, now_ts
+      )
     snap = await self.store.async_get_snapshot(lineup_key=lkey)
     if self.epg_refresher is not None:
       self.epg_refresher.trigger_background_if_needed(reason_prefix="health")
-    now_ts = int(self._clock())
     epg_status = self.epg_status(now_ts=now_ts)
     payload: HealthApiResponseDict = {
       "status": "ok",
@@ -1733,21 +1435,8 @@ class WebGuideApp:
   async def _handle_epg_refresh(
     self, request: web.Request
   ) -> web.StreamResponse:
-    ctype = (
-      (request.headers.get("Content-Type") or "")
-      .split(";", 1)[0]
-      .strip()
-      .lower()
-    )
-    if ctype in {
-      "application/x-www-form-urlencoded",
-      "multipart/form-data",
-      "text/plain",
-    }:
-      return json_response(
-        {"error": "Expected application/json"},
-        status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
-      )
+    if (rejected := self._reject_simple_content_type(request)) is not None:
+      return rejected
     if self.epg_refresher is None:
       await self.store.async_get_snapshot(force_reload=True)
       return json_response(
@@ -1772,12 +1461,12 @@ class WebGuideApp:
     tuner = self.tuner_for(account_id)
     client_id = request.query.get("client", "").strip() or None
     released = await tuner.release_all(client_id=client_id)
-    owner_client = self._hls_owner_clients.get(account_id, "")
+    owner_client = self._hls.owner_client(account_id)
     if released or (
       tuner.active_info is None
       and (not client_id or not owner_client or owner_client == client_id)
     ):
-      self._clear_all_hls_state(account_id)
+      self._hls.clear_account(account_id)
     return json_response({"released": released})
 
   async def _handle_lineup(self, request: web.Request) -> web.StreamResponse:
@@ -2000,23 +1689,6 @@ class WebGuideApp:
       and headers.get("content-length") is not None
     )
 
-  def _clear_all_hls_state(self, account_id: str) -> None:
-    for aid, cid in list(self._hls_edge_urls):
-      if aid == account_id:
-        self._hls_edge_urls.pop((aid, cid), None)
-    for tok, (asset_aid, _cid, _u, _exp) in list(self._hls_assets.items()):
-      if asset_aid == account_id:
-        self._hls_assets.pop(tok, None)
-    self._hls_owner_clients.pop(account_id, None)
-
-  def _prune_hls_other_channels(self, account_id: str, channel_id: str) -> None:
-    for aid, other_cid in list(self._hls_edge_urls):
-      if aid == account_id and other_cid != channel_id:
-        self._hls_edge_urls.pop((aid, other_cid), None)
-    for tok, (asset_aid, asset_cid, _u, _exp) in list(self._hls_assets.items()):
-      if asset_aid == account_id and asset_cid != channel_id:
-        self._hls_assets.pop(tok, None)
-
   @staticmethod
   def _is_request_disconnected(request: web.Request) -> bool:
     return request.transport is None or request.transport.is_closing()
@@ -2030,9 +1702,9 @@ class WebGuideApp:
       return frozenset()
     urls = list(self._candidate_urls_for(ch, account))
     if account is not None and (
-      edge := self._hls_edge_urls.get((account.account_id, ch.channel_id))
+      edge_url := self._hls.peek_edge_url(account.account_id, ch.channel_id)
     ):
-      urls.append(edge[0])
+      urls.append(edge_url)
     return extract_explicit_private_origins(urls)
 
   def _register_hls_asset(
@@ -2042,58 +1714,38 @@ class WebGuideApp:
     resolved_url: str,
   ) -> str:
     """Register an HTTP(S) HLS URL and return its opaque relay token."""
-    allowed_origins = self._allowed_private_origins_for(ch, account)
-    try:
-      validate_upstream_url(
-        resolved_url, allowed_private_origins=allowed_origins
-      )
-    except (UpstreamTargetBlockedError, ValueError):
-      return ""
-    now = self._clock()
-    if len(self._hls_assets) >= HLS_MAX_ASSETS:
-      for k, (_aid, _cid, _u, exp) in list(self._hls_assets.items()):
-        if exp <= now:
-          self._hls_assets.pop(k, None)
-      if len(self._hls_assets) >= HLS_MAX_ASSETS:
-        oldest_k = next(iter(self._hls_assets))
-        self._hls_assets.pop(oldest_k, None)
-    tok = hmac.new(
-      self._hls_secret,
-      f"{account.account_id}:{ch.channel_id}:{resolved_url}".encode(),
-      hashlib.sha256,
-    ).hexdigest()[:24]
-    self._hls_assets[tok] = (
+    return self._hls.register_asset(
       account.account_id,
       ch.channel_id,
       resolved_url,
-      now + HLS_ASSET_TTL_SEC,
+      allowed_private_origins=self._allowed_private_origins_for(ch, account),
     )
-    return tok
 
-  def _resolve_hls_asset(
+  async def _stream_chunked_response(
     self,
-    account_id: str,
-    channel_id: str,
-    token: str,
-  ) -> str | None:
-    """Resolve an opaque HLS asset token scoped to `(account, channel_id)`."""
-    entry = self._hls_assets.get(token)
-    if entry is None:
-      return None
-    entry_aid, entry_cid, resolved_url, exp = entry
-    now = self._clock()
-    if exp <= now:
-      self._hls_assets.pop(token, None)
-      return None
-    if entry_aid != account_id or entry_cid != channel_id:
-      return None
-    self._hls_assets[token] = (
-      account_id,
-      channel_id,
-      resolved_url,
-      now + HLS_ASSET_TTL_SEC,
+    request: web.Request,
+    upstream_resp: aiohttp.ClientResponse,
+    *,
+    headers: Mapping[str, str],
+    chunk_size: int,
+    cancel_event: asyncio.Event | None = None,
+    on_started: Callable[[web.StreamResponse], None] | None = None,
+  ) -> web.StreamResponse:
+    response = web.StreamResponse(status=HTTPStatus.OK, headers=headers)
+    response.enable_chunked_encoding()
+    if on_started is not None:
+      on_started(response)
+    await asyncio.wait_for(
+      response.prepare(request), timeout=self.write_timeout_sec
     )
-    return resolved_url
+    async for chunk in upstream_resp.content.iter_chunked(chunk_size):
+      if cancel_event is not None and cancel_event.is_set():
+        break
+      await asyncio.wait_for(
+        response.write(chunk), timeout=self.write_timeout_sec
+      )
+    await asyncio.wait_for(response.write_eof(), timeout=self.write_timeout_sec)
+    return response
 
   async def _handle_mpegts_stream(
     self, request: web.Request
@@ -2127,12 +1779,17 @@ class WebGuideApp:
       client_id=client_id,
       channel_id=ch.channel_id,
       is_disconnected=lambda: self._is_request_disconnected(request),
-      on_preempt=lambda: self._clear_all_hls_state(account_id),
+      on_preempt=lambda: self._hls.clear_account(account_id),
     )
     if session.cancel_event.is_set():
       return web.Response(status=HTTPStatus.SERVICE_UNAVAILABLE)
 
     response: web.StreamResponse | None = None
+
+    def _on_started(resp_obj: web.StreamResponse) -> None:
+      nonlocal response
+      response = resp_obj
+
     last_err = "No candidate stream succeeded"
     try:
       for idx, target_url in enumerate(cand_urls):
@@ -2163,29 +1820,19 @@ class WebGuideApp:
             elif "octet-stream" in ctype.lower():
               ctype = "video/mp2t"
 
-            response = web.StreamResponse(
-              status=HTTPStatus.OK,
+            return await self._stream_chunked_response(
+              request,
+              resp,
               headers={
                 "Content-Type": ctype,
                 "Cache-Control": "no-store, no-cache, must-revalidate",
                 "Pragma": "no-cache",
                 "X-Accel-Buffering": "no",
               },
+              chunk_size=16384,
+              cancel_event=session.cancel_event,
+              on_started=_on_started,
             )
-            response.enable_chunked_encoding()
-            await asyncio.wait_for(
-              response.prepare(request), timeout=self.write_timeout_sec
-            )
-            async for chunk in resp.content.iter_chunked(16384):
-              if session.cancel_event.is_set():
-                break
-              await asyncio.wait_for(
-                response.write(chunk), timeout=self.write_timeout_sec
-              )
-            await asyncio.wait_for(
-              response.write_eof(), timeout=self.write_timeout_sec
-            )
-            return response
         except UpstreamTargetBlockedError as exc:
           logger.warning(
             "Blocked upstream stream target on ch %s: %s", ch.channel_id, exc
@@ -2260,7 +1907,7 @@ class WebGuideApp:
       tune_token=tune_token,
       task=asyncio.current_task(),
       is_disconnected=lambda: self._is_request_disconnected(request),
-      on_preempt=lambda active_cid: self._prune_hls_other_channels(
+      on_preempt=lambda active_cid: self._hls.prune_other_channels(
         account_id, active_cid
       ),
     )
@@ -2270,7 +1917,7 @@ class WebGuideApp:
         status=HTTPStatus.SERVICE_UNAVAILABLE,
       )
     if client_id:
-      self._hls_owner_clients[account_id] = client_id
+      self._hls.set_owner_client(account_id, client_id)
 
     def _reg_asset(resolved_u: str) -> str:
       return self._register_hls_asset(ch, account, resolved_u)
@@ -2279,32 +1926,27 @@ class WebGuideApp:
     try:
       # 1. Reuse the cached edge playlist URL so 5s hls.js polls stay on one
       #    edge session for this account & station.
-      cached = self._hls_edge_urls.get((account_id, ch.channel_id))
-      if cached is not None:
-        edge_url, ts = cached
-        if self._clock() - ts < 60.0:
-          try:
-            status, final_url, text = await self._fetch_text(
-              edge_url, allowed_private_origins=allowed_origins
-            )
-            if status == 200 and "#EXTM3U" in text:
-              self._hls_edge_urls[(account_id, ch.channel_id)] = (
+      edge_url = self._hls.get_edge_url(account_id, ch.channel_id)
+      if edge_url is not None:
+        try:
+          status, final_url, text = await self._fetch_text(
+            edge_url, allowed_private_origins=allowed_origins
+          )
+          if status == 200 and "#EXTM3U" in text:
+            self._hls.set_edge_url(account_id, ch.channel_id, final_url)
+            tuner.touch_hls_lease(ch.channel_id)
+            served_manifest = True
+            return self._manifest_response(
+              rewrite_hls_manifest(
+                text,
                 final_url,
-                self._clock(),
+                ch.channel_id,
+                register_asset=_reg_asset,
               )
-              tuner.touch_hls_lease(ch.channel_id)
-              served_manifest = True
-              return self._manifest_response(
-                rewrite_hls_manifest(
-                  text,
-                  final_url,
-                  ch.channel_id,
-                  register_asset=_reg_asset,
-                )
-              )
-          except UPSTREAM_ERRORS:
-            pass
-        self._hls_edge_urls.pop((account_id, ch.channel_id), None)
+            )
+        except UPSTREAM_ERRORS:
+          pass
+        self._hls.pop_edge_url(account_id, ch.channel_id)
 
       # 2. Acquire a fresh HLS session across candidate URLs (skipping black.ts
       #    placeholders).
@@ -2344,10 +1986,7 @@ class WebGuideApp:
           last_err = "Stream redirected to offline black.ts placeholder"
           continue
         if final_url != hls_url:
-          self._hls_edge_urls[(account_id, ch.channel_id)] = (
-            final_url,
-            self._clock(),
-          )
+          self._hls.set_edge_url(account_id, ch.channel_id, final_url)
         tuner.touch_hls_lease(ch.channel_id)
         served_manifest = True
         return self._manifest_response(
@@ -2393,7 +2032,7 @@ class WebGuideApp:
         {"error": "Invalid or expired HLS asset token"},
         status=HTTPStatus.FORBIDDEN,
       )
-    asset_url = self._resolve_hls_asset(account_id, ch.channel_id, token)
+    asset_url = self._hls.resolve_asset(account_id, ch.channel_id, token)
     if asset_url is None:
       return json_response(
         {"error": "Invalid or expired HLS asset token"},
@@ -2407,6 +2046,11 @@ class WebGuideApp:
 
     allowed_origins = self._allowed_private_origins_for(ch, account)
     response: web.StreamResponse | None = None
+
+    def _on_started(resp_obj: web.StreamResponse) -> None:
+      nonlocal response
+      response = resp_obj
+
     try:
       async with open_upstream_url(
         self.client,
@@ -2439,25 +2083,16 @@ class WebGuideApp:
           return bytes_response(body, ctype or "application/octet-stream")
 
         # Stream binary TS/fMP4 HLS segment via HTTP/1.1 chunked encoding.
-        response = web.StreamResponse(
-          status=HTTPStatus.OK,
+        return await self._stream_chunked_response(
+          request,
+          resp,
           headers={
             "Content-Type": resp.headers.get("Content-Type") or "video/mp2t",
             "Cache-Control": "no-store",
           },
+          chunk_size=32768,
+          on_started=_on_started,
         )
-        response.enable_chunked_encoding()
-        await asyncio.wait_for(
-          response.prepare(request), timeout=self.write_timeout_sec
-        )
-        async for chunk in resp.content.iter_chunked(32768):
-          await asyncio.wait_for(
-            response.write(chunk), timeout=self.write_timeout_sec
-          )
-        await asyncio.wait_for(
-          response.write_eof(), timeout=self.write_timeout_sec
-        )
-        return response
     except (
       asyncio.TimeoutError,
       ConnectionResetError,
@@ -2512,20 +2147,3 @@ class WebGuideApp:
       file_path,
       headers={"Content-Type": content_type, "Cache-Control": cache_hdr},
     )
-
-
-def resolve_bind_host(configured_host: str | None) -> str:
-  """Resolve `web.host` from config into a concrete bind address."""
-  return _resolve_bind_host(configured_host, ip_detector=detect_device_ip)
-
-
-def build_access_urls(
-  bind_host: str,
-  port: int,
-  *,
-  device_ip: str | None = None,
-) -> list[str]:
-  """Build user-facing HTTP URLs for the given bind address and port."""
-  return _build_access_urls(
-    bind_host, port, device_ip=device_ip, ip_detector=detect_device_ip
-  )

@@ -2,24 +2,25 @@
 name: bellhop-pipeline-ops
 description: >-
   Use this skill when modifying, debugging, or running the 5-phase Bellhop pipeline
-  (`PipelineRunner`), channel matching (`ChannelMatcher`), stream validation
-  (`StreamValidator`), passthrough EPG & Xtream exports, or lineup backends
-  (`schedules_direct`, `yaml`).
+  (`PipelineRunner`), two-sided `ThreeBandMatcher` (`src/bellhop/pipeline/matching/`),
+  stream validation (`StreamValidator`), passthrough EPG & Xtream exports, or
+  Schedules Direct lineup retrieval (`SchedulesDirectLineupProvider`).
 ---
 
 # Bellhop 5-Phase Pipeline Operations & Development
 
 ## Phase Flow (`src/bellhop/pipeline/runner.py`)
-`PipelineRunner(config).run(options)` executes canonical phases in order across all configured lineups (`pipeline.lineups` or legacy `pipeline.lineup`):
-1. `lineup` (`src/bellhop/pipeline/lineup_retriever.py` + `src/bellhop/pipeline/providers/`) — `30d` TTL in `state/lineups/` (shared `SchedulesDirectLineupProvider` collapsing same-dial SD+HD simulcasts onto HD stations, static pinned `IptvOrgStore` with country/language-conflict guards, and callsign metro/Pacific region inference; preserves broadcast subchannels as `1_000_000 + major * 100 + minor`)
-2. `catalog` (`src/bellhop/pipeline/catalog_fetcher.py` + `src/bellhop/xtream/client.py`) — `24h` TTL in `state/catalogs/` fetched once using `config.pipeline_account`
-3. `match` (`src/bellhop/pipeline/matcher.py` + `src/bellhop/pipeline/matcher_vocab.py` + `src/bellhop/pipeline/mapping_state.py`) — Incremental reconciliation of one global station-keyed `state/channel_mapping.json` (v2 keyed by canonical `channel_id`) via 2-stage per-lineup independent matching + cross-lineup consensus (`_match_multi_lineup_consensus`), `upgrade_hysteresis_score = 5.0` (with `legacy_alias` rebrand escape), and barker/origination disqualification
-4. `validate` (`src/bellhop/pipeline/validator.py`) — Sequential candidate-only probing via `config.pipeline_account`, deduplicated per `stream_id` across all channels via `state/stream_probes.json` (`only_changed: true` by default; checkpoints every 20 slots)
-5. `export` (`src/bellhop/pipeline/playlist.py` + `src/bellhop/pipeline/xtream_exporter.py` + `src/bellhop/epg/xmltv.py` + `src/bellhop/epg/sync.py`) — Projects validated `channel_id` bindings onto per-lineup `output/reports/<key>.json` and credential-free `output/xtream/<key>/`, runs a single ~4 KB upstream `xmltv.php` passthrough check (`verify_epg_endpoint`), and hydrates station-keyed SQLite v4 EPG (`cache/epg.sqlite3`, keyed directly by `channel_id` with no `lineup_channels` table)
+`PipelineRunner(config).run(options)` acquires `PipelineLock` (`state/pipeline.lock`, exiting `3` in CLI if busy), computes `config.schedule_window()` via `bellhop.common.schedule` so `is_cache_fresh` treats any input expiring before the next scheduled occurrence (`next_run_ts`) as stale, and executes active phases in order across all configured lineups (`pipeline.lineups` or `pipeline.lineup`):
+1. `lineup` (`src/bellhop/pipeline/lineup_retriever.py` + `src/bellhop/pipeline/providers/schedules_direct.py`) — `30d` TTL (evaluated against `next_run_ts`) in `state/lineups/` retrieving raw Schedules Direct SD-JSON v2 snapshots (preserving broadcast subchannels as `1_000_000 + major * 100 + minor`)
+2. `catalog` (`src/bellhop/pipeline/catalog_fetcher.py` + `src/bellhop/xtream/client.py`) — `24h` TTL (evaluated against `next_run_ts`) in `state/catalogs/` fetched once using `config.pipeline_account`
+3. `match` (`src/bellhop/pipeline/matching/` + `src/bellhop/pipeline/mapping_state.py`, see `MATCHER.md`) — Independent fingerprinted Side A (SD stations -> `state/match_lineup_cache.json`) and Side B (Xtream streams + preprocessor + external language profiles in `src/bellhop/data/languages/` -> `state/match_provider_cache.json`) via `ThreeBandMatcher` (`engine.py`), post-Side-A dial projection (`collapse_sd_dupes`, `dial_grouping.py`), global Side A/B join onto `state/channel_mapping.json` (v2 keyed by canonical `channel_id`), and `strict: true` diagnostic checks
+4. `validate` (`src/bellhop/pipeline/validator.py`) — Opt-in (`validation.enabled: false` default; enable in YAML or pass `--validate`) sequential candidate-only probing via `config.pipeline_account`, deduplicated per `stream_id` across all channels via `state/stream_probes.json` (`only_changed: true` by default; checkpoints every 20 slots)
+5. `export` (`src/bellhop/logos/` + `playlist.py` + `xtream_exporter.py` + `epg/xmltv.py` + `epg/sync.py`) — Additive logo cache sync (`prune=False`, evaluating logo TTLs against `next_run_ts`), per-lineup `output/reports/<key>.json`, staged `output/xtream/<key>/bellhop_xtream_playlist.json`, ~4 KB upstream `xmltv.php` check, pre-flip SQLite EPG sync via `StaticGuideStore` (`cache/epg.sqlite3` v4), atomic `os.replace` across all lineups, `cache/serve.sock` IPC reload ACK, and post-ACK `prune_deferred_orphans()`
 
 ## Safe Verification Workflow
-1. Always test logic and strict static types first:
+1. Always test logic, `iptv-org` dataset parity, and strict static types first:
    ```bash
+   python3 third_party/iptv_org/build.py --verify-only
    .venv/bin/pytest -v
    ```
 2. Preview pipeline changes against real workspace state without mutating disk or opening stream connections:
@@ -31,11 +32,10 @@ description: >-
    .venv/bin/bellhop run --phase export
    ```
 
-## Adding a New Lineup Backend
-1. Subclass `LineupProvider` in `src/bellhop/pipeline/providers/base.py`.
-2. Implement `supports(lineup_id, backend_hint)` and `retrieve_lineup(...)`.
-3. Convert raw channel rows to `RawProviderSlot` and pass through `normalize_provider_slots()` (`src/bellhop/pipeline/providers/normalizer.py`) so SD/HD pairing, alias cleanup, 2D dial grouping, and per-lineup sibling exclusion rules (`RDS` vs `RDS 2`, skipping identical `channel_id`s and sanitized across lineups via `_sanitize_channel_exclusions`) apply automatically.
-4. Register the provider in `build_default_providers()` (`src/bellhop/pipeline/lineup_retriever.py`) and add `MockHttpServer` tests in `tests/test_lineup_providers.py`.
+## Matching, Language Profiles & Pinned `iptv-org` Data
+1. High-level matcher design, YAML schemas (`preprocess_file`, `overrides_file`), `strict: true` diagnostics, and cache keys live in `MATCHER.md`.
+2. Add or edit language strip profiles under `src/bellhop/data/languages/<iso639_3>.yaml`; side caches invalidate automatically via `compute_languages_digest()`.
+3. Maintain pinned upstream CSV patches in `third_party/iptv_org/` per `third_party/iptv_org/README.md`.
 
 ## Detailed Scoring & Provider Reference
-Read [provider-and-matcher-quirks.md](./references/provider-and-matcher-quirks.md) when tuning candidate scoring weights, handling upstream IPTV naming edge cases, or debugging Schedules Direct / Gracenote wire formats.
+Read [provider-and-matcher-quirks.md](./references/provider-and-matcher-quirks.md) when debugging Three-Band matcher heuristics, candidate ranking, upstream IPTV naming edge cases, or Schedules Direct / Gracenote wire formats.

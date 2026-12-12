@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from bellhop.common.text_utils import opt_int
+
 SUBCHANNEL_CHNO_BASE = 1_000_000
 SUBCHANNEL_MINOR_STRIDE = 100
 
@@ -207,23 +209,14 @@ def parse_dial_spec(raw: int | str) -> DialNumber:
   return DialNumber(chno=major, major=major, minor=0, display=str(major))
 
 
-def _opt_int_val(raw: object) -> int | None:
-  if raw is None or isinstance(raw, bool):
-    return None
-  try:
-    return int(str(raw).strip())
-  except ValueError:
-    return None
-
-
 def parse_sd_map_channel(
   entry: Mapping[str, Any], *, fallback_seq: int
 ) -> DialNumber:
   """Parse a Schedules Direct `map[]` item preserving `(major, minor)` info."""
   raw_ch = entry.get("channel")
   ch_str = str(raw_ch).strip() if raw_ch is not None else ""
-  atsc_maj = _opt_int_val(entry.get("atscMajor"))
-  atsc_min = _opt_int_val(entry.get("atscMinor"))
+  atsc_maj = opt_int(entry.get("atscMajor"))
+  atsc_min = opt_int(entry.get("atscMinor"))
 
   if ch_str:
     m = _DIAL_SPEC_RE.match(ch_str)
@@ -283,7 +276,7 @@ def parse_sd_map_channel(
       chno=atsc_maj, major=atsc_maj, minor=0, display=str(atsc_maj)
     )
 
-  uhf = _opt_int_val(entry.get("uhfVhf"))
+  uhf = opt_int(entry.get("uhfVhf"))
   if uhf is not None and uhf > 0:
     return DialNumber(chno=uhf, major=uhf, minor=0, display=str(uhf))
 

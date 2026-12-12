@@ -380,6 +380,12 @@ export const hasLineupUpdated = (knownUpdatedAt, nextUpdatedAt) => {
         return false;
     return nextUpdatedAt !== knownUpdatedAt;
 };
+export const hasEpgUpdated = (knownEpgUpdatedAt, nextEpgUpdatedAt) => {
+    if (typeof nextEpgUpdatedAt !== "number" || nextEpgUpdatedAt <= 0) {
+        return false;
+    }
+    return nextEpgUpdatedAt !== (knownEpgUpdatedAt ?? null);
+};
 export const createLineupUpdatePoller = (opts) => {
     const intervalMs = Math.max(10, opts.intervalMs ?? DEFAULT_UPDATE_CHECK_INTERVAL_MS);
     const setTimer = opts.setIntervalFn ?? ((cb, ms) => globalThis.setInterval(cb, ms));
@@ -391,13 +397,21 @@ export const createLineupUpdatePoller = (opts) => {
             return false;
         inFlight = true;
         try {
+            const knownLineupTs = opts.getKnownUpdatedAt();
+            const knownEpgTs = opts.getKnownEpgUpdatedAt
+                ? opts.getKnownEpgUpdatedAt()
+                : undefined;
             const health = await opts.fetchHealth();
             if (!health)
                 return false;
             if (opts.onHealthChecked) {
                 opts.onHealthChecked(health);
             }
-            if (hasLineupUpdated(opts.getKnownUpdatedAt(), health.lineup_updated_at)) {
+            const lineupChanged = hasLineupUpdated(knownLineupTs, health.lineup_updated_at);
+            const epgChanged = knownLineupTs !== null &&
+                knownEpgTs !== undefined &&
+                hasEpgUpdated(knownEpgTs, health.epg_status?.last_updated ?? null);
+            if (lineupChanged || epgChanged) {
                 await opts.onUpdateDetected(health);
                 return true;
             }

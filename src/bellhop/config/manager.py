@@ -20,12 +20,14 @@ from bellhop.common.accounts import (
   UserAccount,
   generate_stream_credential,
   hash_web_password,
+  validate_logo_theme,
   validate_new_web_password,
   verify_web_password,
 )
 from bellhop.common.file_utils import write_private_text
 from bellhop.config.load import (
   _load_yaml_dict,
+  _make_ruamel,
   build_config_from_raw_dict,
   resolve_config_targets,
   resolve_credentials_path,
@@ -42,14 +44,6 @@ def _stat_sig(path: Path) -> tuple[str, int, int]:
     return (str(resolved), int(st.st_mtime_ns), int(st.st_size))
   except OSError:
     return (str(resolved), -1, -1)
-
-
-def _make_ruamel() -> YAML:
-  ryaml = YAML()
-  ryaml.preserve_quotes = True
-  ryaml.indent(mapping=2, sequence=4, offset=2)
-  ryaml.width = 4096
-  return ryaml
 
 
 class ConfigManager:
@@ -275,6 +269,21 @@ class ConfigManager:
       assert updated is not None
       return updated
 
+  def _update_account_field_locked(
+    self, account_id: str, field_name: str, value: str | None
+  ) -> UserAccount:
+    _cfg, _acct, creds_path = self._require_account_and_creds_path(account_id)
+    ryaml, doc, entry = self._load_account_entry(creds_path, account_id)
+    if value:
+      entry[field_name] = DoubleQuotedScalarString(value)
+    else:
+      entry.pop(field_name, None)
+    self._write_ruamel(ryaml, doc, creds_path)
+    reloaded = self._reload_locked()
+    updated = reloaded.account_by_id(account_id)
+    assert updated is not None
+    return updated
+
   def set_account_xtream_lineup(
     self, account_id: str, lineup_key: str | None
   ) -> UserAccount:
@@ -288,20 +297,26 @@ class ConfigManager:
       ValueError: If `lineup_key` does not match any configured lineup.
     """
     with self._lock:
-      cfg, _acct, creds_path = self._require_account_and_creds_path(account_id)
+      cfg, _acct, _creds_path = self._require_account_and_creds_path(account_id)
       cleaned = (lineup_key or "").strip().lower()
       if cleaned and cleaned not in cfg.lineups:
         valid = ", ".join(cfg.lineups)
         raise ValueError(
           f"Unknown lineup {lineup_key!r}. Configured lineups: {valid}."
         )
-      ryaml, doc, entry = self._load_account_entry(creds_path, account_id)
-      if cleaned:
-        entry["lineup_id"] = DoubleQuotedScalarString(cleaned)
-      else:
-        entry.pop("lineup_id", None)
-      self._write_ruamel(ryaml, doc, creds_path)
-      reloaded = self._reload_locked()
-      updated = reloaded.account_by_id(account_id)
-      assert updated is not None
-      return updated
+      return self._update_account_field_locked(
+        account_id, "lineup_id", cleaned or None
+      )
+
+  def set_account_logo_theme(
+    self, account_id: str, logo_theme: str | None
+  ) -> UserAccount:
+    """Persist an account's preferred Xtream/XMLTV logo theme in YAML.
+
+    Passing `None` or an empty string restores the server default (`dark`).
+    """
+    with self._lock:
+      normalized = validate_logo_theme(logo_theme, account_id=account_id)
+      return self._update_account_field_locked(
+        account_id, "logo_theme", normalized
+      )

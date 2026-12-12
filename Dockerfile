@@ -44,9 +44,11 @@ LABEL org.opencontainers.image.title="Bellhop" \
       org.opencontainers.image.source="${BELLHOP_SOURCE}"
 
 # Install timezone database (for TZ), privilege drop helper (PUID/PGID),
-# CA certificates, and optional ffmpeg/ffprobe (`--build-arg INSTALL_FFMPEG=0` skips it).
+# CA certificates, SVG rasterizer (`rsvg-convert`), and optional ffmpeg/ffprobe
+# (`--build-arg INSTALL_FFMPEG=0` skips ffmpeg).
 RUN apk add --no-cache \
       ca-certificates \
+      rsvg-convert \
       su-exec \
       tzdata \
   && if [ "${INSTALL_FFMPEG}" = "1" ]; then apk add --no-cache ffmpeg; fi

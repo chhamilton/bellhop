@@ -28,7 +28,7 @@ Exported Directory Layout (`output/xtream/<key>/`)
        "tv_archive_duration": 0,
        "callsign": "RDS",
        "guide": {
-         "lineup_id": "CAN-BELLFIBE-MTL-X",
+         "lineup_id": "CAN-0000001-X",
          "provider": "Sample Fiber TV",
          "market": "Sample Market",
          "postal_prefix": "",
@@ -60,10 +60,10 @@ Exported Directory Layout (`output/xtream/<key>/`)
 
 from __future__ import annotations
 
-import json
+import contextlib
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
@@ -75,7 +75,11 @@ from bellhop.common.export_bundle import (
   assign_unique_slot_epg_ids,
   resolve_preferred_epg_base_id,
 )
-from bellhop.common.file_utils import ensure_private_dir, write_private_text
+from bellhop.common.file_utils import (
+  ensure_private_dir,
+  stage_private_json,
+  write_private_json,
+)
 from bellhop.config import AppConfig
 from bellhop.epg.xmltv import (
   EpgVerificationResult,
@@ -141,34 +145,13 @@ class ExportedStreamGuideMeta:
   has_native_epg: bool
   quality_tier: str
   channel_id: str = ""
+  official_logo_dark: str = ""
+  official_logo_light: str = ""
   fallback_sources: list[str] = field(default_factory=list)
   fallback_stream_ids: list[int] = field(default_factory=list)
 
   def to_dict(self) -> dict[str, Any]:
-    return {
-      "channel_id": self.channel_id,
-      "lineup_id": self.lineup_id,
-      "provider": self.provider,
-      "market": self.market,
-      "postal_prefix": self.postal_prefix,
-      "chno": self.chno,
-      "channel_number": self.channel_number,
-      "hd_chno": self.hd_chno,
-      "sd_chno": self.sd_chno,
-      "official_name": self.official_name,
-      "callsign": self.callsign,
-      "official_logo": self.official_logo,
-      "group_title": self.group_title,
-      "language": self.language,
-      "epg_channel_id": self.epg_channel_id,
-      "official_tvg_id": self.official_tvg_id,
-      "upstream_epg_channel_id": self.upstream_epg_channel_id,
-      "gracenote_station_id": self.gracenote_station_id,
-      "has_native_epg": self.has_native_epg,
-      "quality_tier": self.quality_tier,
-      "fallback_sources": list(self.fallback_sources),
-      "fallback_stream_ids": list(self.fallback_stream_ids),
-    }
+    return asdict(self)
 
 
 @dataclass(slots=True)
@@ -246,18 +229,7 @@ class ExportedChannelGuideBinding:
       self.name = display_name
 
   def to_dict(self) -> dict[str, Any]:
-    return {
-      "epg_channel_id": self.epg_channel_id,
-      "chno": self.chno,
-      "chnos": list(self.chnos),
-      "name": self.name,
-      "callsign": self.callsign,
-      "icon": self.icon,
-      "group": self.group,
-      "language": self.language,
-      "gracenote_station_id": self.gracenote_station_id,
-      "has_native_epg": self.has_native_epg,
-    }
+    return asdict(self)
 
 
 @dataclass(slots=True)
@@ -323,13 +295,15 @@ class XtreamExportResult:
     return bool(self.epg_verification and self.epg_verification.verified)
 
 
-def _resolve_canonical_epg_id(mapped: MappedChannel) -> str:
+def _resolve_canonical_epg_id(
+  mapped: MappedChannel, *, chno: int | None = None
+) -> str:
   """Choose canonical EPG channel ID for Xtream JSON passthrough."""
   ch = mapped.channel
   cand = mapped.selected
   stream = cand.stream if cand is not None else None
   return resolve_preferred_epg_base_id(
-    chno=ch.chno,
+    chno=chno if chno is not None else ch.chno,
     gracenote_station_id=ch.gracenote_station_id,
     has_native_epg=cand.has_native_epg if cand is not None else False,
     upstream_epg_channel_id=stream.epg_channel_id if stream is not None else "",
@@ -384,13 +358,7 @@ def build_xtream_export_bundle(
       (
         chno,
         mapped.channel.sd_chno,
-        resolve_preferred_epg_base_id(
-          chno=chno,
-          gracenote_station_id=mapped.channel.gracenote_station_id,
-          has_native_epg=mapped.selected.has_native_epg,
-          upstream_epg_channel_id=mapped.selected.stream.epg_channel_id,
-          official_tvg_id=mapped.channel.tvg_id or "",
-        ),
+        _resolve_canonical_epg_id(mapped, chno=chno),
       )
       for chno, _ch_label, _name, mapped in entries
       if mapped.selected is not None
@@ -411,7 +379,8 @@ def build_xtream_export_bundle(
     cat_id = category_id_by_group[grp_label]
     cat_id_int = int(cat_id)
 
-    official_logo = ch.logo or stream.stream_icon or ""
+    official_logo = ch.logo or ""
+    official_logo_light = ch.logo_light or official_logo
     canonical_epg_id = unique_epg_by_chno.get(
       chno, _resolve_canonical_epg_id(mapped)
     )
@@ -461,6 +430,8 @@ def build_xtream_export_bundle(
       has_native_epg=cand.has_native_epg,
       quality_tier=cand.quality_tier,
       channel_id=ch.channel_id,
+      official_logo_dark=official_logo,
+      official_logo_light=official_logo_light,
       fallback_sources=fallback_sources,
       fallback_stream_ids=fallback_stream_ids,
     )
@@ -562,30 +533,32 @@ def build_xtream_export_bundle(
   )
 
 
-def build_xtream_export_payloads(
-  lineup: CableLineup,
-  mappings: list[MappedChannel],
-  config: AppConfig,
-  *,
-  account: XtreamAccountInfo | None = None,
-  epg_verification: EpgVerificationResult | None = None,
-) -> tuple[
-  dict[str, Any],
-  list[ExportedCategoryDict],
-  list[dict[str, Any]],
-]:
-  """Build `(bundle_dict, live_categories, live_streams)` with EPG guide."""
-  bundle = build_xtream_export_bundle(
-    lineup,
-    mappings,
-    config,
-    account=account,
-    epg_verification=epg_verification,
-  )
-  return bundle.to_export_tuple()
+@dataclass(slots=True)
+class StagedXtreamExport:
+  """Pre-built Xtream JSON export awaiting an atomic bundle replace."""
+
+  bundle_path: Path
+  staged_bundle_path: Path
+  bundle_dict: dict[str, Any]
+  result: XtreamExportResult
+  _committed: bool = False
+
+  def commit(self) -> None:
+    """Atomically replace `bellhop_xtream_playlist.json` from staged file."""
+    if self._committed:
+      return
+    os.replace(self.staged_bundle_path, self.bundle_path)
+    self._committed = True
+
+  def cleanup(self) -> None:
+    """Remove any uncommitted staged temporary bundle file."""
+    if self._committed:
+      return
+    with contextlib.suppress(OSError):
+      self.staged_bundle_path.unlink(missing_ok=True)
 
 
-async def export_xtream_playlist_and_guide(
+async def stage_xtream_playlist_and_guide(
   lineup: CableLineup,
   mappings: list[MappedChannel],
   config: AppConfig,
@@ -594,8 +567,8 @@ async def export_xtream_playlist_and_guide(
   output_dir: Path | None = None,
   verify_epg: bool | None = None,
   client: aiohttp.ClientSession | None = None,
-) -> XtreamExportResult:
-  """Phase (5): Verify XMLTV passthrough and export Xtream JSON feeds."""
+) -> StagedXtreamExport:
+  """Write live streams/categories and stage `bellhop_xtream_playlist.json`."""
   dest_dir = config.resolve_path(output_dir or config.output.xtream_dir)
   ensure_private_dir(dest_dir)
 
@@ -610,29 +583,24 @@ async def export_xtream_playlist_and_guide(
       skipped=True,
     )
 
-  bundle_dict, live_categories, live_streams = build_xtream_export_payloads(
+  bundle_dict, live_categories, live_streams = build_xtream_export_bundle(
     lineup,
     mappings,
     config,
     account=account,
     epg_verification=epg_ver,
-  )
+  ).to_export_tuple()
 
   bundle_path = dest_dir / "bellhop_xtream_playlist.json"
   streams_path = dest_dir / "get_live_streams.json"
   cats_path = dest_dir / "get_live_categories.json"
 
-  write_private_text(
-    bundle_path,
-    json.dumps(bundle_dict, indent=2, ensure_ascii=False) + "\n",
-  )
-  write_private_text(
-    streams_path,
-    json.dumps(live_streams, indent=2, ensure_ascii=False) + "\n",
-  )
-  write_private_text(
-    cats_path,
-    json.dumps(live_categories, indent=2, ensure_ascii=False) + "\n",
+  # Commit auxiliary feeds first, leaving `bellhop_xtream_playlist.json` staged
+  # so `os.replace` flips the bundle atomically after pre-flip EPG sync.
+  write_private_json(streams_path, live_streams, trailing_newline=True)
+  write_private_json(cats_path, live_categories, trailing_newline=True)
+  staged_bundle = stage_private_json(
+    bundle_path, bundle_dict, trailing_newline=True
   )
 
   official_logo_count = sum(
@@ -642,7 +610,7 @@ async def export_xtream_playlist_and_guide(
     1 for item in live_streams if bool(item.get("epg_channel_id"))
   )
 
-  return XtreamExportResult(
+  result = XtreamExportResult(
     bundle_path=bundle_path,
     live_streams_path=streams_path,
     live_categories_path=cats_path,
@@ -654,3 +622,37 @@ async def export_xtream_playlist_and_guide(
     xmltv_url_redacted=build_passthrough_xmltv_url(config, redact_secret=True),
     epg_verification=epg_ver,
   )
+  return StagedXtreamExport(
+    bundle_path=bundle_path,
+    staged_bundle_path=staged_bundle,
+    bundle_dict=bundle_dict,
+    result=result,
+  )
+
+
+async def export_xtream_playlist_and_guide(
+  lineup: CableLineup,
+  mappings: list[MappedChannel],
+  config: AppConfig,
+  *,
+  account: XtreamAccountInfo | None = None,
+  output_dir: Path | None = None,
+  verify_epg: bool | None = None,
+  client: aiohttp.ClientSession | None = None,
+) -> XtreamExportResult:
+  """Phase (5): Verify XMLTV passthrough and export Xtream JSON feeds."""
+  staged = await stage_xtream_playlist_and_guide(
+    lineup,
+    mappings,
+    config,
+    account=account,
+    output_dir=output_dir,
+    verify_epg=verify_epg,
+    client=client,
+  )
+  try:
+    staged.commit()
+  except BaseException:
+    staged.cleanup()
+    raise
+  return staged.result

@@ -23,10 +23,7 @@ from bellhop.common.dial import (
   resolve_channel_id,
 )
 
-BUNDLE_FILENAMES: tuple[str, str] = (
-  "bellhop_xtream_playlist.json",
-  "bell_fibe_xtream_playlist.json",
-)
+BUNDLE_FILENAMES: tuple[str, ...] = ("bellhop_xtream_playlist.json",)
 
 
 def as_str_dict(val: object) -> dict[str, Any]:
@@ -167,10 +164,16 @@ class ExportStreamRecord:
   direct_source: str
   channel_number: str = ""
   channel_id: str = ""
+  stream_icon_dark: str = ""
+  stream_icon_light: str = ""
   fallback_sources: tuple[str, ...] = ()
   fallback_stream_ids: tuple[int, ...] = ()
 
   def __post_init__(self) -> None:
+    if not self.stream_icon_dark:
+      self.stream_icon_dark = self.stream_icon
+    if not self.stream_icon_light:
+      self.stream_icon_light = self.stream_icon_dark
     if not self.channel_number:
       self.channel_number = default_channel_number(self.num)
     if not self.channel_id:
@@ -279,8 +282,7 @@ class ExportBundleReader:
   def watched_files(self) -> list[Path]:
     """Return ordered list of files whose mtimes control hot-reload caching."""
     files = [
-      self.xtream_dir / BUNDLE_FILENAMES[0],
-      self.xtream_dir / BUNDLE_FILENAMES[1],
+      *(self.xtream_dir / name for name in BUNDLE_FILENAMES),
       self.xtream_dir / "get_live_streams.json",
       self.xtream_dir / "get_live_categories.json",
     ]
@@ -310,45 +312,83 @@ class ExportBundleReader:
     Returns:
       Normalized `ExportBundleData` (`initialized=False` on an empty volume).
     """
-    now = time.time()
-    primary_bundle = self.xtream_dir / BUNDLE_FILENAMES[0]
-    legacy_bundle = self.xtream_dir / BUNDLE_FILENAMES[1]
-    bundle_path = primary_bundle if primary_bundle.is_file() else legacy_bundle
+    eff_fallback = self._resolve_fallback_xmltv_url(fallback_xmltv_url)
+    bundle_path = next(
+      (
+        p
+        for name in BUNDLE_FILENAMES
+        if (p := self.xtream_dir / name).is_file()
+      ),
+      self.xtream_dir / BUNDLE_FILENAMES[0],
+    )
+    if bundle_path.is_file():
+      raw_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+      return self.parse_bundle_dict(
+        as_str_dict(raw_bundle),
+        fallback_xmltv_url=eff_fallback,
+      )
+
     streams_path = self.xtream_dir / "get_live_streams.json"
     cats_path = self.xtream_dir / "get_live_categories.json"
-
-    lineup_info: dict[str, Any] = {}
-    server_info: dict[str, Any] = {}
-    user_info: dict[str, Any] = {}
-    epg_guide: dict[str, Any] = {}
     raw_categories: list[Any] = []
     raw_streams: list[Any] = []
-    bundle_xmltv_url = ""
+    if cats_path.is_file():
+      loaded_cats = json.loads(cats_path.read_text(encoding="utf-8"))
+      if isinstance(loaded_cats, list):
+        raw_categories = loaded_cats
+    if streams_path.is_file():
+      loaded_streams = json.loads(streams_path.read_text(encoding="utf-8"))
+      if isinstance(loaded_streams, list):
+        raw_streams = loaded_streams
 
-    if bundle_path.is_file():
-      bundle = as_str_dict(json.loads(bundle_path.read_text(encoding="utf-8")))
-      lineup_info = as_str_dict(bundle.get("lineup_info"))
-      server_info = as_str_dict(bundle.get("server_info"))
-      user_info = as_str_dict(bundle.get("user_info"))
-      epg_guide = as_str_dict(bundle.get("epg_guide"))
-      bundle_xmltv_url = str(
-        server_info.get("xmltv_url") or epg_guide.get("xmltv_url") or ""
-      ).strip()
-      raw_categories = list(bundle.get("live_categories") or [])
-      raw_streams = list(bundle.get("live_streams") or [])
-    else:
-      if cats_path.is_file():
-        loaded_cats = json.loads(cats_path.read_text(encoding="utf-8"))
-        if isinstance(loaded_cats, list):
-          raw_categories = loaded_cats
-      if streams_path.is_file():
-        loaded_streams = json.loads(streams_path.read_text(encoding="utf-8"))
-        if isinstance(loaded_streams, list):
-          raw_streams = loaded_streams
-
-    resolved_xmltv_url = bundle_xmltv_url or self._resolve_fallback_xmltv_url(
-      fallback_xmltv_url
+    return self._normalize_parsed_bundle(
+      lineup_info={},
+      server_info={},
+      user_info={},
+      raw_categories=raw_categories,
+      raw_streams=raw_streams,
+      resolved_xmltv_url=eff_fallback,
     )
+
+  @classmethod
+  def parse_bundle_dict(
+    cls,
+    raw_bundle: Mapping[str, Any],
+    *,
+    fallback_xmltv_url: str = "",
+  ) -> ExportBundleData:
+    """Normalize an in-memory Xtream bundle dict into `ExportBundleData`."""
+    bundle = as_str_dict(raw_bundle)
+    lineup_info = as_str_dict(bundle.get("lineup_info"))
+    server_info = as_str_dict(bundle.get("server_info"))
+    user_info = as_str_dict(bundle.get("user_info"))
+    epg_guide = as_str_dict(bundle.get("epg_guide"))
+    bundle_xmltv_url = str(
+      server_info.get("xmltv_url") or epg_guide.get("xmltv_url") or ""
+    ).strip()
+    raw_categories = list(bundle.get("live_categories") or [])
+    raw_streams = list(bundle.get("live_streams") or [])
+    resolved_xmltv_url = bundle_xmltv_url or fallback_xmltv_url.strip()
+    return cls._normalize_parsed_bundle(
+      lineup_info=lineup_info,
+      server_info=server_info,
+      user_info=user_info,
+      raw_categories=raw_categories,
+      raw_streams=raw_streams,
+      resolved_xmltv_url=resolved_xmltv_url,
+    )
+
+  @staticmethod
+  def _normalize_parsed_bundle(
+    *,
+    lineup_info: Mapping[str, Any],
+    server_info: Mapping[str, Any],
+    user_info: Mapping[str, Any],
+    raw_categories: Sequence[Any],
+    raw_streams: Sequence[Any],
+    resolved_xmltv_url: str,
+  ) -> ExportBundleData:
+    now = time.time()
 
     if not raw_streams:
       return ExportBundleData(
@@ -496,6 +536,13 @@ class ExportBundleReader:
         str(raw_chno_label) if raw_chno_label is not None else None,
       )
 
+      icon_dark = str(
+        guide.get("official_logo_dark")
+        or entry.get("stream_icon")
+        or guide.get("official_logo")
+        or ""
+      )
+      icon_light = str(guide.get("official_logo_light") or icon_dark)
       streams.append(
         ExportStreamRecord(
           num=num,
@@ -504,9 +551,9 @@ class ExportBundleReader:
           callsign=str(callsign_raw) if callsign_raw else None,
           stream_id=stream_id,
           stream_type=str(entry.get("stream_type") or "live"),
-          stream_icon=str(
-            entry.get("stream_icon") or guide.get("official_logo") or ""
-          ),
+          stream_icon=icon_dark,
+          stream_icon_dark=icon_dark,
+          stream_icon_light=icon_light,
           epg_channel_id=epg_id,
           has_native_epg=has_native_epg,
           epg_aliases=tuple(aliases),
@@ -665,10 +712,6 @@ class MultiExportBundleReader:
     """Resolve `requested` lineup key or Gracenote ID, else default key."""
     return self._resolve_key_from(self.specs(), requested)
 
-  def spec_for(self, requested: str | None = None) -> LineupBundleSpec:
-    """Return the resolved `LineupBundleSpec` for `requested`."""
-    return self._spec_for_from(self.specs(), requested)
-
   def _reader_for_spec_locked(
     self,
     spec: LineupBundleSpec,
@@ -697,23 +740,6 @@ class MultiExportBundleReader:
       active = self.specs()
       spec = self._spec_for_from(active, requested)
       return self._reader_for_spec_locked(spec, active)
-
-  def read_all_cached(
-    self, *, force_reload: bool = False
-  ) -> dict[str, tuple[LineupBundleSpec, tuple[float, ...], ExportBundleData]]:
-    """Read and cache all active lineup bundles keyed by lineup key."""
-    with self._lock:
-      active = self.specs()
-      spec_readers = [
-        (spec, self._reader_for_spec_locked(spec, active)) for spec in active
-      ]
-    out: dict[
-      str, tuple[LineupBundleSpec, tuple[float, ...], ExportBundleData]
-    ] = {}
-    for spec, reader in spec_readers:
-      sig, bundle = reader.read_cached(force_reload=force_reload)
-      out[spec.key] = (spec, sig, bundle)
-    return out
 
 
 TSnap = TypeVar("TSnap")

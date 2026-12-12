@@ -16,7 +16,7 @@ import pytest
 from aiohttp import web
 from rich.console import Console
 
-from bellhop import cli
+from bellhop import cli, cli_ui
 from bellhop.common.accounts import hash_web_password
 from bellhop.common.api_contracts import EpgStatusDict
 from bellhop.common.dial import DialNumber, parse_sd_map_channel
@@ -35,6 +35,7 @@ from bellhop.common.http_utils import (
   resolve_bind_host,
   start_site,
 )
+from bellhop.common.text_utils import opt_float, opt_int, safe_float, safe_int
 from bellhop.config import (
   AppConfig,
   ConfigManager,
@@ -69,8 +70,6 @@ from bellhop.pipeline.models import (
   MatchCandidate,
   ProbeResult,
   XtreamStream,
-  _opt_float,
-  _opt_int,
 )
 from bellhop.pipeline.providers.base import LineupBackendError
 from bellhop.pipeline.providers.schedules_direct import (
@@ -99,9 +98,6 @@ from bellhop.xtream.client import (
   fetch_xtream_catalog,
   load_catalog_from_data,
   load_catalog_from_json,
-)
-from bellhop.xtream.client import (
-  _opt_int as _xt_opt_int,
 )
 from bellhop.xtream.server import XtreamExportStore, XtreamPassthroughServer
 from tests.conftest import make_test_account, write_minimal_xtream_export
@@ -173,7 +169,8 @@ def test_python_module_entrypoint_and_cli_error_branches(
       project_root=tmp_path,
       lineup=LineupConfig(collapse_sd_dupes=collapse_dupes),
     )
-    cli._print_coverage_summary(
+    cli_ui.print_coverage_summary(
+      cli.console,
       lu,
       mappings,
       tmp_path / "report.json",
@@ -223,7 +220,7 @@ def test_python_module_entrypoint_and_cli_error_branches(
       latency_ms=15.0,
     ),
   )
-  cli._print_xtream_panel(res_ok, epg_sync_status=sync_ok)
+  cli_ui.print_xtream_panel(cli.console, res_ok, epg_sync_status=sync_ok)
 
   res_err = XtreamExportResult(
     bundle_path=tmp_path / "b.json",
@@ -240,7 +237,7 @@ def test_python_module_entrypoint_and_cli_error_branches(
       error="timeout password=secret",
     ),
   )
-  cli._print_xtream_panel(res_err, epg_sync_status=sync_err)
+  cli_ui.print_xtream_panel(cli.console, res_err, epg_sync_status=sync_err)
   assert "Verified" in buf.getvalue()
   assert "Unverified" in buf.getvalue()
   assert "SD down" in buf.getvalue()
@@ -540,12 +537,26 @@ async def test_lineup_providers_and_pipeline_models_edge_cases(
   tmp_path: Path,
 ) -> None:
   """Verify YAML and Schedules Direct provider errors, discovery, & models."""
-  assert _opt_int(True) is None
-  assert _opt_int("bad") is None
-  assert _opt_int("42") == 42
-  assert _opt_float(True) is None
-  assert _opt_float("bad") is None
-  assert _opt_float("2.5") == 2.5
+  assert opt_int(True) is None
+  assert opt_int("bad") is None
+  assert opt_int("") is None
+  assert opt_int(None) is None
+  assert opt_int([]) is None
+  assert opt_int("42") == 42
+  assert opt_int("2.5") is None
+  assert opt_int(3.9) == 3
+  assert opt_int(float("inf")) is None
+  assert opt_float(True) is None
+  assert opt_float("bad") is None
+  assert opt_float("") is None
+  assert opt_float(None) is None
+  assert opt_float([]) is None
+  assert opt_float(float("nan")) is None
+  assert opt_float("2.5") == 2.5
+  assert safe_int("360.0", 1) == 360
+  assert safe_int("bad", 7) == 7
+  assert safe_float("1.25", 0.0) == 1.25
+  assert safe_float("bad", 2.0) == 2.0
   assert (
     ProbeResult(stream_id=1, url="u", ok=True, height=2160).resolution_label
     == "4K"
@@ -1123,8 +1134,6 @@ async def test_remaining_validator_client_auth_and_postal_branches(
   assert "; Secure" in auth_mgr.build_clear_cookie_header(secure=True)
 
   # 3. `xtream/client.py`: warm/expired disk cache + `load_catalog_from_json`
-  assert _xt_opt_int(True) is None
-  assert _xt_opt_int("abc") is None
   raw_json_path = tmp_path / "seed.json"
   raw_json_path.write_text(
     json.dumps([{"stream_id": 5, "name": "Seed CH", "category_id": "1"}]),

@@ -2,14 +2,16 @@
 
 ## Project Overview
 This repository implements **Bellhop**, installed via a single `bellhop` CLI (`bellhop run`, `bellhop serve`, & `bellhop test-email`) from `pyproject.toml` and organized into layered domain subpackages under `src/bellhop/`:
-- **`bellhop.common` (`src/bellhop/common/`)** — Foundational owner-only file permissions (`file_utils.py`), structured `error`/`access`/`audit` logging & `SIGHUP` logrotate reopening (`logging_utils.py`), canonical station-keyed identity + subchannel dial encoding (`dial.py`, `resolve_channel_id`, `SUBCHANNEL_CHNO_BASE`), shared multi-user account/scrypt helpers (`accounts.py`), shared text/placeholder/XML helpers (`text_utils.py`), stdlib SMTP outbound mailer (`mailer.py`), shared HTTP `TypedDict` contracts & TypeScript codegen (`api_contracts.py`), `aiohttp` factories/middleware/rate-limiting (`http_utils.py`), and cached `ExportBundleReader` / `MultiExportBundleReader` / `CachedBundleStore` (`export_bundle.py`).
-- **`bellhop.config` (`src/bellhop/config/`)** — Strict file-backed YAML configuration & credential normalization supporting single (`pipeline.lineup`) or named multi-lineup (`pipeline.lineups` + `default_lineup`) profiles (`model.py`, `load.py`, `manager.py`).
+- **`bellhop.common` (`src/bellhop/common/`)** — Foundational owner-only file permissions (`file_utils.py`), cross-process writer lock & Unix-socket IPC (`ipc.py`: `PipelineLock`, `ServeIpcServer`), daily schedule window & lookahead TTL helpers (`schedule.py`), structured `error`/`access`/`audit` logging & `SIGHUP` logrotate reopening (`logging_utils.py`), canonical station-keyed identity + subchannel dial encoding (`dial.py`, `resolve_channel_id`, `SUBCHANNEL_CHNO_BASE`), shared multi-user account/scrypt helpers (`accounts.py`), shared text/numeric/XML helpers (`text_utils.py`), stdlib SMTP outbound mailer (`mailer.py`), shared HTTP `TypedDict` contracts & TypeScript codegen (`api_contracts.py`), `aiohttp` factories/middleware/rate-limiting (`http_utils.py`), and cached `ExportBundleReader` / `MultiExportBundleReader` / `CachedBundleStore` (`export_bundle.py`).
+- **`bellhop.config` (`src/bellhop/config/`)** — Strict file-backed YAML configuration (`strict: true` option fails fast on unknown keys or rule diagnostics) & credential normalization supporting single (`pipeline.lineup`) or named multi-lineup (`pipeline.lineups` + `default_lineup`) profiles and daily `schedule` (`model.py`, `load.py`, `manager.py`).
+- **`bellhop.logos` (`src/bellhop/logos/`)** — Self-hosted, polite station logo cache (`LogoCacheService` under `cache/logos/`), SVG rasterizer (`rsvg-convert`/`resvg`), Pillow pixel matte/ink inspector & monochrome variant synthesizer (`inspect.py`), and unauthenticated immutable `GET /logos/<16hex>.png` HTTP route (`http.py`).
 - **`bellhop.epg` (`src/bellhop/epg/`)** — Embedded WAL-mode SQLite 3 schema v4 store (`db.py`, `cache/epg.sqlite3`) keyed directly by lineup-independent `channel_id` (`guide_airings` PRIMARY KEY `(channel_id, start_ts)` with `idx_guide_cid_start`, no `lineup_channels` table), shared `SchedulesDirectSession` (`sd_client.py`), SD-JSON MD5 differential fetcher (`sd_epg.py`), XMLTV parser/verifier (`xmltv.py`), background refresher (`refresh.py`), and pipeline sync adapter (`sync.py`).
-- **`bellhop.pipeline` (`src/bellhop/pipeline/`)** — Declarative, stateful 5-phase multi-lineup pipeline (`runner.py`) mapping one shared Xtream catalog onto unique canonical `channel_id`s across one or more North American TV lineups (`providers/`: `schedules_direct` with same-dial SD/HD simulcast collapsing + `yaml`), treating broadcast subchannels (`1_000_000 + major * 100 + minor`) as full channels, multi-signal `ChannelMatcher` (`matcher.py` + `matcher_vocab.py` with barker/origination disqualification) combined with 2-stage multi-lineup consensus (`mapping_state.py`), deduplicated candidate `StreamValidator` + `state/stream_probes.json` (`validator.py`), single global mapping (`state/channel_mapping.json` v2 keyed by `channel_id`), per-lineup dial projections (`output/reports/<key>.json`), and **Xtream JSON** exports (`output/xtream/<key>/`, `xtream_exporter.py`).
-- **`bellhop.xtream` (`src/bellhop/xtream/`)** — Upstream `player_api.php` client (`client.py`) and local multi-account `XtreamPassthroughServer` (`server.py`), routing each account's `accounts.<id>.lineup_id` to SQLite-backed XMLTV/short-EPG, on-demand dynamic M3U8 playlists via `/get.php` (preserving fractional `tvg-chno`), and per-user `302` stream passthroughs.
-- **`bellhop.web` (`src/bellhop/web/`)** — Decoupled `aiohttp.web` TV Guide UI (`server.py`, `store.py`, `auth.py`), strict ES2022 TypeScript frontend (`frontend/` → `static/`), topbar fast Web lineup chooser (`?lineup=` + `ui.lineup`), two-tab Account & Player Setup drawer (`/api/account*`, including `POST /api/account/lineup` for Xtream API routing), optional email password reset (`/reset-password`, `/api/auth/forgot-password`, `/api/auth/reset-password`), and **per-account single-tuner relay** (`TunerSessionManager`) serving lineup-independent `/api/stream/<channel_id>.ts`, `/api/hls/<channel_id>/index.m3u8`, and `/api/epg/<channel_id>` routes with station-scoped HLS tokens `(account_id, channel_id)`, co-hosted with `bellhop.xtream` by `UnifiedServeServer` (`src/bellhop/serve.py`).
+- **`bellhop.scheduler` (`src/bellhop/scheduler.py`)** — Daily time-of-day background pipeline scheduler (`PipelineScheduler`) running inside `bellhop serve`, computing next-run cache freshness windows via `bellhop.common.schedule` and running `bellhop run --quiet` as an isolated locked child subprocess with `cache/serve.sock` hot-reload.
+- **`bellhop.pipeline` (`src/bellhop/pipeline/`)** — Declarative, stateful 5-phase multi-lineup pipeline (`runner.py`, guarded by non-blocking `state/pipeline.lock`) retrieving raw Schedules Direct TV lineups (`providers/schedules_direct.py`), matching Side A (SD stations) and Side B (upstream Xtream catalog) independently via the two-sided Three-Band `iptv-org` matcher (`matching/`, static pinned dataset in `src/bellhop/data/iptv_org/`, per-language strip profiles in `src/bellhop/data/languages/`, cached in `state/match_lineup_cache.json` and `state/match_provider_cache.json`; see [`MATCHER.md`](./MATCHER.md)), collapsing same-dial SD/HD twins and treating broadcast subchannels (`1_000_000 + major * 100 + minor`) as full channels during dial projection, opt-in deduplicated candidate validation (`StreamValidator` + `state/stream_probes.json`, `validation.enabled: false` by default unless `--validate`), Phase 5 additive logo caching (`LogoCacheService`), pre-flip WAL SQLite EPG sync, staged atomic switchover across `output/xtream/<key>/`, `cache/serve.sock` IPC reload ACK, and post-ACK logo pruning.
+- **`bellhop.xtream` (`src/bellhop/xtream/`)** — Upstream `player_api.php` client (`client.py`) and local multi-account `XtreamPassthroughServer` (`server.py`), routing each account's `accounts.<id>.lineup_id` and `logo_theme` (`"dark"` default or `"light"`, overridable via `?logo_bg=`) to SQLite-backed XMLTV/short-EPG, dynamic `/get.php` M3U8 playlists (preserving fractional `tvg-chno`), immutable `/logos/<16hex>.png`, and per-user `302` stream passthroughs.
+- **`bellhop.web` (`src/bellhop/web/`)** — Decoupled `aiohttp.web` TV Guide UI (`server.py`, `tuner.py`, `store.py`, `auth.py`), strict ES2022 TypeScript frontend (`frontend/` → `static/`) with live Dark/Light logo swapping (`data-logo-dark`/`data-logo-light`), topbar fast Web lineup chooser (`?lineup=` + `ui.lineup`), auto-reload on lineup or `epg_status.last_updated` changes, two-tab Account & Player Setup drawer (`/api/account*`, including `POST /api/account/lineup` and `POST /api/account/logo-theme`), optional email password reset (`/reset-password`, `/api/auth/forgot-password`, `/api/auth/reset-password`), and **per-account single-tuner relay** (`TunerSessionManager`, `HlsRelayState`) serving lineup-independent `/api/stream/<channel_id>.ts`, `/api/hls/<channel_id>/index.m3u8`, and `/api/epg/<channel_id>` routes with station-scoped HLS tokens `(account_id, channel_id)`, co-hosted with `bellhop.xtream` by `UnifiedServeServer` (`src/bellhop/serve.py`).
 
-Long-term direction: evolve `PipelineRunner` + `bellhop serve` into a **persistent service with internal scheduling**, explicit sync controls, **multi-IPTV-playlist support**, and optional proxied stream relay.
+Long-term direction: evolve `PipelineScheduler` + `bellhop serve` with explicit admin sync controls, tuner-aware scheduled validation, **multi-IPTV-playlist support**, and optional proxied admin-tuner sharing.
 
 ---
 
@@ -18,14 +20,14 @@ Long-term direction: evolve `PipelineRunner` + `bellhop serve` into a **persiste
 1. **Per-Account Single-Tuner Limit (`max_connections: 1`) — Do Not Interrupt Active Viewing**
    - Each configured `accounts.<name>` pair maps to an upstream Xtream login (typically **1 concurrent live stream connection** per account).
    - Metadata/EPG endpoints (`player_api.php`, `xmltv.php`) do **not** consume a tuner slot, but probing `/live/<user>/<pass>/<id>.ts` or `.m3u8` **does**.
-   - During development, always default to `bellhop run --dry-run` or `bellhop run --skip validate` unless the user confirms the `pipeline` account's tuner slot is free.
-   - Never bypass `effective_concurrency()` or `TunerSessionManager`'s settle delay (`180ms`–`350ms` between closing one stream and opening the next).
+   - Live stream validation is **opt-in** (`pipeline.validation.enabled: false` by default); enable in YAML or pass `bellhop run --validate` only when the `pipeline` account's tuner slot is free.
+   - Mutating `bellhop run` invocations acquire non-blocking `state/pipeline.lock` (`PipelineLock`, exiting `3` if busy). Never bypass `effective_concurrency()` or `TunerSessionManager`'s settle delay (`180ms`–`350ms` between closing one stream and opening the next).
 
 2. **File-Backed Declarative Configuration (`config.yaml` + `credentials.yaml`, No CLI Configuration Bloat)**
-   - **All** persistent settings live in `config.yaml`, and **all** user accounts (`email`, `web_password_hash`, `xtream_username`/`xtream_password`, `upstream_username`/`upstream_password`, `pipeline`, optional `lineup_id`) and optional `schedules_direct` / `email` SMTP secrets live in `credentials.yaml`. Env vars do not override YAML secrets or pipeline settings (`TZ`/`PUID`/`PGID`/`BELLHOP_PORT`/`BELLHOP_CONFIG*`/`BELLHOP_*_DIR` are for container/process paths only).
+   - **All** persistent settings live in `config.yaml`, and **all** user accounts (`email`, `web_password_hash`, `xtream_username`/`xtream_password`, `upstream_username`/`upstream_password`, `pipeline`, optional `lineup_id`, optional `logo_theme`) and optional `schedules_direct` / `email` SMTP secrets live in `credentials.yaml`. Env vars do not override YAML secrets or pipeline settings (`TZ`/`PUID`/`PGID`/`BELLHOP_PORT`/`BELLHOP_CONFIG*`/`BELLHOP_*_DIR` are for container/process paths only).
    - Plaintext `web_password` entries in `credentials.yaml` are auto-hashed with `hashlib.scrypt` on load and removed in-place; missing `xtream_username`/`xtream_password` auto-generate 8-char `[a-z0-9]` credentials (`STREAM_CREDENTIAL_LENGTH = 8`). Startup fails fast on cross-account `email`, `xtream_username`, or `upstream_username` collisions.
-   - Pipeline/server configuration is file-only (no `/api/config`); authenticated users manage only their own web password (`Change Password` tab), rotatable Bellhop Xtream credentials, Xtream API active lineup (`POST /api/account/lineup`), and external player URLs in the **Account & Player Setup** drawer (`/api/account*`). When outbound `email:` is configured, unauthenticated users can initiate rate-limited single-use email password resets restricted to `web_server.public_base_urls` (or local socket fallback).
-   - Do **not** add configuration flags back to the `bellhop` CLI. CLI arguments are strictly reserved for ephemeral execution control (`--config`, `--phase`, `--skip`, `--dry-run`, `--force-refresh`, `--reprobe-all`, `--reset-mapping`, `--quiet`, `--verbose`/`-v`/`-vv`, `--log-level`).
+   - Pipeline/server configuration is file-only (no `/api/config`); authenticated users manage only their own web password (`Change Password` tab), rotatable Bellhop Xtream credentials, Xtream API active lineup (`POST /api/account/lineup`) & logo style (`POST /api/account/logo-theme`), and external player URLs in the **Account & Player Setup** drawer (`/api/account*`). When outbound `email:` is configured, unauthenticated users can initiate rate-limited single-use email password resets restricted to `web_server.public_base_urls` (or local socket fallback).
+   - Do **not** add configuration flags back to the `bellhop` CLI. CLI arguments are strictly reserved for ephemeral execution control (`--config`, `--phase`, `--skip`, `--dry-run`, `--force-refresh`, `--validate`, `--reprobe-all`, `--reset-mapping`, `--quiet`, `--verbose`/`-v`/`-vv`, `--log-level`).
 
 3. **Credentials, Dynamic Playlists & Git Hygiene**
    - `credentials.yaml`, `config.yaml`, `.env`, `*.bak`, `*.log*`, `cache/`, `state/`, `output/`, and `logs/` are gitignored—never commit secrets or raw provider dumps.
@@ -33,7 +35,7 @@ Long-term direction: evolve `PipelineRunner` + `bellhop serve` into a **persiste
    - **Passthrough & Dynamic M3U8 Model:** External Xtream clients authenticate with their account's `xtream_username`/`xtream_password` via `XtreamPassthroughServer` (`/player_api.php`, dynamic `/get.php` / `/playlist.m3u8`, local SQLite `/xmltv.php`, and `302` `/live/...` redirects routed per account `lineup_id` and upstream credentials), while Web Guide viewers authenticate by email, select any configured lineup via the topbar chooser (`?lineup=` + `ui.lineup`), and stream via per-account isolated `/api/stream/<channel_id>.ts` and `/api/hls/<channel_id>/index.m3u8` server relays.
 
 4. **Domain Subpackage Layering (`src/bellhop/*`) & Strict Typing**
-   - Preserve the acyclic domain import DAG enforced by `tests/test_export_bundle.py::test_bellhop_domain_layer_boundaries`: `common` → `{}`; `config` → `{common}`; `epg` → `{common, config}`; `web` → `{common, epg}`; `xtream` → `{common, config, epg}`; `pipeline` → `{common, config, epg, xtream.client}`; `serve` → `{common, config, epg, web, xtream}`.
+   - Preserve the acyclic domain import DAG enforced by `tests/test_export_bundle.py::test_bellhop_domain_layer_boundaries`: `common` → `{}`; `config` → `{common}`; `logos` → `{common}`; `epg` → `{common, config}`; `scheduler` → `{common, config}`; `web` → `{common, epg, logos}`; `xtream` → `{common, config, epg, logos}`; `pipeline` → `{common, config, epg, logos, xtream.client}`; `serve` → `{common, config, epg, logos, scheduler, web, xtream}`.
    - Maintain `mypy --strict` across `src/` and `tests/` with zero `# type: ignore` suppressions; prefer explicit `@dataclass(slots=True)` structs and `TypedDict`s (`src/bellhop/common/api_contracts.py` -> auto-generated `src/bellhop/web/frontend/api_contracts.d.ts`) over nested `dict[str, Any]`.
 
 5. **Coding Style Preferences (Google Python Style & Strict TypeScript Frontend)**
@@ -49,20 +51,24 @@ Long-term direction: evolve `PipelineRunner` + `bellhop serve` into a **persiste
 .
 ├── config.example.yaml          # Documented template for config.yaml
 ├── credentials.example.yaml     # Documented template for credentials.yaml
+├── MATCHER.md                   # Two-sided Three-Band matcher overview & rule schema
 ├── requirements.lock            # Pinned runtime dependency lockfile for reproducible builds
-├── data/
-│   ├── lineups/bell_fibe_montreal.yaml  # Curated 355-network / 698-slot Bell Fibe MTL lineup
-│   └── official_logos.json              # 339 verified tv-logo/tv-logos transparent PNG URLs
+├── third_party/
+│   └── iptv_org/                # Reproducible static `iptv-org/database` pin, patch, & builder
 ├── src/
 │   └── bellhop/
 │       ├── cli.py               # `bellhop run`, `bellhop serve`, & `bellhop test-email` CLI
-│       ├── serve.py             # `UnifiedServeServer` co-hosting Web Guide + Xtream API (shared or split ports)
-│       ├── common/              # Tier 0: `dial`, `accounts`, `text_utils`, `file_utils`, `logging_utils`, `mailer`, `api_contracts`, `http_utils`, `export_bundle` (`CachedBundleStore`)
+│       ├── cli_ui.py            # Rich console panels, startup banner, & live CLI progress UI
+│       ├── scheduler.py         # `PipelineScheduler` & startup freshness warnings (`check_startup_data_freshness`)
+│       ├── serve.py             # `UnifiedServeServer` co-hosting Web Guide + Xtream API + Scheduler (shared or split ports)
+│       ├── data/                # Pinned `iptv_org/*.json.gz` dataset + `languages/*.yaml` strip profiles
+│       ├── common/              # Tier 0: `dial`, `accounts`, `schedule`, `text_utils`, `file_utils`, `ipc`, `logging_utils`, `mailer`, `api_contracts`, `http_utils`, `export_bundle` (`CachedBundleStore`)
 │       ├── config/              # Tier 1: File-backed multi-lineup config & credential manager (`model.py`, `load.py`, `manager.py`)
+│       ├── logos/               # Tier 1: Self-hosted polite logo downloader, SVG rasterizer, Pillow inspector, & `/logos/` HTTP handler
 │       ├── epg/                 # Tier 2: `constants`, WAL SQLite `db`, `models`, `sd_client`, `sd_epg`, `xmltv`, `refresh`, `sync`
-│       ├── pipeline/            # Tier 3a: 5-phase `runner`, `lineup_loader`, `dial_grouping`, `iptv_org`, `lineup_retriever`, `providers/`, `catalog_fetcher`, `matcher`, `matcher_vocab`, `mapping_state`, `validator`, `playlist`, `xtream_exporter`
+│       ├── pipeline/            # Tier 3a: 5-phase `runner`, `lineup_loader`, `dial_grouping`, `iptv_org`, `lineup_retriever`, `providers/`, `catalog_fetcher`, `matching/`, `mapping_state`, `validator`, `playlist`, `xtream_exporter`
 │       ├── xtream/              # Tier 3b: Upstream `client.py` + `XtreamPassthroughServer` (`server.py`)
-│       └── web/                 # Tier 3c: `auth`, `store`, `server` (`WebGuideApp` + `TunerSessionManager`), `frontend/`, `static/`
+│       └── web/                 # Tier 3c: `auth`, `store`, `tuner` (`TunerSessionManager`, `HlsRelayState`), `server` (`WebGuideApp`), `frontend/`, `static/`
 ├── contrib/                     # Example host integrations (`logrotate/bellhop`, `fail2ban/{filter.d,jail.d}/`)
 ├── Dockerfile                   # Multi-stage Alpine container (`node:22-alpine` -> `python:3.13-alpine`)
 ├── docker/                      # `entrypoint.sh`, `bellhop-shim.sh` (`PUID`/`PGID`), `config.docker.yaml`, `credentials.docker.yaml`
@@ -82,8 +88,8 @@ Long-term direction: evolve `PipelineRunner` + `bellhop serve` into a **persiste
 ./.agents/scripts/bootstrap.sh
 
 # Format & lint Python (Google style, 2-space indent, zero tabs):
-.venv/bin/ruff format src tests
-.venv/bin/ruff check src tests
+.venv/bin/ruff format src tests third_party
+.venv/bin/ruff check src tests third_party
 
 # Typecheck & compile TypeScript frontend -> src/bellhop/web/static/*.js:
 .venv/bin/node ./node_modules/typescript/bin/tsc
@@ -97,8 +103,11 @@ Long-term direction: evolve `PipelineRunner` + `bellhop serve` into a **persiste
 # Preview pipeline changes without writing files or probing live streams:
 .venv/bin/bellhop run --dry-run
 
-# Run pipeline skipping live stream validation:
-.venv/bin/bellhop run --skip validate
+# Run default enabled phases (lineup, catalog, match, export; validation is opt-in):
+.venv/bin/bellhop run
+
+# Enable live validation for one run:
+.venv/bin/bellhop run --validate
 
 # Re-export Xtream JSON & diagnostics report from existing state:
 .venv/bin/bellhop run --phase export

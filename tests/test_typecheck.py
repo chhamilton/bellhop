@@ -327,6 +327,10 @@ def test_no_personal_setup_identifiers_in_tracked_files() -> None:
       re.compile(r"\ba4c192" + r"27ede6\b", re.IGNORECASE),
     ),
     (
+      "personal provider token",
+      re.compile("strong" + "8k", re.IGNORECASE),
+    ),
+    (
       "personal tvguide ids",
       re.compile(r"\b(?:910000" + r"0607|916606" + r"0733)\b"),
     ),

@@ -24,6 +24,7 @@
         ui: Object.freeze({
             theme: "dark",
             lineup: "",
+            sidebarCollapsed: false,
         }),
     });
     const listeners = new Set();
@@ -65,6 +66,10 @@
         uiObj["theme"] = isValidTheme(uiObj["theme"]) ? uiObj["theme"] : "dark";
         uiObj["lineup"] =
             typeof uiObj["lineup"] === "string" ? uiObj["lineup"].trim() : "";
+        uiObj["sidebarCollapsed"] =
+            typeof uiObj["sidebarCollapsed"] === "boolean"
+                ? uiObj["sidebarCollapsed"]
+                : false;
         merged["ui"] = uiObj;
         return merged;
     };
@@ -192,6 +197,12 @@
         setValue("ui.lineup", cleaned);
         return cleaned;
     };
+    const getSidebarCollapsed = () => Boolean(getValue("ui.sidebarCollapsed", false));
+    const setSidebarCollapsed = (collapsed) => {
+        const resolved = Boolean(collapsed);
+        setValue("ui.sidebarCollapsed", resolved);
+        return resolved;
+    };
     const syncToggleButton = (btn, theme) => {
         if (!btn)
             return;
@@ -250,5 +261,7 @@
         bindThemeToggle,
         getLineup,
         setLineup,
+        getSidebarCollapsed,
+        setSidebarCollapsed,
     });
 })();

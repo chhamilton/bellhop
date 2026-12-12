@@ -20,6 +20,7 @@ type SettingsTabId = "stream" | "password";
 interface BellhopUiSettings extends JsonObject {
   theme: ThemeMode;
   lineup: string;
+  sidebarCollapsed: boolean;
 }
 
 interface BellhopClientSettings extends JsonObject {
@@ -55,6 +56,8 @@ interface BellhopSettingsApi {
   bindThemeToggle(btn: HTMLElement | null): () => void;
   getLineup(): string;
   setLineup(lineupKey: string): string;
+  getSidebarCollapsed(): boolean;
+  setSidebarCollapsed(collapsed: boolean): boolean;
 }
 
 interface MpegtsPlayer {
@@ -119,7 +122,19 @@ interface HlsConstructor {
 }
 
 interface WebkitHTMLVideoElement extends HTMLVideoElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
   webkitEnterFullscreen?: () => void;
+  webkitExitFullscreen?: () => void;
+  webkitDisplayingFullscreen?: boolean;
+}
+
+interface WebkitHTMLElement extends HTMLElement {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+}
+
+interface WebkitDocument extends Document {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
 }
 
 interface Window {

@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Bellhop — Live TV Guide &amp; Player</title>
   <link rel="icon" type="image/svg+xml" href="/static/bellhop-logo.svg" />
   <link rel="alternate icon" href="/favicon.ico" />
@@ -14,6 +14,22 @@
     <!-- Top Navigation & Filter Header -->
     <header class="topbar">
       <div class="brand-group">
+        <button
+          id="sidebar-toggle-btn"
+          class="action-btn sidebar-toggle-btn"
+          type="button"
+          aria-controls="category-sidebar"
+          aria-expanded="true"
+          aria-label="Toggle navigation sidebar"
+          title="Toggle navigation sidebar"
+        >
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+          <span id="sidebar-toggle-label" class="sidebar-toggle-label">Categories</span>
+        </button>
         <img class="brand-logo" src="/static/bellhop-logo.svg" alt="Bellhop" width="40" height="40" />
         <div class="brand-meta">
           <div class="brand-title-row">
@@ -31,11 +47,6 @@
       </div>
 
       <div class="controls-group">
-        <div id="lineup-switcher-wrap" class="lineup-switcher" hidden>
-          <label for="lineup-select" class="sr-only">Active TV lineup</label>
-          <select id="lineup-select" class="lineup-select" aria-label="Active TV lineup" title="Switch active TV lineup"></select>
-        </div>
-
         <div class="search-box">
           <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="11" cy="11" r="8"></circle>
@@ -71,20 +82,9 @@
           <button class="seg-btn active" data-view="cards" title="Channel Cards with Live EPG">Cards</button>
           <button class="seg-btn" data-view="grid" title="Horizontal EPG Timeline">Timeline</button>
         </div>
+      </div>
 
-        <button id="refresh-btn" class="action-btn" title="Refresh EPG Guide">
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
-            <polyline points="23 4 23 10 17 10"></polyline>
-            <polyline points="1 20 1 14 7 14"></polyline>
-            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
-          </svg>
-          <span>Refresh</span>
-        </button>
-
-        <button id="logout-btn" class="action-btn" title="Sign Out" hidden>
-          <span>Sign Out</span>
-        </button>
-
+      <div class="topbar-utility-actions">
         <button
           id="theme-toggle-btn"
           class="action-btn icon-only-btn theme-toggle"
@@ -118,11 +118,45 @@
       </div>
     </header>
 
-    <!-- Main Workspace: Category Sidebar + Guide Content -->
-    <div class="workspace">
-      <aside class="category-sidebar" aria-label="Channel categories">
+    <!-- Main Workspace: Navigation & Category Sidebar + Guide Content -->
+    <div id="workspace" class="workspace">
+      <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+      <aside id="category-sidebar" class="category-sidebar" aria-label="Navigation and categories">
+        <div class="sidebar-drawer-head">
+          <div class="sidebar-drawer-brand">
+            <img class="brand-logo" src="/static/bellhop-logo.svg" alt="" width="28" height="28" aria-hidden="true" />
+            <span class="brand-wordmark">Bell<span>hop</span></span>
+          </div>
+          <button id="sidebar-close-btn" class="modal-close-btn sidebar-close-btn" type="button" title="Close navigation (Esc)" aria-label="Close navigation">&times;</button>
+        </div>
+
+        <div id="lineup-switcher-wrap" class="lineup-switcher sidebar-lineup" hidden>
+          <label for="lineup-select" class="sidebar-section-label">Lineup</label>
+          <select id="lineup-select" class="lineup-select" aria-label="Active TV lineup" title="Switch active TV lineup"></select>
+        </div>
+
         <div class="sidebar-header">Categories</div>
         <nav id="category-list" class="category-list"></nav>
+
+        <div class="sidebar-footer">
+          <button id="refresh-btn" class="action-btn sidebar-action-btn" type="button" title="Refresh EPG Guide">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <polyline points="1 20 1 14 7 14"></polyline>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+            </svg>
+            <span>Refresh EPG</span>
+          </button>
+
+          <button id="logout-btn" class="action-btn sidebar-action-btn sidebar-logout-btn" type="button" title="Sign Out" hidden>
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+              <polyline points="16 17 21 12 16 7"></polyline>
+              <line x1="21" y1="12" x2="9" y2="12"></line>
+            </svg>
+            <span>Sign Out</span>
+          </button>
+        </div>
       </aside>
 
       <main id="guide-main" class="guide-main" aria-label="TV Guide">
@@ -149,7 +183,7 @@
   <div id="player-overlay" class="player-overlay" hidden aria-modal="true" role="dialog" aria-labelledby="player-name">
     <div id="player-backdrop" class="player-backdrop"></div>
     <div class="player-modal">
-      <div class="player-topbar">
+      <div class="player-header">
         <div class="player-channel-ident">
           <div id="player-logo-wrap" class="player-logo-box"></div>
           <div class="player-titles">
@@ -162,25 +196,28 @@
             <div id="player-category" class="player-submeta">Category</div>
           </div>
         </div>
+      </div>
 
-        <div class="player-actions">
-          <button id="prev-ch-btn" class="modal-btn" title="Previous Channel (ArrowUp)">&#9650; Ch &minus;</button>
-          <button id="next-ch-btn" class="modal-btn" title="Next Channel (ArrowDown)">&#9660; Ch +</button>
+      <div class="player-actions">
+        <button id="prev-ch-btn" class="modal-btn" type="button" title="Previous Channel (ArrowUp)">&#9650; Ch &minus;</button>
+        <button id="next-ch-btn" class="modal-btn" type="button" title="Next Channel (ArrowDown)">&#9660; Ch +</button>
 
-          <div class="segmented modal-seg" title="Stream Transport Protocol">
-            <button id="mode-ts-btn" class="seg-btn active" data-mode="mpegts">MPEG-TS</button>
-            <button id="mode-hls-btn" class="seg-btn" data-mode="hls">HLS</button>
-          </div>
-
-          <button id="pip-btn" class="modal-btn" title="Picture-in-Picture">PiP</button>
-          <button id="fullscreen-btn" class="modal-btn primary-btn" title="Toggle Fullscreen (F)">
-            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path>
-            </svg>
-            <span>Fullscreen</span>
-          </button>
-          <button id="close-player-btn" class="modal-close-btn" type="button" title="Close Player (Esc)" aria-label="Close player">&times;</button>
+        <div class="segmented modal-seg" title="Stream Transport Protocol">
+          <button id="mode-ts-btn" class="seg-btn active" type="button" data-mode="mpegts">MPEG-TS</button>
+          <button id="mode-hls-btn" class="seg-btn" type="button" data-mode="hls">HLS</button>
         </div>
+
+        <button id="pip-btn" class="modal-btn" type="button" title="Picture-in-Picture">PiP</button>
+        <button id="fullscreen-btn" class="modal-btn primary-btn" type="button" title="Toggle Fullscreen (F)">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path>
+          </svg>
+          <span>Fullscreen</span>
+        </button>
+      </div>
+
+      <div class="player-close-cell">
+        <button id="close-player-btn" class="modal-close-btn" type="button" title="Close Player (Esc)" aria-label="Close player">&times;</button>
       </div>
 
       <!-- Fullscreen-capable Video Stage -->

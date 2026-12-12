@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -162,6 +163,8 @@ pipeline:
     use_ffprobe: false
     inter_probe_delay_sec: 0.02
     min_bytes_to_read: 4096
+  logos:
+    enabled: false
   epg:
     verify: true
 """,
@@ -1491,8 +1494,6 @@ async def test_xmltv_head_and_small_chunk_streaming_and_xtream_only_health(
   tmp_path: Path,
 ) -> None:
   """Verify `HEAD /xmltv.php`, streamed `GET`, & Xtream-only `/health`."""
-  from collections.abc import Iterator
-
   from bellhop.config import (
     AppConfig,
     EpgConfig,
@@ -1550,6 +1551,8 @@ async def test_xmltv_head_and_small_chunk_streaming_and_xtream_only_health(
 
   async def _tiny_chunks_provider(
     lineup_key: str = "",
+    _logo_base_url: str = "",
+    _logo_theme: str = "dark",
   ) -> Iterator[bytes] | None:
     _ = lineup_key
     return _ClosableXmltvChunks(
@@ -1922,5 +1925,150 @@ async def test_m3u_export_strips_crlf_injection_from_channel_metadata(
         ln.startswith("#EXTVLCOPT:") or ln.startswith("#EXTINF:0,Injected")
         for ln in lines
       )
+  finally:
+    await srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_xtream_logo_routes_and_theme_selection(tmp_path: Path) -> None:
+  """Verify `/logos/` serving & `logo_theme`/`?logo_bg=` across Xtream."""
+  import hashlib
+
+  from bellhop.logos import effective_logo_theme, resolve_logo_url
+
+  logos_dir = tmp_path / "logos"
+  assets_dir = logos_dir / "assets"
+  assets_dir.mkdir(parents=True)
+  dark_png = b"\x89PNG\r\n\x1a\nxtream_dark"
+  light_png = b"\x89PNG\r\n\x1a\nxtream_light"
+  dark_h = hashlib.sha256(dark_png).hexdigest()[:16]
+  light_h = hashlib.sha256(light_png).hexdigest()[:16]
+  (assets_dir / f"{dark_h}.png").write_bytes(dark_png)
+  (assets_dir / f"{light_h}.png").write_bytes(light_png)
+
+  xt_dir = tmp_path / "output" / "xtream"
+  xt_dir.mkdir(parents=True)
+  dark_path = f"/logos/{dark_h}.png"
+  light_path = f"/logos/{light_h}.png"
+  (xt_dir / "bellhop_xtream_playlist.json").write_text(
+    json.dumps(
+      {
+        "lineup_info": {"lineup_id": "CAN-1", "provider": "Cable"},
+        "live_categories": [{"category_id": "1", "category_name": "News"}],
+        "live_streams": [
+          {
+            "num": 101,
+            "name": "CBC HD",
+            "stream_id": 9101,
+            "stream_icon": dark_path,
+            "stream_icon_light": light_path,
+            "epg_channel_id": "CBMT.ca",
+            "category_id": "1",
+          }
+        ],
+      }
+    ),
+    encoding="utf-8",
+  )
+
+  async def _xmltv_provider(
+    _lkey: str = "default",
+    logo_base_url: str = "",
+    logo_theme: str = "dark",
+  ) -> Iterator[bytes]:
+    chosen = (
+      light_path if effective_logo_theme(logo_theme) == "light" else dark_path
+    )
+    abs_url = resolve_logo_url(chosen, base_url=logo_base_url)
+    return iter(
+      [
+        f'<?xml version="1.0"?><tv><channel id="CBMT.ca"><icon src="{abs_url}"/></channel></tv>\n'.encode()
+      ]
+    )
+
+  srv = XtreamPassthroughServer(
+    XtreamExportStore(xt_dir),
+    accounts=(
+      make_test_account(
+        account_id="dark_acct",
+        email="dark@example.com",
+        xtream_username="udark",
+        xtream_password="p1",
+        logo_theme=None,
+      ),
+      make_test_account(
+        account_id="light_acct",
+        email="light@example.com",
+        xtream_username="ulight",
+        xtream_password="p2",
+        logo_theme="light",
+      ),
+    ),
+    logos_dir=logos_dir,
+    epg_xmltv_chunks_provider=_xmltv_provider,
+    host="127.0.0.1",
+    port=0,
+  )
+  await srv.start()
+  base = f"http://127.0.0.1:{srv.bound_port}"
+  try:
+    async with TestHttpClient(base_url=base) as client:
+      # Public immutable logo asset route
+      img_r = await client.get(dark_path)
+      assert img_r.status_code == 200
+      assert img_r.content == dark_png
+
+      # Default account -> dark logo; light account -> light logo
+      r_dark = await client.get(
+        "/player_api.php",
+        params={
+          "username": "udark",
+          "password": "p1",
+          "action": "get_live_streams",
+        },
+      )
+      assert r_dark.json()[0]["stream_icon"] == f"{base}{dark_path}"
+
+      r_light = await client.get(
+        "/player_api.php",
+        params={
+          "username": "ulight",
+          "password": "p2",
+          "action": "get_live_streams",
+        },
+      )
+      assert r_light.json()[0]["stream_icon"] == f"{base}{light_path}"
+
+      # Query override `?logo_bg=light` & `panel_api.php`
+      r_override = await client.get(
+        "/panel_api.php",
+        params={"username": "udark", "password": "p1", "logo_bg": "light"},
+      )
+      assert r_override.json()["available_channels"]["101"]["stream_icon"] == (
+        f"{base}{light_path}"
+      )
+
+      # `/get.php` swaps `tvg-logo` & propagates `&logo_bg=` onto `url-tvg`
+      r_m3u = await client.get(
+        "/get.php",
+        params={
+          "username": "udark",
+          "password": "p1",
+          "type": "m3u_plus",
+          "logo_bg": "light",
+        },
+      )
+      assert f'tvg-logo="{base}{light_path}"' in r_m3u.text
+      assert "&logo_bg=light" in r_m3u.text
+
+      # `/xmltv.php` serves light vs dark icon URL
+      r_xml_dark = await client.get(
+        "/xmltv.php", params={"username": "udark", "password": "p1"}
+      )
+      assert f'<icon src="{base}{dark_path}"/>' in r_xml_dark.text
+      r_xml_light = await client.get(
+        "/xmltv.php", params={"username": "ulight", "password": "p2"}
+      )
+      assert f'<icon src="{base}{light_path}"/>' in r_xml_light.text
   finally:
     await srv.stop()

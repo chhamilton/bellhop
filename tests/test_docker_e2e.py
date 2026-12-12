@@ -20,17 +20,20 @@ import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 import yaml
 
 from bellhop.common.accounts import STREAM_CREDENTIAL_LENGTH
 from bellhop.common.http_utils import UPSTREAM_ERRORS
+from bellhop.common.ipc import SERVE_SOCKET_FILENAME, PipelineLock
 from bellhop.config import load_config
 from tests.conftest import make_mock_sd_lineup_payload, write_mock_sd_snapshot
 from tests.fake_xtream_server import (
@@ -94,7 +97,7 @@ def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
   assert "BELLHOP_BUILD_REVISION" in dockerfile
   assert "pip install --no-cache-dir -r requirements.lock" in dockerfile
   assert "pip install --no-cache-dir --no-deps ." in dockerfile
-  for pkg in ("tzdata", "su-exec", "ffmpeg", "ca-certificates"):
+  for pkg in ("tzdata", "su-exec", "rsvg-convert", "ffmpeg", "ca-certificates"):
     assert pkg in dockerfile
   for mount in (
     "/config",
@@ -324,6 +327,7 @@ def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
     encoding="utf-8",
   )
   cfg = load_config(seeded_cfg)
+  assert cfg.validation.enabled is False
   assert len(cfg.accounts) == 1
   acct = cfg.accounts[0]
   assert acct.account_id == "admin"
@@ -368,6 +372,7 @@ def test_requirements_lock_and_vendored_player_provenance() -> None:
 
   for required_pkg in (
     "aiohttp",
+    "pillow",
     "pyyaml",
     "rich",
     "ruamel-yaml",
@@ -415,7 +420,10 @@ async def test_container_entrypoint_end_to_end_pipeline_and_serve(
   fake_xtream = FakeXtreamServer(
     username="up_user",
     password="up_secret",
-    categories=[{"category_id": "10", "category_name": "CANADA FR"}],
+    categories=[
+      {"category_id": "10", "category_name": "CANADA FR"},
+      {"category_id": "20", "category_name": "CANADA SPORTS"},
+    ],
     streams=[
       FakeStreamDef(
         stream_id=710101,
@@ -424,6 +432,14 @@ async def test_container_entrypoint_end_to_end_pipeline_and_serve(
         epg_channel_id="ICITeleMontreal.ca",
       )
     ],
+    static_files={
+      "/mock_logos/cbft.svg": (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+        b'<path d="M10 32 H70 V48 H10 Z M32 10 H48 V70 H32 Z" '
+        b'fill="#111111"/></svg>',
+        "image/svg+xml",
+      )
+    },
     programs=[
       FakeProgram(
         channel_id="ICITeleMontreal.ca",
@@ -504,6 +520,10 @@ async def test_container_entrypoint_end_to_end_pipeline_and_serve(
         '  host: "0.0.0.0"\n  port: 8080',
         f'  host: "127.0.0.1"\n  port: {port}',
       )
+      .replace(
+        "  logos:\n    enabled: true",
+        "  logos:\n    enabled: false",
+      )
     )
     default_tpl.write_text(tpl_text, encoding="utf-8")
 
@@ -543,10 +563,10 @@ accounts:
     entrypoint = str(REPO_ROOT / "docker" / "entrypoint.sh")
 
     # 1. First invocation seeds /config/{config,credentials}.yaml and runs
-    #    pipeline via entrypoint.
+    #    pipeline via entrypoint without `--skip validate` (opt-in default).
     run_proc = await asyncio.to_thread(
       subprocess.run,
-      [entrypoint, "bellhop", "run", "--skip", "validate", "--quiet"],
+      [entrypoint, "bellhop", "run", "--quiet"],
       cwd=REPO_ROOT,
       env=env,
       capture_output=True,
@@ -667,6 +687,155 @@ accounts:
       assert "Le Téléjournal Montréal" in epg_r.text
       assert "up_secret" not in epg_r.text
 
+      sock_path = cache_dir / SERVE_SOCKET_FILENAME
+      assert sock_path.exists()
+      assert stat.S_IMODE(sock_path.stat().st_mode) == 0o600
+      h1 = (await client.get("/api/health")).json()
+      assert h1["channel_count"] == 1
+
+      # 2b. Verify writer lock contention rejects a competing mutating run
+      #     (exit 3) while `bellhop serve` continues serving reads cleanly.
+      with PipelineLock(state_dir / "pipeline.lock", metadata={"test": True}):
+        busy_proc = await asyncio.to_thread(
+          subprocess.run,
+          [entrypoint, "bellhop", "run", "--quiet"],
+          cwd=REPO_ROOT,
+          env=env,
+          capture_output=True,
+          text=True,
+          check=False,
+          timeout=15,
+        )
+        assert busy_proc.returncode == 3
+        assert (await client.get("/api/lineup")).status_code == 200
+
+      # 2c. Mutate upstream catalog, SD lineup, & EPG, then run another
+      #     `entrypoint.sh bellhop run` and verify live IPC auto-reload.
+      fake_xtream.streams.append(
+        FakeStreamDef(
+          stream_id=710401,
+          name="CA-EN: TSN 1 FHD",
+          category_id="20",
+          epg_channel_id="TSN1.ca",
+        )
+      )
+      fake_xtream.programs = [
+        FakeProgram(
+          channel_id="ICITeleMontreal.ca",
+          title="Le Téléjournal v2",
+          description="Edition soir.",
+          start_ts=now_ts - 600,
+          stop_ts=now_ts + 1800,
+        ),
+        FakeProgram(
+          channel_id="TSN1.ca",
+          title="SportsCentre Live",
+          description="Live scores.",
+          start_ts=now_ts - 600,
+          stop_ts=now_ts + 1800,
+        ),
+      ]
+      write_mock_sd_snapshot(
+        state_dir,
+        make_mock_sd_lineup_payload(
+          lineup_id="CAN-0000001-X",
+          provider="Sample Fiber TV",
+          market="Montréal, QC",
+          postal_prefix="H3B",
+          stations=[
+            {
+              "stationID": "10101",
+              "name": "ICI Radio-Canada Télé (Montréal)",
+              "callsign": "CBFTDT",
+              "affiliate": "SRC",
+              "broadcastLanguage": ["fr"],
+              "descriptionLanguage": ["fr"],
+              "broadcaster": {
+                "city": "Montréal",
+                "state": "QC",
+                "country": "CAN",
+              },
+            },
+            {
+              "stationID": "10401",
+              "name": "TSN1 HD",
+              "callsign": "TSN1HD",
+              "affiliate": "TSN",
+              "broadcastLanguage": ["en"],
+              "descriptionLanguage": ["en"],
+              "isHD": True,
+            },
+          ],
+          channel_map=[
+            {"stationID": "10101", "channel": "1101"},
+            {"stationID": "10401", "channel": "1401"},
+          ],
+        ),
+      )
+
+      refresh_proc = await asyncio.to_thread(
+        subprocess.run,
+        [
+          entrypoint,
+          "bellhop",
+          "run",
+          "--force-refresh",
+          "catalog,epg",
+          "--quiet",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+      )
+      assert refresh_proc.returncode == 0, (
+        f"IPC reload run failed:\n{refresh_proc.stdout}\n{refresh_proc.stderr}"
+      )
+
+      h2 = (await client.get("/api/health")).json()
+      assert h2["channel_count"] == 2
+      assert h2["lineup_updated_at"] > h1["lineup_updated_at"]
+
+      l2 = (await client.get("/api/lineup")).json()
+      by_chno = {ch["chno"]: ch for ch in l2["channels"]}
+      assert by_chno[1101]["now_playing"]["title"] == "Le Téléjournal v2"
+      assert by_chno[1401]["now_playing"]["title"] == "SportsCentre Live"
+
+      xt_streams2 = await client.get(
+        "/player_api.php",
+        params={
+          "username": "e2e_xt_user",
+          "password": "e2e_xt_password",
+          "action": "get_live_streams",
+        },
+      )
+      assert xt_streams2.status_code == 200
+      assert {int(s["stream_id"]) for s in xt_streams2.json()} == {
+        710101,
+        710401,
+      }
+
+      m3u2 = await client.get(
+        "/get.php",
+        params={
+          "username": "e2e_xt_user",
+          "password": "e2e_xt_password",
+          "type": "m3u_plus",
+        },
+      )
+      assert m3u2.status_code == 200
+      assert "/live/e2e_xt_user/e2e_xt_password/710401.ts" in m3u2.text
+
+      epg2 = await client.get(
+        "/xmltv.php",
+        params={"username": "e2e_xt_user", "password": "e2e_xt_password"},
+      )
+      assert epg2.status_code == 200
+      assert "Le Téléjournal v2" in epg2.text
+      assert "SportsCentre Live" in epg2.text
+
     # 3. Send SIGTERM (just like `docker stop`) and verify clean exit 0.
     serve_proc.send_signal(signal.SIGTERM)
     exit_code = await asyncio.to_thread(serve_proc.wait, 10)
@@ -726,25 +895,20 @@ async def test_docker_image_build_and_container_e2e(tmp_path: Path) -> None:
         category_id="10",
         epg_channel_id="ICITeleMontreal.ca",
       ),
-      FakeStreamDef(
-        stream_id=710401,
-        name="CA-EN: TSN 1 FHD",
-        category_id="20",
-        epg_channel_id="TSN1.ca",
-      ),
     ],
+    static_files={
+      "/mock_logos/cbft.svg": (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+        b'<path d="M10 32 H70 V48 H10 Z M32 10 H48 V70 H32 Z" '
+        b'fill="#111111"/></svg>',
+        "image/svg+xml",
+      )
+    },
     programs=[
       FakeProgram(
         channel_id="ICITeleMontreal.ca",
         title="Le Téléjournal Montréal",
         description="Bulletin de nouvelles national.",
-        start_ts=now_ts - 600,
-        stop_ts=now_ts + 1800,
-      ),
-      FakeProgram(
-        channel_id="TSN1.ca",
-        title="SportsCentre",
-        description="Top sports highlights.",
         start_ts=now_ts - 600,
         stop_ts=now_ts + 1800,
       ),
@@ -853,9 +1017,9 @@ async def test_docker_image_build_and_container_e2e(tmp_path: Path) -> None:
 
       # Configure live provider & test credentials in mounted config files.
       seeded.write_text(
-        seeded.read_text(encoding="utf-8").replace(
-          '"http://provider.example:8080"', f'"{fake_xtream.base_url}"'
-        ),
+        seeded.read_text(encoding="utf-8")
+        .replace('"http://provider.example:8080"', f'"{fake_xtream.base_url}"')
+        .replace("timeout_sec: 10.0", "timeout_sec: 1.5"),
         encoding="utf-8",
       )
       seeded.chmod(0o600)
@@ -894,21 +1058,18 @@ accounts:
                 "state": "QC",
                 "country": "CAN",
               },
-            },
-            {
-              "stationID": "10401",
-              "name": "TSN1 HD",
-              "callsign": "TSN1HD",
-              "affiliate": "TSN",
-              "broadcastLanguage": ["en"],
-              "descriptionLanguage": ["en"],
-              "isHD": True,
+              "stationLogo": [
+                {
+                  "URL": f"{fake_xtream.base_url}/mock_logos/cbft.svg",
+                  "width": 80,
+                  "height": 80,
+                }
+              ],
             },
           ],
           channel_map=[
             {"stationID": "10101", "channel": "101"},
             {"stationID": "10101", "channel": "1101"},
-            {"stationID": "10401", "channel": "1401"},
           ],
         ),
       )
@@ -928,6 +1089,16 @@ accounts:
       )
       assert tz_check.returncode == 0
       assert tz_check.stdout.strip() in {"EST", "EDT"}
+
+      rsvg_check = await asyncio.to_thread(
+        subprocess.run,
+        [container_cli, "exec", container_name, "rsvg-convert", "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+      )
+      assert rsvg_check.returncode == 0, rsvg_check.stderr
 
       # 3. Run the 5-phase pipeline via plain `docker exec` (NO `-u` flag!):
       # `docker exec` starts as uid 0, and `/usr/local/bin/bellhop` must
@@ -980,8 +1151,8 @@ accounts:
           container_name,
           "bellhop",
           "run",
-          "--skip",
-          "validate",
+          "--force-refresh",
+          "epg",
           "--quiet",
         ],
         capture_output=True,
@@ -993,15 +1164,23 @@ accounts:
         f"In-container `bellhop run` failed:\n{run_pipe.stdout}\n{run_pipe.stderr}"
       )
 
-      # Verify mounted state & output artifacts exist on host with PUID:PGID
-      # ownership (and no legacy static bellhop.m3u8).
+      # Verify mounted state, IPC socket, & output artifacts exist on host with
+      # PUID:PGID ownership (and no legacy static bellhop.m3u8).
       mapping_file = state_dir / "channel_mapping.json"
       report_file = output_dir / "lineup_report.json"
       xt_bundle = output_dir / "xtream" / "bellhop_xtream_playlist.json"
-      for artifact in (mapping_file, report_file, xt_bundle):
-        assert artifact.is_file(), f"Missing expected artifact {artifact}"
+      sock_file = cache_dir / SERVE_SOCKET_FILENAME
+      for artifact in (mapping_file, report_file, xt_bundle, sock_file):
+        assert artifact.exists(), f"Missing expected artifact {artifact}"
         assert artifact.stat().st_uid == uid
         assert artifact.stat().st_gid == gid
+      assert stat.S_IMODE(sock_file.stat().st_mode) == 0o600
+      assert (cache_dir / "logos" / "index.json").is_file()
+      v1_logo_pngs = list((cache_dir / "logos" / "assets").glob("*.png"))
+      assert len(v1_logo_pngs) >= 1
+      for lpng in v1_logo_pngs:
+        assert lpng.stat().st_uid == uid
+        assert lpng.stat().st_gid == gid
       assert not (output_dir / "bellhop.m3u8").exists()
       assert "container_pw" not in seeded_creds.read_text(encoding="utf-8")
 
@@ -1034,22 +1213,23 @@ accounts:
       assert "/static/prefs.js" in index_r.text
       assert (await client.get("/static/guide_logic.js")).status_code == 200
 
-      # 5. Verify hot-reloaded lineup + dynamic passthrough EPG from
-      #    FakeXtreamServer.
-      refresh_r = await client.post("/api/epg/refresh")
-      assert refresh_r.status_code == 200
+      # 5. Verify IPC-reloaded lineup + pre-committed SQLite EPG WITHOUT
+      #    calling `/api/epg/refresh`.
+      h1 = (await client.get("/api/health")).json()
+      assert h1["channel_count"] == 1
+      assert h1["epg_program_count"] == 1
+      assert h1["epg_status"]["refreshing"] is False
 
       lineup_r = await client.get("/api/lineup")
       assert lineup_r.status_code == 200
       channels_by_chno = {ch["chno"]: ch for ch in lineup_r.json()["channels"]}
       assert 1101 in channels_by_chno
-      assert 1401 in channels_by_chno
       assert (
         channels_by_chno[1101]["now_playing"]["title"]
         == "Le Téléjournal Montréal"
       )
-      assert channels_by_chno[1401]["now_playing"]["title"] == "SportsCentre"
       assert (cache_dir / "epg.sqlite3").is_file()
+      v1_logo_url = channels_by_chno[1101]["logo"]
 
       # Verify /api/account hides upstream secrets & /api/config returns 404.
       assert (await client.get("/api/config")).status_code == 404
@@ -1061,8 +1241,7 @@ accounts:
       assert "container_pw" not in acct_r.text
       assert "up_secret" not in acct_r.text
 
-      # 6. Verify live MPEG-TS streaming + single-tuner HLS preemption through
-      #    container.
+      # 6. Verify live MPEG-TS streaming through container before live reload.
       async with client.stream("GET", "/api/stream/1101.ts?client=c1") as st_r:
         assert st_r.status_code == 200
         ts_buf = b""
@@ -1072,6 +1251,145 @@ accounts:
             break
         assert ts_buf[0] == 0x47
 
+      # 6b. Verify cross-process writer lock rejects concurrent `docker exec
+      #     bellhop run` (exit 3) while serving HTTP continues uninterrupted.
+      with PipelineLock(state_dir / "pipeline.lock", metadata={"test": True}):
+        busy_run = await asyncio.to_thread(
+          subprocess.run,
+          [container_cli, "exec", container_name, "bellhop", "run", "--quiet"],
+          capture_output=True,
+          text=True,
+          check=False,
+          timeout=15,
+        )
+        assert busy_run.returncode == 3
+        assert (await client.get("/api/lineup")).status_code == 200
+
+      # 6c. Mutate FakeXtreamServer (new channel, updated EPG, new logo SVG) +
+      #     SD snapshot, then run `docker exec bellhop run` and verify live
+      #     container auto-reloads via `/data/cache/serve.sock` & prunes PNGs.
+      fake_xtream.streams.append(
+        FakeStreamDef(
+          stream_id=710401,
+          name="CA-EN: TSN 1 FHD",
+          category_id="20",
+          epg_channel_id="TSN1.ca",
+        )
+      )
+      fake_xtream.static_files = {
+        "/mock_logos/cbft_v2.svg": (
+          b'<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80">'
+          b'<circle cx="40" cy="40" r="30" fill="#0055aa"/></svg>',
+          "image/svg+xml",
+        )
+      }
+      fake_xtream.programs = [
+        FakeProgram(
+          channel_id="ICITeleMontreal.ca",
+          title="Le Téléjournal v2",
+          description="Bulletin mis à jour.",
+          start_ts=now_ts - 600,
+          stop_ts=now_ts + 1800,
+        ),
+        FakeProgram(
+          channel_id="TSN1.ca",
+          title="SportsCentre Live",
+          description="Top sports highlights.",
+          start_ts=now_ts - 600,
+          stop_ts=now_ts + 1800,
+        ),
+      ]
+      write_mock_sd_snapshot(
+        state_dir,
+        make_mock_sd_lineup_payload(
+          lineup_id="CAN-0000001-X",
+          provider="Sample Fiber TV",
+          market="Montréal, QC",
+          postal_prefix="H3B",
+          stations=[
+            {
+              "stationID": "10101",
+              "name": "ICI Radio-Canada Télé (Montréal)",
+              "callsign": "CBFTDT",
+              "affiliate": "SRC",
+              "broadcastLanguage": ["fr"],
+              "descriptionLanguage": ["fr"],
+              "broadcaster": {
+                "city": "Montréal",
+                "state": "QC",
+                "country": "CAN",
+              },
+              "stationLogo": [
+                {
+                  "URL": f"{fake_xtream.base_url}/mock_logos/cbft_v2.svg",
+                  "width": 80,
+                  "height": 80,
+                }
+              ],
+            },
+            {
+              "stationID": "10401",
+              "name": "TSN1 HD",
+              "callsign": "TSN1HD",
+              "affiliate": "TSN",
+              "broadcastLanguage": ["en"],
+              "descriptionLanguage": ["en"],
+              "isHD": True,
+            },
+          ],
+          channel_map=[
+            {"stationID": "10101", "channel": "101"},
+            {"stationID": "10101", "channel": "1101"},
+            {"stationID": "10401", "channel": "1401"},
+          ],
+        ),
+      )
+
+      run_pipe2 = await asyncio.to_thread(
+        subprocess.run,
+        [
+          container_cli,
+          "exec",
+          container_name,
+          "bellhop",
+          "run",
+          "--force-refresh",
+          "catalog,logos,epg",
+          "--quiet",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+      )
+      assert run_pipe2.returncode == 0, (
+        f"Second in-container `bellhop run` failed:\n{run_pipe2.stdout}\n{run_pipe2.stderr}"
+      )
+
+      h2 = (await client.get("/api/health")).json()
+      assert h2["channel_count"] == 2
+      assert h2["epg_program_count"] == 2
+      assert h2["epg_status"]["refreshing"] is False
+      assert h2["lineup_updated_at"] > h1["lineup_updated_at"]
+
+      lineup2_r = await client.get("/api/lineup")
+      assert lineup2_r.status_code == 200
+      channels2 = {ch["chno"]: ch for ch in lineup2_r.json()["channels"]}
+      assert 1101 in channels2
+      assert 1401 in channels2
+      assert channels2[1101]["now_playing"]["title"] == "Le Téléjournal v2"
+      assert channels2[1401]["now_playing"]["title"] == "SportsCentre Live"
+      v2_logo_url = channels2[1101]["logo"]
+      assert v2_logo_url != v1_logo_url
+      for old_png in v1_logo_pngs:
+        assert not old_png.exists(), f"Expected old logo PNG pruned: {old_png}"
+      v2_pngs = list((cache_dir / "logos" / "assets").glob("*.png"))
+      assert len(v2_pngs) >= 1
+      for lpng in v2_pngs:
+        assert lpng.stat().st_uid == uid
+        assert lpng.stat().st_gid == gid
+
+      # Single-tuner HLS preemption works on newly hot-reloaded channel 1401.
       hls_r = await client.get("/api/hls/1401/index.m3u8?client=c1")
       assert hls_r.status_code == 200
       assert "#EXTM3U" in hls_r.text
@@ -1106,6 +1424,13 @@ accounts:
       stream_ids = {int(s["stream_id"]) for s in xt_streams.json()}
       assert 710101 in stream_ids
       assert 710401 in stream_ids
+      cbft_stream = next(
+        s for s in xt_streams.json() if int(s["stream_id"]) == 710101
+      )
+      assert "/logos/" in cbft_stream["stream_icon"]
+      logo_r = await client.get(urlsplit(cbft_stream["stream_icon"]).path)
+      assert logo_r.status_code == 200
+      assert logo_r.headers["content-type"].startswith("image/png")
 
       xt_m3u = await client.get(
         "/get.php",
@@ -1117,13 +1442,15 @@ accounts:
       )
       assert xt_m3u.status_code == 200
       assert "/live/container_xt/container_xt_pw/710101.ts" in xt_m3u.text
+      assert "/live/container_xt/container_xt_pw/710401.ts" in xt_m3u.text
 
       xt_epg = await client.get(
         "/xmltv.php",
         params={"username": "container_xt", "password": "container_xt_pw"},
       )
       assert xt_epg.status_code == 200
-      assert "Le Téléjournal Montréal" in xt_epg.text
+      assert "Le Téléjournal v2" in xt_epg.text
+      assert "SportsCentre Live" in xt_epg.text
       assert "up_secret" not in xt_epg.text
 
       xt_live = await client.get("/live/container_xt/container_xt_pw/710101.ts")

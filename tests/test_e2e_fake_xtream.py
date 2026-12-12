@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from io import BytesIO
 from pathlib import Path
 
 import aiohttp
 import pytest
+from PIL import Image, ImageDraw
 
 from bellhop.common.accounts import hash_web_password
 from bellhop.common.http_utils import start_site
@@ -31,7 +33,32 @@ from tests.fake_xtream_server import (
 from tests.http_mock import new_test_session
 
 
-def _write_e2e_sd_snapshot(state_dir: Path) -> None:
+def _make_e2e_dark_glyph_png() -> bytes:
+  img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+  draw = ImageDraw.Draw(img)
+  draw.rectangle([8, 26, 55, 38], fill=(15, 15, 15, 255))
+  draw.rectangle([26, 8, 38, 55], fill=(15, 15, 15, 255))
+  buf = BytesIO()
+  img.save(buf, format="PNG")
+  return buf.getvalue()
+
+
+def _write_e2e_sd_snapshot(state_dir: Path, *, logo_url: str = "") -> None:
+  cbft_station: dict[str, object] = {
+    "stationID": "10101",
+    "name": "ICI Radio-Canada Télé (Montréal)",
+    "callsign": "CBFTDT",
+    "affiliate": "SRC",
+    "broadcastLanguage": ["fr"],
+    "descriptionLanguage": ["fr"],
+    "broadcaster": {
+      "city": "Montréal",
+      "state": "QC",
+      "country": "CAN",
+    },
+  }
+  if logo_url:
+    cbft_station["stationLogo"] = [{"URL": logo_url, "width": 64, "height": 64}]
   write_mock_sd_snapshot(
     state_dir,
     make_mock_sd_lineup_payload(
@@ -39,19 +66,7 @@ def _write_e2e_sd_snapshot(state_dir: Path) -> None:
       provider="Sample Fiber TV",
       market="Montréal, QC",
       stations=[
-        {
-          "stationID": "10101",
-          "name": "ICI Radio-Canada Télé (Montréal)",
-          "callsign": "CBFTDT",
-          "affiliate": "SRC",
-          "broadcastLanguage": ["fr"],
-          "descriptionLanguage": ["fr"],
-          "broadcaster": {
-            "city": "Montréal",
-            "state": "QC",
-            "country": "CAN",
-          },
-        },
+        cbft_station,
         {
           "stationID": "10108",
           "name": "RDS",
@@ -130,6 +145,9 @@ async def test_e2e_pipeline_to_web_guide_passthrough_epg_and_single_tuner(
         marker_byte=0xB8,
       ),
     ],
+    static_files={
+      "/mock_logos/cbft_dark.png": (_make_e2e_dark_glyph_png(), "image/png")
+    },
     programs=[
       FakeProgram(
         channel_id="ICITeleMontreal.ca",
@@ -161,7 +179,9 @@ async def test_e2e_pipeline_to_web_guide_passthrough_epg_and_single_tuner(
   )
 
   async with fake:
-    _write_e2e_sd_snapshot(tmp_path / "state")
+    _write_e2e_sd_snapshot(
+      tmp_path / "state", logo_url=f"{fake.base_url}/mock_logos/cbft_dark.png"
+    )
 
     creds_path = tmp_path / "credentials.yaml"
     creds_path.write_text(
@@ -207,6 +227,9 @@ pipeline:
   epg:
     verify: true
     refresh_hours: 6.0
+  logos:
+    enabled: true
+    timeout_sec: 1.5
 """,
       encoding="utf-8",
     )
@@ -217,6 +240,9 @@ pipeline:
     assert result.xtream_result is not None
     assert result.xtream_result.epg_verified is True
     assert result.xtream_result.emitted_streams == 2
+    assert result.logo_sync_stats is not None
+    assert result.logo_sync_stats.stations_with_local_logo >= 1
+    assert (cfg.logos_dir() / "index.json").is_file()
     assert fake.peak_concurrent_streams == 1
     assert fake.connection_limit_violations == 0
 
@@ -259,6 +285,7 @@ pipeline:
     app = WebGuideApp(
       store,
       auth=auth,
+      logos_dir=cfg.logos_dir(),
       upstream_server_url=fake.base_url,
       upstream_stream_format=cfg.xtream.stream_format,
       settle_sec=0.05,
@@ -300,6 +327,17 @@ pipeline:
         ch_1101 = next(c for c in lu["channels"] if c["chno"] == 1101)
         assert ch_1101["now_playing"]["title"] == "Le Téléjournal"
         assert "Montréal en direct" in ch_1101["now_playing"]["description"]
+        assert ch_1101["logo"].startswith("/logos/")
+        assert ch_1101["logo_light"].startswith("/logos/")
+        assert ch_1101["logo"] != ch_1101["logo_light"]
+
+        async with new_test_session(web_base, timeout=5.0) as anon:
+          async with anon.get(ch_1101["logo"]) as r_dark_logo:
+            assert r_dark_logo.status == 200
+            assert r_dark_logo.headers["Content-Type"].startswith("image/png")
+          async with anon.get(ch_1101["logo_light"]) as r_light_logo:
+            assert r_light_logo.status == 200
+            assert r_light_logo.headers["Content-Type"].startswith("image/png")
 
         # Stream Ch 1101 live, then switch to Ch 1108 without releasing first
         # (tuner preemption!)

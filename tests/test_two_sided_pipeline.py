@@ -155,6 +155,8 @@ pipeline:
     enabled: true
     only_changed: true
     use_ffprobe: false
+  logos:
+    enabled: false
   epg:
     verify: false
 """,
@@ -406,6 +408,8 @@ pipeline:
     collapse_sd_dupes: {str(collapse).lower()}
   validation:
     enabled: false
+  logos:
+    enabled: false
   epg:
     verify: false
 """,
@@ -524,6 +528,8 @@ pipeline:
 {unknown_line}    schedules_direct:
       {sd_ov_line}
   validation:
+    enabled: false
+  logos:
     enabled: false
   epg:
     verify: false

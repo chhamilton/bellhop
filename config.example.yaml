@@ -78,8 +78,8 @@ pipeline:
     # Collapse SD channels that pair cleanly onto their HD twin (e.g. +1000 / +600 offsets)
     collapse_sd_dupes: true
     exclude_audio: false
-    # Per-lineup pin map accepts dial ints (1204), fractional subchannels ("206.1"), or station IDs ("58646").
-    # Top-level `pipeline.pinned_streams` (in multi-lineup configs) accepts station-ID strings only (`"58646": 12345`).
+    # Per-lineup pin map accepts dial ints (1204), fractional subchannels ("206.1"), or prefixed station IDs ("sd:58646" / "gn:58646").
+    # Top-level `pipeline.pinned_streams` accepts station-ID strings globally across lineups (`"58646": 12345`).
     pinned_streams: {}
     excluded_channels: []
     schedules_direct:
@@ -107,7 +107,9 @@ pipeline:
   #     collapse_sd_dupes: true
 
   validation:
-    enabled: true
+    # Live stream probing is opt-in (consumes the `pipeline: true` account's tuner slot).
+    # Enable here or pass `bellhop run --validate` for one-off validation runs.
+    enabled: false
     only_changed: true
     concurrency: 2
     ignore_account_limit: false
@@ -120,6 +122,16 @@ pipeline:
     black_sample_sec: 1.5
     check_audio_language: true
     max_candidates_per_channel: 5
+
+  logos:
+    enabled: true
+    refresh_days: 30.0
+    retry_failed_hours: 24.0
+    concurrency: 6
+    per_host_concurrency: 2
+    timeout_sec: 10.0
+    max_dimension: 512
+    svg_rasterize: true
 
   epg:
     verify: true
@@ -154,3 +166,11 @@ logging:
   error: "stderr"
   access: "none"
   audit: "stderr"
+
+schedule:
+  # Daily background `bellhop run` check from inside `bellhop serve`
+  enabled: true
+  # 24-hour wall-clock time (quoted "HH:MM") when due/expiring pipeline stages run
+  time: "04:00"
+  # Optional IANA timezone (e.g. "America/New_York"); null uses host/container TZ
+  timezone: null

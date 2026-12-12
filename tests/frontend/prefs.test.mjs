@@ -105,11 +105,12 @@ test("initializes defaults and applies dark theme before first paint", () => {
   assert.equal(settings.SCHEMA_VERSION, 1);
   assert.equal(settings.getTheme(), "dark");
   assert.equal(settings.getLineup(), "");
+  assert.equal(settings.getSidebarCollapsed(), false);
   assert.equal(documentElement.dataset.theme, "dark");
   assert.equal(documentElement.style.colorScheme, "dark");
   assert.deepEqual(structuredClone(settings.read()), {
     version: 1,
-    ui: { theme: "dark", lineup: "" },
+    ui: { theme: "dark", lineup: "", sidebarCollapsed: false },
   });
 });
 
@@ -125,7 +126,7 @@ test("supports nested dicts, arrays, strings, numbers, booleans, and defensive c
   const persisted = JSON.parse(store.get("bellhop.settings"));
   assert.deepEqual(persisted, {
     version: 1,
-    ui: { theme: "dark", lineup: "" },
+    ui: { theme: "dark", lineup: "", sidebarCollapsed: false },
     guide: { favorites: [1101, 1108], filters: { withGuide: true } },
     player: { volume: 0.75 },
     profile: { name: "Living Room", tags: ["hd", "sports"], pin: null },
@@ -133,6 +134,10 @@ test("supports nested dicts, arrays, strings, numbers, booleans, and defensive c
 
   assert.equal(settings.setLineup("cable_east"), "cable_east");
   assert.equal(settings.getLineup(), "cable_east");
+  assert.equal(settings.setSidebarCollapsed(true), true);
+  assert.equal(settings.getSidebarCollapsed(), true);
+  assert.equal(settings.setSidebarCollapsed(false), false);
+  assert.equal(settings.getSidebarCollapsed(), false);
 
   // Returned values are defensively cloned so external mutation cannot corrupt state.
   const favs = settings.get("guide.favorites", []);
@@ -143,7 +148,7 @@ test("supports nested dicts, arrays, strings, numbers, booleans, and defensive c
   settings.reset();
   assert.deepEqual(structuredClone(settings.read()), {
     version: 1,
-    ui: { theme: "dark", lineup: "" },
+    ui: { theme: "dark", lineup: "", sidebarCollapsed: false },
   });
 });
 
@@ -193,4 +198,12 @@ test("recovers cleanly from corrupt localStorage payloads and invalid themes", (
   assert.equal(settings.getTheme(), "dark");
   assert.equal(documentElement.dataset.theme, "dark");
   assert.equal(settings.setTheme("sepia"), "dark");
+
+  const nonBool = createBrowserSandbox({
+    "bellhop.settings": JSON.stringify({
+      version: 1,
+      ui: { theme: "dark", sidebarCollapsed: "yes" },
+    }),
+  });
+  assert.equal(nonBool.settings.getSidebarCollapsed(), false);
 });

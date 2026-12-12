@@ -54,6 +54,7 @@ interface PublicChannel {
   name: string;
   callsign: string | null;
   logo: string;
+  logo_light: string;
   category_id: string;
   category_name: string;
   language: string;
@@ -150,6 +151,8 @@ interface AccountInfoResponse {
   xtream_password: string;
   xtream_lineup: string | null;
   effective_xtream_lineup: string;
+  xtream_logo_theme: string | null;
+  effective_xtream_logo_theme: string;
   available_lineups: LineupOption[];
   player_urls: PlayerUrls;
 }

@@ -21,7 +21,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +44,7 @@ from bellhop.epg.constants import (
 )
 from bellhop.epg.models import (
   DEFAULT_LINEUP_KEY,
+  GuideChannelProto,
   GuideSnapshotProto,
   ProgramItem,
   channel_storage_id,
@@ -878,6 +879,7 @@ class EpgDatabase:
     *,
     chunk_target_bytes: int = 65536,
     page_rows: int = _XMLTV_PAGE_ROWS,
+    logo_resolver: Callable[[GuideChannelProto], str] | None = None,
   ) -> Iterator[bytes]:
     """Stream UTF-8 XMLTV chunks via keyset-paginated SQLite reads."""
     self.ensure_initialized()
@@ -904,8 +906,9 @@ class EpgDatabase:
         f'  <channel id="{esc_cid}">\n'
         f"    <display-name>{esc_name}</display-name>\n"
       )
-      if ch.logo:
-        esc_logo = _xml_text(ch.logo, escape_quotes=True)
+      logo_url = logo_resolver(ch) if logo_resolver is not None else ch.logo
+      if logo_url:
+        esc_logo = _xml_text(logo_url, escape_quotes=True)
         entry += f'    <icon src="{esc_logo}"/>\n'
       entry += "  </channel>\n"
       buf.append(entry)

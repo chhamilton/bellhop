@@ -26,10 +26,10 @@ jobs:
             requirements.lock
             pyproject.toml
 
-      - name: Install ffmpeg for Phase 4 codec & black-frame tests
+      - name: Install ffmpeg & rsvg-convert for codec and SVG logo tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg librsvg2-bin
 
       - name: Install Python runtime & dev dependencies
         run: |

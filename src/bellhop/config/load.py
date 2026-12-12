@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Callable, Mapping, MutableMapping
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from bellhop.common.accounts import (
   hash_web_password,
   validate_accounts_collection,
   validate_email,
+  validate_logo_theme,
 )
 from bellhop.common.dial import parse_dial_spec, resolve_channel_id
 from bellhop.common.file_utils import write_private_text
@@ -39,12 +40,19 @@ from bellhop.common.mailer import (
   MailerConfigError,
   SmtpConfig,
 )
+from bellhop.common.schedule import (
+  DEFAULT_SCHEDULE_TIME,
+  normalize_time_of_day,
+  resolve_schedule_tz,
+)
 from bellhop.config.model import (
   LINEUP_KEY_RE,
   AppConfig,
   EpgConfig,
   LineupConfig,
+  LogoConfig,
   OutputConfig,
+  ScheduleConfig,
   SchedulesDirectConfig,
   ServeConfig,
   ServeWebConfig,
@@ -233,6 +241,8 @@ def _parse_and_normalize_account_entry(
 
   raw_lineup = entry.get("lineup_id")
   lineup_id = _opt_str(raw_lineup)
+  raw_logo_theme = _opt_str(entry.get("logo_theme"))
+  logo_theme = validate_logo_theme(raw_logo_theme, account_id=aid)
   return (
     UserAccount(
       account_id=aid,
@@ -244,6 +254,7 @@ def _parse_and_normalize_account_entry(
       upstream_password=str(entry.get("upstream_password") or ""),
       pipeline=bool(entry.get("pipeline", False)),
       lineup_id=lineup_id,
+      logo_theme=logo_theme,
     ),
     dirty,
   )
@@ -312,16 +323,17 @@ def load_and_normalize_credentials(
     parsed_accounts, require_non_empty=True
   )
 
-  if dirty and persist_updates:
+  dumped_text: str | None = None
+  if dirty:
     buf = StringIO()
     ryaml.dump(doc, buf)
-    write_private_text(creds_path, buf.getvalue())
+    dumped_text = buf.getvalue()
+    if persist_updates:
+      write_private_text(creds_path, dumped_text)
 
-  plain_dict = yaml.safe_load(raw_text) if not dirty else None
-  if plain_dict is None:
-    buf_plain = StringIO()
-    ryaml.dump(doc, buf_plain)
-    plain_dict = yaml.safe_load(buf_plain.getvalue()) or {}
+  plain_dict = (
+    yaml.safe_load(dumped_text if dumped_text is not None else raw_text) or {}
+  )
   if not isinstance(plain_dict, dict):
     plain_dict = {}
   return plain_dict, validated
@@ -385,7 +397,7 @@ def _build_xtream_and_validation_cfg(
     ),
   )
   validation = ValidationConfig(
-    enabled=bool(val_raw.get("enabled", True)),
+    enabled=bool(val_raw.get("enabled", False)),
     only_changed=bool(val_raw.get("only_changed", True)),
     concurrency=max(1, int(val_raw.get("concurrency", 2))),
     ignore_account_limit=bool(val_raw.get("ignore_account_limit", False)),
@@ -406,21 +418,28 @@ def _build_xtream_and_validation_cfg(
   return cache_dir_path, xtream, validation
 
 
-_ALLOWED_TOP_KEYS = frozenset(
-  {
-    "strict",
-    "credentials_file",
-    "paths",
-    "web_server",
-    "xtream_server",
-    "upstream_xtream",
-    "pipeline",
-    "email",
-    "logging",
-  }
+def _leaf_schema(*keys: str) -> dict[str, None]:
+  return dict.fromkeys(keys, None)
+
+
+_SD_SCHEMA = _leaf_schema(
+  "username", "password", "auto_add_lineup", "overrides_file"
 )
-_ALLOWED_PATHS_KEYS = frozenset(
-  {
+_LINEUP_SCHEMA: dict[str, Any] = {
+  "label": None,
+  "lineup_id": None,
+  "postal_code": None,
+  "refresh_days": None,
+  "collapse_sd_dupes": None,
+  "exclude_audio": None,
+  "pinned_streams": None,
+  "excluded_channels": None,
+  "schedules_direct": _SD_SCHEMA,
+}
+_CONFIG_SCHEMA: dict[str, Any] = {
+  "strict": None,
+  "credentials_file": None,
+  "paths": _leaf_schema(
     "cache_dir",
     "state_dir",
     "log_dir",
@@ -429,10 +448,8 @@ _ALLOWED_PATHS_KEYS = frozenset(
     "xtream_output_dir",
     "seed_json",
     "xmltv_file",
-  }
-)
-_ALLOWED_WEB_SERVER_KEYS = frozenset(
-  {
+  ),
+  "web_server": _leaf_schema(
     "enabled",
     "host",
     "port",
@@ -441,20 +458,16 @@ _ALLOWED_WEB_SERVER_KEYS = frozenset(
     "public_base_urls",
     "trust_proxy_headers",
     "trusted_proxy_ips",
-  }
-)
-_ALLOWED_XTREAM_SERVER_KEYS = frozenset(
-  {
+  ),
+  "xtream_server": _leaf_schema(
     "enabled",
     "host",
     "port",
     "public_host",
     "public_port",
     "server_protocol",
-  }
-)
-_ALLOWED_UPSTREAM_XTREAM_KEYS = frozenset(
-  {
+  ),
+  "upstream_xtream": _leaf_schema(
     "name",
     "server_url",
     "stream_format",
@@ -462,61 +475,42 @@ _ALLOWED_UPSTREAM_XTREAM_KEYS = frozenset(
     "refresh_hours",
     "preprocess_file",
     "overrides_file",
-  }
-)
-_ALLOWED_PIPELINE_KEYS = frozenset(
-  {
-    "lineup",
-    "lineups",
-    "default_lineup",
-    "lineup_refresh_days",
-    "pinned_streams",
-    "schedules_direct",
-    "validation",
-    "epg",
-  }
-)
-_ALLOWED_LINEUP_KEYS = frozenset(
-  {
-    "label",
-    "lineup_id",
-    "postal_code",
-    "refresh_days",
-    "collapse_sd_dupes",
-    "exclude_audio",
-    "pinned_streams",
-    "excluded_channels",
-    "schedules_direct",
-  }
-)
-_ALLOWED_SD_KEYS = frozenset(
-  {
-    "username",
-    "password",
-    "auto_add_lineup",
-    "overrides_file",
-  }
-)
-_ALLOWED_VALIDATION_KEYS = frozenset(
-  {
-    "enabled",
-    "only_changed",
-    "concurrency",
-    "ignore_account_limit",
-    "inter_probe_delay_sec",
-    "http_timeout_sec",
-    "min_bytes_to_read",
-    "use_ffprobe",
-    "ffprobe_timeout_sec",
-    "detect_black_screen",
-    "black_sample_sec",
-    "check_audio_language",
-    "max_candidates_per_channel",
-  }
-)
-_ALLOWED_EPG_KEYS = frozenset({"verify", "refresh_hours"})
-_ALLOWED_EMAIL_KEYS = frozenset(
-  {
+  ),
+  "pipeline": {
+    "lineup": _LINEUP_SCHEMA,
+    "lineups": {"*": _LINEUP_SCHEMA},
+    "default_lineup": None,
+    "lineup_refresh_days": None,
+    "pinned_streams": None,
+    "schedules_direct": _SD_SCHEMA,
+    "validation": _leaf_schema(
+      "enabled",
+      "only_changed",
+      "concurrency",
+      "ignore_account_limit",
+      "inter_probe_delay_sec",
+      "http_timeout_sec",
+      "min_bytes_to_read",
+      "use_ffprobe",
+      "ffprobe_timeout_sec",
+      "detect_black_screen",
+      "black_sample_sec",
+      "check_audio_language",
+      "max_candidates_per_channel",
+    ),
+    "logos": _leaf_schema(
+      "enabled",
+      "refresh_days",
+      "retry_failed_hours",
+      "concurrency",
+      "per_host_concurrency",
+      "timeout_sec",
+      "max_dimension",
+      "svg_rasterize",
+    ),
+    "epg": _leaf_schema("verify", "refresh_hours"),
+  },
+  "email": _leaf_schema(
     "enabled",
     "smtp_host",
     "smtp_port",
@@ -525,105 +519,21 @@ _ALLOWED_EMAIL_KEYS = frozenset(
     "from_address",
     "send_as",
     "timeout_sec",
-  }
-)
-_ALLOWED_LOGGING_KEYS = frozenset(
-  {
+  ),
+  "logging": _leaf_schema(
     "level",
     "access_verbosity",
     "audit_verbosity",
     "error",
     "access",
     "audit",
-  }
-)
+  ),
+  "schedule": _leaf_schema("enabled", "time", "timezone"),
+}
 
-
-def _check_mapping_keys(
-  mapping: object,
-  allowed: frozenset[str],
-  prefix: str,
-  unknown_paths: list[str],
-) -> None:
-  if not isinstance(mapping, Mapping):
-    return
-  for raw_key in mapping:
-    key = str(raw_key)
-    if key not in allowed:
-      unknown_paths.append(f"{prefix}.{key}" if prefix else key)
-
-
-def _collect_unknown_config_keys(raw: Mapping[str, Any]) -> list[str]:
-  """Collect dotted paths for any unrecognized configuration keys."""
-  unknown_paths: list[str] = []
-  _check_mapping_keys(raw, _ALLOWED_TOP_KEYS, "", unknown_paths)
-
-  section_checks: tuple[tuple[str, frozenset[str]], ...] = (
-    ("paths", _ALLOWED_PATHS_KEYS),
-    ("web_server", _ALLOWED_WEB_SERVER_KEYS),
-    ("xtream_server", _ALLOWED_XTREAM_SERVER_KEYS),
-    ("upstream_xtream", _ALLOWED_UPSTREAM_XTREAM_KEYS),
-    ("email", _ALLOWED_EMAIL_KEYS),
-    ("logging", _ALLOWED_LOGGING_KEYS),
-  )
-  for sec_name, allowed in section_checks:
-    sec_val = raw.get(sec_name)
-    # Keep dedicated explicit errors for forbidden inline/singular keys.
-    if isinstance(sec_val, Mapping):
-      _check_mapping_keys(sec_val, allowed, sec_name, unknown_paths)
-
-  pipe_val = raw.get("pipeline")
-  if isinstance(pipe_val, Mapping):
-    _check_mapping_keys(
-      pipe_val, _ALLOWED_PIPELINE_KEYS, "pipeline", unknown_paths
-    )
-    if isinstance(pipe_val.get("lineup"), Mapping):
-      lu_map = pipe_val["lineup"]
-      _check_mapping_keys(
-        lu_map, _ALLOWED_LINEUP_KEYS, "pipeline.lineup", unknown_paths
-      )
-      if isinstance(lu_map.get("schedules_direct"), Mapping):
-        _check_mapping_keys(
-          lu_map["schedules_direct"],
-          _ALLOWED_SD_KEYS,
-          "pipeline.lineup.schedules_direct",
-          unknown_paths,
-        )
-    if isinstance(pipe_val.get("lineups"), Mapping):
-      for raw_lu_key, lu_entry in pipe_val["lineups"].items():
-        lu_prefix = f"pipeline.lineups.{raw_lu_key}"
-        if isinstance(lu_entry, Mapping):
-          _check_mapping_keys(
-            lu_entry, _ALLOWED_LINEUP_KEYS, lu_prefix, unknown_paths
-          )
-          if isinstance(lu_entry.get("schedules_direct"), Mapping):
-            _check_mapping_keys(
-              lu_entry["schedules_direct"],
-              _ALLOWED_SD_KEYS,
-              f"{lu_prefix}.schedules_direct",
-              unknown_paths,
-            )
-    if isinstance(pipe_val.get("schedules_direct"), Mapping):
-      _check_mapping_keys(
-        pipe_val["schedules_direct"],
-        _ALLOWED_SD_KEYS,
-        "pipeline.schedules_direct",
-        unknown_paths,
-      )
-    if isinstance(pipe_val.get("validation"), Mapping):
-      _check_mapping_keys(
-        pipe_val["validation"],
-        _ALLOWED_VALIDATION_KEYS,
-        "pipeline.validation",
-        unknown_paths,
-      )
-    if isinstance(pipe_val.get("epg"), Mapping):
-      _check_mapping_keys(
-        pipe_val["epg"], _ALLOWED_EPG_KEYS, "pipeline.epg", unknown_paths
-      )
-
-  # Suppress duplicate reporting on keys that already have specialized errors.
-  ignored_explicit = {
+# Keys below already raise dedicated explicit errors elsewhere.
+_IGNORED_UNKNOWN_KEYS = frozenset(
+  {
     "web_server.public_base_url",
     "upstream_xtream.preprocess",
     "upstream_xtream.preprocessor",
@@ -631,10 +541,39 @@ def _collect_unknown_config_keys(raw: Mapping[str, Any]) -> list[str]:
     "pipeline.schedules_direct.overrides",
     "pipeline.lineup.schedules_direct.overrides",
   }
+)
+
+
+def _walk_unknown_keys(
+  mapping: Mapping[str, Any],
+  schema: Mapping[str, Any],
+  prefix: str,
+  out: list[str],
+) -> None:
+  wildcard = schema.get("*")
+  for raw_key, val in mapping.items():
+    key = str(raw_key)
+    path = f"{prefix}.{key}" if prefix else key
+    if wildcard is not None:
+      if isinstance(val, Mapping) and isinstance(wildcard, Mapping):
+        _walk_unknown_keys(val, wildcard, path, out)
+      continue
+    if key not in schema:
+      out.append(path)
+      continue
+    child_schema = schema[key]
+    if isinstance(val, Mapping) and isinstance(child_schema, Mapping):
+      _walk_unknown_keys(val, child_schema, path, out)
+
+
+def _collect_unknown_config_keys(raw: Mapping[str, Any]) -> list[str]:
+  """Collect dotted paths for any unrecognized configuration keys."""
+  unknown_paths: list[str] = []
+  _walk_unknown_keys(raw, _CONFIG_SCHEMA, "", unknown_paths)
   return [
     p
     for p in unknown_paths
-    if p not in ignored_explicit
+    if p not in _IGNORED_UNKNOWN_KEYS
     and not p.endswith(".schedules_direct.overrides")
   ]
 
@@ -770,6 +709,18 @@ def _build_lineup_cfg(
   )
 
 
+def _parse_port(raw: object, *, field: str) -> int:
+  if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+    raise ValueError(f"`{field}` must be an integer port.")
+  try:
+    port = int(raw)
+  except ValueError as exc:
+    raise ValueError(f"`{field}` must be an integer port.") from exc
+  if not (1 <= port <= 65535):
+    raise ValueError(f"`{field}` must be between 1 and 65535 (got {port}).")
+  return port
+
+
 def _build_serve_cfg(
   web_srv_raw: Mapping[str, Any],
   xt_srv_raw: Mapping[str, Any],
@@ -821,23 +772,11 @@ def _build_serve_cfg(
   pub_host_raw = _opt_str(xt_srv_raw.get("public_host"))
   pub_host = normalize_public_host(pub_host_raw) if pub_host_raw else None
   pub_port_raw = xt_srv_raw.get("public_port")
-  pub_port: int | None
-  if pub_port_raw is not None:
-    if isinstance(pub_port_raw, bool):
-      raise ValueError("`xtream_server.public_port` must be an integer port.")
-    try:
-      pub_port = int(pub_port_raw)
-    except (TypeError, ValueError) as exc:
-      raise ValueError(
-        "`xtream_server.public_port` must be an integer port."
-      ) from exc
-    if not (1 <= pub_port <= 65535):
-      raise ValueError(
-        "`xtream_server.public_port` must be between 1 and 65535 "
-        f"(got {pub_port})."
-      )
-  else:
-    pub_port = None
+  pub_port = (
+    _parse_port(pub_port_raw, field="xtream_server.public_port")
+    if pub_port_raw is not None
+    else None
+  )
 
   server_protocol = _first_str(
     xt_srv_raw.get("server_protocol"),
@@ -877,9 +816,12 @@ def _build_email_cfg(
   email_raw: Mapping[str, Any],
   email_creds: Mapping[str, Any],
 ) -> SmtpConfig:
-  port_raw = email_raw.get("smtp_port", DEFAULT_SMTP_PORT)
-  if isinstance(port_raw, bool):
-    raise ValueError("`email.smtp_port` must be an integer port.")
+  raw_port = email_raw.get("smtp_port")
+  smtp_port = (
+    _parse_port(raw_port, field="email.smtp_port")
+    if raw_port is not None
+    else DEFAULT_SMTP_PORT
+  )
   tls_mode = _first_str(email_raw.get("tls_mode"), default="starttls").lower()
   raw_pw = email_creds.get("password")
   if raw_pw is None or str(raw_pw) == "":
@@ -890,7 +832,7 @@ def _build_email_cfg(
   cfg = SmtpConfig(
     enabled=bool(email_raw.get("enabled", False)),
     smtp_host=_first_str(email_raw.get("smtp_host"), default=DEFAULT_SMTP_HOST),
-    smtp_port=int(port_raw),
+    smtp_port=smtp_port,
     tls_mode=tls_mode,
     username=_first_str(email_creds.get("username")),
     password=pw,
@@ -899,8 +841,6 @@ def _build_email_cfg(
     send_as=_first_str(email_raw.get("send_as")),
     timeout_sec=float(email_raw.get("timeout_sec", DEFAULT_SMTP_TIMEOUT_SEC)),
   )
-  if cfg.smtp_port < 1 or cfg.smtp_port > 65535:
-    raise ValueError("`email.smtp_port` must be between 1 and 65535.")
   if cfg.tls_mode not in VALID_TLS_MODES:
     allowed = ", ".join(sorted(VALID_TLS_MODES))
     raise ValueError(f"`email.tls_mode` must be one of {allowed}.")
@@ -943,6 +883,147 @@ def _build_logging_cfg(logging_raw: Mapping[str, Any]) -> LoggingConfig:
   )
   cfg.validate()
   return cfg
+
+
+def _build_schedule_cfg(sched_raw: Mapping[str, Any]) -> ScheduleConfig:
+  enabled_raw = sched_raw.get("enabled", True)
+  if "enabled" in sched_raw and not isinstance(enabled_raw, bool):
+    raise ValueError("`schedule.enabled` must be a boolean.")
+  raw_time = sched_raw.get("time")
+  time_str = normalize_time_of_day(
+    DEFAULT_SCHEDULE_TIME if raw_time is None else raw_time
+  )
+  raw_tz = sched_raw.get("timezone")
+  if raw_tz is not None and not isinstance(raw_tz, str):
+    raise ValueError("`schedule.timezone` must be a string or null.")
+  tz_str = _opt_str(raw_tz)
+  if tz_str is not None:
+    resolve_schedule_tz(tz_str)
+  return ScheduleConfig(
+    enabled=bool(enabled_raw),
+    time=time_str,
+    timezone=tz_str,
+  )
+
+
+def _build_lineups_map(
+  pipe_raw: Mapping[str, Any],
+  lu_raw: Mapping[str, Any],
+  sd_creds: Mapping[str, Any],
+  *,
+  shared_sd_raw: Mapping[str, Any],
+  shared_refresh_days: float | None,
+  resolve_include: Callable[[Path | None], Path | None],
+) -> tuple[dict[str, LineupConfig], str, LineupConfig]:
+  if "lineups" not in pipe_raw:
+    lineup = _build_lineup_cfg(
+      lu_raw,
+      sd_creds,
+      key="default",
+      shared_sd_raw=shared_sd_raw,
+      shared_refresh_days=shared_refresh_days,
+    )
+    lineup.schedules_direct.overrides_file = resolve_include(
+      lineup.schedules_direct.overrides_file
+    )
+    return {"default": lineup}, "default", lineup
+
+  if lu_raw:
+    raise ValueError(
+      "Use either `pipeline.lineups` or `pipeline.lineup`, not both."
+    )
+  raw_lus = pipe_raw.get("lineups")
+  if not isinstance(raw_lus, Mapping) or not raw_lus:
+    raise ValueError("`pipeline.lineups` must be a non-empty YAML mapping.")
+
+  lineups_map: dict[str, LineupConfig] = {}
+  for raw_key, raw_entry in raw_lus.items():
+    if not isinstance(raw_entry, Mapping):
+      raise ValueError(f"`pipeline.lineups.{raw_key}` must be a YAML mapping.")
+    lu_obj = _build_lineup_cfg(
+      raw_entry,
+      sd_creds,
+      key=str(raw_key),
+      shared_sd_raw=shared_sd_raw,
+      shared_refresh_days=shared_refresh_days,
+    )
+    lu_obj.schedules_direct.overrides_file = resolve_include(
+      lu_obj.schedules_direct.overrides_file
+    )
+    if lu_obj.key in lineups_map:
+      raise ValueError(
+        f"Duplicate lineup key {lu_obj.key!r} in `pipeline.lineups`."
+      )
+    lineups_map[lu_obj.key] = lu_obj
+
+  explicit_default = _opt_str(pipe_raw.get("default_lineup"))
+  if explicit_default is None:
+    default_key = next(iter(lineups_map))
+  else:
+    default_key = explicit_default.lower()
+    if default_key not in lineups_map:
+      valid_lus = ", ".join(lineups_map)
+      raise ValueError(
+        f"pipeline.default_lineup {explicit_default!r} not found in "
+        f"`pipeline.lineups` ({valid_lus})."
+      )
+  return lineups_map, default_key, lineups_map[default_key]
+
+
+def _parse_global_pinned_streams(pipe_raw: Mapping[str, Any]) -> dict[str, int]:
+  raw_global_pins = pipe_raw.get("pinned_streams") or {}
+  if not isinstance(raw_global_pins, Mapping):
+    raise ValueError("`pipeline.pinned_streams` must be a YAML mapping.")
+  pinned: dict[str, int] = {}
+  for raw_k, raw_v in raw_global_pins.items():
+    if isinstance(raw_k, bool):
+      raise ValueError(
+        f"`pipeline.pinned_streams` key cannot be boolean: {raw_k!r}."
+      )
+    sid = _parse_pin_stream_id(raw_v, label=f"pipeline pin {raw_k!r}")
+    if isinstance(raw_k, int):
+      if raw_k <= 0:
+        raise ValueError(
+          f"`pipeline.pinned_streams` station ID must be positive: {raw_k!r}."
+        )
+      cid = str(raw_k)
+    else:
+      k_str = str(raw_k).strip()
+      low_k = k_str.lower()
+      if low_k.startswith(("id-", "ch-", "gn:", "sd:", "sd.")):
+        cid = resolve_channel_id(channel_id=k_str)
+      elif k_str.isdigit():
+        if int(k_str) <= 0:
+          raise ValueError(
+            f"`pipeline.pinned_streams` station ID must be positive: {raw_k!r}."
+          )
+        cid = str(int(k_str))
+      elif _FRACTIONAL_DIAL_RE.match(k_str):
+        raise ValueError(
+          f"Fractional dial number {k_str!r} in `pipeline.pinned_streams` "
+          f"belongs under `pipeline.lineups.<key>.pinned_streams` (or use a "
+          f"canonical Gracenote stationID)."
+        )
+      else:
+        cid = resolve_channel_id(epg_channel_id=k_str)
+    pinned[cid] = sid
+  return pinned
+
+
+def _build_logos_cfg(pipe_raw: Mapping[str, Any]) -> LogoConfig:
+  logos_raw = _subdict(pipe_raw, "logos")
+  return LogoConfig(
+    enabled=bool(logos_raw.get("enabled", True)),
+    refresh_days=max(0.0, float(logos_raw.get("refresh_days", 30.0))),
+    retry_failed_hours=max(
+      0.0, float(logos_raw.get("retry_failed_hours", 24.0))
+    ),
+    concurrency=max(1, int(logos_raw.get("concurrency", 6))),
+    per_host_concurrency=max(1, int(logos_raw.get("per_host_concurrency", 2))),
+    timeout_sec=max(1.0, float(logos_raw.get("timeout_sec", 10.0))),
+    max_dimension=max(16, int(logos_raw.get("max_dimension", 512))),
+    svg_rasterize=bool(logos_raw.get("svg_rasterize", True)),
+  )
 
 
 def build_config_from_raw_dict(
@@ -998,6 +1079,13 @@ def build_config_from_raw_dict(
   ):
     raise ValueError("`logging` section in config.yaml must be a mapping.")
   logging_raw = _subdict(raw, "logging")
+  if (
+    "schedule" in raw
+    and raw["schedule"] is not None
+    and not isinstance(raw["schedule"], Mapping)
+  ):
+    raise ValueError("`schedule` section in config.yaml must be a mapping.")
+  schedule_cfg = _build_schedule_cfg(_subdict(raw, "schedule"))
   pipe_raw = _subdict(raw, "pipeline")
   lu_raw = _subdict(pipe_raw, "lineup")
   shared_sd_raw = _subdict(pipe_raw, "schedules_direct")
@@ -1016,125 +1104,33 @@ def build_config_from_raw_dict(
   effective_root = (
     base_dir if (is_explicit and not (base_dir / "src").is_dir()) else root
   )
-  if xtream.preprocess_file is not None:
-    xtream.preprocess_file = _resolve_include_file(
-      xtream.preprocess_file,
-      effective_root=effective_root,
-      root=root,
-      pkg_root=pkg_root,
-    )
-  if xtream.overrides_file is not None:
-    xtream.overrides_file = _resolve_include_file(
-      xtream.overrides_file,
+
+  def _resolve_opt_include(path: Path | None) -> Path | None:
+    if path is None:
+      return None
+    return _resolve_include_file(
+      path,
       effective_root=effective_root,
       root=root,
       pkg_root=pkg_root,
     )
 
-  lineups_map: dict[str, LineupConfig] = {}
-  if "lineups" in pipe_raw:
-    if lu_raw:
-      raise ValueError(
-        "Use either `pipeline.lineups` or `pipeline.lineup`, not both."
-      )
-    raw_lus = pipe_raw.get("lineups")
-    if not isinstance(raw_lus, Mapping) or not raw_lus:
-      raise ValueError("`pipeline.lineups` must be a non-empty YAML mapping.")
-    for raw_key, raw_entry in raw_lus.items():
-      if not isinstance(raw_entry, Mapping):
-        raise ValueError(
-          f"`pipeline.lineups.{raw_key}` must be a YAML mapping."
-        )
-      lu_obj = _build_lineup_cfg(
-        raw_entry,
-        sd_creds,
-        key=str(raw_key),
-        shared_sd_raw=shared_sd_raw,
-        shared_refresh_days=shared_refresh_days,
-      )
-      if lu_obj.schedules_direct.overrides_file is not None:
-        lu_obj.schedules_direct.overrides_file = _resolve_include_file(
-          lu_obj.schedules_direct.overrides_file,
-          effective_root=effective_root,
-          root=root,
-          pkg_root=pkg_root,
-        )
-      if lu_obj.key in lineups_map:
-        raise ValueError(
-          f"Duplicate lineup key {lu_obj.key!r} in `pipeline.lineups`."
-        )
-      lineups_map[lu_obj.key] = lu_obj
+  xtream.preprocess_file = _resolve_opt_include(xtream.preprocess_file)
+  xtream.overrides_file = _resolve_opt_include(xtream.overrides_file)
 
-    explicit_default = _opt_str(pipe_raw.get("default_lineup"))
-    if explicit_default is not None:
-      default_key = explicit_default.lower()
-      if default_key not in lineups_map:
-        valid_lus = ", ".join(lineups_map)
-        raise ValueError(
-          f"pipeline.default_lineup {explicit_default!r} not found in "
-          f"`pipeline.lineups` ({valid_lus})."
-        )
-    else:
-      default_key = next(iter(lineups_map))
-    lineup = lineups_map[default_key]
-  else:
-    lineup = _build_lineup_cfg(
-      lu_raw,
-      sd_creds,
-      key="default",
-      shared_sd_raw=shared_sd_raw,
-      shared_refresh_days=shared_refresh_days,
-    )
-    if lineup.schedules_direct.overrides_file is not None:
-      lineup.schedules_direct.overrides_file = _resolve_include_file(
-        lineup.schedules_direct.overrides_file,
-        effective_root=effective_root,
-        root=root,
-        pkg_root=pkg_root,
-      )
-    default_key = "default"
-    lineups_map = {"default": lineup}
+  lineups_map, default_key, lineup = _build_lineups_map(
+    pipe_raw,
+    lu_raw,
+    sd_creds,
+    shared_sd_raw=shared_sd_raw,
+    shared_refresh_days=shared_refresh_days,
+    resolve_include=_resolve_opt_include,
+  )
 
   serve = _build_serve_cfg(web_srv_raw, xt_srv_raw)
   email = _build_email_cfg(email_raw, email_creds)
   logging_cfg = _build_logging_cfg(logging_raw)
-
-  raw_global_pins = pipe_raw.get("pinned_streams") or {}
-  if not isinstance(raw_global_pins, Mapping):
-    raise ValueError("`pipeline.pinned_streams` must be a YAML mapping.")
-  global_pinned_channels: dict[str, int] = {}
-  for raw_k, raw_v in raw_global_pins.items():
-    if isinstance(raw_k, bool):
-      raise ValueError(
-        f"`pipeline.pinned_streams` key cannot be boolean: {raw_k!r}."
-      )
-    sid = _parse_pin_stream_id(raw_v, label=f"pipeline pin {raw_k!r}")
-    if isinstance(raw_k, int):
-      if raw_k <= 0:
-        raise ValueError(
-          f"`pipeline.pinned_streams` station ID must be positive: {raw_k!r}."
-        )
-      cid = str(raw_k)
-    else:
-      k_str = str(raw_k).strip()
-      low_k = k_str.lower()
-      if low_k.startswith(("id-", "ch-", "gn:", "sd:", "sd.")):
-        cid = resolve_channel_id(channel_id=k_str)
-      elif k_str.isdigit():
-        if int(k_str) <= 0:
-          raise ValueError(
-            f"`pipeline.pinned_streams` station ID must be positive: {raw_k!r}."
-          )
-        cid = str(int(k_str))
-      elif _FRACTIONAL_DIAL_RE.match(k_str):
-        raise ValueError(
-          f"Fractional dial number {k_str!r} in `pipeline.pinned_streams` "
-          f"belongs under `pipeline.lineups.<key>.pinned_streams` (or use a "
-          f"canonical Gracenote stationID)."
-        )
-      else:
-        cid = resolve_channel_id(epg_channel_id=k_str)
-    global_pinned_channels[cid] = sid
+  global_pinned_channels = _parse_global_pinned_streams(pipe_raw)
 
   state_dir_path = Path(_first_str(paths_raw.get("state_dir"), default="state"))
   state = StateConfig(
@@ -1154,6 +1150,8 @@ def build_config_from_raw_dict(
     refresh_hours=float(epg_raw.get("refresh_hours", 6.0)),
     xmltv_file=Path(str(epg_xml_raw)) if epg_xml_raw else None,
   )
+
+  logos = _build_logos_cfg(pipe_raw)
 
   log_dir_path = Path(_first_str(paths_raw.get("log_dir"), default="logs"))
   output = OutputConfig(
@@ -1185,9 +1183,11 @@ def build_config_from_raw_dict(
     default_lineup=default_key,
     lineups=lineups_map,
     state=state,
+    logos=logos,
     epg=epg,
     output=output,
     serve=serve,
+    schedule=schedule_cfg,
     email=email,
     log_dir=log_dir_path,
     logging=logging_cfg,

@@ -21,16 +21,17 @@ from bellhop.common.dial import (
   parse_sd_map_channel,
   resolve_channel_id,
 )
-from bellhop.common.text_utils import compact_alnum
-from bellhop.pipeline.dial_grouping import (
-  ISO3_TO_ISO1_LANG,
-  assign_dial_contiguous_groups,
+from bellhop.common.text_utils import ISO3_TO_ISO1, compact_alnum
+from bellhop.logos import (
+  collect_station_logo_candidates,
+  pick_fallback_logo_url,
 )
+from bellhop.pipeline.dial_grouping import assign_dial_contiguous_groups
 from bellhop.pipeline.lineup_loader import CableLineup, RawSdLineup
+from bellhop.pipeline.matching._rules import iter_progress
 from bellhop.pipeline.matching.engine import ThreeBandMatcher, feed_res_stem
 from bellhop.pipeline.matching.lineup_importer import (
-  BCP47_TO_ISO639_3,
-  select_station_logo,
+  resolve_sd_primary_language,
 )
 from bellhop.pipeline.matching.side_caches import (
   SideACacheDocument,
@@ -42,7 +43,6 @@ from bellhop.pipeline.models import (
   LineupChannel,
   MatchCandidate,
   PipelineProgressCallback,
-  PipelineProgressEvent,
   ProbeResult,
 )
 from bellhop.xtream.client import XtreamStream
@@ -118,36 +118,9 @@ def _side_a_pair_key(
   return (entry.channel_id, stem)
 
 
-def _derive_sd_language_iso1(
-  station: Mapping[str, Any],
-  *,
-  country_prefix: str,
-) -> str:
-  raw_langs = list(station.get("broadcastLanguage") or ())
-  desc_langs = list(station.get("descriptionLanguage") or ())
-  primary = ""
-  for tag_list in (raw_langs, desc_langs):
-    for raw in tag_list:
-      tag = str(raw or "").strip()
-      if not tag:
-        continue
-      part = re.split(r"[-_]", tag)[0].lower()
-      iso3 = BCP47_TO_ISO639_3.get(part) or (part if len(part) == 3 else None)
-      iso1 = ISO3_TO_ISO1_LANG.get(iso3 or "", part if len(part) == 2 else "")
-      if iso1:
-        if not primary:
-          primary = iso1
-        # Only promote desc language to non-en when broadcast is ["en"]
-        # (matches SdLineupImporter._parse_languages).
-        if iso1 != "en" and tag_list is desc_langs and primary == "en":
-          return iso1
-        break
-    if primary and primary != "en":
-      return primary
-  if primary:
-    return primary
-  _ = country_prefix
-  return "en"
+def _derive_sd_language_iso1(station: Mapping[str, Any]) -> str:
+  prim_iso3, _, _, _ = resolve_sd_primary_language(station)
+  return ISO3_TO_ISO1.get(prim_iso3, "en")
 
 
 def compute_projection_digest(
@@ -250,7 +223,6 @@ def project_raw_sd_lineup(
     if "-" in raw_lineup.lineup_id
     else "CAN"
   )
-  home_reg = "ca" if country_prefix in {"CAN", "CA"} else "us"
 
   channel_map = payload.get("map") or ()
   dial_buckets: dict[
@@ -422,8 +394,10 @@ def project_raw_sd_lineup(
     iptv_logos = (
       matcher.logos_for_channel(tvg_id, matched_fid) if tvg_id else ()
     )
-    logo = select_station_logo(st, iptv_logos, matched_fid)
-    lang_iso1 = _derive_sd_language_iso1(st, country_prefix=country_prefix)
+    logo = pick_fallback_logo_url(
+      collect_station_logo_candidates(st, iptv_logos, matched_fid)
+    )
+    lang_iso1 = _derive_sd_language_iso1(st)
     ch_id = resolve_channel_id(gracenote_station_id=sid or None, chno=slot.chno)
 
     channels.append(
@@ -439,9 +413,6 @@ def project_raw_sd_lineup(
         tvg_id=tvg_id,
         gracenote_station_id=sid or None,
         logo=logo,
-        regions=[home_reg],
-        aliases=[raw_name],
-        exclude=[],
       )
     )
 
@@ -469,17 +440,22 @@ def project_raw_sd_lineup(
   )
 
 
-def extract_quality_tier(tech_tags: Sequence[str], stream_name: str) -> str:
-  """Classify stream quality tier (`4k`, `fhd`, `hd`, `sd`, or `unknown`)."""
+def _extract_tech_tokens(
+  tech_tags: Sequence[str], stream_name: str
+) -> set[str]:
   tokens: set[str] = set()
   for raw_tag in tech_tags:
     norm = unicodedata.normalize("NFKC", raw_tag).upper()
-    for part in re.findall(r"[A-Z0-9]+", norm):
-      tokens.add(part)
+    tokens.update(re.findall(r"[A-Z0-9]+", norm))
   norm_name = unicodedata.normalize("NFKC", stream_name)
   for m in _RAW_NAME_QUAL_RE.finditer(norm_name):
     tokens.add(m.group(1).upper())
+  return tokens
 
+
+def extract_quality_tier(tech_tags: Sequence[str], stream_name: str) -> str:
+  """Classify stream quality tier (`4k`, `fhd`, `hd`, `sd`, or `unknown`)."""
+  tokens = _extract_tech_tokens(tech_tags, stream_name)
   if tokens & {"4K", "UHD", "2160P", "3840P"}:
     return "4k"
   if tokens & {"FHD", "1080P"}:
@@ -498,6 +474,20 @@ _QUALITY_BONUS: dict[str, float] = {
   "unknown": 5.0,
   "sd": 0.0,
 }
+
+
+def _side_b_match_precision(sb: SideBCacheEntry) -> tuple[float, int, str]:
+  """Return `(score_bonus, sort_rank, reason)` for Side B match precision."""
+  step = sb.step or ""
+  if sb.band == "Override":
+    return (3.0, 0, "match:override")
+  if sb.band == "Band1" and "primary" in step and "replaced" not in step:
+    return (2.0, 1, "match:primary")
+  if sb.band == "Band2" and "replaced" not in step:
+    return (1.0, 2, "match:band2")
+  if sb.band == "Band1":
+    return (0.0, 3, "match:alt")
+  return (0.0, 4, "match:band3")
 
 
 def join_two_sided_candidates(
@@ -528,22 +518,16 @@ def join_two_sided_candidates(
       streams_by_cid[sb.channel_id].append((s, sb))
 
   max_cands = max(1, max_candidates)
-  total = len(unique_channels)
-  if on_progress is not None and total > 0:
-    on_progress(
-      PipelineProgressEvent(
-        stage="match",
-        message="Joining SD & IPTV matches",
-        completed=0,
-        total=total,
-        detail=f"{total:,} channels",
-      )
-    )
-
   results: dict[str, list[MatchCandidate]] = {}
-  step = max(1, min(50, total // 20)) if total else 1
 
-  for idx, ch in enumerate(unique_channels, start=1):
+  for _idx, ch in iter_progress(
+    unique_channels,
+    stage="match",
+    message="Joining SD & IPTV matches",
+    unit="channels",
+    cap=50,
+    on_progress=on_progress,
+  ):
     pinned_id = effective_pins.get(ch.channel_id)
     if pinned_id is None and single_lineup_mode:
       pinned_id = effective_pins.get(ch.chno)
@@ -553,7 +537,7 @@ def join_two_sided_candidates(
     cid_invalid = invalid_by_cid.get(ch.channel_id, set())
     sa = side_a.entries.get(ch.gracenote_station_id or ch.channel_id)
     ranked: list[
-      tuple[tuple[bool, bool, bool, float, bool, int], MatchCandidate]
+      tuple[tuple[bool, bool, bool, float, int, bool, int], MatchCandidate]
     ] = []
     seen_sids: set[int] = set()
 
@@ -570,13 +554,11 @@ def join_two_sided_candidates(
         reasons=["pinned"],
         quality_tier=q_tier,
         has_native_epg=has_epg,
-        is_rebrand=False,
-        is_high_confidence=True,
       )
       seen_sids.add(pinned_id)
       ranked.append(
         (
-          (False, False, False, -1000.0, not has_epg, pinned_id),
+          (False, False, False, -1000.0, 0, not has_epg, pinned_id),
           mc_pin,
         )
       )
@@ -632,14 +614,18 @@ def join_two_sided_candidates(
           score += 3.0
           reasons.append("validated_healthy")
 
+        precision_bonus, precision_rank, precision_reason = (
+          _side_b_match_precision(sb)
+        )
+        score += precision_bonus
+        reasons.append(precision_reason)
+
         mc = MatchCandidate(
           stream=stream,
           score=round(score, 2),
           reasons=reasons,
           quality_tier=q_tier,
           has_native_epg=has_epg,
-          is_rebrand=False,
-          is_high_confidence=True,
         )
         ranked.append(
           (
@@ -648,6 +634,7 @@ def join_two_sided_candidates(
               stream.stream_id in globally_invalid_ids,
               stream.stream_id in cid_invalid,
               -mc.score,
+              precision_rank,
               not has_epg,
               stream.stream_id,
             ),
@@ -657,17 +644,5 @@ def join_two_sided_candidates(
 
     ranked.sort(key=lambda item: item[0])
     results[ch.channel_id] = [mc for _, mc in ranked[:max_cands]]
-
-    if on_progress is not None and (idx % step == 0 or idx == total):
-      on_progress(
-        PipelineProgressEvent(
-          stage="match",
-          message="Joining SD & IPTV matches",
-          completed=idx,
-          total=total,
-          detail=f"{idx}/{total} channels",
-          finished=(idx >= total),
-        )
-      )
 
   return results

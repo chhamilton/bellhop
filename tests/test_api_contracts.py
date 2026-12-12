@@ -218,6 +218,7 @@ xtream_server:
       lineup_r = await client.get("/api/lineup")
       assert lineup_r.status_code == 200
       validate_typed_dict_payload(lineup_r.json(), LineupApiResponseDict)
+      assert "logo_light" in lineup_r.json()["channels"][0]
 
       epg_r = await client.get("/api/epg/1108")
       assert epg_r.status_code == 200
@@ -226,6 +227,13 @@ xtream_server:
       acct_r = await client.get("/api/account")
       assert acct_r.status_code == 200
       validate_typed_dict_payload(acct_r.json(), AccountInfoResponseDict)
+
+      logo_theme_r = await client.post(
+        "/api/account/logo-theme", json={"logo_theme": "light"}
+      )
+      assert logo_theme_r.status_code == 200
+      validate_typed_dict_payload(logo_theme_r.json(), AccountInfoResponseDict)
+      assert logo_theme_r.json()["xtream_logo_theme"] == "light"
 
       regen_r = await client.post("/api/account/stream-credentials/regenerate")
       assert regen_r.status_code == 200

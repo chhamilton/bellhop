@@ -14,6 +14,7 @@ import {
   renderLogoHtml,
   renderTimelineViewDom,
   restoreFocus,
+  syncRenderedLogoThemes,
   trapFocusInContainer,
   updateLiveProgressInPlace,
 } from "../../src/bellhop/web/static/render.js";
@@ -454,4 +455,29 @@ test("renderTimelineViewDom and updateLiveProgressInPlace render grid & update p
       assert.equal(elTimelineHeader.querySelector(".tl-now-badge"), null);
     },
   );
+});
+
+test("renderLogoHtml and syncRenderedLogoThemes select and swap dark/light logo variants", () => {
+  const ch = makeChannel({
+    logo: "/logos/dark000000000001.png",
+    logo_light: "/logos/light00000000002.png",
+  });
+  const htmlDark = renderLogoHtml(ch, "dark");
+  assert.ok(htmlDark.includes('src="/logos/dark000000000001.png"'));
+  assert.ok(htmlDark.includes('data-logo-dark="/logos/dark000000000001.png"'));
+  assert.ok(htmlDark.includes('data-logo-light="/logos/light00000000002.png"'));
+
+  const htmlLight = renderLogoHtml(ch, "light");
+  assert.ok(htmlLight.includes('src="/logos/light00000000002.png"'));
+
+  const doc = new FakeDocument();
+  const wrap = doc.createElement("div");
+  wrap.innerHTML = htmlDark;
+  const img = wrap.querySelector("img[data-logo-dark]");
+  assert.equal(img.src, "/logos/dark000000000001.png");
+
+  syncRenderedLogoThemes(wrap, "light");
+  assert.equal(img.src, "/logos/light00000000002.png");
+  syncRenderedLogoThemes(wrap, "dark");
+  assert.equal(img.src, "/logos/dark000000000001.png");
 });

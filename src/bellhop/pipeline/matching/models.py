@@ -7,7 +7,7 @@ import itertools
 import re
 import unicodedata
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -50,24 +50,6 @@ FAST_URL_DOMAINS: tuple[str, ...] = (
   "vevo.com",
   "samsungtvplus",
 )
-
-ISO_639_1_TO_3: dict[str, str] = {
-  "ar": "ara",
-  "de": "deu",
-  "en": "eng",
-  "es": "spa",
-  "fr": "fra",
-  "hi": "hin",
-  "it": "ita",
-  "ja": "jpn",
-  "ko": "kor",
-  "nl": "nld",
-  "pl": "pol",
-  "pt": "por",
-  "ru": "rus",
-  "ur": "urd",
-  "zh": "zho",
-}
 
 NON_CALLSIGN_WORDS: frozenset[str] = frozenset(
   {
@@ -145,6 +127,14 @@ ALWAYS_NON_CALLSIGN_WORDS: frozenset[str] = frozenset(
 
 ALNUM_STRIP_RE = re.compile(r"[^A-Z0-9]+")
 CALLSIGN_SUFFIX_RE = re.compile(r"(?:DT\d*|TV|CD|LP|LD|HD|SD)$")
+_FOLD_PLUS_RE = re.compile(r"(?<=\S)\+|\+(?!\s*\d)")
+_FOLD_PUNCT_RE = re.compile(r"[-'’“”\".,/:;()\[\]|!¡?]+")
+_EMPTY_BRACKETS_RE = re.compile(r"\(\s*\)|\[\s*\]")
+
+
+def clean_empty_brackets(text: str) -> str:
+  """Remove empty `()` / `[]` pairs and collapse whitespace."""
+  return " ".join(_EMPTY_BRACKETS_RE.sub(" ", text).split()).strip()
 
 
 def callsign_keys(
@@ -174,10 +164,9 @@ def folded_norm(text: str) -> str:
   """Fold accents, normalize '&' and punctuation to single spaces."""
   nfkd = unicodedata.normalize("NFKD", text)
   stripped = "".join(ch for ch in nfkd if unicodedata.category(ch) != "Mn")
-  lowered = stripped.casefold()
-  lowered = lowered.replace("&", " and ")
-  lowered = re.sub(r"(?<=\S)\+|\+(?!\s*\d)", " plus ", lowered)
-  lowered = re.sub(r"[-'’“”\".,/:;()\[\]|!¡?]+", " ", lowered)
+  lowered = stripped.casefold().replace("&", " and ")
+  lowered = _FOLD_PLUS_RE.sub(" plus ", lowered)
+  lowered = _FOLD_PUNCT_RE.sub(" ", lowered)
   return " ".join(lowered.split())
 
 
@@ -208,7 +197,6 @@ class FeedInfo:
   is_main: bool
   broadcast_area: tuple[str, ...]
   languages: tuple[str, ...]
-  format_tag: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +224,23 @@ class LogoInfo:
   height: int
   fmt: str
   url: str
+
+
+def _ba_country(ba: str, tax: IptvOrgTaxonomy) -> str | None:
+  """Resolve ISO-3166 alpha-2 country code from one `broadcast_area` token."""
+  if "/" not in ba:
+    return None
+  kind, code = ba.split("/", 1)
+  if kind == "c":
+    return code.upper()
+  if kind == "s":
+    up = code.upper()
+    return tax.subdivision_country.get(up) or (
+      up.split("-", 1)[0] if "-" in up else None
+    )
+  if kind == "ct":
+    return tax.city_country.get(code)
+  return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,16 +286,9 @@ class BindingHint:
 
     if self.country is not None:
       c_code = self.country
-      country_ok = ch.country == c_code
-      if not country_ok:
-        for ba in feed.broadcast_area:
-          if ba == f"c/{c_code}" or ba.startswith(f"s/{c_code}-"):
-            country_ok = True
-            break
-          if ba.startswith("ct/") and tax.city_country.get(ba[3:]) == c_code:
-            country_ok = True
-            break
-      if not country_ok:
+      if ch.country != c_code and not any(
+        _ba_country(ba, tax) == c_code for ba in feed.broadcast_area
+      ):
         return False
 
     if self.region is not None:
@@ -307,21 +305,7 @@ class BindingHint:
             if sub_r and sub_r.issubset(r_countries):
               region_ok = True
               break
-          elif ba.startswith("c/"):
-            if ba[2:].upper() in r_countries:
-              region_ok = True
-              break
-          elif ba.startswith("s/"):
-            s_cc = (
-              tax.subdivision_country.get(ba[2:].upper())
-              or ba[2:].split("-")[0].upper()
-            )
-            if s_cc in r_countries:
-              region_ok = True
-              break
-          elif (
-            ba.startswith("ct/") and tax.city_country.get(ba[3:]) in r_countries
-          ):
+          elif _ba_country(ba, tax) in r_countries:
             region_ok = True
             break
       if not region_ok:
@@ -329,15 +313,11 @@ class BindingHint:
 
     if self.subdivision is not None:
       s_code = self.subdivision
-      sub_ok = False
-      for ba in feed.broadcast_area:
-        if ba == f"s/{s_code}":
-          sub_ok = True
-          break
-        if ba.startswith("ct/") and tax.city_subdivision.get(ba[3:]) == s_code:
-          sub_ok = True
-          break
-      if not sub_ok:
+      if not any(
+        ba == f"s/{s_code}"
+        or (ba.startswith("ct/") and tax.city_subdivision.get(ba[3:]) == s_code)
+        for ba in feed.broadcast_area
+      ):
         return False
 
     return True
@@ -349,30 +329,18 @@ def merge_hints(
   tax: IptvOrgTaxonomy,
 ) -> BindingHint | None:
   """Merge two `BindingHint`s conjunctively, returning None on conflicts."""
-  country = a.country if a.country is not None else b.country
-  if a.country is not None and b.country is not None and a.country != b.country:
-    return None
+  vals: dict[str, Any] = {}
+  for attr in ("country", "region", "subdivision", "lang", "fast"):
+    av, bv = getattr(a, attr), getattr(b, attr)
+    if av is not None and bv is not None and av != bv:
+      return None
+    vals[attr] = av if av is not None else bv
 
-  region = a.region if a.region is not None else b.region
-  if a.region is not None and b.region is not None and a.region != b.region:
-    return None
-
-  subdivision = a.subdivision if a.subdivision is not None else b.subdivision
-  if (
-    a.subdivision is not None
-    and b.subdivision is not None
-    and a.subdivision != b.subdivision
-  ):
-    return None
-
-  lang = a.lang if a.lang is not None else b.lang
-  if a.lang is not None and b.lang is not None and a.lang != b.lang:
-    return None
-
-  fast = a.fast if a.fast is not None else b.fast
-  if a.fast is not None and b.fast is not None and a.fast != b.fast:
-    return None
-
+  country, region, subdivision = (
+    vals["country"],
+    vals["region"],
+    vals["subdivision"],
+  )
   if (
     country
     and region
@@ -384,13 +352,7 @@ def merge_hints(
     if sub_cc and sub_cc != country:
       return None
 
-  return BindingHint(
-    country=country,
-    region=region,
-    subdivision=subdivision,
-    lang=lang,
-    fast=fast,
-  )
+  return BindingHint(**vals)
 
 
 def compile_preference_groups(
@@ -400,15 +362,6 @@ def compile_preference_groups(
   """Compile ordered hint groups into conjunctive tiers."""
   if not groups:
     return (BindingHint(),)
-  if len(groups) == 1:
-    seen_one: set[BindingHint] = set()
-    out_one: list[BindingHint] = []
-    for h in groups[0]:
-      if h not in seen_one:
-        seen_one.add(h)
-        out_one.append(h)
-    return tuple(out_one)
-
   k = len(groups)
   seen: set[BindingHint] = set()
   out: list[BindingHint] = []
@@ -438,30 +391,24 @@ class MatchQuery:
 
   category_name: str
   stream_name: str
-  is_separator: bool
-  dropped: bool
-  rule_id: str | None
-  matched_rules: tuple[str, ...]
-  raw_title: str
-  fallback_titles: tuple[str, ...]
-  preferences: tuple[BindingHint, ...]
-  primary_country: str | None
-  primary_region: str | None
-  primary_has_lang: bool
-  ota_affiliates: bool
-  location_hints: tuple[str, ...]
-  subdivision_hint: str | None
-  timeshift: str | None
-  direction_tags: tuple[str, ...]
-  tech_tags: tuple[str, ...]
+  raw_title: str = ""
+  is_separator: bool = False
+  dropped: bool = False
+  fallback_titles: tuple[str, ...] = ()
+  preferences: tuple[BindingHint, ...] = ()
+  primary_country: str | None = None
+  primary_region: str | None = None
+  primary_has_lang: bool = False
+  ota_affiliates: bool = True
+  location_hints: tuple[str, ...] = ()
+  subdivision_hint: str | None = None
+  direction_tags: tuple[str, ...] = ()
+  tech_tags: tuple[str, ...] = ()
   source_id: str | None = None
   affiliate_channel_id: str | None = None
   callsign_hints: tuple[str, ...] = ()
   default_direction: str | None = None
   callsign_fallbacks: tuple[str, ...] = ()
-
-
-ParsedStream = MatchQuery
 
 
 @dataclass(frozen=True, slots=True)
@@ -473,10 +420,6 @@ class MatchResult:
   feed_id: str | None = None
   band: str | None = None
   step: str | None = None
-  tier_index: int | None = None
-  is_closed: bool = False
-  candidate_channel_id: str | None = None
-  detail: str = ""
 
 
 class ChannelStatusGroup(str, enum.Enum):
@@ -500,15 +443,9 @@ class RuleDiagnostic:
   message: str = ""
 
   def to_dict(self) -> dict[str, Any]:
-    return {
-      "source": self.source,
-      "rule_id": self.rule_id,
-      "kind": self.kind,
-      "count": self.count,
-      "limit": self.limit,
-      "sample_matches": list(self.sample_matches),
-      "message": self.message,
-    }
+    out = asdict(self)
+    out["sample_matches"] = list(self.sample_matches)
+    return out
 
   @classmethod
   def from_dict(cls, raw: dict[str, Any]) -> RuleDiagnostic:

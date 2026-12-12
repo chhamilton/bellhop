@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from bellhop.common.file_utils import write_private_text
+from bellhop.common.file_utils import read_json_mapping, write_private_json
 from bellhop.pipeline.lineup_loader import RawSdLineup
+from bellhop.pipeline.matching._rules import iter_progress
 from bellhop.pipeline.matching.engine import ThreeBandMatcher
 from bellhop.pipeline.matching.languages import compute_languages_digest
 from bellhop.pipeline.matching.lineup_importer import (
@@ -20,6 +21,7 @@ from bellhop.pipeline.matching.lineup_importer import (
 )
 from bellhop.pipeline.matching.models import (
   MATCHER_ALGO_VERSION,
+  MatchResult,
   RuleDiagnostic,
   SideDiagnostics,
 )
@@ -28,10 +30,7 @@ from bellhop.pipeline.matching.preprocessor import (
   PlaylistPreprocessor,
   build_default_preprocessor,
 )
-from bellhop.pipeline.models import (
-  PipelineProgressCallback,
-  PipelineProgressEvent,
-)
+from bellhop.pipeline.models import PipelineProgressCallback
 from bellhop.xtream.client import XtreamStream
 
 SIDE_CACHE_SCHEMA_VERSION = 1
@@ -126,16 +125,7 @@ class SideACacheEntry:
   callsign: str | None = None
 
   def to_dict(self) -> dict[str, Any]:
-    return {
-      "station_id": self.station_id,
-      "status": self.status,
-      "channel_id": self.channel_id,
-      "feed_id": self.feed_id,
-      "band": self.band,
-      "step": self.step,
-      "name": self.name,
-      "callsign": self.callsign,
-    }
+    return asdict(self)
 
   @classmethod
   def from_dict(cls, raw: Mapping[str, Any]) -> SideACacheEntry:
@@ -226,17 +216,9 @@ class SideBCacheEntry:
     return (self.category_name, self.stream_name)
 
   def to_dict(self) -> dict[str, Any]:
-    return {
-      "category_name": self.category_name,
-      "stream_name": self.stream_name,
-      "status": self.status,
-      "channel_id": self.channel_id,
-      "feed_id": self.feed_id,
-      "band": self.band,
-      "step": self.step,
-      "raw_title": self.raw_title,
-      "tech_tags": list(self.tech_tags),
-    }
+    out = asdict(self)
+    out["tech_tags"] = list(self.tech_tags)
+    return out
 
   @classmethod
   def from_dict(cls, raw: Mapping[str, Any]) -> SideBCacheEntry:
@@ -314,46 +296,34 @@ class SideBCacheDocument:
 
 def load_side_a_cache(path: Path) -> SideACacheDocument | None:
   """Load `match_lineup_cache.json` if present and valid."""
-  if not path.is_file():
-    return None
-  try:
-    raw = json.loads(path.read_text(encoding="utf-8"))
-  except (OSError, ValueError):
-    return None
-  if not isinstance(raw, Mapping):
-    return None
-  if int(raw.get("schema_version") or 0) != SIDE_CACHE_SCHEMA_VERSION:
+  raw = read_json_mapping(path)
+  if (
+    raw is None
+    or int(raw.get("schema_version") or 0) != SIDE_CACHE_SCHEMA_VERSION
+  ):
     return None
   return SideACacheDocument.from_dict(raw)
 
 
 def save_side_a_cache(doc: SideACacheDocument, path: Path) -> None:
   """Persist `SideACacheDocument` atomically with owner-only permissions."""
-  write_private_text(
-    path, json.dumps(doc.to_dict(), indent=2, ensure_ascii=False)
-  )
+  write_private_json(path, doc.to_dict())
 
 
 def load_side_b_cache(path: Path) -> SideBCacheDocument | None:
   """Load `match_provider_cache.json` if present and valid."""
-  if not path.is_file():
-    return None
-  try:
-    raw = json.loads(path.read_text(encoding="utf-8"))
-  except (OSError, ValueError):
-    return None
-  if not isinstance(raw, Mapping):
-    return None
-  if int(raw.get("schema_version") or 0) != SIDE_CACHE_SCHEMA_VERSION:
+  raw = read_json_mapping(path)
+  if (
+    raw is None
+    or int(raw.get("schema_version") or 0) != SIDE_CACHE_SCHEMA_VERSION
+  ):
     return None
   return SideBCacheDocument.from_dict(raw)
 
 
 def save_side_b_cache(doc: SideBCacheDocument, path: Path) -> None:
   """Persist `SideBCacheDocument` atomically with owner-only permissions."""
-  write_private_text(
-    path, json.dumps(doc.to_dict(), indent=2, ensure_ascii=False)
-  )
+  write_private_json(path, doc.to_dict())
 
 
 def compute_side_a_fingerprint(
@@ -402,33 +372,20 @@ def compute_side_b_fingerprint(
   )
 
 
-def _merge_sd_overrides(
-  paths: Sequence[Path],
+def _resolve_entry_match(
   matcher: ThreeBandMatcher,
-) -> PlaylistOverrides | None:
-  if not paths:
-    return None
-  if len(paths) == 1:
-    return PlaylistOverrides.from_file(
-      paths[0], matcher.channels, matcher.feeds_by_key
-    )
-  import yaml
-
-  merged_rules: list[dict[str, Any]] = []
-  for p in paths:
-    # Validate single file headers/entries cleanly before merging rules.
-    PlaylistOverrides.from_file(p, matcher.channels, matcher.feeds_by_key)
-    raw_doc = yaml.safe_load(p.read_text(encoding="utf-8"))
-    if isinstance(raw_doc, dict):
-      rules_list = raw_doc.get("overrides", [])
-      if isinstance(rules_list, list):
-        merged_rules.extend(rules_list)
-  return PlaylistOverrides.from_rules(
-    merged_rules,
-    matcher.channels,
-    matcher.feeds_by_key,
-    playlist="schedules_direct",
-  )
+  res: MatchResult,
+  *,
+  dropped: bool,
+) -> tuple[str, str | None, str | None]:
+  if res.status == "matched" and res.channel_id:
+    cid = matcher.resolve_canonical(res.channel_id)
+    ch_obj = matcher.channels.get(cid)
+    if ch_obj is None or ch_obj.closed is not None:
+      return ("unmatched", None, None)
+    return ("matched", cid, res.feed_id)
+  status = "dropped" if (dropped and res.band != "Override") else res.status
+  return (status, None, None)
 
 
 def run_side_a_cached(
@@ -460,27 +417,22 @@ def run_side_a_cached(
     if cached is not None and cached.fingerprint == fingerprint:
       return cached, False
 
-  sd_overrides = _merge_sd_overrides(ordered_ov_paths, matcher)
+  sd_overrides = PlaylistOverrides.from_files(
+    ordered_ov_paths, matcher.channels, matcher.feeds_by_key
+  )
   if sd_overrides is not None:
     sd_overrides.reset_diagnostics()
 
   importers: dict[tuple[str, str | None], SdLineupImporter] = {}
   entries: dict[str, SideACacheEntry] = {}
-  total = len(unique_stations)
-
-  if on_progress is not None and total > 0:
-    on_progress(
-      PipelineProgressEvent(
-        stage="match",
-        message="Matching SD lineups (Side A)",
-        completed=0,
-        total=total,
-        detail=f"{total:,} unique stations",
-      )
-    )
-
-  step = max(1, min(50, total // 20)) if total else 1
-  for idx, (lu_id, def_dir, st) in enumerate(unique_stations, start=1):
+  for _idx, (lu_id, def_dir, st) in iter_progress(
+    unique_stations,
+    stage="match",
+    message="Matching SD lineups (Side A)",
+    unit="stations",
+    cap=50,
+    on_progress=on_progress,
+  ):
     imp_key = (lu_id, def_dir)
     importer = importers.get(imp_key)
     if importer is None:
@@ -494,54 +446,17 @@ def run_side_a_cached(
     cs = str(st.get("callsign") or "").strip() or None
     query = importer.parse(st)
     res = matcher.match(query, overrides=sd_overrides)
-
-    if res.status == "matched" and res.channel_id:
-      cid = matcher.resolve_canonical(res.channel_id)
-      ch_obj = matcher.channels.get(cid)
-      if ch_obj is None or ch_obj.closed is not None:
-        entries[sid] = SideACacheEntry(
-          station_id=sid,
-          status="unmatched",
-          band=res.band,
-          step=res.step,
-          name=name,
-          callsign=cs,
-        )
-      else:
-        entries[sid] = SideACacheEntry(
-          station_id=sid,
-          status="matched",
-          channel_id=cid,
-          feed_id=res.feed_id,
-          band=res.band,
-          step=res.step,
-          name=name,
-          callsign=cs,
-        )
-    else:
-      status = (
-        "dropped" if (query.dropped and res.band != "Override") else res.status
-      )
-      entries[sid] = SideACacheEntry(
-        station_id=sid,
-        status=status,
-        band=res.band,
-        step=res.step,
-        name=name,
-        callsign=cs,
-      )
-
-    if on_progress is not None and (idx % step == 0 or idx == total):
-      on_progress(
-        PipelineProgressEvent(
-          stage="match",
-          message="Matching SD lineups (Side A)",
-          completed=idx,
-          total=total,
-          detail=f"{idx}/{total} stations",
-          finished=(idx >= total),
-        )
-      )
+    status, cid, fid = _resolve_entry_match(matcher, res, dropped=query.dropped)
+    entries[sid] = SideACacheEntry(
+      station_id=sid,
+      status=status,
+      channel_id=cid,
+      feed_id=fid,
+      band=res.band,
+      step=res.step,
+      name=name,
+      callsign=cs,
+    )
 
   diag = (
     sd_overrides.build_diagnostics("sd_overrides", is_sd=True)
@@ -615,73 +530,31 @@ def run_side_b_cached(
     prov_overrides.reset_diagnostics()
 
   entries: dict[tuple[str, str], SideBCacheEntry] = {}
-  total = len(unique_pairs)
-  if on_progress is not None and total > 0:
-    on_progress(
-      PipelineProgressEvent(
-        stage="match",
-        message="Matching provider catalog (Side B)",
-        completed=0,
-        total=total,
-        detail=f"{total:,} unique titles",
-      )
-    )
-
-  step = max(1, min(200, total // 20)) if total else 1
-  for idx, (cat_name, stream_name) in enumerate(unique_pairs, start=1):
+  for _idx, (cat_name, stream_name) in iter_progress(
+    unique_pairs,
+    stage="match",
+    message="Matching provider catalog (Side B)",
+    unit="titles",
+    cap=200,
+    comma_idx=True,
+    on_progress=on_progress,
+  ):
     parsed = prep.parse(cat_name, stream_name)
     res = matcher.match(parsed, overrides=prov_overrides)
-
-    if res.status == "matched" and res.channel_id:
-      cid = matcher.resolve_canonical(res.channel_id)
-      ch_obj = matcher.channels.get(cid)
-      if ch_obj is None or ch_obj.closed is not None:
-        entries[(cat_name, stream_name)] = SideBCacheEntry(
-          category_name=cat_name,
-          stream_name=stream_name,
-          status="unmatched",
-          band=res.band,
-          step=res.step,
-          raw_title=parsed.raw_title,
-          tech_tags=parsed.tech_tags,
-        )
-      else:
-        entries[(cat_name, stream_name)] = SideBCacheEntry(
-          category_name=cat_name,
-          stream_name=stream_name,
-          status="matched",
-          channel_id=cid,
-          feed_id=res.feed_id,
-          band=res.band,
-          step=res.step,
-          raw_title=parsed.raw_title,
-          tech_tags=parsed.tech_tags,
-        )
-    else:
-      status = (
-        "dropped" if (parsed.dropped and res.band != "Override") else res.status
-      )
-      entries[(cat_name, stream_name)] = SideBCacheEntry(
-        category_name=cat_name,
-        stream_name=stream_name,
-        status=status,
-        band=res.band,
-        step=res.step,
-        raw_title=parsed.raw_title,
-        tech_tags=parsed.tech_tags,
-      )
-
-    if on_progress is not None and (idx % step == 0 or idx == total):
-      on_progress(
-        PipelineProgressEvent(
-          stage="match",
-          message="Matching provider catalog (Side B)",
-          completed=idx,
-          total=total,
-          detail=f"{idx:,}/{total:,} titles",
-          finished=(idx >= total),
-        )
-      )
+    status, cid, fid = _resolve_entry_match(
+      matcher, res, dropped=parsed.dropped
+    )
+    entries[(cat_name, stream_name)] = SideBCacheEntry(
+      category_name=cat_name,
+      stream_name=stream_name,
+      status=status,
+      channel_id=cid,
+      feed_id=fid,
+      band=res.band,
+      step=res.step,
+      raw_title=parsed.raw_title,
+      tech_tags=parsed.tech_tags,
+    )
 
   prep_diag = (
     prep.build_diagnostics("preprocess")

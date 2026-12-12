@@ -1,15 +1,16 @@
-# Provider Wire Formats & Matcher Scoring Reference
+# Provider Wire Formats & Two-Sided Matcher Reference
 
-## 1. `ChannelMatcher` Scoring Summary (`src/bellhop/pipeline/matcher.py` & `matcher_vocab.py`)
-- **Hard disqualifiers:** Category banners, `24/7`, `PPV`, `VOD`, `catchup`, `18+`/`XXX`, `audio only` (note: `Adult Swim` and `Radio-Canada` are explicitly whitelisted), generic Gracenote/provider barker/origination placeholders (`EPG Local Origination`, `Local Origination`, `Local Programming`, `PPV Barker`, `Barker Channel`, `VOD Entry Point`, `Time Shifting Information`, `On Demand`/`Sur Demande`, numeric `DITV`/`DTV`/`DT`/`DIRECTV` slots, infomercial barkers like `As Seen on TV`/`Hottest Products`), per-channel `exclude` phrases, identity baseline `< 40.0`, or total score `< 45.0`.
-- **Additive signals:**
-  - Manual pin (`pinned_streams`): `1000.0`
-  - Exact core alias match: `+65.0` to `+69.0` (`+60.0` phrase match with benign qualifiers; `-15.0` per unrequested spin-off modifier like `2`, `Plus`, `Sci-Fi`, `West`, `Toronto`; `-15.0` `legacy_alias` penalty on rebranded secondary aliases such as `MSNBC` -> `MS NOW` or `HBO2` -> `HBO Hits`, plus hysteresis bypass via `escaping_legacy_alias` when upgrading to current branding)
-  - Plausible native EPG (`_is_plausible_native_epg` with `_epg_tld_matches_target` for `.ca`/`.fr`/`.uk`): `+32.0` (exact `tvg_id`/callsign), `+22.0` (verified name/callsign match), or `+12.0` (`native_epg_legacy` / `native_epg_lang_conflict`)
-  - Callsign token (`CBFT`, `CFCF`, `WVNY`): `+18.0` (`+56.0` when `allow_callsign_only` holds, gated so OTA `.2`/`.3` diginets cannot claim primary network feeds via shared parent callsign)
-  - Regional & language alignment: local/OTA metro match `+24`, cross-metro wrong-feed penalty `-45` (when `not has_direct_callsign`), national unexpected-metro `-12`; sub-region `+16` (`qc` gated on FR or explicit QC alias), Canada `+12` (`+6` secondary), US `+12` (`+5` secondary), UK `+8`; TZ East `+5` / unrequested West `-22` (or West `+8` / East `-12` when West requested); timeshift `+1/+2/+3` `-18`; prefixes Foreign `-45`, UK `-40`, France `-40`, US-for-CA-only `-18`, CA-for-US-only `-18`; language hints EN `+6`, FR `+6`, ES `+8`, explicit EN/FR conflict `-26`
-  - Quality tier: `4K` `+15`, `FHD/1080p` `+14`, `HD` `+10` (category HD `+5.5`), `RAW` `+9` (`hd` tier), `60fps`/`59fps` `+3` (category `+2`), `HEVC` `+2`, `SD` `-8`, `(BK)/Backup` `-10`, FAST platform prefix (`Pluto`, `Plex`, `Roku`, `Tubi`, etc.) `-6`
-- **Multi-lineup 2-stage consensus (`_match_multi_lineup_consensus`):** Matches each lineup independently in Stage 1 (`ChannelMatcher.with_pins`, per-lineup regions and sibling exclusions) and merges per `channel_id` in Stage 2 with `+4.0 * (lineups - 1)` consensus bonus and `+2.5` prior-validated bonus (omitted on `is_rebrand` incumbents); `cid_invalid` (`audio_language_mismatch`) streams are sorted behind compatible candidates rather than dropped so working streams survive as last-resort fallbacks.
+## 1. Two-Sided Three-Band Matcher (`src/bellhop/pipeline/matching/` & `MATCHER.md`)
+- **Side A (`SdLineupImporter`, `lineup_importer.py` -> `state/match_lineup_cache.json`):** Normalizes Schedules Direct station dicts (`stationID`, `callsign`, `name`, `affiliate`, `broadcastLanguage`, `bcastFlag`, `logo`, `lineup_types`) into `MatchQuery` objects, stripping non-linear/boilerplate titles (Barker/PPV/VOD/Local Origination) and inferring North American metro/Pacific location hints and override matching (`schedules_direct.overrides_file`).
+- **Side B (`PlaylistPreprocessor`, `preprocessor.py` + `overrides.py` -> `state/match_provider_cache.json`):** Evaluates top-down YAML directives (built-in default rules or `upstream_xtream.preprocess_file`) across unique `(category, title)` pairs, stripping separators, extracting tech tags, location hints, direction tags, and priority-ordered `BindingHint` preferences (`country`, `region`, `subdivision`, `lang`, `fast`), plus Band 0 provider overrides (`upstream_xtream.overrides_file`).
+- **Three-Band Engine (`ThreeBandMatcher`, `engine.py`):**
+  - **Band 0:** Manual canonical `channel: "Channel.cc"` / `"Channel.cc@Feed"` or `drop: true` overrides.
+  - **Band 1:** Exact lookup across `exact_norm`, `folded_norm`, and `compact_norm` indices of `iptv-org` channel/feed names, `alt_names`, and callsigns, using external per-language article/media-noun strip profiles (`src/bellhop/data/languages/*.yaml`).
+  - **Band 2:** Conservative fallback recovery when Band 1 returns no match.
+  - **Band 3:** Conjunctive `BindingHint` tier evaluation (`BindingHint.matches_feed`), feed direction/timezone alignment, FAST channel demotion, and `is_main` preference.
+- **Post-Side-A Projection & Join (`two_sided.py`, `mapping_state.py`):**
+  - Projects dials per lineup (collapsing same-dial/offset SD+HD twins when `collapse_sd_dupes: true`), assigns 2D dial categories (`dial_grouping.py`), joins Side A & Side B on `(channel_id, feed_id)` (with `channel_id` fallback), ranks candidate streams by feed match + resolution (`4K` > `FHD` > `HD` > `RAW` > `SD`) + FPS/HEVC + verified `state/stream_probes.json` status, and applies `pinned_streams`.
+  - Rule diagnostics (`zero_hit` and `over_match` against `max_matches`, defaulting to `1` on `channel:` overrides) fail fast when `strict: true`.
 
 ## 2. Schedules Direct / Gracenote SD-JSON Wire Format (`src/bellhop/epg/sd_client.py` & `src/bellhop/pipeline/providers/schedules_direct.py`)
 Base URL: `https://json.schedulesdirect.org/20141201`

@@ -11,7 +11,6 @@ from aiohttp import web
 
 from bellhop.common.text_utils import (
   callsign_stem,
-  dedupe_casefold,
   strip_accents,
   strip_xml_illegal_chars,
 )
@@ -145,7 +144,6 @@ async def test_schedules_direct_provider_discovery_pairing_and_matching(
       state=StateConfig(state_dir=Path("state")),
     )
     res1 = await retrieve_raw_lineup(cfg, provider=sd)
-    assert res1.backend == "schedules_direct"
     assert not res1.from_cache
     assert res1.raw_lineup.provider == "Bell Fibe TV - Montreal (Digital)"
 
@@ -350,7 +348,6 @@ async def test_schedules_direct_provider_auth_reauth_auto_add_and_retrieval(
     #    (`PUT /lineups/CAN-0000002-X`), and pairs 108 + 1108
     res = await retrieve_raw_lineup(cfg, provider=sd)
     assert state["token_calls"] == 1
-    assert res.backend == "schedules_direct"
     assert state["added_lineup"] is True
     matcher = ThreeBandMatcher.from_store(
       IptvOrgStore(make_mini_iptv_org_dir(tmp_path / "iptv_sd2"))
@@ -773,7 +770,6 @@ def test_text_utils_and_closed_rebrand_safety_guards() -> None:
   assert callsign_stem("CBFT-HD") == "CBFT"
   assert strip_xml_illegal_chars("") == ""
   assert strip_accents("ꜰɪꜱʏ ᴿᴬᵂ") == "fisy RAW"
-  assert dedupe_casefold([" RDS ", "rds", "", "RDS  2"]) == ["RDS", "RDS 2"]
 
   # Closed short-name channel (`Star.ca -> EEntertainment.ca`) resolves
   # canonical ID directly, without spuriously binding `"Star"` / `"STARBL"`

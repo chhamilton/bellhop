@@ -91,6 +91,32 @@ export const createPlayerController = (deps) => {
         elUnmuteBtn.hidden = true;
         elClickPlayBox.hidden = true;
     };
+    const isFullscreenActive = () => {
+        const webkitDoc = document;
+        return Boolean(document.fullscreenElement ||
+            webkitDoc.webkitFullscreenElement ||
+            elVideo.webkitDisplayingFullscreen);
+    };
+    const exitActiveFullscreen = async () => {
+        const webkitDoc = document;
+        try {
+            if (document.fullscreenElement &&
+                typeof document.exitFullscreen === "function") {
+                await document.exitFullscreen();
+            }
+            else if (webkitDoc.webkitFullscreenElement &&
+                typeof webkitDoc.webkitExitFullscreen === "function") {
+                await webkitDoc.webkitExitFullscreen();
+            }
+            else if (elVideo.webkitDisplayingFullscreen &&
+                typeof elVideo.webkitExitFullscreen === "function") {
+                elVideo.webkitExitFullscreen();
+            }
+        }
+        catch {
+            // Ignore fullscreen exit errors.
+        }
+    };
     const setPlayerStatus = (status, message = "") => {
         elPlayerLivePill.classList.remove("is-live", "is-error");
         if (status === "connecting") {
@@ -116,6 +142,9 @@ export const createPlayerController = (deps) => {
             elErrorText.textContent =
                 message || "Unable to play stream in current mode.";
             elErrorBox.hidden = false;
+            if (isFullscreenActive()) {
+                void exitActiveFullscreen();
+            }
         }
     };
     const populateOverlayEpg = async (ch) => {
@@ -427,13 +456,8 @@ export const createPlayerController = (deps) => {
         startPlayback(ch, { preferMuted: fromDeepLink });
     };
     const closeOverlay = async ({ updateUrl = true, replaceUrl = false, } = {}) => {
-        if (document.fullscreenElement) {
-            try {
-                await document.exitFullscreen();
-            }
-            catch {
-                // Ignore fullscreen exit errors.
-            }
+        if (isFullscreenActive()) {
+            await exitActiveFullscreen();
         }
         state.activeChannel = null;
         elOverlay.hidden = true;
@@ -449,15 +473,25 @@ export const createPlayerController = (deps) => {
         restoreFocus(toRestore);
     };
     const toggleFullscreen = async () => {
+        const webkitStage = elPlayerStage;
         try {
-            if (document.fullscreenElement) {
-                await document.exitFullscreen();
+            if (isFullscreenActive()) {
+                await exitActiveFullscreen();
             }
-            else if (elPlayerStage.requestFullscreen) {
+            else if (typeof elVideo.requestFullscreen === "function") {
+                await elVideo.requestFullscreen();
+            }
+            else if (typeof elVideo.webkitRequestFullscreen === "function") {
+                await elVideo.webkitRequestFullscreen();
+            }
+            else if (typeof elVideo.webkitEnterFullscreen === "function") {
+                elVideo.webkitEnterFullscreen();
+            }
+            else if (typeof elPlayerStage.requestFullscreen === "function") {
                 await elPlayerStage.requestFullscreen();
             }
-            else if (elVideo.webkitEnterFullscreen) {
-                elVideo.webkitEnterFullscreen();
+            else if (typeof webkitStage.webkitRequestFullscreen === "function") {
+                await webkitStage.webkitRequestFullscreen();
             }
         }
         catch {
@@ -510,7 +544,15 @@ export const createPlayerController = (deps) => {
     });
     requireEl("prev-ch-btn").addEventListener("click", () => stepChannel(-1));
     requireEl("next-ch-btn").addEventListener("click", () => stepChannel(1));
-    requireEl("pip-btn").addEventListener("click", async () => {
+    const pipBtn = requireEl("pip-btn");
+    const pipUnsupported = ("pictureInPictureEnabled" in document &&
+        !document.pictureInPictureEnabled) ||
+        (typeof HTMLVideoElement !== "undefined" &&
+            typeof elVideo.requestPictureInPicture !== "function");
+    if (pipUnsupported) {
+        pipBtn.hidden = true;
+    }
+    pipBtn.addEventListener("click", async () => {
         try {
             if (document.pictureInPictureElement) {
                 await document.exitPictureInPicture();

@@ -1,14 +1,10 @@
-"""Abstract interface for Schedules Direct lineup backends."""
+"""Abstract interface for Schedules Direct lineup providers."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
 
 from bellhop.pipeline.lineup_loader import RawSdLineup
-
-if TYPE_CHECKING:
-  from bellhop.pipeline.models import PipelineProgressCallback
 
 
 class LineupBackendError(RuntimeError):
@@ -16,9 +12,7 @@ class LineupBackendError(RuntimeError):
 
 
 class LineupProvider(ABC):
-  """Interface implemented by Schedules Direct lineup backends."""
-
-  backend_name: str = "schedules_direct"
+  """Interface implemented by Schedules Direct lineup providers."""
 
   @abstractmethod
   async def fetch_raw_lineup(
@@ -26,6 +20,5 @@ class LineupProvider(ABC):
     lineup_id: str,
     *,
     postal_code: str = "",
-    on_progress: PipelineProgressCallback | None = None,
   ) -> RawSdLineup:
     """Retrieve the full raw lineup payload for `lineup_id`."""

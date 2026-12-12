@@ -79,6 +79,7 @@ class FakeXtreamServer:
   categories: list[dict[str, Any]] = field(default_factory=list)
   streams: list[FakeStreamDef] = field(default_factory=list)
   programs: list[FakeProgram] = field(default_factory=list)
+  static_files: dict[str, tuple[bytes, str]] = field(default_factory=dict)
   gzip_xmltv: bool = False
   ts_chunk_interval_sec: float = 0.02
   ts_chunks_per_stream: int | None = (
@@ -250,6 +251,18 @@ class FakeXtreamServer:
     query: dict[str, list[str]],
     writer: asyncio.StreamWriter,
   ) -> None:
+    static_hit = self.static_files.get(path)
+    if static_hit is not None:
+      body, ctype = static_hit
+      await self._send_raw(
+        writer,
+        200,
+        "OK",
+        b"" if method == "HEAD" else body,
+        ctype,
+      )
+      return
+
     if path == "/player_api.php":
       await self._handle_player_api(query, writer)
       return

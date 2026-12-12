@@ -571,7 +571,7 @@ def test_exported_group_dial_ranges_reflect_surviving_validated_channels(
   from bellhop.pipeline.xtream_exporter import build_xtream_export_bundle
 
   lineup = CableLineup(
-    lineup_id="TVG-9100000001",
+    lineup_id="CAN-0000001-X",
     provider="Bell Fibe TV",
     market="Montréal, QC",
     postal_prefix="H3B",

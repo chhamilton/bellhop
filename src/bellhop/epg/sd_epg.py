@@ -200,11 +200,7 @@ class SchedulesDirectEpgClient:
     ]
     for raw in candidates:
       cleaned = clean_sd_lineup_id(raw)
-      if (
-        cleaned
-        and not cleaned.endswith("BELLFIBE-MTL-X")
-        and cleaned not in seen
-      ):
+      if cleaned and cleaned not in seen:
         seen.add(cleaned)
         ordered.append(cleaned)
     return ordered
@@ -259,8 +255,6 @@ class SchedulesDirectEpgClient:
         lname = str(lu.get("name") or "")
         cand_tokens = _tokens(f"{lname} {loc}")
         score = len(prov_tokens & cand_tokens) * 10
-        if "fibe" in lname.lower() and "fibe" in first_snap.provider.lower():
-          score += 25
         if score > best_score:
           best_score = score
           best_lid = lid

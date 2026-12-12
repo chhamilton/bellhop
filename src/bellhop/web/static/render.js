@@ -60,12 +60,39 @@ export const readTimelineStickyColWidthPx = () => {
         return TIMELINE_STICKY_COL_DEFAULT_PX;
     }
 };
-export const renderLogoHtml = (ch) => {
+export const currentUiTheme = () => {
+    if (typeof document !== "undefined" &&
+        document.documentElement?.dataset["theme"] === "light") {
+        return "light";
+    }
+    if (typeof window !== "undefined" &&
+        window.BellhopSettings?.getTheme?.() === "light") {
+        return "light";
+    }
+    return "dark";
+};
+export const resolveChannelLogo = (ch, theme = currentUiTheme()) => theme === "light" ? ch.logo_light || ch.logo : ch.logo || ch.logo_light;
+export const syncRenderedLogoThemes = (root, theme) => {
+    root
+        .querySelectorAll("img[data-logo-dark]")
+        .forEach((img) => {
+        const next = theme === "light"
+            ? img.dataset["logoLight"] || img.dataset["logoDark"] || ""
+            : img.dataset["logoDark"] || img.dataset["logoLight"] || "";
+        if (next && img.getAttribute("src") !== next) {
+            img.setAttribute("src", next);
+        }
+    });
+};
+export const renderLogoHtml = (ch, theme = currentUiTheme()) => {
     const fallback = escapeHtml(makeInitials(ch.callsign || ch.name));
-    if (!ch.logo) {
+    const darkLogo = ch.logo || ch.logo_light || "";
+    const lightLogo = ch.logo_light || ch.logo || "";
+    const src = resolveChannelLogo({ logo: darkLogo, logo_light: lightLogo }, theme);
+    if (!src) {
         return `<span class="logo-fallback">${fallback}</span>`;
     }
-    return `<img src="${escapeHtml(ch.logo)}" alt="${escapeHtml(ch.name)}" loading="lazy" data-logo-fallback="${fallback}" />`;
+    return `<img src="${escapeHtml(src)}" alt="${escapeHtml(ch.name)}" loading="lazy" data-logo-dark="${escapeHtml(darkLogo)}" data-logo-light="${escapeHtml(lightLogo)}" data-logo-fallback="${fallback}" />`;
 };
 export const renderCategoriesHtml = (summaries) => summaries
     .map((item) => `
@@ -75,7 +102,7 @@ export const renderCategoriesHtml = (summaries) => summaries
       </button>
     `)
     .join("");
-export const renderCardHtml = (ch, timezone) => {
+export const renderCardHtml = (ch, timezone, theme = currentUiTheme()) => {
     const qTier = ch.quality_tier && ch.quality_tier !== "unknown"
         ? ch.quality_tier.toUpperCase()
         : "";
@@ -113,7 +140,7 @@ export const renderCardHtml = (ch, timezone) => {
     return `
     <article class="channel-card" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="Watch ${escapeHtml(ch.name)}">
       <div class="card-top">
-        <div class="logo-tile">${renderLogoHtml(ch)}</div>
+        <div class="logo-tile">${renderLogoHtml(ch, theme)}</div>
         <div class="card-ident">
           <div class="card-title-row">
             <span class="chno-pill">${escapeHtml(formatChannelNumber(ch))}</span>
@@ -128,11 +155,11 @@ export const renderCardHtml = (ch, timezone) => {
     </article>
   `;
 };
-export const renderCardsSectionsHtml = (groups, timezone) => {
+export const renderCardsSectionsHtml = (groups, timezone, theme = currentUiTheme()) => {
     let html = "";
     for (const grp of groups) {
         const cardsHtml = grp.channels
-            .map((ch) => renderCardHtml(ch, timezone))
+            .map((ch) => renderCardHtml(ch, timezone, theme))
             .join("");
         html += `
       <div class="category-section">
@@ -147,7 +174,7 @@ export const renderCardsSectionsHtml = (groups, timezone) => {
     return html;
 };
 export const renderTimelineViewDom = (opts) => {
-    const { elTimelineView, elTimelineHeader, elTimelineBody, groups, timezone, timelineOffsetSec, nowSec, } = opts;
+    const { elTimelineView, elTimelineHeader, elTimelineBody, groups, timezone, timelineOffsetSec, nowSec, theme = currentUiTheme(), } = opts;
     const prevScrollLeft = elTimelineView.scrollLeft;
     const prevScrollTop = elTimelineView.scrollTop;
     const stickyWidthPx = readTimelineStickyColWidthPx();
@@ -224,7 +251,7 @@ export const renderTimelineViewDom = (opts) => {
         <div class="tl-row">
           <div class="tl-ch-cell" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="Watch ${escapeHtml(ch.name)} (channel ${escapeHtml(chLabel)})" title="${escapeHtml(`${chLabel} ${ch.name}`)}">
             <span class="tl-ch-num">${escapeHtml(chLabel)}</span>
-            <div class="tl-logo">${renderLogoHtml(ch)}</div>
+            <div class="tl-logo">${renderLogoHtml(ch, theme)}</div>
             <div class="tl-ch-meta">
               <div class="tl-ch-name">${escapeHtml(ch.name)}</div>
               <div class="tl-ch-sub">${subLabel}</div>

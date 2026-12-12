@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import os
 import secrets
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 PRIVATE_FILE_MODE = 0o600
 PRIVATE_DIR_MODE = 0o700
@@ -59,15 +63,19 @@ def chmod_private_file(path: Path) -> None:
       os.chmod(path, PRIVATE_FILE_MODE)
 
 
-def write_private_bytes(path: Path, data: bytes) -> None:
-  """Atomically write `data` to `path` with strict `0o600` owner permissions.
+def stage_private_bytes(path: Path, data: bytes) -> Path:
+  """Write `data` into an owner-only sibling staging file for atomic replace.
 
-  Creates the temporary sibling file with mode `0o600` at `os.open()` time so
-  sensitive bytes are never readable by group or world users.
+  Creates a sibling temporary file with mode `0o600` at `os.open()` time so
+  sensitive bytes are never readable by group or world users. The caller must
+  either pass the returned path to `os.replace(tmp_path, path)` or unlink it.
 
   Args:
-    path: Destination file path.
-    data: Raw byte content to write.
+    path: Intended destination file path.
+    data: Raw byte content to stage.
+
+  Returns:
+    Path to the staged temporary file ready for `os.replace`.
 
   Raises:
     OSError: If `path` is a symlink or cannot be written safely.
@@ -83,6 +91,56 @@ def write_private_bytes(path: Path, data: bytes) -> None:
       fh.write(data)
     with contextlib.suppress(OSError):
       os.chmod(tmp_path, PRIVATE_FILE_MODE)
+    return tmp_path
+  except BaseException:
+    with contextlib.suppress(OSError):
+      tmp_path.unlink(missing_ok=True)
+    raise
+
+
+def _encode_json_bytes(
+  payload: object,
+  *,
+  indent: int = 2,
+  trailing_newline: bool = False,
+) -> bytes:
+  text = json.dumps(payload, indent=indent, ensure_ascii=False)
+  if trailing_newline:
+    text += "\n"
+  return text.encode("utf-8")
+
+
+def stage_private_json(
+  path: Path,
+  payload: object,
+  *,
+  indent: int = 2,
+  trailing_newline: bool = False,
+) -> Path:
+  """Serialize JSON into an owner-only temp file for atomic replace."""
+  return stage_private_bytes(
+    path,
+    _encode_json_bytes(
+      payload, indent=indent, trailing_newline=trailing_newline
+    ),
+  )
+
+
+def write_private_bytes(path: Path, data: bytes) -> None:
+  """Atomically write `data` to `path` with strict `0o600` owner permissions.
+
+  Creates the temporary sibling file with mode `0o600` at `os.open()` time so
+  sensitive bytes are never readable by group or world users.
+
+  Args:
+    path: Destination file path.
+    data: Raw byte content to write.
+
+  Raises:
+    OSError: If `path` is a symlink or cannot be written safely.
+  """
+  tmp_path = stage_private_bytes(path, data)
+  try:
     os.replace(tmp_path, path)
   except BaseException:
     with contextlib.suppress(OSError):
@@ -101,3 +159,50 @@ def write_private_text(
     encoding: Text encoding (defaults to UTF-8).
   """
   write_private_bytes(path, content.encode(encoding))
+
+
+def write_private_json(
+  path: Path,
+  payload: object,
+  *,
+  indent: int = 2,
+  trailing_newline: bool = False,
+) -> None:
+  """Atomically serialize JSON to `path` with strict `0o600` permissions."""
+  write_private_bytes(
+    path,
+    _encode_json_bytes(
+      payload, indent=indent, trailing_newline=trailing_newline
+    ),
+  )
+
+
+def read_json_mapping(path: Path) -> Mapping[str, Any] | None:
+  """Read a JSON object from `path`, returning None when missing or invalid."""
+  if not path.is_file():
+    return None
+  try:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+  except (OSError, json.JSONDecodeError):
+    return None
+  return raw if isinstance(raw, Mapping) else None
+
+
+def hash_files_sha256(
+  paths: Sequence[Path],
+  *,
+  include_names: bool = False,
+  missing_digest: str = "none",
+) -> str:
+  """Return a 24-hex SHA-256 digest over readable file contents in order."""
+  existing = [p for p in paths if p.is_file()]
+  if not existing:
+    return missing_digest
+  h = hashlib.sha256()
+  for p in existing:
+    if include_names:
+      h.update(p.name.encode("utf-8"))
+      h.update(b"\x00")
+    h.update(p.read_bytes())
+    h.update(b"\x00")
+  return h.hexdigest()[:24]

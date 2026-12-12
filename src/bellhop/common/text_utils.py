@@ -2,9 +2,110 @@
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
-from collections.abc import Iterable
+
+# Canonical ISO-639-1 / ISO-639-3 / bibliographic aliases: (iso1, iso3, aliases)
+_ISO639_ROWS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+  ("ar", "ara", ()),
+  ("bn", "ben", ()),
+  ("de", "deu", ("ger",)),
+  ("el", "ell", ("gre",)),
+  ("en", "eng", ()),
+  ("es", "spa", ()),
+  ("fa", "fas", ("per",)),
+  ("fr", "fra", ("fre",)),
+  ("he", "heb", ()),
+  ("hi", "hin", ()),
+  ("hr", "hrv", ()),
+  ("it", "ita", ()),
+  ("iu", "iku", ()),
+  ("ja", "jpn", ()),
+  ("ko", "kor", ()),
+  ("ml", "mal", ()),
+  ("mr", "mar", ()),
+  ("nl", "nld", ("dut",)),
+  ("pa", "pan", ()),
+  ("pl", "pol", ()),
+  ("pt", "por", ()),
+  ("ro", "ron", ("rum",)),
+  ("ru", "rus", ()),
+  ("sr", "srp", ()),
+  ("ta", "tam", ()),
+  ("te", "tel", ()),
+  ("tl", "tgl", ("fil",)),
+  ("tr", "tur", ()),
+  ("uk", "ukr", ()),
+  ("ur", "urd", ()),
+  ("vi", "vie", ()),
+  ("zh", "zho", ("chi", "cmn", "yue")),
+)
+ISO1_TO_ISO3: dict[str, str] = {i1: i3 for i1, i3, _ in _ISO639_ROWS}
+ISO3_TO_ISO1: dict[str, str] = {
+  code: i1 for i1, i3, aliases in _ISO639_ROWS for code in (i3, *aliases)
+}
+ISO_LANG_TO_ISO1: dict[str, str] = {
+  **{i1: i1 for i1, _, _ in _ISO639_ROWS},
+  **ISO3_TO_ISO1,
+}
+
+
+def opt_int(value: object) -> int | None:
+  """Coerce an int, finite float, or integer string to `int`, else `None`."""
+  if value is None or isinstance(value, bool):
+    return None
+  if isinstance(value, int):
+    return value
+  if isinstance(value, float):
+    return int(value) if math.isfinite(value) else None
+  if isinstance(value, str):
+    stripped = value.strip()
+    if not stripped:
+      return None
+    try:
+      return int(stripped)
+    except ValueError:
+      return None
+  return None
+
+
+def opt_float(value: object) -> float | None:
+  """Coerce an int, finite float, or numeric string to `float`, else `None`."""
+  if value is None or isinstance(value, bool):
+    return None
+  if isinstance(value, (int, float)):
+    fval = float(value)
+    return fval if math.isfinite(fval) else None
+  if isinstance(value, str):
+    stripped = value.strip()
+    if not stripped:
+      return None
+    try:
+      fval = float(stripped)
+    except ValueError:
+      return None
+    return fval if math.isfinite(fval) else None
+  return None
+
+
+def safe_int(value: object, default: int = 0) -> int:
+  """Coerce `value` to `int` (including float strings), else `default`."""
+  parsed = opt_int(value)
+  if parsed is not None:
+    return parsed
+  if isinstance(value, str):
+    fval = opt_float(value)
+    if fval is not None:
+      return int(fval)
+  return default
+
+
+def safe_float(value: object, default: float = 0.0) -> float:
+  """Coerce `value` to finite `float`, else `default`."""
+  parsed = opt_float(value)
+  return default if parsed is None else parsed
+
 
 LATIN_LIGATURE_TABLE = str.maketrans(
   {
@@ -66,21 +167,6 @@ def strip_accents(value: str) -> str:
 def compact_alnum(value: str) -> str:
   """Return lowercase accent-folded ASCII alphanumeric lookup key."""
   return _NON_ALNUM_COMPACT_RE.sub("", strip_accents(value).lower())
-
-
-def dedupe_casefold(items: Iterable[str]) -> list[str]:
-  """Deduplicate whitespace-normalized strings case-insensitively in order."""
-  seen: set[str] = set()
-  out: list[str] = []
-  for raw in items:
-    cleaned = " ".join(raw.split())
-    if not cleaned:
-      continue
-    key = cleaned.casefold()
-    if key not in seen:
-      seen.add(key)
-      out.append(cleaned)
-  return out
 
 
 def callsign_stem(callsign: str | None) -> str:

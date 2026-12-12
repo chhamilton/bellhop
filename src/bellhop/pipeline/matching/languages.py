@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import collections
-import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import yaml
-
+from bellhop.common.file_utils import hash_files_sha256
+from bellhop.pipeline.matching._rules import load_yaml_mapping
 from bellhop.pipeline.matching.models import (
   BindingHint,
   ChannelInfo,
@@ -43,15 +42,13 @@ def compute_languages_digest(languages_dir: Path | None = None) -> str:
   target_dir = (
     languages_dir if languages_dir is not None else default_languages_data_dir()
   )
-  h = hashlib.sha256()
   if not target_dir.is_dir():
     return "missing"
-  for yf in sorted(target_dir.glob("*.yaml")):
-    h.update(yf.name.encode("utf-8"))
-    h.update(b"\x00")
-    h.update(yf.read_bytes())
-    h.update(b"\x00")
-  return h.hexdigest()[:24]
+  return hash_files_sha256(
+    sorted(target_dir.glob("*.yaml")),
+    include_names=True,
+    missing_digest="missing",
+  )
 
 
 def _compile_prefix_regex(
@@ -88,6 +85,41 @@ class LanguageStripProfile:
   lead_media_re: re.Pattern[str] | None
   trail_media_re: re.Pattern[str] | None
 
+  def iter_lead_strips(self, text: str) -> list[tuple[str, str]]:
+    """Return `(kind, stripped)` variants produced by leading article/nouns."""
+    stripped = text.strip()
+    out: list[tuple[str, str]] = []
+    no_art = (
+      self.lead_article_re.sub("", stripped).strip()
+      if self.lead_article_re is not None
+      else stripped
+    )
+    if no_art != stripped and len(folded_norm(no_art)) >= 3:
+      out.append(("lead_article", no_art))
+    if self.lead_media_re is not None:
+      bases = (stripped, no_art) if no_art != stripped else (stripped,)
+      for base in bases:
+        no_med = self.lead_media_re.sub("", base).strip()
+        if no_med != base and len(folded_norm(no_med)) >= 3:
+          out.append(("lead_media", no_med))
+    return out
+
+  def iter_trail_media_strips(
+    self, text: str, *, max_iters: int = 2
+  ) -> list[str]:
+    """Return iterative trailing-media-noun stripped forms of `text`."""
+    if self.trail_media_re is None:
+      return []
+    out: list[str] = []
+    cur = text.strip()
+    for _ in range(max_iters):
+      nxt = self.trail_media_re.sub("", cur).strip()
+      if nxt == cur or len(folded_norm(nxt)) < 3:
+        break
+      cur = nxt
+      out.append(cur)
+    return out
+
   def strip_variants(self, name: str) -> list[tuple[str, str]]:
     """Return ordered `(kind, variant)` stripped forms for Band 3 indexing."""
     stripped = name.strip()
@@ -95,53 +127,22 @@ class LanguageStripProfile:
     seen: set[str] = {folded_norm(stripped)}
     lead_forms: list[str] = []
 
-    no_art = (
-      self.lead_article_re.sub("", stripped).strip()
-      if self.lead_article_re is not None
-      else stripped
-    )
-    if no_art != stripped:
-      fn_art = folded_norm(no_art)
-      if len(fn_art) >= 3:
-        lead_forms.append(no_art)
-        if fn_art not in seen:
-          seen.add(fn_art)
-          out.append(("lead_article", no_art))
+    def _emit(kind: str, val: str) -> None:
+      fn = folded_norm(val)
+      if fn not in seen:
+        seen.add(fn)
+        out.append((kind, val))
 
-    if self.lead_media_re is not None:
-      for base in (stripped, no_art) if no_art != stripped else (stripped,):
-        no_med = self.lead_media_re.sub("", base).strip()
-        if no_med != base:
-          fn_med = folded_norm(no_med)
-          if len(fn_med) >= 3:
-            lead_forms.append(no_med)
-            if fn_med not in seen:
-              seen.add(fn_med)
-              out.append(("lead_media", no_med))
+    for kind, val in self.iter_lead_strips(stripped):
+      lead_forms.append(val)
+      _emit(kind, val)
 
-    if self.trail_media_re is not None:
-      cur = stripped
-      for _ in range(2):
-        nxt = self.trail_media_re.sub("", cur).strip()
-        if nxt == cur or len(folded_norm(nxt)) < 3:
-          break
-        cur = nxt
-        fn = folded_norm(cur)
-        if fn not in seen:
-          seen.add(fn)
-          out.append(("trail_media", cur))
+    for val in self.iter_trail_media_strips(stripped):
+      _emit("trail_media", val)
 
-      for lead_base in lead_forms:
-        cur = lead_base
-        for _ in range(2):
-          nxt = self.trail_media_re.sub("", cur).strip()
-          if nxt == cur or len(folded_norm(nxt)) < 3:
-            break
-          cur = nxt
-          fn = folded_norm(cur)
-          if fn not in seen:
-            seen.add(fn)
-            out.append(("both_lead_trail", cur))
+    for lead_base in lead_forms:
+      for val in self.iter_trail_media_strips(lead_base):
+        _emit("both_lead_trail", val)
 
     return out
 
@@ -158,27 +159,11 @@ class LanguageStripProfile:
         out.append(fn)
 
     _add(stripped)
-    no_art = (
-      self.lead_article_re.sub("", stripped).strip()
-      if self.lead_article_re is not None
-      else stripped
-    )
-    if no_art != stripped:
-      _add(no_art)
-    if self.lead_media_re is not None:
-      for base in (stripped, no_art) if no_art != stripped else (stripped,):
-        no_med = self.lead_media_re.sub("", base).strip()
-        if no_med != base:
-          _add(no_med)
-
-    if kind == "trail_media" and self.trail_media_re is not None:
-      cur = stripped
-      for _ in range(2):
-        nxt = self.trail_media_re.sub("", cur).strip()
-        if nxt == cur or len(folded_norm(nxt)) < 3:
-          break
-        cur = nxt
-        _add(cur)
+    for _, val in self.iter_lead_strips(stripped):
+      _add(val)
+    if kind == "trail_media":
+      for val in self.iter_trail_media_strips(stripped):
+        _add(val)
     return out
 
 
@@ -231,12 +216,7 @@ class LanguageStripRegistry:
 
     profiles: dict[str, LanguageStripProfile] = {}
     for yf in yaml_files:
-      raw_doc = yaml.safe_load(yf.read_text(encoding="utf-8"))
-      if not isinstance(raw_doc, dict):
-        raise ValueError(f"Expected YAML mapping in {yf}")
-      unknown = set(raw_doc) - _VALID_LANG_KEYS
-      if unknown:
-        raise ValueError(f"Unknown keys in {yf}: {sorted(unknown)}")
+      raw_doc = load_yaml_mapping(yf, valid_top_keys=_VALID_LANG_KEYS)
 
       lang_raw = raw_doc.get("language")
       if not isinstance(lang_raw, str) or not lang_raw.strip():

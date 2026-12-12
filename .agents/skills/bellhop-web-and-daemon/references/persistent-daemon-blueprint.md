@@ -2,26 +2,22 @@
 
 This document captures the architectural plan for evolving `PipelineRunner` (`src/bellhop/pipeline/runner.py`) + `WebGuideApp` (`src/bellhop/web/server.py`) into a single self-scheduling, web-managed daemon.
 
+## 0. Implemented Cross-Process & Scheduler Foundation (`bellhop.common.{ipc,schedule}`, `scheduler.py`, `runner.py`, `serve.py`)
+The cross-process coordination primitives and daily background scheduler are built:
+- **`PipelineLock` (`state/pipeline.lock`):** Non-blocking advisory `fcntl.flock` preventing overlapping mutating `bellhop run` processes (`PipelineLockBusyError` -> CLI exit `3`).
+- **Staged Phase 5 & Unix-Socket IPC (`cache/serve.sock`):** `PipelineRunner` keeps old bundles untouched while staging `bellhop_xtream_playlist.json` and committing pre-flip SQLite WAL EPG updates via `StaticGuideStore`, then flips atomically (`os.replace`), awaits `notify_serve_reload()` ACK from `UnifiedServeServer.reload_from_disk()`, and prunes obsolete logo files afterward (`prune_deferred_orphans()`).
+- **Opt-In Validation & Startup Warnings:** `ValidationConfig.enabled` defaults to `false` (`--validate` overrides per run), and `check_startup_data_freshness()` (`src/bellhop/scheduler.py`) warns on missing/stale data at startup without auto-running heavy work.
+- **Daily Background Scheduler & Next-Run Horizon (`ScheduleConfig`, `src/bellhop/scheduler.py`, `src/bellhop/common/schedule.py`):** Configured via `schedule: { enabled: true, time: "04:00", timezone: null }`. `compute_schedule_window()` + `is_cache_fresh()` evaluate lineup, catalog, and logo caches against whether they expire before the next scheduled occurrence, and `PipelineScheduler` inside `UnifiedServeServer` launches `bellhop run --quiet` as an isolated child subprocess when exports are missing or lookahead-stale.
+
 ## 1. Unified Tuner Arbitration (Viewer Always Wins)
 Because `max_connections == 1`, live viewing and Phase (4) stream validation share one upstream tuner:
 - Introduce a shared `TunerCoordinator`:
   - **Interactive Viewer Priority:** When a user opens `/api/stream/<channel_id>.ts` or `/api/hls/<channel_id>/index.m3u8`, any in-progress background Phase (4) validation task immediately pauses/cancels its current probe (checkpointing already-probed channels to `state/channel_mapping.json`) and yields the tuner within `<200ms`.
-  - **Idle-Window Validation:** Scheduled `validate` runs execute during configured off-hours (e.g. `04:00` in configured timezone) and only while `active_viewer == None`.
+  - **Idle-Window Validation:** Scheduled `validate` runs execute during the configured `schedule.time` off-hours window and only while `active_viewer == None`.
 
-## 2. Internal Async Scheduler (`SchedulerService`)
-Add a `schedule:` block to `config.yaml`:
-```yaml
-schedule:
-  enabled: true
-  timezone: "UTC"
-  # Daily catalog + match + EPG + export check (respects 30d lineup & 24h catalog TTLs)
-  sync_cron_hour: 4
-  sync_cron_minute: 0
-  # Optional periodic lightweight EPG-only refresh (does not touch tuner)
-  epg_refresh_hours: 12.0
-```
-- Runs as an `asyncio.Task` inside the server lifecycle (`startup()` / `shutdown()`).
-- Invokes `PipelineRunner(config).run(PipelineRunOptions(...))` and appends each `PipelineRunResult.to_dict()` to `state/run_history.jsonl` (capped to e.g. last 100 runs), triggering `LineupGuideStore.get_snapshot(force_reload=True)` upon completion.
+## 2. Explicit Sync & Run History Extensions (Building on `PipelineScheduler`)
+Future extensions to `PipelineScheduler`:
+- Append `PipelineRunResult.to_dict()` to `state/run_history.jsonl` (capped to e.g. last 100 runs) alongside explicit on-demand triggers.
 
 ## 3. Control-Plane REST / SSE Endpoints
 Extend `WebGuideApp` with admin endpoints:

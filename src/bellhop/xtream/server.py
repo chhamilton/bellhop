@@ -46,9 +46,11 @@ from urllib.parse import quote, urlparse
 from aiohttp import web
 
 from bellhop.common.accounts import (
+  LogoTheme,
   UserAccount,
   build_upstream_stream_url,
   build_upstream_xmltv_url,
+  effective_logo_theme,
 )
 from bellhop.common.dial import default_channel_number, m3u_tvg_chno
 from bellhop.common.export_bundle import (
@@ -61,7 +63,6 @@ from bellhop.common.http_utils import (
   DEFAULT_TRUSTED_PROXY_IPS,
   IpNetwork,
   LoginRateLimiter,
-  build_access_urls,
   bytes_response,
   constant_time_credential_match,
   create_web_app,
@@ -78,6 +79,7 @@ from bellhop.common.http_utils import (
 from bellhop.common.logging_utils import emit_audit_event
 from bellhop.common.text_utils import sanitize_single_line_text
 from bellhop.epg.models import DEFAULT_LINEUP_KEY
+from bellhop.logos import add_logo_routes, resolve_logo_url
 
 __all__ = [
   "PassthroughCategory",
@@ -87,7 +89,6 @@ __all__ = [
   "XtreamExportSnapshot",
   "XtreamExportStore",
   "XtreamPassthroughServer",
-  "build_access_urls",
   "detect_device_ip",
   "resolve_bind_host",
 ]
@@ -95,6 +96,9 @@ __all__ = [
 logger = logging.getLogger("bellhop.serve")
 
 _Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
+XmltvChunksProvider = Callable[
+  [str, str, LogoTheme], Awaitable[Iterator[bytes] | None]
+]
 
 
 class PassthroughCategoryDict(TypedDict):
@@ -214,16 +218,28 @@ class PassthroughStream:
   gracenote_station_id: str = ""
   channel_number: str = ""
   channel_id: str = ""
-  m3u_plus_extinf: str = ""
+  stream_icon_dark: str = ""
+  stream_icon_light: str = ""
 
-  def to_player_api_dict(self) -> PlayerApiStreamDict:
+  def icon_for_theme(self, logo_theme: str = "dark", base_url: str = "") -> str:
+    """Resolve logo URL for `logo_theme` (`'dark'` or `'light'`)."""
+    raw = (
+      (self.stream_icon_light or self.stream_icon_dark or self.stream_icon)
+      if effective_logo_theme(logo_theme) == "light"
+      else (self.stream_icon_dark or self.stream_icon or self.stream_icon_light)
+    )
+    return resolve_logo_url(raw, base_url=base_url)
+
+  def to_player_api_dict(
+    self, *, base_url: str = "", logo_theme: str = "dark"
+  ) -> PlayerApiStreamDict:
     """Serialize public `player_api.php` stream without `upstream_url`."""
     return {
       "num": self.num,
       "name": self.name,
       "stream_type": self.stream_type,
       "stream_id": self.stream_id,
-      "stream_icon": self.stream_icon,
+      "stream_icon": self.icon_for_theme(logo_theme, base_url),
       "epg_channel_id": self.epg_channel_id,
       "added": self.added,
       "is_adult": self.is_adult,
@@ -263,7 +279,7 @@ class XtreamExportSnapshot:
   _live_streams_bytes_lock: threading.Lock = field(
     default_factory=threading.Lock, init=False, repr=False
   )
-  _live_streams_bytes_cache: dict[str, bytes] = field(
+  _live_streams_bytes_cache: dict[tuple[str, str, LogoTheme], bytes] = field(
     default_factory=dict, init=False, repr=False
   )
 
@@ -277,23 +293,34 @@ class XtreamExportSnapshot:
       if cat_id
     )
 
-  def get_live_streams_json_bytes(self, category_id: str = "") -> bytes:
+  def get_live_streams_json_bytes(
+    self,
+    category_id: str = "",
+    *,
+    base_url: str = "",
+    logo_theme: LogoTheme = "dark",
+  ) -> bytes:
     """Return pre-serialized UTF-8 JSON bytes for `get_live_streams`."""
     key = category_id.strip()
     if key and key not in self.valid_category_ids:
       return b"[]"
+    norm_base = base_url.rstrip("/")
+    norm_theme = effective_logo_theme(logo_theme)
+    cache_key = (key, norm_base, norm_theme)
     with self._live_streams_bytes_lock:
-      cached = self._live_streams_bytes_cache.get(key)
+      cached = self._live_streams_bytes_cache.get(cache_key)
       if cached is not None:
         return cached
     payload = [
-      s.to_player_api_dict()
+      s.to_player_api_dict(base_url=norm_base, logo_theme=norm_theme)
       for s in self.streams
       if not key or s.category_id == key
     ]
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     with self._live_streams_bytes_lock:
-      return self._live_streams_bytes_cache.setdefault(key, encoded)
+      if len(self._live_streams_bytes_cache) >= 64:
+        self._live_streams_bytes_cache.clear()
+      return self._live_streams_bytes_cache.setdefault(cache_key, encoded)
 
 
 class XtreamExportStore:
@@ -375,6 +402,12 @@ class XtreamExportStore:
       lineup_key=lineup_key, force_reload=force_reload
     )
 
+  def get_all_snapshots(
+    self, *, force_reload: bool = False
+  ) -> dict[str, XtreamExportSnapshot]:
+    """Return snapshots for all active lineups keyed by lineup identifier."""
+    return self._cache.get_all_snapshots(force_reload=force_reload)
+
   def _build_snapshot(
     self, bundle_data: ExportBundleData
   ) -> XtreamExportSnapshot:
@@ -424,15 +457,9 @@ class XtreamExportStore:
         channel_number=rec.channel_number,
         channel_id=rec.channel_id,
         upstream_url=rec.direct_source,
-        m3u_plus_extinf=_build_extinf_plus(
-          num=rec.num,
-          channel_number=rec.channel_number,
-          epg_channel_id=rec.epg_channel_id,
-          name=rec.name,
-          gracenote_station_id=rec.gracenote_station_id,
-          stream_icon=rec.stream_icon,
-          category_name=rec.category_name,
-          language=rec.language,
+        stream_icon_dark=rec.stream_icon_dark or rec.stream_icon,
+        stream_icon_light=(
+          rec.stream_icon_light or rec.stream_icon_dark or rec.stream_icon
         ),
       )
       streams.append(normalized)
@@ -459,6 +486,16 @@ class XtreamExportStore:
     return snap
 
 
+def _resolve_request_logo_theme(
+  params: Mapping[str, str], account: UserAccount
+) -> LogoTheme:
+  """Resolve logo polarity from `?logo_bg=` query or account default."""
+  raw = params.get("logo_bg", "").strip().lower()
+  if raw in {"dark", "light"}:
+    return "light" if raw == "light" else "dark"
+  return effective_logo_theme(account.logo_theme)
+
+
 class XtreamPassthroughServer:
   """aiohttp Xtream Codes API server with `302` upstream passthrough.
 
@@ -483,9 +520,8 @@ class XtreamPassthroughServer:
     login_limiter: LoginRateLimiter | None = None,
     trust_proxy_headers: bool = False,
     trusted_proxy_ips: Sequence[str] = DEFAULT_TRUSTED_PROXY_IPS,
-    epg_xmltv_chunks_provider: (
-      Callable[[str], Awaitable[Iterator[bytes] | None]] | None
-    ) = None,
+    logos_dir: Path | None = None,
+    epg_xmltv_chunks_provider: XmltvChunksProvider | None = None,
     epg_short_provider: (
       Callable[[int, str, str, int, str], Awaitable[list[dict[str, Any]]]]
       | None
@@ -507,6 +543,7 @@ class XtreamPassthroughServer:
     self._trusted_proxy_networks: tuple[IpNetwork, ...] = (
       parse_trusted_proxy_networks(trusted_proxy_ips)
     )
+    self.logos_dir = logos_dir.resolve() if logos_dir is not None else None
     self.epg_xmltv_chunks_provider = epg_xmltv_chunks_provider
     self.epg_short_provider = epg_short_provider
     self._runner: web.AppRunner | None = None
@@ -590,6 +627,8 @@ class XtreamPassthroughServer:
     stream_pattern = r"{user}/{passwd}/{sid:\d+}{ext:(?:\.[A-Za-z0-9]+)?}"
     r.add_get(f"/live/{stream_pattern}", self._handle_stream_passthrough)
     r.add_get(f"/{stream_pattern}", self._handle_stream_passthrough)
+    if self.logos_dir is not None:
+      add_logo_routes(app, self.logos_dir)
 
   # ---------------------------------------------------------------------------
   # Helpers
@@ -702,11 +741,13 @@ class XtreamPassthroughServer:
     headers: Mapping[str, str],
     *,
     account: UserAccount,
+    logo_bg: str = "",
   ) -> str:
     base = self.format_public_base_url(headers)
     user_q = quote(account.xtream_username, safe="")
     pw_q = quote(account.xtream_password, safe="")
-    return f"{base}/xmltv.php?username={user_q}&password={pw_q}"
+    suffix = f"&logo_bg={logo_bg}" if logo_bg in {"dark", "light"} else ""
+    return f"{base}/xmltv.php?username={user_q}&password={pw_q}{suffix}"
 
   def _upstream_settings(self) -> tuple[str, str]:
     if self._upstream_config_provider is not None:
@@ -885,7 +926,11 @@ class XtreamPassthroughServer:
 
     if action == "get_live_streams":
       cat_filter = params.get("category_id", "").strip()
-      body_bytes = snap.get_live_streams_json_bytes(cat_filter)
+      base = self.format_public_base_url(request.headers)
+      logo_theme = _resolve_request_logo_theme(params, acct)
+      body_bytes = snap.get_live_streams_json_bytes(
+        cat_filter, base_url=base, logo_theme=logo_theme
+      )
       return bytes_response(body_bytes, "application/json; charset=utf-8")
 
     if action in {
@@ -943,6 +988,8 @@ class XtreamPassthroughServer:
 
     lkey = self.store.resolve_lineup_key(acct.lineup_id)
     snap = await self.store.async_get_snapshot(lineup_key=lkey)
+    base = self.format_public_base_url(request.headers)
+    logo_theme = _resolve_request_logo_theme(params, acct)
     user_info, server_info = self._build_user_and_server_info(
       snap, request.headers, account=acct
     )
@@ -952,7 +999,8 @@ class XtreamPassthroughServer:
         "server_info": server_info,
         "categories": {"live": [c.to_dict() for c in snap.categories]},
         "available_channels": {
-          str(s.num): s.to_player_api_dict() for s in snap.streams
+          str(s.num): s.to_player_api_dict(base_url=base, logo_theme=logo_theme)
+          for s in snap.streams
         },
       }
     )
@@ -970,7 +1018,9 @@ class XtreamPassthroughServer:
 
     lkey = self.store.resolve_lineup_key(acct.lineup_id)
     if self.epg_xmltv_chunks_provider is not None:
-      chunk_iter = await self.epg_xmltv_chunks_provider(lkey)
+      base = self.format_public_base_url(request.headers)
+      logo_theme = _resolve_request_logo_theme(params, acct)
+      chunk_iter = await self.epg_xmltv_chunks_provider(lkey, base, logo_theme)
       if chunk_iter is not None:
         close_iter = getattr(chunk_iter, "close", None)
         try:
@@ -1057,16 +1107,19 @@ class XtreamPassthroughServer:
     return _handler
 
   @staticmethod
-  def _render_extinf_plus(stream: PassthroughStream) -> str:
-    if stream.m3u_plus_extinf:
-      return stream.m3u_plus_extinf
+  def _render_extinf_plus(
+    stream: PassthroughStream,
+    *,
+    base_url: str = "",
+    logo_theme: LogoTheme = "dark",
+  ) -> str:
     return _build_extinf_plus(
       num=stream.num,
       channel_number=stream.channel_number,
       epg_channel_id=stream.epg_channel_id,
       name=stream.name,
       gracenote_station_id=stream.gracenote_station_id,
-      stream_icon=stream.stream_icon,
+      stream_icon=stream.icon_for_theme(logo_theme, base_url),
       category_name=stream.category_name,
       language=stream.language,
     )
@@ -1111,7 +1164,11 @@ class XtreamPassthroughServer:
     )
 
     base = self.format_public_base_url(request.headers)
-    epg_url = self._build_self_xmltv_url(request.headers, account=acct)
+    logo_theme = _resolve_request_logo_theme(params, acct)
+    raw_logo_bg = params.get("logo_bg", "").strip().lower()
+    epg_url = self._build_self_xmltv_url(
+      request.headers, account=acct, logo_bg=raw_logo_bg
+    )
     user_q = quote(acct.xtream_username, safe="")
     passwd_q = quote(acct.xtream_password, safe="")
 
@@ -1131,7 +1188,9 @@ class XtreamPassthroughServer:
         continue
       stream_url = f"{base}/live/{user_q}/{passwd_q}/{s.stream_id}.{ext}"
       if is_plus:
-        lines.append(self._render_extinf_plus(s))
+        lines.append(
+          self._render_extinf_plus(s, base_url=base, logo_theme=logo_theme)
+        )
       else:
         safe_name = sanitize_single_line_text(s.name)
         lines.append(f"#EXTINF:-1,{safe_name}")

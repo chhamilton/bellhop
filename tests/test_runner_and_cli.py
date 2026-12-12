@@ -29,7 +29,8 @@ def test_phase_and_refresh_parsing() -> None:
   assert parse_phase_tokens(["export"]) == ["export"]
   assert parse_phase_tokens(["epg"]) == ["export"]
   assert parse_phase_tokens(["3,1", "5"]) == ["lineup", "match", "export"]
-  assert parse_refresh_targets([]) == {"lineup", "catalog", "epg"}
+  assert parse_refresh_targets([]) == {"lineup", "catalog", "logos", "epg"}
+  assert parse_refresh_targets(["logos"]) == {"logos"}
   assert parse_refresh_targets(["lineup,epg"]) == {"lineup", "epg"}
 
   with pytest.raises(PipelineConfigError):
@@ -116,6 +117,8 @@ pipeline:
   validation:
     enabled: true
     only_changed: true
+  logos:
+    enabled: false
   epg:
     verify: false
 """,
@@ -293,6 +296,8 @@ pipeline:
     lineup_id: "CAN-0000001-X"
   validation:
     enabled: true
+  logos:
+    enabled: false
   epg:
     verify: false
 """,
@@ -436,6 +441,8 @@ pipeline:
     collapse_sd_dupes: false
   validation:
     enabled: true
+  logos:
+    enabled: false
   epg:
     verify: false
 """,
@@ -955,7 +962,7 @@ def test_cli_pipeline_progress_tty_non_tty_throttling_and_quiet() -> None:
 
   from rich.console import Console
 
-  from bellhop.cli import _CliPipelineProgress, _format_duration
+  from bellhop.cli_ui import _CliPipelineProgress, _format_duration
   from bellhop.pipeline.models import PipelineProgressEvent
 
   assert _format_duration(3665.0) == "1:01:05"
@@ -1237,3 +1244,209 @@ xtream_server:
   assert "Configuration Error:" in out
   assert "public_host" in out
   assert "server_protocol" in out
+
+
+def test_cli_multi_lineup_panels_include_logos_and_ipc_ack(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  """Verify multi-lineup CLI panels include logo stats and IPC reload ACK."""
+  import io
+
+  from rich.console import Console
+
+  from bellhop import cli
+  from bellhop.common.ipc import IpcReloadAck
+  from bellhop.logos import LogoSyncStats
+  from bellhop.pipeline.catalog_fetcher import CatalogDiff, CatalogFetchResult
+  from bellhop.pipeline.lineup_loader import CableLineup, RawSdLineup
+  from bellhop.pipeline.lineup_retriever import (
+    GracenoteLineupId,
+    LineupDiff,
+    LineupRetrievalResult,
+  )
+  from bellhop.pipeline.mapping_state import MappingDocument
+  from bellhop.pipeline.models import (
+    LineupChannel,
+    MappedChannel,
+    MatchCandidate,
+    XtreamStream,
+  )
+  from bellhop.pipeline.runner import LineupRunItem, PipelineRunResult
+  from bellhop.pipeline.xtream_exporter import XtreamExportResult
+  from bellhop.xtream.client import XtreamAccountInfo, XtreamCatalog
+
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  admin:
+    email: "admin@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u"
+    upstream_password: "p"
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    """\
+credentials_file: "credentials.yaml"
+pipeline:
+  default_lineup: "lu_a"
+  lineups:
+    lu_a:
+      label: "Lineup A"
+      lineup_id: "CAN-0000001-X"
+    lu_b:
+      label: "Lineup B"
+      lineup_id: "USA-NY10001-X"
+""",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path, persist_credential_updates=False)
+  ch_a = LineupChannel(chno=1108, name="RDS", group="Sports", channel_id="101")
+  ch_b = LineupChannel(chno=206, name="ESPN", group="Sports", channel_id="202")
+  lu_a = CableLineup(
+    lineup_id="CAN-0000001-X",
+    provider="Cable A",
+    market="MTL",
+    postal_prefix="H3B",
+    channels=[ch_a],
+  )
+  lu_b = CableLineup(
+    lineup_id="USA-NY10001-X",
+    provider="Cable B",
+    market="NYC",
+    postal_prefix="10001",
+    channels=[ch_b],
+  )
+  cand = MatchCandidate(
+    stream=XtreamStream(
+      stream_id=10, name="RDS HD", direct_source="http://u/10.ts"
+    ),
+    score=95.0,
+  )
+  doc = MappingDocument(lineup_id="CAN-0000001-X")
+  cat_res = CatalogFetchResult(
+    catalog=XtreamCatalog(
+      account=XtreamAccountInfo(username="u"),
+      categories={"1": "Sports"},
+      streams=[cand.stream],
+    ),
+    from_cache=True,
+    age_hours=1.0,
+    streams_with_native_epg=0,
+    diff=CatalogDiff(),
+    snapshot_path=tmp_path / "cat.json",
+  )
+  items = {
+    "lu_a": LineupRunItem(
+      key="lu_a",
+      label="Lineup A",
+      lineup_result=LineupRetrievalResult(
+        lineup_id=GracenoteLineupId.parse("CAN-0000001-X"),
+        raw_lineup=RawSdLineup(
+          lineup_id="CAN-0000001-X",
+          provider="Cable A",
+          market="MTL",
+          postal_prefix="H3B",
+          retrieved_at="2026-01-01T00:00:00Z",
+          raw_payload={},
+        ),
+        lineup=lu_a,
+        snapshot_path=tmp_path / "a.json",
+        from_cache=True,
+        age_days=0.0,
+        diff=LineupDiff(),
+      ),
+      lineup=lu_a,
+      mapping_doc=doc,
+      mappings=[MappedChannel(channel=ch_a, candidates=[cand], selected=cand)],
+      report_path=tmp_path / "rep_a.json",
+      xtream_result=XtreamExportResult(
+        bundle_path=tmp_path / "xt_a" / "bellhop_xtream_playlist.json",
+        live_streams_path=tmp_path / "xt_a" / "get_live_streams.json",
+        live_categories_path=tmp_path / "xt_a" / "get_live_categories.json",
+        emitted_streams=1,
+        emitted_categories=1,
+        channels_with_official_logo=1,
+        channels_with_guide_id=1,
+      ),
+    ),
+    "lu_b": LineupRunItem(
+      key="lu_b",
+      label="Lineup B",
+      lineup_result=LineupRetrievalResult(
+        lineup_id=GracenoteLineupId.parse("USA-NY10001-X"),
+        raw_lineup=RawSdLineup(
+          lineup_id="USA-NY10001-X",
+          provider="Cable B",
+          market="NYC",
+          postal_prefix="10001",
+          retrieved_at="2026-01-01T00:00:00Z",
+          raw_payload={},
+        ),
+        lineup=lu_b,
+        snapshot_path=tmp_path / "b.json",
+        from_cache=True,
+        age_days=0.0,
+        diff=LineupDiff(),
+      ),
+      lineup=lu_b,
+      mapping_doc=doc,
+      mappings=[MappedChannel(channel=ch_b, candidates=[cand], selected=cand)],
+      report_path=tmp_path / "rep_b.json",
+      xtream_result=XtreamExportResult(
+        bundle_path=tmp_path / "xt_b" / "bellhop_xtream_playlist.json",
+        live_streams_path=tmp_path / "xt_b" / "get_live_streams.json",
+        live_categories_path=tmp_path / "xt_b" / "get_live_categories.json",
+        emitted_streams=1,
+        emitted_categories=1,
+        channels_with_official_logo=1,
+        channels_with_guide_id=1,
+      ),
+    ),
+  }
+  run_res = PipelineRunResult(
+    started_at="2026-01-01T00:00:00Z",
+    finished_at="2026-01-01T00:00:01Z",
+    duration_sec=1.0,
+    dry_run=False,
+    executed_phases=["lineup", "catalog", "match", "validate", "export"],
+    skipped_phases=[],
+    catalog_result=cat_res,
+    mapping_doc=doc,
+    mapping_path=tmp_path / "map.json",
+    mapping_saved=True,
+    logo_sync_stats=LogoSyncStats(
+      stations_total=2, stations_with_local_logo=2, downloaded=2
+    ),
+    ipc_reload_ack=IpcReloadAck(
+      reloaded_lineups=("lu_a", "lu_b"),
+      epg_programs=10,
+      epg_active_programs=5,
+      lineup_updated_at=1.0,
+    ),
+    lineup_runs=items,
+  )
+
+  from bellhop.cli_ui import print_global_run_panels, print_lineup_run_panels
+
+  buf = io.StringIO()
+  out_console = Console(file=buf, width=140, force_terminal=False)
+  monkeypatch.setattr(cli, "console", out_console)
+  print_global_run_panels(out_console, run_res, cfg, reprobe_all=False)
+  for idx, item in enumerate(items.values()):
+    print_lineup_run_panels(
+      out_console,
+      item,
+      cfg.for_lineup(item.key),
+      run_res,
+      is_last=(idx == 1),
+    )
+  rendered = buf.getvalue()
+  assert "Catalog" in rendered
+  assert "Cable A" in rendered
+  assert "Cable B" in rendered
+  assert "dl=2" in rendered
+  assert "Acknowledged" in rendered

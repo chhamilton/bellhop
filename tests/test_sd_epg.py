@@ -352,7 +352,7 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
 
     bundle = {
       "lineup_info": {
-        "lineup_id": "TVG-9100000001",
+        "lineup_id": "CAN-0000001-X",
         "provider": "Bell Fibe TV - Montreal (Digital)",
         "market": "Montreal, QC",
         "postal_prefix": "H3B",
@@ -565,7 +565,7 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
         cache_dir=Path("cache"),
       ),
       lineup=LineupConfig(
-        lineup_id="TVG-9100000001",
+        lineup_id="CAN-0000001-X",
         postal_code="H3B",
         schedules_direct=SchedulesDirectConfig(
           username="sd_user",

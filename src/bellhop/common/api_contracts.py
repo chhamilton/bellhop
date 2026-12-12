@@ -49,6 +49,7 @@ class PublicChannelDict(TypedDict):
   name: str
   callsign: str | None
   logo: str
+  logo_light: str
   category_id: str
   category_name: str
   language: str
@@ -187,6 +188,8 @@ class AccountInfoResponseDict(TypedDict):
   xtream_password: str
   xtream_lineup: str | None
   effective_xtream_lineup: str
+  xtream_logo_theme: str | None
+  effective_xtream_logo_theme: str
   available_lineups: list[LineupOptionDict]
   player_urls: PlayerUrlsDict
 
