@@ -79,6 +79,11 @@ class LineupChannelDict(TypedDict):
   gracenote_station_id: str | None
   logo: str | None
   logo_light: str | None
+  iptv_feed_id: str | None
+  lang_iso3: str
+  macro_genre: str
+  is_hd: bool
+  is_4k: bool
 
 
 class ProbeResultDict(TypedDict):
@@ -122,6 +127,11 @@ class LineupChannel:
   gracenote_station_id: str | None = None
   logo: str | None = None
   logo_light: str | None = None
+  iptv_feed_id: str | None = None
+  lang_iso3: str = ""
+  macro_genre: str = ""
+  is_hd: bool = False
+  is_4k: bool = False
 
   def __post_init__(self) -> None:
     self.channel_number = default_channel_number(self.chno, self.channel_number)
@@ -146,6 +156,11 @@ class LineupChannel:
       "gracenote_station_id": self.gracenote_station_id,
       "logo": self.logo,
       "logo_light": self.logo_light,
+      "iptv_feed_id": self.iptv_feed_id,
+      "lang_iso3": self.lang_iso3,
+      "macro_genre": self.macro_genre,
+      "is_hd": self.is_hd,
+      "is_4k": self.is_4k,
     }
 
   @classmethod
@@ -177,6 +192,15 @@ class LineupChannel:
       logo_light=(
         str(entry["logo_light"]).strip() if entry.get("logo_light") else None
       ),
+      iptv_feed_id=(
+        str(entry["iptv_feed_id"]).strip()
+        if entry.get("iptv_feed_id")
+        else None
+      ),
+      lang_iso3=str(entry.get("lang_iso3") or "").strip().lower(),
+      macro_genre=str(entry.get("macro_genre") or "").strip(),
+      is_hd=bool(entry.get("is_hd", False)),
+      is_4k=bool(entry.get("is_4k", False)),
     )
 
 
@@ -227,6 +251,23 @@ class ProbeResult:
         return "720p"
       return f"{self.height}p"
     return ""
+
+  @property
+  def probed_quality_tier(self) -> str | None:
+    """Return measured quality tier (`4k`, `fhd`, `hd`, `sd`) when probed OK."""
+    if not self.ok:
+      return None
+    w = self.width or 0
+    h = self.height or 0
+    if w <= 0 and h <= 0:
+      return None
+    if h >= 2100 or w >= 3800:
+      return "4k"
+    if h >= 1000 or w >= 1900:
+      return "fhd"
+    if h >= 700 or w >= 1200:
+      return "hd"
+    return "sd"
 
   def to_dict(self, *, redact_secret: str = "") -> ProbeResultDict:
     safe_url = (

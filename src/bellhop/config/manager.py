@@ -22,6 +22,7 @@ from bellhop.common.accounts import (
   hash_web_password,
   validate_logo_theme,
   validate_new_web_password,
+  validate_prefix_channel_numbers,
   verify_web_password,
 )
 from bellhop.common.file_utils import write_private_text
@@ -270,11 +271,13 @@ class ConfigManager:
       return updated
 
   def _update_account_field_locked(
-    self, account_id: str, field_name: str, value: str | None
+    self, account_id: str, field_name: str, value: str | bool | None
   ) -> UserAccount:
     _cfg, _acct, creds_path = self._require_account_and_creds_path(account_id)
     ryaml, doc, entry = self._load_account_entry(creds_path, account_id)
-    if value:
+    if isinstance(value, bool):
+      entry[field_name] = value
+    elif value:
       entry[field_name] = DoubleQuotedScalarString(value)
     else:
       entry.pop(field_name, None)
@@ -319,4 +322,19 @@ class ConfigManager:
       normalized = validate_logo_theme(logo_theme, account_id=account_id)
       return self._update_account_field_locked(
         account_id, "logo_theme", normalized
+      )
+
+  def set_account_prefix_channel_numbers(
+    self, account_id: str, prefix_channel_numbers: bool | None
+  ) -> UserAccount:
+    """Persist an account's Xtream/M3U channel-number prefix flag in YAML.
+
+    Passing `None` clears any override so it tracks the default (`true`).
+    """
+    with self._lock:
+      normalized = validate_prefix_channel_numbers(
+        prefix_channel_numbers, account_id=account_id
+      )
+      return self._update_account_field_locked(
+        account_id, "prefix_channel_numbers", normalized
       )

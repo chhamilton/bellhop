@@ -13,6 +13,7 @@ import pytest
 from bellhop.cli import main as cli_main
 from bellhop.config import load_config
 from bellhop.pipeline.iptv_org import IptvOrgStore
+from bellhop.pipeline.matching import JOIN_ALGO_VERSION
 from bellhop.pipeline.matching.models import MatcherStrictError
 from bellhop.pipeline.models import ProbeResult
 from bellhop.pipeline.runner import PipelineRunner, PipelineRunOptions
@@ -134,7 +135,7 @@ async def test_two_sided_cache_hits_fast_paths_and_url_probe_invalidation(
   ]
   _write_seed(seed_path, base_streams)
 
-  def _write_cfg(*, pinned_yaml: str = "{}") -> None:
+  def _write_cfg(*, excluded_yaml: str = "[]") -> None:
     cfg_path.write_text(
       f"""\
 credentials_file: "{creds_path}"
@@ -149,8 +150,7 @@ upstream_xtream:
 pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: true
-    pinned_streams: {pinned_yaml}
+    excluded_channels: {excluded_yaml}
   validation:
     enabled: true
     only_changed: true
@@ -302,9 +302,9 @@ pipeline:
   )
   assert val5.probed_stream_ids == [410500]
 
-  # Run 6: config changes `pinned_streams` with both Side A & B unchanged ->
+  # Run 6: config changes `excluded_channels` with both Side A & B unchanged ->
   # triggers `join_only` fast path without recomputing Side A or Side B!
-  _write_cfg(pinned_yaml="{1108: 410108}")
+  _write_cfg(excluded_yaml="[1500]")
   cfg6 = load_config(cfg_path)
   val6 = _RecordingStubValidator(cfg6)
   res6 = await PipelineRunner(
@@ -317,13 +317,14 @@ pipeline:
     True,
     "join_only",
   )
+  assert "10500" not in res6.mapping_doc.channels
 
 
 @pytest.mark.asyncio
-async def test_collapse_sd_dupes_and_same_dial_simulcast(
+async def test_same_dial_simulcast_and_cross_dial_mirror_dedup(
   tmp_path: Path,
 ) -> None:
-  """Verify `collapse_sd_dupes` toggle and same-dial SD/HD simulcast rule."""
+  """Verify same-dial SD/HD collapse, 4K isolation, & cross-dial EPG dedup."""
   iptv_store = IptvOrgStore(make_mini_iptv_org_dir(tmp_path / "iptv_dupes"))
   creds_path = tmp_path / "credentials.yaml"
   _write_creds(creds_path)
@@ -366,12 +367,21 @@ async def test_collapse_sd_dupes_and_same_dial_simulcast(
           "broadcastLanguage": ["en"],
           "isHD": True,
         },
+        {
+          "stationID": "10401U",
+          "name": "TSN1 4K",
+          "callsign": "TSN14K",
+          "affiliate": "TSN",
+          "broadcastLanguage": ["en"],
+          "isHD": True,
+        },
       ],
       channel_map=[
         {"stationID": "10102S", "channel": "102"},
         {"stationID": "10102", "channel": "1102"},
         {"stationID": "10401S", "channel": "1401"},
         {"stationID": "10401", "channel": "1401"},
+        {"stationID": "10401U", "channel": "1398"},
       ],
     ),
   )
@@ -384,28 +394,31 @@ async def test_collapse_sd_dupes_and_same_dial_simulcast(
         "name": "CA EN: CBC MONTREAL FHD",
         "category_name": "CA",
       },
-      {"stream_id": 401, "name": "CA EN: TSN 1 FHD", "category_name": "CA"},
+      {
+        "stream_id": 401,
+        "name": "CA EN: TSN 1 FHD",
+        "category_name": "CA",
+        "epg_channel_id": "TSN1.ca",
+      },
+      {"stream_id": 402, "name": "CA EN: TSN 1 4K", "category_name": "CA"},
     ],
   )
   cfg_path = tmp_path / "config.yaml"
-
-  async def _run_with_collapse(collapse: bool) -> list[int]:
-    xt_dir = tmp_path / "output" / f"xt_{collapse}"
-    cfg_path.write_text(
-      f"""\
+  xt_dir = tmp_path / "output" / "xt_semantic"
+  cfg_path.write_text(
+    f"""\
 credentials_file: "{creds_path}"
 paths:
   state_dir: "{state_dir}"
   cache_dir: "{tmp_path / "cache"}"
   seed_json: "{seed_path}"
-  report_path: "{tmp_path / "output" / f"report_{collapse}.json"}"
+  report_path: "{tmp_path / "output" / "report_sem.json"}"
   xtream_output_dir: "{xt_dir}"
 upstream_xtream:
   server_url: "http://panel.example"
 pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: {str(collapse).lower()}
   validation:
     enabled: false
   logos:
@@ -413,22 +426,43 @@ pipeline:
   epg:
     verify: false
 """,
-      encoding="utf-8",
-    )
-    cfg = load_config(cfg_path)
-    res = await PipelineRunner(cfg, iptv_org_store=iptv_store).run(
-      PipelineRunOptions(skip_phases=["validate"])
-    )
-    assert res.xtream_result is not None
-    streams = json.loads(
-      (xt_dir / "get_live_streams.json").read_text(encoding="utf-8")
-    )
-    return [int(s["num"]) for s in streams]
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path)
+  res = await PipelineRunner(cfg, iptv_org_store=iptv_store).run(
+    PipelineRunOptions(skip_phases=["validate"])
+  )
+  assert res.xtream_result is not None
+  streams = json.loads(
+    (xt_dir / "get_live_streams.json").read_text(encoding="utf-8")
+  )
+  assert [int(s["num"]) for s in streams] == [102, 1102, 1398, 1401]
+  by_num = {int(s["num"]): s for s in streams}
 
-  # Same-dial 1401 always collapses to single HD dial 1401; cross-dial 102+1102
-  # collapses to [1102] only when collapse_sd_dupes=True.
-  assert await _run_with_collapse(True) == [1102, 1401]
-  assert await _run_with_collapse(False) == [102, 1102, 1401]
+  # Same-dial 1401 collapses SD+HD onto HD 10401 (#401); 4K 1398 strictly
+  # requires 4K stream #402 and stays distinct.
+  assert by_num[1401]["guide"]["gracenote_station_id"] == "10401"
+  assert by_num[1401]["guide"]["upstream_stream_id"] == 401
+  assert by_num[1398]["guide"]["upstream_stream_id"] == 402
+  assert by_num[1398]["guide"]["is_duplicate"] is False
+  assert by_num[1398]["guide"]["canonical_chno"] == 1398
+  assert by_num[1398]["epg_channel_id"] != by_num[1401]["epg_channel_id"]
+
+  # Cross-dial 102 + 1102 both appear under "All" (id 1), with 102 marked
+  # duplicate, coalesced EPG onto canonical 1102, and unique dial stream_ids.
+  assert by_num[102]["stream_id"] == 102
+  assert by_num[1102]["stream_id"] == 1102
+  assert by_num[102]["guide"]["upstream_stream_id"] == 102
+  assert by_num[1102]["guide"]["upstream_stream_id"] == 102
+  assert by_num[102]["guide"]["is_duplicate"] is True
+  assert by_num[102]["guide"]["canonical_chno"] == 1102
+  assert by_num[102]["category_ids"] == [1]
+  assert by_num[1102]["guide"]["is_duplicate"] is False
+  assert len(by_num[1102]["category_ids"]) == 2
+  assert by_num[102]["epg_channel_id"] == by_num[1102]["epg_channel_id"]
+  assert (
+    by_num[102]["guide"]["channel_id"] == by_num[1102]["guide"]["channel_id"]
+  )
 
 
 def test_lenient_vs_strict_mode_config_and_option_b_cached_failures(
@@ -572,3 +606,85 @@ pipeline:
 
   rc = cli_main(["run", "-c", str(cfg_path), "--skip", "validate", "--quiet"])
   assert rc == 1
+
+
+@pytest.mark.asyncio
+async def test_join_algo_version_invalidates_stale_mapping_fast_path(
+  tmp_path: Path,
+) -> None:
+  """Verify legacy `join_algo_version=0` bypasses fast path then recovers."""
+  iptv_store = IptvOrgStore(make_mini_iptv_org_dir(tmp_path / "iptv_algo"))
+  creds_path = tmp_path / "credentials.yaml"
+  _write_creds(creds_path)
+
+  state_dir = tmp_path / "state"
+  write_mock_sd_snapshot(
+    state_dir,
+    make_mock_sd_lineup_payload(
+      lineup_id="CAN-0000001-X",
+      stations=[
+        {
+          "stationID": "10108",
+          "name": "RDS",
+          "callsign": "RDS",
+          "affiliate": "RDS",
+          "broadcastLanguage": ["fr"],
+        }
+      ],
+      channel_map=[{"stationID": "10108", "channel": "1108"}],
+    ),
+  )
+  seed_path = tmp_path / "seed.json"
+  _write_seed(
+    seed_path,
+    [{"stream_id": 410108, "name": "CA FR: RDS FHD", "category_name": "CA"}],
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_path}"
+paths:
+  state_dir: "{state_dir}"
+  cache_dir: "{tmp_path / "cache"}"
+  seed_json: "{seed_path}"
+  report_path: "{tmp_path / "output" / "report.json"}"
+  xtream_output_dir: "{tmp_path / "output" / "xtream"}"
+upstream_xtream:
+  server_url: "http://panel.example"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+  validation:
+    enabled: false
+  logos:
+    enabled: false
+  epg:
+    verify: false
+""",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path)
+  res1 = await PipelineRunner(cfg, iptv_org_store=iptv_store).run(
+    PipelineRunOptions(skip_phases=["validate"])
+  )
+  assert res1.mapping_doc is not None
+  assert res1.mapping_doc.last_summary.join_algo_version == JOIN_ALGO_VERSION
+
+  # Simulate stale persisted channel_mapping.json lacking join_algo_version.
+  mapping_path = state_dir / "channel_mapping.json"
+  raw = json.loads(mapping_path.read_text(encoding="utf-8"))
+  raw["last_summary"]["join_algo_version"] = 0
+  mapping_path.write_text(json.dumps(raw), encoding="utf-8")
+
+  res2 = await PipelineRunner(cfg, iptv_org_store=iptv_store).run(
+    PipelineRunOptions(skip_phases=["validate"])
+  )
+  assert res2.mapping_doc is not None
+  assert res2.mapping_doc.last_summary.fast_path == "join_only"
+  assert res2.mapping_doc.last_summary.join_algo_version == JOIN_ALGO_VERSION
+
+  res3 = await PipelineRunner(cfg, iptv_org_store=iptv_store).run(
+    PipelineRunOptions(skip_phases=["validate"])
+  )
+  assert res3.mapping_doc is not None
+  assert res3.mapping_doc.last_summary.fast_path == "unchanged"

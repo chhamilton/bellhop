@@ -102,16 +102,13 @@ def _write_basic_config(
     ca_mtl:
       label: "Montreal"
       lineup_id: "CAN-0000001-X"
-      collapse_sd_dupes: true
     us_ny:
       label: "New York"
-      lineup_id: "USA-NY10001-X"
-      collapse_sd_dupes: true"""
+      lineup_id: "USA-NY10001-X" """.rstrip()
   else:
     lineup_block = """\
   lineup:
-    lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: true"""
+    lineup_id: "CAN-0000001-X" """.rstrip()
 
   cfg_path = tmp_path / "config.yaml"
   cfg_path.write_text(
@@ -760,7 +757,7 @@ async def test_staged_switchover_epg_precommit_and_post_ack_logo_prune(
           },
         )
         assert xt_r.status_code == 200
-        assert {int(s["stream_id"]) for s in xt_r.json()} == {710101, 710401}
+        assert {int(s["stream_id"]) for s in xt_r.json()} == {1101, 1401}
 
         epg_r = await client.get(
           "/xmltv.php",

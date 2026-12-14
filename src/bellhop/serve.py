@@ -358,6 +358,7 @@ class UnifiedServeServer:
         stream_creds_regenerator=mgr.regenerate_account_stream_credentials,
         account_lineup_setter=mgr.set_account_xtream_lineup,
         account_logo_theme_setter=mgr.set_account_logo_theme,
+        account_prefix_setter=mgr.set_account_prefix_channel_numbers,
         logos_dir=logos_dir,
         email_sender=email_sender,
         email_sender_provider=None

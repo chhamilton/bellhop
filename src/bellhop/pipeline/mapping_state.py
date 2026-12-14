@@ -75,7 +75,19 @@ from bellhop.pipeline.matching.side_caches import (
   SideACacheDocument,
   SideBCacheDocument,
 )
-from bellhop.pipeline.matching.two_sided import join_two_sided_candidates
+from bellhop.pipeline.matching.two_sided import (
+  JOIN_ALGO_VERSION,
+  PROBED_HFR_BONUS,
+  PROBED_HFR_FPS_THRESHOLD,
+  PROBED_QUALITY_BONUS,
+  PROBED_SD_LOW_BONUS,
+  RAW_PROBED_BONUS,
+  RAW_UNPROBED_BONUS,
+  TITLE_60FPS_BONUS,
+  UNPROBED_QUALITY_BONUS,
+  VALIDATED_HEALTHY_BONUS,
+  join_two_sided_candidates,
+)
 from bellhop.pipeline.models import (
   LineupChannel,
   MappedChannel,
@@ -266,9 +278,8 @@ class ChannelMappingSlot:
   callsign: str | None = None
   tvg_id: str | None = None
   gracenote_station_id: str | None = None
-  pinned_stream_id: int | None = None
   preferred_stream_id: int | None = None
-  # "pinned", "validated", "matched", or "none"
+  # "validated", "matched", or "none"
   preferred_source: str = "none"
   # "new", "unchanged", "upgraded", "upgraded_pending_validation",
   # "replaced_missing", "replaced_invalid", "candidates_updated", "unmatched"
@@ -291,6 +302,12 @@ class ChannelMappingSlot:
       for c in self.candidates:
         if c.stream_id == self.preferred_stream_id:
           return c
+    if (
+      self.preferred_stream_id is None
+      and self.preferred_source == "none"
+      and self.change_status == "unmatched"
+    ):
+      return None
     # Fallback to first non-invalid candidate
     for c in self.candidates:
       if c.validation_status != "invalid":
@@ -312,7 +329,7 @@ class ChannelMappingSlot:
       else None
     )
     return not (
-      self.preferred_source in {"validated", "pinned"}
+      self.preferred_source == "validated"
       and self.change_status in {"unchanged", "candidates_updated"}
       and pref_cand is not None
       and pref_cand.validation_status != "unvalidated"
@@ -330,7 +347,6 @@ class ChannelMappingSlot:
       "callsign": self.callsign,
       "tvg_id": self.tvg_id,
       "gracenote_station_id": self.gracenote_station_id,
-      "pinned_stream_id": self.pinned_stream_id,
       "preferred_stream_id": self.preferred_stream_id,
       "preferred_source": self.preferred_source,
       "change_status": self.change_status,
@@ -357,11 +373,6 @@ class ChannelMappingSlot:
       callsign=data.get("callsign"),
       tvg_id=data.get("tvg_id"),
       gracenote_station_id=data.get("gracenote_station_id"),
-      pinned_stream_id=(
-        int(data["pinned_stream_id"])
-        if data.get("pinned_stream_id") is not None
-        else None
-      ),
       preferred_stream_id=(
         int(data["preferred_stream_id"])
         if data.get("preferred_stream_id") is not None
@@ -369,7 +380,8 @@ class ChannelMappingSlot:
       ),
       preferred_source=(
         "matched"
-        if str(data.get("preferred_source", "none")) == "rough_match"
+        if str(data.get("preferred_source", "none"))
+        in {"rough_match", "pinned"}
         else str(data.get("preferred_source", "none"))
       ),
       change_status=str(data.get("change_status", "unchanged")),
@@ -407,6 +419,7 @@ class MappingUpdateSummary:
   side_b_cache_hit: bool = False
   fast_path: str = ""
   url_invalidated_streams: int = 0
+  join_algo_version: int = 0
 
   def to_dict(self) -> dict[str, Any]:
     reduction_pct = (
@@ -443,6 +456,7 @@ class MappingUpdateSummary:
       "side_b_cache_hit": self.side_b_cache_hit,
       "fast_path": self.fast_path,
       "url_invalidated_streams": self.url_invalidated_streams,
+      "join_algo_version": self.join_algo_version,
     }
 
   @classmethod
@@ -479,6 +493,7 @@ class MappingUpdateSummary:
       side_b_cache_hit=bool(data.get("side_b_cache_hit", False)),
       fast_path=str(data.get("fast_path") or ""),
       url_invalidated_streams=int(data.get("url_invalidated_streams") or 0),
+      join_algo_version=int(data.get("join_algo_version") or 0),
     )
 
 
@@ -686,40 +701,6 @@ def _build_invalid_by_channel(
   return invalid_by_cid
 
 
-def _resolve_effective_pins(
-  lineups_seq: Sequence[CableLineup],
-  config: AppConfig,
-  *,
-  include_dial_keys: bool = False,
-) -> dict[str | int, int]:
-  """Build pin map keyed by `channel_id` (plus dial keys only if safe)."""
-  pins: dict[str | int, int] = {}
-  pins.update(config.state.pinned_channel_streams)
-  by_lu_id = {lu.lineup_id.strip().lower(): lu for lu in lineups_seq}
-  single_cfg_single_lu = (
-    include_dial_keys and len(lineups_seq) == 1 and len(config.lineups) == 1
-  )
-  for lu_cfg in config.lineups.values():
-    for cid, sid in lu_cfg.pinned_channel_streams.items():
-      pins.setdefault(cid, sid)
-    matching_lu = (
-      lineups_seq[0]
-      if single_cfg_single_lu
-      else by_lu_id.get(lu_cfg.lineup_id.strip().lower())
-    )
-    if matching_lu is None or not lu_cfg.pinned_streams:
-      continue
-    for ch in matching_lu.channels:
-      if ch.chno in lu_cfg.pinned_streams:
-        pins.setdefault(ch.channel_id, lu_cfg.pinned_streams[ch.chno])
-      elif ch.sd_chno is not None and ch.sd_chno in lu_cfg.pinned_streams:
-        pins.setdefault(ch.channel_id, lu_cfg.pinned_streams[ch.sd_chno])
-    if include_dial_keys and len(lineups_seq) == 1:
-      for chno_key, sid in lu_cfg.pinned_streams.items():
-        pins.setdefault(chno_key, sid)
-  return pins
-
-
 def merge_lineups_unique_channels(
   lineups: Sequence[CableLineup],
 ) -> list[LineupChannel]:
@@ -732,7 +713,7 @@ def merge_lineups_unique_channels(
   def _rep_rank(c: LineupChannel) -> tuple[int, int, int, int, int, str]:
     non_audio = 0 if _is_audio_group(c.group) else 1
     has_logo = 1 if c.logo else 0
-    is_hd = 1 if (c.sd_chno is not None or (1000 <= c.chno < 1_000_000)) else 0
+    is_hd = 1 if (c.is_hd or (1000 <= c.chno < 1_000_000)) else 0
     has_cs = 1 if c.callsign else 0
     return (non_audio, has_logo, is_hd, has_cs, -c.chno, c.name)
 
@@ -768,6 +749,10 @@ def merge_lineups_unique_channels(
       (c.gracenote_station_id for c in ordered_group if c.gracenote_station_id),
       None,
     )
+    feed_id = rep.iptv_feed_id or next(
+      (c.iptv_feed_id for c in ordered_group if c.iptv_feed_id),
+      None,
+    )
     merged.append(
       LineupChannel(
         chno=rep.chno,
@@ -781,6 +766,11 @@ def merge_lineups_unique_channels(
         tvg_id=tvg_id,
         gracenote_station_id=gn_sid,
         logo=logo,
+        iptv_feed_id=feed_id,
+        lang_iso3=rep.lang_iso3,
+        macro_genre=rep.macro_genre,
+        is_hd=any(c.is_hd for c in ordered_group),
+        is_4k=any(c.is_4k for c in ordered_group),
       )
     )
 
@@ -788,27 +778,6 @@ def merge_lineups_unique_channels(
     key=lambda c: (dial_sort_key(c.chno, c.channel_number), c.channel_id)
   )
   return merged
-
-
-def _effective_pin_for_channel(
-  ch: LineupChannel,
-  effective_pins: Mapping[str | int, int],
-  *,
-  single_lineup_mode: bool,
-  catalog_ids: set[int] | None = None,
-) -> int | None:
-  pinned_id = effective_pins.get(ch.channel_id)
-  if pinned_id is None and single_lineup_mode:
-    pinned_id = effective_pins.get(ch.chno)
-  if pinned_id is None and single_lineup_mode and ch.sd_chno is not None:
-    pinned_id = effective_pins.get(ch.sd_chno)
-  if (
-    pinned_id is not None
-    and catalog_ids is not None
-    and pinned_id not in catalog_ids
-  ):
-    return None
-  return pinned_id
 
 
 def _detect_changed_url_streams(
@@ -991,12 +960,6 @@ def reconcile_two_sided_mapping(
   now = datetime.now(timezone.utc).isoformat()
   membership_digest = compute_catalog_membership_digest(catalog)
   catalog_ids = {s.stream_id for s in catalog.streams}
-  single_lu_mode = len(lineups_seq) == 1
-  effective_pins = _resolve_effective_pins(
-    lineups_seq,
-    config,
-    include_dial_keys=single_lu_mode,
-  )
 
   can_fast_path = (
     existing is not None
@@ -1004,21 +967,12 @@ def reconcile_two_sided_mapping(
     and not reprobe_all
     and not side_a_recomputed
     and not side_b_recomputed
+    and existing.last_summary.join_algo_version == JOIN_ALGO_VERSION
     and existing.last_summary.side_a_fingerprint == side_a.fingerprint
     and existing.last_summary.side_b_fingerprint == side_b.fingerprint
     and existing.last_summary.iptv_org_revision == side_a.iptv_org_revision
     and existing.last_summary.catalog_membership_digest == membership_digest
     and set(existing.channels) == {ch.channel_id for ch in unique_channels}
-    and all(
-      _effective_pin_for_channel(
-        ch,
-        effective_pins,
-        single_lineup_mode=single_lu_mode,
-        catalog_ids=catalog_ids,
-      )
-      == existing.channels[ch.channel_id].pinned_stream_id
-      for ch in unique_channels
-    )
   )
   if can_fast_path and existing is not None:
     invalidated_count = apply_url_only_update(
@@ -1053,6 +1007,7 @@ def reconcile_two_sided_mapping(
     existing.last_summary.side_b_cache_hit = True
     existing.last_summary.fast_path = fast_mode
     existing.last_summary.url_invalidated_streams = invalidated_count
+    existing.last_summary.join_algo_version = JOIN_ALGO_VERSION
     if on_progress is not None:
       total_n = len(unique_channels)
       on_progress(
@@ -1116,6 +1071,7 @@ def reconcile_two_sided_mapping(
     side_b_cache_hit=not side_b_recomputed,
     fast_path=join_mode,
     url_invalidated_streams=len(invalidated_url_sids),
+    join_algo_version=JOIN_ALGO_VERSION,
   )
 
   current_cids = {ch.channel_id for ch in unique_channels}
@@ -1148,21 +1104,14 @@ def reconcile_two_sided_mapping(
     side_a=side_a,
     side_b=side_b,
     matcher=matcher,
-    effective_pins=effective_pins,
     invalid_by_cid=invalid_by_cid,
     globally_invalid_ids=globally_invalid_ids,
     prior_validation=prior_validation,
     max_candidates=max_cands,
-    single_lineup_mode=single_lu_mode,
     on_progress=on_progress,
   )
 
   for ch in unique_channels:
-    pinned_id = _effective_pin_for_channel(
-      ch,
-      effective_pins,
-      single_lineup_mode=single_lu_mode,
-    )
     allow_audio_only = _is_audio_group(ch.group)
 
     matched = multipass_by_cid.get(ch.channel_id, [])
@@ -1191,7 +1140,6 @@ def reconcile_two_sided_mapping(
         slot_probe is not None
         and slot_probe.ok
         and config.validation.check_audio_language
-        and mc.stream.stream_id != pinned_id
       ):
         compat, verified = check_audio_language_compatibility(
           ch.language,
@@ -1239,7 +1187,6 @@ def reconcile_two_sided_mapping(
       ch=ch,
       candidates=cand_records,
       old_slot=prior_slot,
-      pinned_id=pinned_id if (pinned_id in catalog_ids) else None,
       catalog_ids=catalog_ids,
     )
     new_channels[ch.channel_id] = slot
@@ -1279,7 +1226,6 @@ def _reconcile_single_slot(
   ch: LineupChannel,
   candidates: list[CandidateRecord],
   old_slot: ChannelMappingSlot | None,
-  pinned_id: int | None,
   catalog_ids: set[int],
 ) -> ChannelMappingSlot:
   def _slot(
@@ -1288,7 +1234,6 @@ def _reconcile_single_slot(
     preferred_source: str,
     change_status: str,
     change_detail: str,
-    slot_pinned_id: int | None = None,
   ) -> ChannelMappingSlot:
     return ChannelMappingSlot(
       chno=ch.chno,
@@ -1301,7 +1246,6 @@ def _reconcile_single_slot(
       callsign=ch.callsign,
       tvg_id=ch.tvg_id,
       gracenote_station_id=ch.gracenote_station_id,
-      pinned_stream_id=slot_pinned_id,
       preferred_stream_id=preferred_stream_id,
       preferred_source=preferred_source,
       change_status=change_status,
@@ -1318,16 +1262,6 @@ def _reconcile_single_slot(
       preferred_source="none",
       change_status="unmatched",
       change_detail="No viable candidate stream matched",
-      slot_pinned_id=pinned_id,
-    )
-
-  if pinned_id is not None:
-    return _slot(
-      preferred_stream_id=pinned_id,
-      preferred_source="pinned",
-      change_status="new" if old_slot is None else "unchanged",
-      change_detail=f"Pinned to stream #{pinned_id}",
-      slot_pinned_id=pinned_id,
     )
 
   top_source = "validated" if top.validation_status == "valid" else "matched"
@@ -1422,6 +1356,109 @@ def _reconcile_single_slot(
   )
 
 
+_DYNAMIC_REASON_WEIGHTS: dict[str, float] = {
+  **{f"quality:{tier}": val for tier, val in UNPROBED_QUALITY_BONUS.items()},
+  **{
+    f"quality:probed_{tier}": val for tier, val in PROBED_QUALITY_BONUS.items()
+  },
+  "quality:probed_sd_low": PROBED_SD_LOW_BONUS,
+  "tech:raw": RAW_UNPROBED_BONUS,
+  "tech:raw_probed": RAW_PROBED_BONUS,
+  "tech:60fps": TITLE_60FPS_BONUS,
+  "probed:hfr": PROBED_HFR_BONUS,
+  "validated_healthy": VALIDATED_HEALTHY_BONUS,
+}
+
+
+def _reconcile_candidate_probe_scoring(
+  cand: CandidateRecord,
+  pr: ProbeResult,
+  *,
+  expected_lang: str,
+  allow_audio_only: bool,
+  check_audio_language: bool,
+) -> None:
+  """Update candidate quality tier, reasons, & score idempotently from probe."""
+  if not pr.ok:
+    return
+  probed_tier = pr.probed_quality_tier
+  if probed_tier is not None:
+    cand.quality_tier = probed_tier
+
+  if not any(r.startswith("quality:") for r in cand.reasons):
+    return
+
+  had_raw = any(r in {"tech:raw", "tech:raw_probed"} for r in cand.reasons)
+  had_title_60fps = "tech:60fps" in cand.reasons
+
+  score = cand.score
+  kept_reasons: list[str] = []
+  for r in cand.reasons:
+    if r in _DYNAMIC_REASON_WEIGHTS:
+      score -= _DYNAMIC_REASON_WEIGHTS[r]
+    elif r.startswith("audio_lang_verified:"):
+      score -= VERIFIED_AUDIO_LANG_BONUS
+    elif r.startswith("audio_lang_mismatch:"):
+      score += AUDIO_LANG_MISMATCH_PENALTY
+    else:
+      kept_reasons.append(r)
+
+  if probed_tier is not None:
+    if probed_tier == "sd" and 0 < (pr.height or 0) < 480:
+      score += PROBED_SD_LOW_BONUS
+      kept_reasons.append("quality:probed_sd_low")
+    else:
+      score += PROBED_QUALITY_BONUS[probed_tier]
+      kept_reasons.append(f"quality:probed_{probed_tier}")
+  else:
+    score += UNPROBED_QUALITY_BONUS.get(
+      cand.quality_tier, UNPROBED_QUALITY_BONUS["unknown"]
+    )
+    kept_reasons.append(f"quality:{cand.quality_tier}")
+
+  if had_raw:
+    if probed_tier == "sd":
+      pass
+    elif probed_tier is not None:
+      score += RAW_PROBED_BONUS
+      kept_reasons.append("tech:raw_probed")
+    else:
+      score += RAW_UNPROBED_BONUS
+      kept_reasons.append("tech:raw")
+
+  if pr.fps is not None and pr.fps > 0:
+    if pr.fps >= PROBED_HFR_FPS_THRESHOLD:
+      score += PROBED_HFR_BONUS
+      kept_reasons.append("probed:hfr")
+  elif had_title_60fps:
+    score += TITLE_60FPS_BONUS
+    kept_reasons.append("tech:60fps")
+
+  score += VALIDATED_HEALTHY_BONUS
+  kept_reasons.append("validated_healthy")
+
+  if check_audio_language:
+    compat, verified = check_audio_language_compatibility(
+      expected_lang,
+      pr.audio_languages,
+      allow_audio_only=allow_audio_only,
+    )
+    if not compat:
+      score -= AUDIO_LANG_MISMATCH_PENALTY
+      kept_reasons.append(
+        f"audio_lang_mismatch:{','.join(pr.audio_languages)}!={expected_lang}"
+      )
+    elif verified:
+      norm_expected = (
+        normalize_audio_language_code(expected_lang) or expected_lang
+      )
+      score += VERIFIED_AUDIO_LANG_BONUS
+      kept_reasons.append(f"audio_lang_verified:{norm_expected}")
+
+  cand.score = round(score, 2)
+  cand.reasons = kept_reasons
+
+
 def _sync_slot_validation(
   slot: ChannelMappingSlot,
   mapped: MappedChannel,
@@ -1430,6 +1467,10 @@ def _sync_slot_validation(
   check_audio_language: bool = True,
 ) -> None:
   allow_audio_only = _is_audio_group(slot.group)
+  is_4k_slot = bool(mapped.channel.is_4k)
+  had_non_4k_ok = False
+  kept_candidates: list[CandidateRecord] = []
+
   for cand in slot.candidates:
     if cand.stream_id in probe_cache:
       pr = probe_cache[cand.stream_id]
@@ -1439,7 +1480,7 @@ def _sync_slot_validation(
       else:
         cand.validation_status = "valid"
         cand.probe = pr
-        if check_audio_language and cand.stream_id != slot.pinned_stream_id:
+        if check_audio_language:
           compat, _ = check_audio_language_compatibility(
             slot.language,
             pr.audio_languages,
@@ -1447,16 +1488,29 @@ def _sync_slot_validation(
           )
           if not compat:
             cand.probe = clone_probe_with_language_mismatch(pr, slot.language)
+        _reconcile_candidate_probe_scoring(
+          cand,
+          cand.probe,
+          expected_lang=slot.language,
+          allow_audio_only=allow_audio_only,
+          check_audio_language=check_audio_language,
+        )
+    if (
+      is_4k_slot
+      and cand.probe is not None
+      and cand.probe.ok
+      and cand.probe.probed_quality_tier not in (None, "4k")
+    ):
+      had_non_4k_ok = True
+      continue
+    kept_candidates.append(cand)
 
+  slot.candidates = kept_candidates
   slot.candidates.sort(key=_candidate_sort_key)
 
   if mapped.selected is not None:
     slot.preferred_stream_id = mapped.selected.stream.stream_id
-    slot.preferred_source = (
-      "pinned"
-      if slot.pinned_stream_id == slot.preferred_stream_id
-      else "validated"
-    )
+    slot.preferred_source = "validated"
     slot.change_status = "unchanged"
     if mapped.probe is not None and mapped.probe.audio_language_mismatch:
       slot.change_detail = (
@@ -1469,7 +1523,13 @@ def _sync_slot_validation(
     slot.preferred_stream_id = None
     slot.preferred_source = "none"
     slot.change_status = "unmatched"
-    slot.change_detail = "All candidate streams failed live validation"
+    if had_non_4k_ok or (
+      is_4k_slot
+      and slot.change_detail == "No 4K stream matched live validation"
+    ):
+      slot.change_detail = "No 4K stream matched live validation"
+    else:
+      slot.change_detail = "All candidate streams failed live validation"
 
 
 async def validate_mapping_candidates(
@@ -1492,16 +1552,6 @@ async def validate_mapping_candidates(
   """
   active_validator = validator or StreamValidator(config, account)
   lineups_seq = [lineup] if isinstance(lineup, CableLineup) else list(lineup)
-  sync_pins_fn = getattr(active_validator, "sync_lineup_pins", None)
-  if callable(sync_pins_fn):
-    sync_pins_fn(
-      lineups_seq,
-      {
-        cid: slot.pinned_stream_id
-        for cid, slot in doc.channels.items()
-        if slot.pinned_stream_id is not None
-      },
-    )
   chan_by_id = {
     ch.channel_id: ch for ch in merge_lineups_unique_channels(lineups_seq)
   }

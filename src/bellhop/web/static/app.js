@@ -29,7 +29,7 @@ export const initGuideApp = () => {
         categories: [],
         channels: [],
         filteredChannels: [],
-        selectedCategory: "all",
+        selectedCategory: "distinct",
         hideEmptyGuide: false,
         searchRaw: "",
         searchQuery: "",
@@ -172,9 +172,19 @@ export const initGuideApp = () => {
         window.location.replace(`/login${q}`);
     };
     let lastTimelineStickyWidthPx = readTimelineStickyColWidthPx();
+    const isFlatCategoryView = () => state.selectedCategory === "distinct" || state.selectedCategory === "all";
     const renderTimeline = () => {
         lastTimelineStickyWidthPx = readTimelineStickyColWidthPx();
-        const groups = groupChannelsByCategory(state.filteredChannels, state.categories);
+        const flatView = isFlatCategoryView();
+        const groups = flatView
+            ? [
+                {
+                    category_id: state.selectedCategory,
+                    category_name: "",
+                    channels: state.filteredChannels,
+                },
+            ]
+            : groupChannelsByCategory(state.filteredChannels, state.categories);
         renderTimelineViewDom({
             elTimelineView,
             elTimelineHeader,
@@ -183,6 +193,8 @@ export const initGuideApp = () => {
             timezone: state.timezone,
             timelineOffsetSec: state.timelineOffsetSec,
             nowSec: Math.floor(Date.now() / 1000),
+            hideCategoryHeaders: flatView,
+            showCategoryChip: flatView,
         });
     };
     // Responsive collapsible sidebar (desktop push + mobile overlay drawer).
@@ -221,15 +233,20 @@ export const initGuideApp = () => {
         if (elSidebarToggleBtn) {
             elSidebarToggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
             elSidebarToggleBtn.classList.toggle("is-collapsed", !isOpen);
-            elSidebarToggleBtn.classList.toggle("has-active-filter", state.selectedCategory !== "all");
+            elSidebarToggleBtn.classList.toggle("has-active-filter", state.selectedCategory !== "distinct");
         }
         if (elSidebarToggleLabel) {
-            const activeCatObj = state.selectedCategory !== "all"
-                ? state.categories.find((c) => c.category_id === state.selectedCategory)
-                : null;
-            elSidebarToggleLabel.textContent = activeCatObj
-                ? activeCatObj.category_name
-                : "Categories";
+            if (state.selectedCategory === "all") {
+                elSidebarToggleLabel.textContent = "Full Lineup";
+            }
+            else {
+                const activeCatObj = state.selectedCategory !== "distinct"
+                    ? state.categories.find((c) => c.category_id === state.selectedCategory)
+                    : null;
+                elSidebarToggleLabel.textContent = activeCatObj
+                    ? activeCatObj.category_name
+                    : "Categories";
+            }
         }
     };
     const openMobileDrawer = () => {
@@ -265,11 +282,13 @@ export const initGuideApp = () => {
         state.filteredChannels = categoryChannels.filter((ch) => matchesSecondaryFilters(ch, state.hideEmptyGuide, state.searchQuery));
         const epgSuffix = state.epgStatus && state.epgStatus.refreshing ? " • Updating guide…" : "";
         elChannelCounter.textContent = `${state.filteredChannels.length} of ${categoryChannels.length} channels${epgSuffix}`;
-        const activeCatObj = state.selectedCategory !== "all"
-            ? state.categories.find((c) => c.category_id === state.selectedCategory)
-            : null;
-        elChannelCounter.title = activeCatObj
-            ? `${state.filteredChannels.length} of ${categoryChannels.length} channels in ${activeCatObj.category_name}`
+        const activeCatLabel = state.selectedCategory === "distinct"
+            ? "All Distinct"
+            : state.selectedCategory === "all"
+                ? "Full Lineup"
+                : state.categories.find((c) => c.category_id === state.selectedCategory)?.category_name || "";
+        elChannelCounter.title = activeCatLabel
+            ? `${state.filteredChannels.length} of ${categoryChannels.length} channels in ${activeCatLabel}`
             : `${state.filteredChannels.length} of ${categoryChannels.length} channels`;
         elCategoryList.innerHTML = renderCategoriesHtml(computeCategorySummaries(state.categories, state.channels, state.selectedCategory, state.hideEmptyGuide, state.searchQuery));
         const isEmpty = state.filteredChannels.length === 0;
@@ -280,7 +299,17 @@ export const initGuideApp = () => {
             elCardsView.hidden = isEmpty;
             elTimelineView.hidden = true;
             if (!isEmpty) {
-                elCardsView.innerHTML = renderCardsSectionsHtml(groupChannelsByCategory(state.filteredChannels, state.categories), state.timezone);
+                const flatView = isFlatCategoryView();
+                const cardGroups = flatView
+                    ? [
+                        {
+                            category_id: state.selectedCategory,
+                            category_name: "",
+                            channels: state.filteredChannels,
+                        },
+                    ]
+                    : groupChannelsByCategory(state.filteredChannels, state.categories);
+                elCardsView.innerHTML = renderCardsSectionsHtml(cardGroups, state.timezone, undefined, { hideHeaders: flatView });
                 if (focusedChno) {
                     elCardsView
                         .querySelector(`.channel-card[data-chno="${focusedChno}"]`)
@@ -596,7 +625,7 @@ export const initGuideApp = () => {
         });
     });
     elResetFiltersBtn.addEventListener("click", () => {
-        state.selectedCategory = "all";
+        state.selectedCategory = "distinct";
         state.hideEmptyGuide = false;
         state.searchRaw = "";
         state.searchQuery = "";
@@ -618,7 +647,7 @@ export const initGuideApp = () => {
             }
             state.activeLineup = nextKey;
             window.BellhopSettings?.setLineup?.(nextKey);
-            state.selectedCategory = "all";
+            state.selectedCategory = "distinct";
             state.timelineOffsetSec = 0;
             state.pendingChannel = null;
             elTimelineView.scrollLeft = 0;

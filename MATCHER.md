@@ -14,7 +14,7 @@ Instead of matching every stream directly against every lineup channel, each sid
 
 - **Side A (Lineup):** Normalizes raw Schedules Direct stations (`SdLineupImporter`) with inferred metro/region hints, callsigns, languages, and optional SD overrides (`pipeline.lineup.schedules_direct.overrides_file`), resolving each unique SD station ID.
 - **Side B (Provider):** Preprocesses unique `(category, title)` stream pairs (`PlaylistPreprocessor`) and optional provider overrides (`upstream_xtream.overrides_file`) into cleaned query titles, flags, and priority-ordered `BindingHint` preferences.
-- **Join & Projection:** Matches each SD station to candidate streams sharing `(channel_id, feed_id)` (or falling back to `channel_id`), projects dials onto each configured lineup, collapses SD/HD twins (`collapse_sd_dupes`), and builds global candidate lists in `state/channel_mapping.json`.
+- **Join & Projection:** Matches each SD station to candidate streams sharing `(channel_id, feed_id)` (or falling back to `channel_id`), projects dials onto each configured lineup (collapsing same-dial SD/HD simulcasts onto HD while preserving cross-dial mirrors and broadcast subchannels), and builds global candidate lists in `state/channel_mapping.json`.
 
 ## 2. Independent Side Caches & Incremental Rebuilds
 
@@ -93,9 +93,9 @@ overrides:
 
 After joining Side A and Side B into global channels (`two_sided.py` and `mapping_state.py`):
 
-- **Subchannels & SD/HD Collapse:** ATSC/cable subchannels (`5.1`, `206-1`) encode to `1_000_000 + major * 100 + minor` while preserving fractional display dials. When `collapse_sd_dupes: true`, colliding or offset SD twins paired with an HD channel collapse onto the HD station.
-- **Lineup Controls:** Lineup configs support 2D `(Language x Genre)` contiguous dial grouping (`dial_grouping.py`), `excluded_channels`, and `pinned_streams` (by dial or `"sd:<id>"` per lineup, or station ID globally under `pipeline.pinned_streams`).
-- **Candidate Ordering:** Joined streams rank by canonical feed alignment, quality/FPS/codec tier (`4K` > `FHD` > `HD` > `RAW` > `SD`, prioritizing validated candidates via `state/stream_probes.json` and demoting known FAST platforms), keeping compatible unvalidated/fallback streams ordered below verified ones.
+- **Subchannels & Simulcast Projection:** ATSC/cable subchannels (`5.1`, `206-1`) encode to `1_000_000 + major * 100 + minor` (with ordinal inference on ordered SD maps) while preserving fractional display dials. Same-dial SD/HD simulcasts collapse onto HD; cross-dial SD/HD/mirror slots remain intact in projection and deduplicate onto canonical HD winners (`HD > non-SD > +1000/+600 offset > tier > lowest dial`) during Phase 5 export (`resolve_emitted_groups_and_dedup`).
+- **Semantic Grouping & Filters:** Channels receive pure semantic `(Language × Genre)` groups via [`semantic_grouping.py`](src/bellhop/pipeline/semantic_grouping.py) (`SEMANTIC_GROUP_MIN_COUNT = 4` language/theme split, dedicated `Shopping`/`Religious` buckets, single-language minority pool naming) and optional `excluded_channels` / `exclude_audio` filters.
+- **Candidate Ordering:** Joined streams rank by canonical feed alignment, **measured `ffprobe` resolution and frame rate over provider title tags** (`4K` > `FHD` > `HD` > `SD`, with sub-480p SD penalized), backup-stream demotion (`(BK)`, `⁽ᴮᴷ⁾`, `BACKUP`), and validated health (`state/stream_probes.json`), while `is_4k` stations require genuine 4K-eligible feeds and reject probed non-4K streams without tainting non-4K slots. Compatible unvalidated/fallback streams stay ordered below verified higher-tier ones.
 
 ## 6. Pinned `iptv-org` Dataset & Code Map
 
@@ -111,5 +111,6 @@ See [`third_party/iptv_org/README.md`](third_party/iptv_org/README.md) for upstr
 | [`lineup_importer.py`](src/bellhop/pipeline/matching/lineup_importer.py) | Schedules Direct raw station normalizer and logo selector |
 | [`engine.py`](src/bellhop/pipeline/matching/engine.py) | `ThreeBandMatcher` Bands 0–3 indexing and resolution logic |
 | [`side_caches.py`](src/bellhop/pipeline/matching/side_caches.py) | Fingerprinted Side A / Side B caches and cached runners |
-| [`two_sided.py`](src/bellhop/pipeline/matching/two_sided.py) | Dial projection, `collapse_sd_dupes` pairing, and Side A/B join |
+| [`two_sided.py`](src/bellhop/pipeline/matching/two_sided.py) | Dial projection, same-dial HD simulcast collapse, and Side A/B join |
+| [`../semantic_grouping.py`](src/bellhop/pipeline/semantic_grouping.py) | Pure semantic `(Language × Genre)` grouping, 4K isolation, & dedup |
 | [`../mapping_state.py`](src/bellhop/pipeline/mapping_state.py) | Incremental reconciliation into `state/channel_mapping.json` |

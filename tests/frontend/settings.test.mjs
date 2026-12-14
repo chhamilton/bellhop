@@ -661,3 +661,112 @@ test("createSettingsController renders and updates Xtream API logo style selecto
     globalThis.fetch = origFetch;
   }
 });
+
+test("createSettingsController renders and updates Xtream API channel number prefix selector", async () => {
+  const doc = new FakeDocument();
+  const elPlayerOverlay = doc.createElement("div");
+  elPlayerOverlay.hidden = true;
+  const elSettingsOverlay = doc.createElement("div");
+  elSettingsOverlay.hidden = true;
+  const elSettingsBody = doc.createElement("div");
+  const elSettingsStatus = doc.createElement("div");
+  elSettingsOverlay.appendChild(elSettingsBody);
+  elSettingsOverlay.appendChild(elSettingsStatus);
+  doc.body.appendChild(elPlayerOverlay);
+  doc.body.appendChild(elSettingsOverlay);
+
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origFetch = globalThis.fetch;
+
+  let currentPrefix = null;
+  let forceError = false;
+  const postedPrefixes = [];
+  globalThis.document = doc;
+  globalThis.window = {
+    setTimeout(fn) {
+      fn();
+      return 1;
+    },
+    confirm: () => true,
+  };
+  globalThis.fetch = async (url, init = {}) => {
+    if (url === "/api/account/channel-prefix" && init.method === "POST") {
+      const parsed = JSON.parse(init.body);
+      postedPrefixes.push(parsed.prefix_channel_numbers);
+      if (forceError) {
+        return {
+          ok: false,
+          status: 400,
+          json: async () => ({ error: "Invalid prefix_channel_numbers." }),
+        };
+      }
+      currentPrefix = parsed.prefix_channel_numbers;
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        account_id: "alice",
+        email: "alice@example.com",
+        xtream_username: "ab12cd34",
+        xtream_password: "ef56gh78",
+        xtream_prefix_channel_numbers: currentPrefix,
+        effective_xtream_prefix_channel_numbers:
+          currentPrefix === null ? true : currentPrefix,
+        player_urls: {
+          xtream_server_url: "http://127.0.0.1:8080",
+          m3u_url:
+            "http://127.0.0.1:8080/get.php?username=ab12cd34&password=ef56gh78&type=m3u_plus&output=ts",
+          m3u_hls_url:
+            "http://127.0.0.1:8080/get.php?username=ab12cd34&password=ef56gh78&type=m3u_plus&output=hls",
+          xmltv_url:
+            "http://127.0.0.1:8080/xmltv.php?username=ab12cd34&password=ef56gh78",
+        },
+      }),
+    };
+  };
+
+  try {
+    const ctrl = createSettingsController({
+      elPlayerOverlay,
+      elSettingsBtn: doc.createElement("button"),
+      elSettingsOverlay,
+      elSettingsBackdrop: null,
+      elSettingsCloseBtn: null,
+      elSettingsEmailBadge: null,
+      elSettingsBody,
+      elSettingsStatus,
+      elSettingsReloadBtn: null,
+      redirectToLogin: () => {},
+    });
+    await ctrl.openSettingsDrawer();
+    const sel = doc.getElementById("acct-xtream-prefix-select");
+    assert.ok(sel !== null);
+    assert.equal(sel.value, "");
+
+    sel.value = "false";
+    await elSettingsBody.dispatch("change", { target: sel });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(postedPrefixes, [false]);
+    assert.equal(doc.getElementById("acct-xtream-prefix-select").value, "false");
+    assert.equal(elSettingsStatus.className, "settings-status is-ok");
+
+    sel.value = "";
+    await elSettingsBody.dispatch("change", { target: sel });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(postedPrefixes, [false, null]);
+
+    forceError = true;
+    const selErr = doc.getElementById("acct-xtream-prefix-select");
+    selErr.value = "true";
+    await elSettingsBody.dispatch("change", { target: selErr });
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(selErr.value, "");
+    assert.equal(elSettingsStatus.className, "settings-status is-error");
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.fetch = origFetch;
+  }
+});

@@ -105,6 +105,17 @@ export const createSettingsController = (deps) => {
         <span class="field-hint">Logo contrast served via /player_api.php, /get.php, and /xmltv.php for external players.</span>
       </div>
     `;
+        const xtreamPrefixField = `
+      <div class="settings-field span-2" id="acct-xtream-prefix-field">
+        <label for="acct-xtream-prefix-select">Xtream API &amp; M3U Channel Number Prefix</label>
+        <select id="acct-xtream-prefix-select" aria-label="Xtream API & M3U Channel Number Prefix">
+          <option value="">Default (On — e.g. 1108 - RDS HD)</option>
+          <option value="true">On — Prepend Numbers (1108 - RDS HD)</option>
+          <option value="false">Off — Channel Name Only (RDS HD)</option>
+        </select>
+        <span class="field-hint">Prepend dial numbers to channel names in /player_api.php and /get.php playlists.</span>
+      </div>
+    `;
         const urls = info.player_urls;
         const xtreamEnabled = Boolean(urls.xtream_server_url);
         const urlsSection = xtreamEnabled
@@ -128,6 +139,7 @@ export const createSettingsController = (deps) => {
           <div class="settings-grid">
             ${xtreamLineupField}
             ${xtreamLogoThemeField}
+            ${xtreamPrefixField}
             ${renderCopyField("acct-xt-user", "Xtream Username", info.xtream_username)}
             ${renderCopyField("acct-xt-pass", "Xtream Password", info.xtream_password, {
             inputType: revealPassword ? "text" : "password",
@@ -189,6 +201,16 @@ export const createSettingsController = (deps) => {
         const logoThemeSelect = elSettingsBody.querySelector("#acct-xtream-logo-theme-select");
         if (logoThemeSelect) {
             logoThemeSelect.value = info.xtream_logo_theme || "";
+        }
+        const prefixSelect = elSettingsBody.querySelector("#acct-xtream-prefix-select");
+        if (prefixSelect) {
+            prefixSelect.value =
+                info.xtream_prefix_channel_numbers === null ||
+                    info.xtream_prefix_channel_numbers === undefined
+                    ? ""
+                    : info.xtream_prefix_channel_numbers
+                        ? "true"
+                        : "false";
         }
     };
     const loadAccountIntoDrawer = async () => {
@@ -299,15 +321,18 @@ export const createSettingsController = (deps) => {
             btn.disabled = false;
         }
     };
-    const postAccountSelectUpdate = async (selectEl, { prevValue, endpoint, payloadKey, pendingMsg, errPrefix, formatSuccessMsg, }) => {
+    const postAccountSelectUpdate = async (selectEl, { prevValue, endpoint, payloadKey, pendingMsg, errPrefix, serializeValue, formatSuccessMsg, }) => {
         const nextValue = selectEl.value.trim();
+        const wireVal = serializeValue
+            ? serializeValue(nextValue)
+            : nextValue || null;
         selectEl.disabled = true;
         setSettingsStatus(pendingMsg);
         try {
             const resp = await fetch(endpoint, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ [payloadKey]: nextValue || null }),
+                body: JSON.stringify({ [payloadKey]: wireVal }),
             });
             if (resp.status === 401) {
                 redirectToLogin();
@@ -360,6 +385,30 @@ export const createSettingsController = (deps) => {
             return `Xtream API logo style set to ${label}.`;
         },
     });
+    const handleXtreamPrefixChange = (selectEl) => {
+        const curPref = lastAccountInfo?.xtream_prefix_channel_numbers;
+        const prevValue = curPref === null || curPref === undefined
+            ? ""
+            : curPref
+                ? "true"
+                : "false";
+        return postAccountSelectUpdate(selectEl, {
+            prevValue,
+            endpoint: "/api/account/channel-prefix",
+            payloadKey: "prefix_channel_numbers",
+            pendingMsg: "Updating Xtream API channel number prefix…",
+            errPrefix: "Failed to update channel number prefix",
+            serializeValue: (raw) => (raw === "" ? null : raw === "true"),
+            formatSuccessMsg: (data) => {
+                const label = data.xtream_prefix_channel_numbers === true
+                    ? "On (Prepend Numbers)"
+                    : data.xtream_prefix_channel_numbers === false
+                        ? "Off (Channel Name Only)"
+                        : "Default (On — Prepend Numbers)";
+                return `Xtream API channel number prefix set to ${label}.`;
+            },
+        });
+    };
     const handlePasswordSubmit = async (form) => {
         const curInput = form.querySelector("#pwd-current");
         const newInput = form.querySelector("#pwd-new");
@@ -506,6 +555,9 @@ export const createSettingsController = (deps) => {
             }
             else if (target.id === "acct-xtream-logo-theme-select") {
                 void handleXtreamLogoThemeChange(target);
+            }
+            else if (target.id === "acct-xtream-prefix-select") {
+                void handleXtreamPrefixChange(target);
             }
         });
         elSettingsBody.addEventListener("submit", (e) => {

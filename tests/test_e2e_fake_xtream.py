@@ -214,7 +214,6 @@ upstream_xtream:
 pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: true
   validation:
     enabled: true
     only_changed: true
@@ -239,7 +238,7 @@ pipeline:
     result = await PipelineRunner(cfg).run(PipelineRunOptions())
     assert result.xtream_result is not None
     assert result.xtream_result.epg_verified is True
-    assert result.xtream_result.emitted_streams == 2
+    assert result.xtream_result.emitted_streams == 4
     assert result.logo_sync_stats is not None
     assert result.logo_sync_stats.stations_with_local_logo >= 1
     assert (cfg.logos_dir() / "index.json").is_file()
@@ -260,13 +259,23 @@ pipeline:
     ).read_text(encoding="utf-8")
 
     # Validator rejected /video/black.ts (#410100) and rescued Ch 1101 with
-    # #410101
+    # #410101; dial slots keep unique stream_id=chno with upstream_stream_id
+    # preserved in guide metadata and SD mirrors coalesced onto HD EPG.
     exported_streams = json.loads(
       (xt_dir / "get_live_streams.json").read_text(encoding="utf-8")
     )
     stream_by_chno = {s["num"]: s for s in exported_streams}
-    assert stream_by_chno[1101]["stream_id"] == 410101
-    assert stream_by_chno[1108]["stream_id"] == 410108
+    assert stream_by_chno[1101]["stream_id"] == 1101
+    assert stream_by_chno[1101]["guide"]["upstream_stream_id"] == 410101
+    assert stream_by_chno[1101]["guide"]["is_duplicate"] is False
+    assert stream_by_chno[101]["guide"]["is_duplicate"] is True
+    assert stream_by_chno[101]["guide"]["canonical_chno"] == 1101
+    assert (
+      stream_by_chno[101]["epg_channel_id"]
+      == stream_by_chno[1101]["epg_channel_id"]
+    )
+    assert stream_by_chno[1108]["stream_id"] == 1108
+    assert stream_by_chno[1108]["guide"]["upstream_stream_id"] == 410108
 
     # 2. Boot real Bellhop Web Guide server against the exported files &
     #    FakeXtreamServer

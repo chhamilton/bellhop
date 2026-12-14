@@ -98,15 +98,12 @@ class SchedulesDirectConfig:
 
 @dataclass(slots=True)
 class LineupConfig:
-  """Phase (1) Schedules Direct lineup retrieval and SD/HD dedup settings."""
+  """Phase (1) Schedules Direct lineup retrieval and filtering settings."""
 
   lineup_id: str = ""
   postal_code: str = ""
   refresh_days: float = 30.0
-  collapse_sd_dupes: bool = True
   exclude_audio: bool = False
-  pinned_streams: dict[int, int] = field(default_factory=dict)
-  pinned_channel_streams: dict[str, int] = field(default_factory=dict)
   excluded_channels: set[int] = field(default_factory=set)
   schedules_direct: SchedulesDirectConfig = field(
     default_factory=SchedulesDirectConfig
@@ -121,7 +118,6 @@ class StateConfig:
 
   state_dir: Path = Path("state")
   mapping_path: Path = Path("state/channel_mapping.json")
-  pinned_channel_streams: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -436,10 +432,7 @@ class AppConfig:
       "lineup_id": lu.lineup_id,
       "postal_code": lu.postal_code,
       "refresh_days": lu.refresh_days,
-      "collapse_sd_dupes": lu.collapse_sd_dupes,
       "exclude_audio": lu.exclude_audio,
-      "pinned_streams": lu.pinned_streams,
-      "pinned_channel_streams": lu.pinned_channel_streams,
       "excluded_channels": sorted(lu.excluded_channels),
       "schedules_direct": {
         "username": lu.schedules_direct.username,
@@ -462,6 +455,7 @@ class AppConfig:
           "pipeline": acct.pipeline,
           "lineup_id": acct.lineup_id,
           "logo_theme": acct.logo_theme,
+          "prefix_channel_numbers": acct.prefix_channel_numbers,
           "web_password_hash": _mask(acct.web_password_hash, redact_secrets),
           "xtream_username": acct.xtream_username,
           "xtream_password": _mask(acct.xtream_password, redact_secrets),
@@ -498,7 +492,6 @@ class AppConfig:
       "state": {
         "state_dir": str(self.state.state_dir),
         "mapping_path": str(self.state.mapping_path),
-        "pinned_channel_streams": self.state.pinned_channel_streams,
       },
       "validation": asdict(self.validation),
       "logos": asdict(self.logos),

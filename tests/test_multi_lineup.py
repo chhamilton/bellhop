@@ -336,8 +336,8 @@ def test_subchannel_dial_encoding_sorting_and_normalizer_guards() -> None:
   )
   channels = project_raw_sd_lineup(raw_lu, side_a=sa, matcher=matcher).channels
   by_chno = {ch.chno: ch for ch in channels}
-  assert 2 not in by_chno
-  assert by_chno[602].sd_chno == 2
+  assert 2 in by_chno and 602 in by_chno
+  assert by_chno[602].sd_chno is None
   assert by_chno[602].channel_number == "602"
   sub1 = encode_subchannel_chno(206, 1)
   sub2 = encode_subchannel_chno(206, 2)
@@ -610,14 +610,10 @@ pipeline:
       label: "Cable Alpha"
       lineup_id: "CAN-0000001-X"
       postal_code: "H3B1A1"
-      collapse_sd_dupes: true
     beta:
       label: "Sat Beta"
       lineup_id: "USA-DITV500-X"
       postal_code: "10001"
-      collapse_sd_dupes: true
-      pinned_streams:
-        "206.1": 9001
       excluded_channels:
         - "5.2"
         - 10
@@ -631,7 +627,6 @@ pipeline:
   assert cfg.lineup.lineup_id == "USA-DITV500-X"
   assert cfg.for_lineup("alpha").lineup.lineup_id == "CAN-0000001-X"
   beta_lu = cfg.for_lineup("beta").lineup
-  assert beta_lu.pinned_streams == {encode_subchannel_chno(206, 1): 9001}
   assert beta_lu.excluded_channels == {encode_subchannel_chno(5, 2), 10}
   assert cfg.mapping_path_for("alpha") == (
     cfg.resolve_path(cfg.state.state_dir) / "channel_mapping.json"
@@ -938,13 +933,9 @@ pipeline:
     alpha:
       label: "Alpha Cable"
       lineup_id: "CAN-0000001-X"
-      collapse_sd_dupes: true
-      pinned_streams:
-        1108: 7001
     beta:
       label: "Beta Satellite"
       lineup_id: "USA-DITV500-X"
-      collapse_sd_dupes: true
   validation:
     enabled: true
   logos:
@@ -967,7 +958,10 @@ pipeline:
   assert global_saved["schema_version"] == 2
   assert "id-shared.ca" in global_saved["channels"]
   assert "id-subnews.us" in global_saved["channels"]
-  assert global_saved["channels"]["id-shared.ca"]["pinned_stream_id"] == 7001
+  shared_slot = global_saved["channels"]["id-shared.ca"]
+  assert "pinned_stream_id" not in shared_slot
+  assert shared_slot["preferred_stream_id"] == 7001
+  assert shared_slot["preferred_source"] == "validated"
 
   # `stream_id=7001` matched across BOTH lineups but probed once.
   assert validator.probed_stream_ids.count(7001) == 1
@@ -996,9 +990,13 @@ pipeline:
   by_cid_beta = {
     s["guide"]["channel_id"]: s for s in beta_bundle["live_streams"]
   }
-  assert by_cid_alpha["id-shared.ca"]["stream_id"] == 7001
-  assert by_cid_beta["id-shared.ca"]["stream_id"] == 7001
+  assert by_cid_alpha["id-shared.ca"]["stream_id"] == 1108
+  assert by_cid_alpha["id-shared.ca"]["guide"]["upstream_stream_id"] == 7001
+  assert by_cid_beta["id-shared.ca"]["stream_id"] == 608
+  assert by_cid_beta["id-shared.ca"]["guide"]["upstream_stream_id"] == 7001
   by_num = {s["num"]: s for s in beta_bundle["live_streams"]}
+  assert by_num[1020601]["stream_id"] == 1020601
+  assert by_num[1020601]["guide"]["upstream_stream_id"] == 7002
   assert by_num[1020601]["guide"]["channel_number"] == "206.1"
   assert by_num[1020601]["guide"]["channel_id"] == "id-subnews.us"
 

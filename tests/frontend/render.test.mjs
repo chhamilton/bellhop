@@ -318,6 +318,24 @@ test("renderLogoHtml, renderCategoriesHtml, renderCardHtml, and renderCardsSecti
   assert.ok(sectionsHtml.includes("1 channel</span>"));
   assert.ok(sectionsHtml.includes("2 channels</span>"));
 
+  const flatCardsHtml = renderCardsSectionsHtml(
+    [
+      {
+        category_id: "distinct",
+        category_name: "",
+        channels: [makeChannel({ chno: 1101 }), makeChannel({ chno: 1108 })],
+      },
+    ],
+    "UTC",
+    undefined,
+    { hideHeaders: true },
+  );
+  assert.ok(!flatCardsHtml.includes("section-header"));
+  assert.equal(
+    (flatCardsHtml.match(/channel-card/g) || []).length,
+    2,
+  );
+
   // Silence unused import lint mentally if any
   assert.ok(doc instanceof FakeDocument);
 });
@@ -451,8 +469,13 @@ test("renderTimelineViewDom and updateLiveProgressInPlace render grid & update p
         timezone: "UTC",
         timelineOffsetSec: 8 * 3600,
         nowSec,
+        hideCategoryHeaders: true,
+        showCategoryChip: true,
       });
       assert.equal(elTimelineHeader.querySelector(".tl-now-badge"), null);
+      assert.equal(elTimelineBody.querySelector(".tl-category-row"), null);
+      assert.ok(elTimelineBody.innerHTML.includes('class="tl-ch-cat"'));
+      assert.ok(elTimelineBody.innerHTML.includes("width:2180px"));
     },
   );
 });

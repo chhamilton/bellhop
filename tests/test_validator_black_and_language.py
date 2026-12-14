@@ -597,3 +597,285 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
   assert any(
     r.startswith("audio_lang_mismatch:") for r in c7001_fr_day2.reasons
   )
+
+
+@pytest.mark.asyncio
+async def test_validation_prefers_hd_over_probed_sd_enforces_4k_and_selects_best_sd_fallback(
+  tmp_path: Path,
+) -> None:
+  """Verify validator SD continuation, best-SD fallback, & strict 4K gate."""
+  ts_bytes = _make_mpegts_payload()
+  bin_dir = tmp_path / "bin_q"
+  bin_dir.mkdir(parents=True, exist_ok=True)
+  py = sys.executable
+
+  ffprobe_script = bin_dir / "fake_ffprobe"
+  ffprobe_script.write_text(
+    f"""#!{py}
+import json
+import sys
+
+url = sys.argv[-1]
+if "/8001." in url:
+  streams = [{{"codec_type": "video", "codec_name": "h264", "width": 720, "height": 576, "avg_frame_rate": "25/1"}}, {{"codec_type": "audio", "codec_name": "aac", "tags": {{"language": "eng"}}}}]
+elif "/8002." in url:
+  streams = [{{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "avg_frame_rate": "60000/1001"}}, {{"codec_type": "audio", "codec_name": "aac", "tags": {{"language": "eng"}}}}]
+elif "/8101." in url:
+  streams = [{{"codec_type": "video", "codec_name": "h264", "width": 640, "height": 360, "avg_frame_rate": "30/1"}}, {{"codec_type": "audio", "codec_name": "aac", "tags": {{"language": "eng"}}}}]
+elif "/8102." in url:
+  streams = [{{"codec_type": "video", "codec_name": "h264", "width": 960, "height": 540, "avg_frame_rate": "30/1"}}, {{"codec_type": "audio", "codec_name": "aac", "tags": {{"language": "eng"}}}}]
+else:
+  streams = [{{"codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "avg_frame_rate": "60000/1001"}}, {{"codec_type": "audio", "codec_name": "aac", "tags": {{"language": "eng"}}}}]
+print(json.dumps({{"streams": streams}}))
+""",
+    encoding="utf-8",
+  )
+  ffprobe_script.chmod(0o755)
+
+  ffmpeg_script = bin_dir / "fake_ffmpeg"
+  ffmpeg_script.write_text(
+    f"#!{py}\nimport sys\nsys.exit(0)\n", encoding="utf-8"
+  )
+  ffmpeg_script.chmod(0o755)
+
+  def stream_handler(_request: web.Request) -> web.Response:
+    return web.Response(
+      status=200, headers={"Content-Type": "video/mp2t"}, body=ts_bytes
+    )
+
+  lineup = CableLineup(
+    lineup_id="CAN-0000001-X",
+    provider="Bell Fibe TV",
+    market="Montréal, QC",
+    postal_prefix="H3B",
+    channels=[
+      LineupChannel(
+        chno=254,
+        channel_id="slot_amc",
+        gracenote_station_id="gn_amc",
+        name="AMC HD",
+        group="Movies",
+        language="en",
+        is_hd=True,
+      ),
+      LineupChannel(
+        chno=500,
+        channel_id="slot_sd",
+        gracenote_station_id="gn_sd",
+        name="SD Only Net",
+        group="Entertainment",
+        language="en",
+        is_hd=False,
+      ),
+      LineupChannel(
+        chno=1396,
+        channel_id="slot_sn1_4k",
+        gracenote_station_id="gn_sn1_4k",
+        name="Sportsnet One 4K",
+        group="Sports",
+        language="en",
+        is_hd=True,
+        is_4k=True,
+      ),
+      LineupChannel(
+        chno=1409,
+        channel_id="slot_sn1_hd",
+        gracenote_station_id="gn_sn1_hd",
+        name="Sportsnet One HD",
+        group="Sports",
+        language="en",
+        is_hd=True,
+        is_4k=False,
+      ),
+    ],
+  )
+  catalog = XtreamCatalog(
+    account=XtreamAccountInfo(username="u", status="Active", max_connections=1),
+    categories={"1": "CA"},
+    streams=[
+      XtreamStream(stream_id=8001, name="CA EN: AMC 4K"),
+      XtreamStream(stream_id=8002, name="US: AMC HD"),
+      XtreamStream(stream_id=8101, name="US: SLOW SD HD"),
+      XtreamStream(stream_id=8102, name="US: SLOW SD"),
+      XtreamStream(stream_id=8201, name="CA EN: SPORTSNET ONE 4K"),
+    ],
+  )
+
+  from tests.conftest import make_test_account
+
+  cfg = AppConfig(
+    project_root=tmp_path,
+    accounts=(
+      make_test_account(upstream_username="u", upstream_password="secret"),
+    ),
+    xtream=XtreamConfig(server_url="http://panel.example:8080"),
+    lineup=LineupConfig(lineup_id="CAN-0000001-X"),
+    state=StateConfig(
+      state_dir=Path("state"), mapping_path=Path("state/channel_mapping.json")
+    ),
+    validation=ValidationConfig(
+      concurrency=1,
+      inter_probe_delay_sec=0.0,
+      min_bytes_to_read=2048,
+      use_ffprobe=True,
+      detect_black_screen=False,
+      check_audio_language=True,
+    ),
+  )
+
+  iptv_dir = make_mini_iptv_org_dir(
+    tmp_path / "iptv_val_q",
+    extra_channels=[
+      {"id": "AMC.us", "name": "AMC", "country": "US"},
+      {"id": "SlowSD.us", "name": "Slow SD", "country": "US"},
+      {"id": "SportsnetOne.ca", "name": "Sportsnet One", "country": "CA"},
+    ],
+    extra_feeds=[
+      {"channel": "AMC.us", "id": "SD", "name": "SD", "is_main": True},
+      {"channel": "SlowSD.us", "id": "SD", "name": "SD", "is_main": True},
+      {
+        "channel": "SportsnetOne.ca",
+        "id": "SD",
+        "name": "SD",
+        "is_main": True,
+      },
+    ],
+  )
+  matcher = ThreeBandMatcher.from_store(IptvOrgStore(iptv_dir))
+  side_a = SideACacheDocument(
+    fingerprint="sa_vq",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      "gn_amc": SideACacheEntry(
+        station_id="gn_amc", status="matched", channel_id="AMC.us", feed_id="SD"
+      ),
+      "gn_sd": SideACacheEntry(
+        station_id="gn_sd",
+        status="matched",
+        channel_id="SlowSD.us",
+        feed_id="SD",
+      ),
+      "gn_sn1_4k": SideACacheEntry(
+        station_id="gn_sn1_4k",
+        status="matched",
+        channel_id="SportsnetOne.ca",
+        feed_id="SD",
+      ),
+      "gn_sn1_hd": SideACacheEntry(
+        station_id="gn_sn1_hd",
+        status="matched",
+        channel_id="SportsnetOne.ca",
+        feed_id="SD",
+      ),
+    },
+  )
+  side_b = SideBCacheDocument(
+    fingerprint="sb_vq",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    preprocess_digest="none",
+    overrides_digest="none",
+    entries={
+      ("", "CA EN: AMC 4K"): SideBCacheEntry(
+        category_name="",
+        stream_name="CA EN: AMC 4K",
+        status="matched",
+        channel_id="AMC.us",
+        feed_id="SD",
+        tech_tags=("4K",),
+      ),
+      ("", "US: AMC HD"): SideBCacheEntry(
+        category_name="",
+        stream_name="US: AMC HD",
+        status="matched",
+        channel_id="AMC.us",
+        feed_id="SD",
+        tech_tags=("HD",),
+      ),
+      ("", "US: SLOW SD HD"): SideBCacheEntry(
+        category_name="",
+        stream_name="US: SLOW SD HD",
+        status="matched",
+        channel_id="SlowSD.us",
+        feed_id="SD",
+        tech_tags=("HD",),
+      ),
+      ("", "US: SLOW SD"): SideBCacheEntry(
+        category_name="",
+        stream_name="US: SLOW SD",
+        status="matched",
+        channel_id="SlowSD.us",
+        feed_id="SD",
+        tech_tags=(),
+      ),
+      ("", "CA EN: SPORTSNET ONE 4K"): SideBCacheEntry(
+        category_name="",
+        stream_name="CA EN: SPORTSNET ONE 4K",
+        status="matched",
+        channel_id="SportsnetOne.ca",
+        feed_id="SD",
+        tech_tags=("4K",),
+      ),
+    },
+  )
+
+  doc = reconcile_two_sided_mapping(
+    None, lineup, catalog, cfg, side_a=side_a, side_b=side_b, matcher=matcher
+  )
+  # Initially, AMC picks unprobed fake-4K #8001 and Sn1-4K picks #8201.
+  assert _slot_by_chno(doc, 254).preferred_stream_id == 8001
+  assert _slot_by_chno(doc, 1396).preferred_stream_id == 8201
+
+  mapping_path = tmp_path / "state" / "channel_mapping.json"
+  async with MockHttpServer(stream_handler) as mock:
+    validator = StreamValidator(
+      cfg, catalog.account, session_factory=mock.session_factory
+    )
+    validator.ffprobe_path = str(ffprobe_script)
+    validator.ffmpeg_path = str(ffmpeg_script)
+
+    await validate_mapping_candidates(
+      doc,
+      lineup,
+      cfg,
+      catalog.account,
+      validator=validator,
+      checkpoint_path=mapping_path,
+    )
+
+  # 1. AMC: #8001 probed 576p -> demoted to SD, continued to #8002 (1080p60)!
+  amc_slot = _slot_by_chno(doc, 254)
+  assert amc_slot.preferred_stream_id == 8002
+  assert [c.stream_id for c in amc_slot.candidates] == [8002, 8001]
+  assert amc_slot.candidates[0].quality_tier == "fhd"
+  assert amc_slot.candidates[1].quality_tier == "sd"
+  assert amc_slot.candidates[0].score > amc_slot.candidates[1].score
+  # Re-running _sync_slot_validation stays completely idempotent on scores!
+  score_before = amc_slot.candidates[0].score
+  await validate_mapping_candidates(
+    doc,
+    lineup,
+    cfg,
+    catalog.account,
+    only_changed=False,
+    validator=validator,
+  )
+  assert amc_slot.candidates[0].score == score_before
+
+  # 2. Slow SD: #8101 (360p) kept searching and picked #8102 (540p) fallback.
+  sd_slot = _slot_by_chno(doc, 500)
+  assert sd_slot.preferred_stream_id == 8102
+  assert [c.stream_id for c in sd_slot.candidates] == [8102, 8101]
+
+  # 3. Sportsnet One 4K (1396) rejected 1080p #8201 without tainting 1409 HD!
+  sn4k_slot = _slot_by_chno(doc, 1396)
+  assert sn4k_slot.preferred_stream_id is None
+  assert sn4k_slot.change_status == "unmatched"
+  assert sn4k_slot.selected_candidate() is None
+  assert sn4k_slot.change_detail == "No 4K stream matched live validation"
+
+  snhd_slot = _slot_by_chno(doc, 1409)
+  assert snhd_slot.preferred_stream_id == 8201
+  assert snhd_slot.candidates[0].quality_tier == "fhd"

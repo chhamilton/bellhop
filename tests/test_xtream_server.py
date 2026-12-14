@@ -157,7 +157,6 @@ xtream_server:
 pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: true
   validation:
     enabled: true
     use_ffprobe: false
@@ -199,7 +198,7 @@ pipeline:
         assert health["web_guide_enabled"] is True
         assert health["xtream_api_enabled"] is True
         assert health["category_count"] == 2
-        assert health["channel_count"] == 2
+        assert health["channel_count"] == 4
         assert health["active_tuner"] is None
         assert "lineup_id" not in health
         assert "provider" not in health
@@ -239,11 +238,14 @@ pipeline:
 
         lu = (await client.get("/api/lineup")).json()
         assert "upstream_secret_pw" not in json.dumps(lu)
+        assert len(lu["channels"]) == 4
         ch_ici = next(c for c in lu["channels"] if c["chno"] == 1101)
         assert ch_ici["now_playing"]["title"] == "Le Téléjournal"
+        lu_distinct = (await client.get("/api/lineup?category=distinct")).json()
+        assert [c["chno"] for c in lu_distinct["channels"]] == [1101, 1108]
 
         # Xtream `get_short_epg` serves SQLite listings (base64 UTF-8
-        # title/description)
+        # title/description) for both canonical 1101 and coalesced SD 101
         short_epg = (
           await client.get(
             "/player_api.php",
@@ -251,7 +253,7 @@ pipeline:
               "username": "client_alice",
               "password": "client_secret_42",
               "action": "get_short_epg",
-              "stream_id": "410101",
+              "stream_id": "1101",
             },
           )
         ).json()
@@ -262,6 +264,18 @@ pipeline:
           _b64.b64decode(short_epg["epg_listings"][0]["title"]).decode("utf-8")
           == "Le Téléjournal"
         )
+        short_epg_sd = (
+          await client.get(
+            "/player_api.php",
+            params={
+              "username": "client_alice",
+              "password": "client_secret_42",
+              "action": "get_short_epg",
+              "stream_id": "101",
+            },
+          )
+        ).json()
+        assert short_epg_sd["epg_listings"] == short_epg["epg_listings"]
 
         # Critical routing check: `/api/stream/1101.ts` MUST hit WebGuideApp
         # (200 TS stream),
@@ -321,8 +335,7 @@ pipeline:
             "/xmltv.php?username=client_alice&password=client_secret_42"
           )
 
-        # Categories reflect lineup retrieval groups (NOT upstream "RAW|
-        # UNSORTED")
+        # Option 1A Categories: "All" ("1") first, then semantic categories
         cats = (
           await client.get(
             "/player_api.php",
@@ -333,12 +346,14 @@ pipeline:
             },
           )
         ).json()
-        assert [c["category_name"] for c in cats] == [
-          "Broadcast & Networks (1101)",
-          "Sports (1108)",
+        assert [(c["category_id"], c["category_name"]) for c in cats] == [
+          ("1", "All"),
+          ("2", "Broadcast & Networks"),
+          ("3", "Sports"),
         ]
 
-        # Streams (all + category_id filter)
+        # Streams (unfiltered + category_id=1 Full Lineup + category_id=3
+        # deduplicated Sports + prefix_chno=0 override)
         all_streams = (
           await client.get(
             "/player_api.php",
@@ -351,10 +366,43 @@ pipeline:
         ).json()
         assert "upstream_secret_pw" not in json.dumps(all_streams)
         assert [(s["num"], s["name"], s["stream_id"]) for s in all_streams] == [
-          (1101, "ICI Radio-Canada Télé (Montréal)", 410101),
-          (1108, "RDS", 410108),
+          (101, "101 - ICI Radio-Canada Télé (Montréal)", 101),
+          (108, "108 - RDS", 108),
+          (1101, "1101 - ICI Radio-Canada Télé (Montréal)", 1101),
+          (1108, "1108 - RDS", 1108),
         ]
         assert all(s["direct_source"] == "" for s in all_streams)
+
+        unprefixed = (
+          await client.get(
+            "/player_api.php",
+            params={
+              "username": "client_alice",
+              "password": "client_secret_42",
+              "action": "get_live_streams",
+              "prefix_chno": "0",
+            },
+          )
+        ).json()
+        assert [s["name"] for s in unprefixed] == [
+          "ICI Radio-Canada Télé (Montréal)",
+          "RDS",
+          "ICI Radio-Canada Télé (Montréal)",
+          "RDS",
+        ]
+
+        all_cat_streams = (
+          await client.get(
+            "/player_api.php",
+            params={
+              "username": "client_alice",
+              "password": "client_secret_42",
+              "action": "get_live_streams",
+              "category_id": "1",
+            },
+          )
+        ).json()
+        assert [s["num"] for s in all_cat_streams] == [101, 108, 1101, 1108]
 
         sports_only = (
           await client.get(
@@ -363,7 +411,7 @@ pipeline:
               "username": "client_alice",
               "password": "client_secret_42",
               "action": "get_live_streams",
-              "category_id": "2",
+              "category_id": "3",
             },
           )
         ).json()
@@ -402,8 +450,9 @@ pipeline:
         )
         assert player_alias.status_code == 200
         assert [c["category_name"] for c in player_alias.json()] == [
-          "Broadcast & Networks (1101)",
-          "Sports (1108)",
+          "All",
+          "Broadcast & Networks",
+          "Sports",
         ]
 
         panel = await client.get(
@@ -413,6 +462,7 @@ pipeline:
         assert panel.status_code == 200
         panel_json = panel.json()
         assert "1101" in panel_json["available_channels"]
+        assert panel_json["available_channels"]["1108"]["name"] == "1108 - RDS"
         assert panel_json["server_info"]["xmltv_url"] == (
           f"http://127.0.0.1:{unified_srv.bound_port}"
           "/xmltv.php?username=client_alice&password=client_secret_42"
@@ -428,8 +478,8 @@ pipeline:
           await client.get("/movie/client_alice/client_secret_42/123.mp4")
         ).status_code == 404
 
-        # XMLTV endpoint (+ /epg.xml alias) -> served locally (200) from SQLite
-        # with zero upstream secret leak!
+        # XMLTV endpoint (+ /epg.xml alias) -> served locally (200) from SQLite,
+        # coalesced onto canonical HD station with zero duplicate `<channel>`!
         for epg_path in ("/xmltv.php", "/epg.xml"):
           xmltv_local = await client.get(
             epg_path,
@@ -438,7 +488,8 @@ pipeline:
           assert xmltv_local.status_code == 200
           assert "Access-Control-Allow-Origin" not in xmltv_local.headers
           assert xmltv_local.headers.get("Referrer-Policy") == "no-referrer"
-          assert "Le Téléjournal" in xmltv_local.text
+          assert xmltv_local.text.count('<channel id="sd.10101">') == 1
+          assert xmltv_local.text.count("Le Téléjournal") == 1
           assert "upstream_secret_pw" not in xmltv_local.text
         head_xmltv = await client.head(
           "/xmltv.php",
@@ -487,30 +538,38 @@ pipeline:
           force=True, reason="restore"
         )
 
-        # Stream endpoints -> 302 passthrough redirects (TS, HLS, and shorthand
-        # without /live)
+        # Stream endpoints -> credentialed 302 passthrough redirects (TS, HLS,
+        # and shorthand without /live), resolving dial -> upstream_stream_id
         ts_redir = await client.get(
-          "/live/client_alice/client_secret_42/410101.ts"
+          "/live/client_alice/client_secret_42/1101.ts"
         )
         assert ts_redir.status_code == 302
         assert ts_redir.headers["location"] == upstream.stream_url(410101, "ts")
 
+        dup_ts_redir = await client.get(
+          "/live/client_alice/client_secret_42/101.ts"
+        )
+        assert dup_ts_redir.status_code == 302
+        assert dup_ts_redir.headers["location"] == upstream.stream_url(
+          410101, "ts"
+        )
+
         hls_redir = await client.get(
-          "/live/client_alice/client_secret_42/410108.m3u8"
+          "/live/client_alice/client_secret_42/1108.m3u8"
         )
         assert hls_redir.status_code == 302
         assert hls_redir.headers["location"] == upstream.stream_url(
           410108, "m3u8"
         )
 
-        short_redir = await client.get("/client_alice/client_secret_42/410108")
+        short_redir = await client.get("/client_alice/client_secret_42/1108")
         assert short_redir.status_code == 302
         assert short_redir.headers["location"] == upstream.stream_url(
           410108, "ts"
         )
 
-        # /get.php M3U modes: m3u_plus (ts & hls), basic m3u, category filter,
-        # HEAD, & /playlist.m3u8
+        # /get.php M3U modes: default deduplicates SD/HD, ?category_id=1 emits
+        # Full Lineup under "All", prefix_chno=0 strips dial prefix.
         m3u_plus_ts = await client.get(
           "/get.php",
           params={
@@ -525,10 +584,30 @@ pipeline:
           "content-disposition", ""
         )
         assert "url-tvg=" in m3u_plus_ts.text
-        assert 'group-title="Sports (1108)"' in m3u_plus_ts.text
+        assert 'group-title="Sports"' in m3u_plus_ts.text
         assert 'tvg-language="fr"' in m3u_plus_ts.text
+        assert ",1108 - RDS\n" in m3u_plus_ts.text
+        assert "/live/client_alice/client_secret_42/1108.ts" in m3u_plus_ts.text
         assert (
-          "/live/client_alice/client_secret_42/410108.ts" in m3u_plus_ts.text
+          "/live/client_alice/client_secret_42/108.ts" not in m3u_plus_ts.text
+        )
+
+        m3u_full_all = await client.get(
+          "/get.php",
+          params={
+            "username": "client_alice",
+            "password": "client_secret_42",
+            "type": "m3u_plus",
+            "output": "ts",
+            "category_id": "1",
+          },
+        )
+        assert m3u_full_all.status_code == 200
+        assert 'group-title="All"' in m3u_full_all.text
+        assert "/live/client_alice/client_secret_42/101.ts" in m3u_full_all.text
+        assert "/live/client_alice/client_secret_42/108.ts" in m3u_full_all.text
+        assert (
+          "/live/client_alice/client_secret_42/1108.ts" in m3u_full_all.text
         )
 
         m3u_plus_hls = await client.get(
@@ -538,14 +617,15 @@ pipeline:
             "password": "client_secret_42",
             "type": "m3u_plus",
             "output": "hls",
-            "category_id": "2",
+            "category_id": "3",
           },
         )
         assert m3u_plus_hls.status_code == 200
         assert (
-          "/live/client_alice/client_secret_42/410108.m3u8" in m3u_plus_hls.text
+          "/live/client_alice/client_secret_42/1108.m3u8" in m3u_plus_hls.text
         )
-        assert "410101" not in m3u_plus_hls.text
+        assert "/1101." not in m3u_plus_hls.text
+        assert "/108." not in m3u_plus_hls.text
 
         m3u_basic = await client.get(
           "/get.php",
@@ -561,9 +641,20 @@ pipeline:
           "content-disposition", ""
         )
         assert m3u_basic.text.startswith("#EXTM3U\n")
-        assert "#EXTINF:-1,RDS\n" in m3u_basic.text
+        assert "#EXTINF:-1,1108 - RDS\n" in m3u_basic.text
         assert "tvg-logo=" not in m3u_basic.text
-        assert "/live/client_alice/client_secret_42/410108.ts" in m3u_basic.text
+        assert "/live/client_alice/client_secret_42/1108.ts" in m3u_basic.text
+
+        m3u_noprefix = await client.get(
+          "/get.php",
+          params={
+            "username": "client_alice",
+            "password": "client_secret_42",
+            "type": "m3u",
+            "prefix_chno": "0",
+          },
+        )
+        assert "#EXTINF:-1,RDS\n" in m3u_noprefix.text
 
         head_m3u = await client.head(
           "/playlist.m3u8",
@@ -596,7 +687,7 @@ pipeline:
         assert "Le Téléjournal" in xml_live.text
 
         ts_live = await follow_client.get(
-          "/live/client_alice/client_secret_42/410101.ts"
+          "/live/client_alice/client_secret_42/1101.ts"
         )
         assert ts_live.status_code == 200
         assert ts_live.content[0] == 0x47 and ts_live.content[4] == 0xA1
@@ -613,14 +704,17 @@ pipeline:
         )
         assert roundtrip_cat.account.username == "client_alice"
         assert roundtrip_cat.categories == {
-          "1": "Broadcast & Networks (1101)",
-          "2": "Sports (1108)",
+          "1": "All",
+          "2": "Broadcast & Networks",
+          "3": "Sports",
         }
         assert [
           (s.num, s.name, s.stream_id) for s in roundtrip_cat.streams
         ] == [
-          (1101, "ICI Radio-Canada Télé (Montréal)", 410101),
-          (1108, "RDS", 410108),
+          (101, "101 - ICI Radio-Canada Télé (Montréal)", 101),
+          (108, "108 - RDS", 108),
+          (1101, "1101 - ICI Radio-Canada Télé (Montréal)", 1101),
+          (1108, "1108 - RDS", 1108),
         ]
 
         # Hot-reload test: update bundle on disk and verify immediate reflection
@@ -629,7 +723,7 @@ pipeline:
         )
         bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
         bundle["live_categories"].append(
-          {"category_id": "3", "category_name": "News", "parent_id": 0}
+          {"category_id": "4", "category_name": "News", "parent_id": 0}
         )
         await asyncio.sleep(0.02)
         bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
@@ -645,8 +739,9 @@ pipeline:
           )
         ).json()
         assert [c["category_name"] for c in cats_reloaded] == [
-          "Broadcast & Networks (1101)",
-          "Sports (1108)",
+          "All",
+          "Broadcast & Networks",
+          "Sports",
           "News",
         ]
     finally:
@@ -2070,5 +2165,110 @@ async def test_xtream_logo_routes_and_theme_selection(tmp_path: Path) -> None:
         "/xmltv.php", params={"username": "ulight", "password": "p2"}
       )
       assert f'<icon src="{base}{light_path}"/>' in r_xml_light.text
+  finally:
+    await srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_xtream_fractional_channel_prefix_and_account_toggle(
+  tmp_path: Path,
+) -> None:
+  """Verify default channel prefix, fractional format, and `?prefix_chno=`."""
+  xt_dir = tmp_path / "output" / "xtream"
+  xt_dir.mkdir(parents=True)
+  (xt_dir / "bellhop_xtream_playlist.json").write_text(
+    json.dumps(
+      {
+        "lineup_info": {
+          "lineup_id": "USA-DITV500-X",
+          "provider": "DirecTV",
+          "all_category_id": "1",
+        },
+        "live_categories": [
+          {"category_id": "1", "category_name": "All"},
+          {"category_id": "2", "category_name": "Entertainment & Lifestyle"},
+        ],
+        "live_streams": [
+          {
+            "num": 1024501,
+            "name": "TNT HD (Pacific)",
+            "stream_id": 1024501,
+            "epg_channel_id": "TNT.pac",
+            "category_id": "2",
+            "category_ids": [1, 2],
+            "guide": {
+              "channel_number": "245.1",
+              "upstream_stream_id": 8801,
+              "is_duplicate": False,
+              "canonical_chno": 1024501,
+            },
+          }
+        ],
+      }
+    ),
+    encoding="utf-8",
+  )
+
+  srv = XtreamPassthroughServer(
+    XtreamExportStore(xt_dir),
+    accounts=(
+      make_test_account(
+        account_id="pref_default",
+        email="def@example.com",
+        xtream_username="udef",
+        xtream_password="p1",
+        upstream_username="up1",
+        upstream_password="pw1",
+        prefix_channel_numbers=None,
+      ),
+      make_test_account(
+        account_id="pref_off",
+        email="off@example.com",
+        xtream_username="uoff",
+        xtream_password="p2",
+        upstream_username="up2",
+        upstream_password="pw2",
+        prefix_channel_numbers=False,
+      ),
+    ),
+    upstream_server_url="http://panel.example",
+    host="127.0.0.1",
+    port=0,
+  )
+  await srv.start()
+  base = f"http://127.0.0.1:{srv.bound_port}"
+  try:
+    async with TestHttpClient(base_url=base) as client:
+      r_def = await client.get(
+        "/player_api.php",
+        params={
+          "username": "udef",
+          "password": "p1",
+          "action": "get_live_streams",
+        },
+      )
+      assert r_def.json()[0]["name"] == "245.1 - TNT HD (Pacific)"
+
+      r_off = await client.get(
+        "/player_api.php",
+        params={
+          "username": "uoff",
+          "password": "p2",
+          "action": "get_live_streams",
+        },
+      )
+      assert r_off.json()[0]["name"] == "TNT HD (Pacific)"
+
+      r_force_on = await client.get(
+        "/get.php",
+        params={
+          "username": "uoff",
+          "password": "p2",
+          "type": "m3u_plus",
+          "prefix_chno": "1",
+        },
+      )
+      assert 'tvg-chno="245.1"' in r_force_on.text
+      assert ",245.1 - TNT HD (Pacific)\n" in r_force_on.text
   finally:
     await srv.stop()

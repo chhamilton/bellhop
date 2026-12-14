@@ -8,8 +8,8 @@
   - **Band 1:** Exact lookup across `exact_norm`, `folded_norm`, and `compact_norm` indices of `iptv-org` channel/feed names, `alt_names`, and callsigns, using external per-language article/media-noun strip profiles (`src/bellhop/data/languages/*.yaml`).
   - **Band 2:** Conservative fallback recovery when Band 1 returns no match.
   - **Band 3:** Conjunctive `BindingHint` tier evaluation (`BindingHint.matches_feed`), feed direction/timezone alignment, FAST channel demotion, and `is_main` preference.
-- **Post-Side-A Projection & Join (`two_sided.py`, `mapping_state.py`):**
-  - Projects dials per lineup (collapsing same-dial/offset SD+HD twins when `collapse_sd_dupes: true`), assigns 2D dial categories (`dial_grouping.py`), joins Side A & Side B on `(channel_id, feed_id)` (with `channel_id` fallback), ranks candidate streams by feed match + resolution (`4K` > `FHD` > `HD` > `RAW` > `SD`) + FPS/HEVC + verified `state/stream_probes.json` status, and applies `pinned_streams`.
+- **Post-Side-A Projection & Join (`two_sided.py`, `semantic_grouping.py`, `mapping_state.py`):**
+  - Projects dials per lineup (collapsing same-dial SD+HD simulcasts onto HD while preserving cross-dial mirrors and ordinal subchannels), assigns pure semantic `(Language × Genre)` categories (`semantic_grouping.py`, `SEMANTIC_GROUP_MIN_COUNT = 4`), joins Side A & Side B on `(channel_id, feed_id)` (with `channel_id` fallback), and ranks candidate streams by feed match + resolution (`4K` > `FHD` > `HD` > `RAW` > `SD`) + FPS/HEVC + verified `state/stream_probes.json` status. Phase 5 export deduplicates mirrors via `(tvg_id, feed_res_stem, is_4k)` onto canonical HD winners while emitting all dial slots under Option 1A `"All"` (`stream_id = chno`) and coalescing EPG onto the canonical station.
   - Rule diagnostics (`zero_hit` and `over_match` against `max_matches`, defaulting to `1` on `channel:` overrides) fail fast when `strict: true`.
 
 ## 2. Schedules Direct / Gracenote SD-JSON Wire Format (`src/bellhop/epg/sd_client.py` & `src/bellhop/pipeline/providers/schedules_direct.py`)

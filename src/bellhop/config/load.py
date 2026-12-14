@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 from collections.abc import Callable, Mapping, MutableMapping
 from io import StringIO
 from pathlib import Path
@@ -22,8 +21,9 @@ from bellhop.common.accounts import (
   validate_accounts_collection,
   validate_email,
   validate_logo_theme,
+  validate_prefix_channel_numbers,
 )
-from bellhop.common.dial import parse_dial_spec, resolve_channel_id
+from bellhop.common.dial import parse_dial_spec
 from bellhop.common.file_utils import write_private_text
 from bellhop.common.http_utils import (
   DEFAULT_TRUSTED_PROXY_IPS,
@@ -243,6 +243,9 @@ def _parse_and_normalize_account_entry(
   lineup_id = _opt_str(raw_lineup)
   raw_logo_theme = _opt_str(entry.get("logo_theme"))
   logo_theme = validate_logo_theme(raw_logo_theme, account_id=aid)
+  prefix_chno = validate_prefix_channel_numbers(
+    entry.get("prefix_channel_numbers"), account_id=aid
+  )
   return (
     UserAccount(
       account_id=aid,
@@ -255,6 +258,7 @@ def _parse_and_normalize_account_entry(
       pipeline=bool(entry.get("pipeline", False)),
       lineup_id=lineup_id,
       logo_theme=logo_theme,
+      prefix_channel_numbers=prefix_chno,
     ),
     dirty,
   )
@@ -430,9 +434,7 @@ _LINEUP_SCHEMA: dict[str, Any] = {
   "lineup_id": None,
   "postal_code": None,
   "refresh_days": None,
-  "collapse_sd_dupes": None,
   "exclude_audio": None,
-  "pinned_streams": None,
   "excluded_channels": None,
   "schedules_direct": _SD_SCHEMA,
 }
@@ -481,7 +483,6 @@ _CONFIG_SCHEMA: dict[str, Any] = {
     "lineups": {"*": _LINEUP_SCHEMA},
     "default_lineup": None,
     "lineup_refresh_days": None,
-    "pinned_streams": None,
     "schedules_direct": _SD_SCHEMA,
     "validation": _leaf_schema(
       "enabled",
@@ -593,15 +594,6 @@ def _resolve_include_file(
   return file_path
 
 
-_FRACTIONAL_DIAL_RE = re.compile(r"^\d+[.-]\d+$")
-
-
-def _parse_pin_stream_id(raw_val: object, *, label: str) -> int:
-  if isinstance(raw_val, bool):
-    raise ValueError(f"{label}: stream_id must be an integer, got {raw_val!r}.")
-  return int(raw_val) if isinstance(raw_val, (int, str)) else int(str(raw_val))
-
-
 def _build_lineup_cfg(
   lu_raw: Mapping[str, Any],
   sd_creds: Mapping[str, Any],
@@ -631,32 +623,9 @@ def _build_lineup_cfg(
     shared_sd_raw, "overrides_file", section="pipeline.schedules_direct"
   )
 
-  collapse_sd = bool(lu_raw.get("collapse_sd_dupes", True))
   default_refresh = (
     shared_refresh_days if shared_refresh_days is not None else 30.0
   )
-
-  raw_pins = lu_raw.get("pinned_streams") or {}
-  if not isinstance(raw_pins, Mapping):
-    raise ValueError(
-      f"`pinned_streams` for lineup {clean_key!r} must be a YAML mapping."
-    )
-  pinned_streams: dict[int, int] = {}
-  pinned_channel_streams: dict[str, int] = {}
-  for k, v in raw_pins.items():
-    if isinstance(k, bool):
-      raise ValueError(
-        f"`pinned_streams` key for lineup {clean_key!r} cannot be boolean: {k!r}."
-      )
-    sid = _parse_pin_stream_id(v, label=f"lineup {clean_key!r} pin {k!r}")
-    if isinstance(k, int):
-      pinned_streams[parse_dial_spec(k).chno] = sid
-    else:
-      key_str = str(k).strip()
-      if key_str.lower().startswith(("gn:", "sd:", "sd.", "id-", "ch-")):
-        pinned_channel_streams[resolve_channel_id(channel_id=key_str)] = sid
-      else:
-        pinned_streams[parse_dial_spec(key_str).chno] = sid
 
   raw_excl = lu_raw.get("excluded_channels") or []
   if not isinstance(raw_excl, list):
@@ -687,10 +656,7 @@ def _build_lineup_cfg(
     lineup_id=str(lu_raw.get("lineup_id") or "").strip(),
     postal_code=str(lu_raw.get("postal_code", "")).strip(),
     refresh_days=float(lu_raw.get("refresh_days", default_refresh)),
-    collapse_sd_dupes=collapse_sd,
     exclude_audio=bool(lu_raw.get("exclude_audio", False)),
-    pinned_streams=pinned_streams,
-    pinned_channel_streams=pinned_channel_streams,
     excluded_channels=excluded_channels,
     schedules_direct=SchedulesDirectConfig(
       username=_first_str(
@@ -970,46 +936,6 @@ def _build_lineups_map(
   return lineups_map, default_key, lineups_map[default_key]
 
 
-def _parse_global_pinned_streams(pipe_raw: Mapping[str, Any]) -> dict[str, int]:
-  raw_global_pins = pipe_raw.get("pinned_streams") or {}
-  if not isinstance(raw_global_pins, Mapping):
-    raise ValueError("`pipeline.pinned_streams` must be a YAML mapping.")
-  pinned: dict[str, int] = {}
-  for raw_k, raw_v in raw_global_pins.items():
-    if isinstance(raw_k, bool):
-      raise ValueError(
-        f"`pipeline.pinned_streams` key cannot be boolean: {raw_k!r}."
-      )
-    sid = _parse_pin_stream_id(raw_v, label=f"pipeline pin {raw_k!r}")
-    if isinstance(raw_k, int):
-      if raw_k <= 0:
-        raise ValueError(
-          f"`pipeline.pinned_streams` station ID must be positive: {raw_k!r}."
-        )
-      cid = str(raw_k)
-    else:
-      k_str = str(raw_k).strip()
-      low_k = k_str.lower()
-      if low_k.startswith(("id-", "ch-", "gn:", "sd:", "sd.")):
-        cid = resolve_channel_id(channel_id=k_str)
-      elif k_str.isdigit():
-        if int(k_str) <= 0:
-          raise ValueError(
-            f"`pipeline.pinned_streams` station ID must be positive: {raw_k!r}."
-          )
-        cid = str(int(k_str))
-      elif _FRACTIONAL_DIAL_RE.match(k_str):
-        raise ValueError(
-          f"Fractional dial number {k_str!r} in `pipeline.pinned_streams` "
-          f"belongs under `pipeline.lineups.<key>.pinned_streams` (or use a "
-          f"canonical Gracenote stationID)."
-        )
-      else:
-        cid = resolve_channel_id(epg_channel_id=k_str)
-    pinned[cid] = sid
-  return pinned
-
-
 def _build_logos_cfg(pipe_raw: Mapping[str, Any]) -> LogoConfig:
   logos_raw = _subdict(pipe_raw, "logos")
   return LogoConfig(
@@ -1130,7 +1056,6 @@ def build_config_from_raw_dict(
   serve = _build_serve_cfg(web_srv_raw, xt_srv_raw)
   email = _build_email_cfg(email_raw, email_creds)
   logging_cfg = _build_logging_cfg(logging_raw)
-  global_pinned_channels = _parse_global_pinned_streams(pipe_raw)
 
   state_dir_path = Path(_first_str(paths_raw.get("state_dir"), default="state"))
   state = StateConfig(
@@ -1141,7 +1066,6 @@ def build_config_from_raw_dict(
         default=str(state_dir_path / "channel_mapping.json"),
       )
     ),
-    pinned_channel_streams=global_pinned_channels,
   )
 
   epg_xml_raw = paths_raw.get("xmltv_file")

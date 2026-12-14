@@ -113,7 +113,6 @@ upstream_xtream:
 pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: true
   validation:
     enabled: true
     only_changed: true
@@ -438,7 +437,6 @@ upstream_xtream:
 pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: false
   validation:
     enabled: true
   logos:
@@ -491,7 +489,7 @@ pipeline:
   export_out = buf.getvalue()
   assert "export: Exporting bundles & EPG" in export_out
   assert "Phase (5) — Lineup Coverage & Diagnostics" in export_out
-  assert "full SD + HD dial" in export_out
+  assert "Full Lineup + deduplicated semantic groups" in export_out
   assert "Phase (5) — Official Xtream JSON & EPG Export" in export_out
   assert "EPG Cache Sync:" in export_out
   assert "OK" in export_out
@@ -629,7 +627,6 @@ async def test_pipeline_progress_events_for_grouping_matching_and_validation(
   """Verify grouping, indexing/matching, & validation emit accurate progress."""
   import aiohttp
 
-  from bellhop.pipeline.dial_grouping import assign_dial_contiguous_groups
   from bellhop.pipeline.lineup_loader import RawSdLineup
   from bellhop.pipeline.mapping_state import (
     MappingDocument,
@@ -647,11 +644,12 @@ async def test_pipeline_progress_events_for_grouping_matching_and_validation(
     ProbeResult,
     XtreamStream,
   )
+  from bellhop.pipeline.semantic_grouping import assign_semantic_groups
   from bellhop.pipeline.validator import StreamValidator
   from bellhop.xtream.client import XtreamAccountInfo, XtreamCatalog
 
-  # 1. Grouping progress preserves exact segment output while emitting monotonic
-  #    enrich + DP milestones through completion.
+  # 1. Semantic grouping progress preserves exact output while emitting
+  #    monotonic enrich milestones through completion.
   sample_specs = [
     (1108, "RDS", "fr"),
     (1110, "TSN", "en"),
@@ -668,11 +666,10 @@ async def test_pipeline_progress_events_for_grouping_matching_and_validation(
     LineupChannel(chno=chno, name=name, group="General", language=lang)
     for chno, name, lang in sample_specs
   ]
-  assign_dial_contiguous_groups(chs_plain, market="Montreal, QC", country="CAN")
+  assign_semantic_groups(chs_plain, country="CAN")
   group_events: list[PipelineProgressEvent] = []
-  assign_dial_contiguous_groups(
+  assign_semantic_groups(
     chs_prog,
-    market="Montreal, QC",
     country="CAN",
     on_progress=group_events.append,
     label="Sample TV",
@@ -683,7 +680,7 @@ async def test_pipeline_progress_events_for_grouping_matching_and_validation(
   assert group_events[0].total == len(sample_specs)
   assert group_events[0].message == "Grouping Sample TV"
   assert any("enriching" in ev.detail for ev in group_events)
-  assert any("segmenting" in ev.detail for ev in group_events)
+  assert any("groups" in ev.detail for ev in group_events)
   grp_completed = [
     ev.completed for ev in group_events if ev.completed is not None
   ]

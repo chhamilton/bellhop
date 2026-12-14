@@ -35,6 +35,8 @@ __all__ = [
   "build_upstream_stream_url",
   "build_upstream_xmltv_url",
   "effective_logo_theme",
+  "effective_prefix_channel_numbers",
+  "format_xtream_channel_name",
   "generate_stream_credential",
   "hash_web_password",
   "is_valid_password_hash",
@@ -46,6 +48,7 @@ __all__ = [
   "validate_email",
   "validate_logo_theme",
   "validate_new_web_password",
+  "validate_prefix_channel_numbers",
   "validate_stream_credential",
   "verify_dummy_web_password",
   "verify_web_password",
@@ -284,6 +287,46 @@ def validate_logo_theme(
   )
 
 
+def effective_prefix_channel_numbers(value: bool | None) -> bool:
+  """Resolve account channel-number prefix preference (defaults to True)."""
+  return True if value is None else bool(value)
+
+
+def validate_prefix_channel_numbers(
+  raw: object, *, account_id: str = ""
+) -> bool | None:
+  """Validate optional per-account boolean `prefix_channel_numbers` setting."""
+  if raw is None:
+    return None
+  if isinstance(raw, bool):
+    return raw
+  if isinstance(raw, str):
+    cleaned = raw.strip().lower()
+    if not cleaned:
+      return None
+    if cleaned in {"true", "1", "yes", "on"}:
+      return True
+    if cleaned in {"false", "0", "no", "off"}:
+      return False
+  ctx = f" for account {account_id!r}" if account_id else ""
+  raise ValueError(
+    f"Invalid `prefix_channel_numbers` {raw!r}{ctx}; "
+    "expected true, false, or null."
+  )
+
+
+def format_xtream_channel_name(
+  name: str, channel_number: str, *, prefix: bool
+) -> str:
+  """Format public Xtream/M3U display title with optional `chno - ` prefix."""
+  if not prefix:
+    return name
+  num_label = channel_number.strip()
+  if not num_label:
+    return name
+  return f"{num_label} - {name}"
+
+
 def normalize_upstream_base_url(server_url: str) -> str:
   """Normalize an Xtream upstream base URL (`http://host[:port]`)."""
   base = server_url.strip().rstrip("/")
@@ -356,6 +399,7 @@ class UserAccount:
   pipeline: bool = False
   lineup_id: str | None = None
   logo_theme: LogoTheme | None = None
+  prefix_channel_numbers: bool | None = None
 
 
 def validate_accounts_collection(
@@ -440,6 +484,9 @@ def validate_accounts_collection(
 
     norm_lineup = acct.lineup_id.strip() if acct.lineup_id else None
     norm_logo_theme = validate_logo_theme(acct.logo_theme, account_id=aid)
+    norm_prefix = validate_prefix_channel_numbers(
+      acct.prefix_channel_numbers, account_id=aid
+    )
     normalized.append(
       UserAccount(
         account_id=aid,
@@ -452,6 +499,7 @@ def validate_accounts_collection(
         pipeline=bool(acct.pipeline),
         lineup_id=norm_lineup or None,
         logo_theme=norm_logo_theme,
+        prefix_channel_numbers=norm_prefix,
       )
     )
 

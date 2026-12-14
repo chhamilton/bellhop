@@ -891,7 +891,11 @@ class EpgDatabase:
 
     emitted_cids: set[str] = set()
     xmltv_ids_by_cid: dict[str, list[str]] = {}
-    for ch in snap.channels:
+    ordered_xmltv_channels = sorted(
+      snap.channels,
+      key=lambda c: bool(getattr(c, "is_duplicate", False)),
+    )
+    for ch in ordered_xmltv_channels:
       cid = ch.epg_channel_id.strip()
       if not cid:
         continue

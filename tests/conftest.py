@@ -45,6 +45,7 @@ def make_test_account(
   pipeline: bool = False,
   lineup_id: str | None = None,
   logo_theme: LogoTheme | None = None,
+  prefix_channel_numbers: bool | None = None,
 ) -> UserAccount:
   """Construct a validated `UserAccount` fixture with fast cached hashing."""
   pw_hash = (
@@ -67,6 +68,7 @@ def make_test_account(
     pipeline=pipeline,
     lineup_id=lineup_id,
     logo_theme=logo_theme,
+    prefix_channel_numbers=prefix_channel_numbers,
   )
 
 
@@ -247,9 +249,9 @@ def pytest_collection_modifyitems(
       deselected.append(item)
     else:
       kept.append(item)
-    if deselected:
-      config.hook.pytest_deselected(items=deselected)
-      items[:] = kept
+  if deselected:
+    config.hook.pytest_deselected(items=deselected)
+    items[:] = kept
 
 
 def make_mock_sd_lineup_payload(

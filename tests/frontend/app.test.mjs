@@ -896,8 +896,10 @@ test("app.js switches lineups via topbar dropdown, resets group to all, persists
       await flushMicrotasks();
       assert.equal(harness.win.BellhopSettings.getLineup(), "bell_fibe");
       assert.equal(harness.els.lineupBadge.textContent, "CAN-0000001-X");
-      const allBtn = harness.els.categoryList.querySelector('[data-cat="all"]');
-      assert.ok(allBtn.classList.contains("active"));
+      const distinctBtn = harness.els.categoryList.querySelector(
+        '[data-cat="distinct"]',
+      );
+      assert.ok(distinctBtn.classList.contains("active"));
       const badges = harness.els.cardsView
         .querySelectorAll(".chno-pill")
         .map((el) => el.textContent);
@@ -1352,6 +1354,98 @@ test("app.js re-renders timeline geometry on debounced viewport resize when --tl
 
       // After debounced resize, total row width recomputes to 124 + 1920 = 2044px.
       assert.ok(harness.els.timelineBody.innerHTML.includes("width:2044px"));
+    } finally {
+      appHandle.destroy();
+    }
+  });
+});
+
+test("app.js renders All Distinct vs Full Lineup without section headers and shows timeline category chip", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const basePayload = sampleLineupPayload(nowSec);
+  const payloadWithDupe = {
+    ...basePayload,
+    lineup: {
+      ...basePayload.lineup,
+      total_channels: 3,
+      category_channels: 3,
+      filtered_channels: 3,
+    },
+    channels: [
+      {
+        ...basePayload.channels[0],
+        chno: 108,
+        channel_number: "108",
+        sd_chno: null,
+        name: "RDS SD",
+        is_duplicate: true,
+        stream_id: 901,
+      },
+      ...basePayload.channels.map((ch) => ({ ...ch, is_duplicate: false })),
+    ],
+  };
+
+  const harness = buildAppHarness({
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/status") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ auth_required: false, authenticated: true }),
+        };
+      }
+      if (url.startsWith("/api/lineup")) {
+        return { ok: true, status: 200, json: async () => payloadWithDupe };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  await harness.runWithGlobals(async () => {
+    const appHandle = initGuideApp();
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      // Default view ("All Distinct") hides duplicate 108 and omits section headers.
+      assert.ok(
+        harness.els.categoryList
+          .querySelector('[data-cat="distinct"]')
+          .classList.contains("active"),
+      );
+      assert.deepEqual(
+        harness.els.cardsView
+          .querySelectorAll(".chno-pill")
+          .map((el) => el.textContent),
+        ["1101", "1108", "1120"],
+      );
+      assert.equal(
+        harness.els.cardsView.querySelectorAll(".section-header").length,
+        0,
+      );
+
+      // Switch to Timeline in flat distinct mode -> omits tl-category-row & renders tl-ch-cat chip.
+      await harness.els.viewGridBtn.dispatch("click");
+      assert.equal(
+        harness.els.timelineBody.querySelectorAll(".tl-category-row").length,
+        0,
+      );
+      assert.ok(harness.els.timelineBody.innerHTML.includes("tl-ch-cat"));
+
+      // Switch to "Full Lineup" ("all") -> reveals duplicate 108 in dial order without headers.
+      const fullBtn = harness.els.categoryList.querySelector('[data-cat="all"]');
+      await harness.els.categoryList.dispatch("click", { target: fullBtn });
+      await harness.els.viewCardsBtn.dispatch("click");
+      assert.deepEqual(
+        harness.els.cardsView
+          .querySelectorAll(".chno-pill")
+          .map((el) => el.textContent),
+        ["108", "1101", "1108", "1120"],
+      );
+      assert.equal(
+        harness.els.cardsView.querySelectorAll(".section-header").length,
+        0,
+      );
     } finally {
       appHandle.destroy();
     }

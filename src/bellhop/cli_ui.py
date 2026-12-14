@@ -43,11 +43,11 @@ from bellhop.pipeline.models import (
   PipelineProgressCallback,
   PipelineProgressEvent,
 )
-from bellhop.pipeline.playlist import resolve_group_display_map
 from bellhop.pipeline.runner import (
   LineupRunItem,
   PipelineRunResult,
 )
+from bellhop.pipeline.semantic_grouping import resolve_emitted_groups_and_dedup
 from bellhop.pipeline.xtream_exporter import XtreamExportResult
 from bellhop.serve import UnifiedServeServer
 from bellhop.xtream.server import XtreamExportSnapshot
@@ -286,8 +286,7 @@ def print_lineup_panel(
     postal = lu.postal_prefix
     slots_line = (
       f"{lu.total_dial_positions} total dial numbers "
-      f"({len(lu.channels)} unique networks; "
-      f"collapse_sd_dupes={cfg.lineup.collapse_sd_dupes})"
+      f"({len(lu.channels)} lineup slots)"
     )
   else:
     provider = raw_lu.provider
@@ -295,10 +294,7 @@ def print_lineup_panel(
     postal = raw_lu.postal_prefix
     map_cnt = len(raw_lu.raw_payload.get("map") or ())
     st_cnt = len(raw_lu.raw_payload.get("stations") or ())
-    slots_line = (
-      f"{map_cnt} raw dial map entries ({st_cnt} SD stations; "
-      f"collapse_sd_dupes={cfg.lineup.collapse_sd_dupes})"
-    )
+    slots_line = f"{map_cnt} raw dial map entries ({st_cnt} SD stations)"
   out.print(
     Panel.fit(
       f"[bold]Lineup ID:[/bold]           {res.lineup_id.raw_id} "
@@ -427,9 +423,7 @@ def print_validation_panel(
 ) -> None:
   """Render Phase (4) candidate stream validation summary panel."""
   valid_channels = sum(
-    1
-    for sl in doc.channels.values()
-    if sl.preferred_source in {"validated", "pinned"}
+    1 for sl in doc.channels.values() if sl.preferred_source == "validated"
   )
   total_channels = len(doc.channels)
   if skipped_reason:
@@ -474,13 +468,12 @@ def print_coverage_summary(
   dry_run: bool,
 ) -> None:
   """Render per-category coverage table and Phase (5) diagnostics panel."""
-  group_labels = resolve_group_display_map(
-    mappings,
-    collapse_sd_dupes=cfg.lineup.collapse_sd_dupes,
-  )
+  _ = cfg
+  plan = resolve_emitted_groups_and_dedup(mappings)
   groups: dict[str, list[MappedChannel]] = {}
   for m in mappings:
-    groups.setdefault(m.channel.group, []).append(m)
+    grp = m.channel.group.strip() or "Broadcast & Networks"
+    groups.setdefault(grp, []).append(m)
 
   table = Table(
     title=f"{lineup.provider} ({lineup.market}) [{lineup.lineup_id}] — Lineup Coverage"
@@ -491,19 +484,30 @@ def print_coverage_summary(
   table.add_column("Unmatched", style="red", justify="right")
   table.add_column("Total", justify="right")
 
-  for grp_name, items in groups.items():
-    display_grp = group_labels.get(grp_name, grp_name)
+  ordered_group_names = [g for g in plan.semantic_categories if g in groups]
+  for g in groups:
+    if g not in ordered_group_names:
+      ordered_group_names.append(g)
+
+  for grp_name in ordered_group_names:
+    items = groups[grp_name]
     active = sum(1 for m in items if m.selected is not None)
     epg = sum(
       1 for m in items if m.selected is not None and m.selected.has_native_epg
     )
     unmatched = sum(1 for m in items if m.selected is None)
     table.add_row(
-      display_grp, str(active), str(epg), str(unmatched), str(len(items))
+      grp_name, str(active), str(epg), str(unmatched), str(len(items))
     )
 
   total_slots = len(mappings)
   total_active = sum(1 for m in mappings if m.selected is not None)
+  total_distinct = sum(
+    1
+    for m in mappings
+    if m.selected is not None
+    and not plan.is_duplicate_by_chno.get(m.channel.chno)
+  )
   total_epg = sum(
     1 for m in mappings if m.selected is not None and m.selected.has_native_epg
   )
@@ -524,31 +528,13 @@ def print_coverage_summary(
   if dry_run:
     return
 
-  if cfg.lineup.collapse_sd_dupes:
-    dial_count, dial_total = total_active, total_slots
-    sd_note = "SD dupes collapsed"
-  else:
-    dial_count = sum(
-      (
-        2
-        if (
-          m.channel.sd_chno is not None and m.channel.sd_chno != m.channel.chno
-        )
-        else 1
-      )
-      for m in mappings
-      if m.selected is not None
-    )
-    dial_total = lineup.total_dial_positions
-    sd_note = "full SD + HD dial"
-
   out.print(
     Panel.fit(
       f"[bold cyan]JSON Report:[/bold cyan]     {report_path}\n"
-      f"[bold]Unique Networks:[/bold] {total_active}/{total_slots} ({pct:.1f}%), "
-      f"{total_epg} with native provider EPG\n"
-      f"[bold]Lineup Dial Slots:[/bold] {dial_count}/{dial_total} active slots ({sd_note}); "
-      f"playlists served dynamically via `bellhop serve`",
+      f"[bold]Matched Slots:[/bold]   {total_active}/{total_slots} ({pct:.1f}%), "
+      f"{total_distinct} distinct networks ({total_epg} native provider EPG)\n"
+      f"[bold]Delivery Mode:[/bold]   Full Lineup + deduplicated semantic groups "
+      f"served dynamically via `bellhop serve`",
       title="Phase (5) — Lineup Coverage & Diagnostics (`export`)",
       border_style="green",
     )

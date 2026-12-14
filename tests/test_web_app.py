@@ -15,6 +15,7 @@ from bellhop.common.accounts import (
   UserAccount,
   hash_web_password,
   validate_logo_theme,
+  validate_prefix_channel_numbers,
 )
 from bellhop.common.http_utils import DEFAULT_CLIENT_MAX_SIZE, start_site
 from bellhop.epg.db import EpgDatabase
@@ -1921,6 +1922,8 @@ async def test_web_app_logos_route_and_account_logo_theme(
         acct_data = await r_acct.json()
         assert acct_data["xtream_logo_theme"] is None
         assert acct_data["effective_xtream_logo_theme"] == "dark"
+        assert acct_data["xtream_prefix_channel_numbers"] is None
+        assert acct_data["effective_xtream_prefix_channel_numbers"] is True
 
       async with client.post(
         "/api/account/logo-theme", json={"logo_theme": "light"}
@@ -1938,6 +1941,135 @@ async def test_web_app_logos_route_and_account_logo_theme(
 
       async with client.post(
         "/api/account/logo-theme", json={"logo_theme": "invalid"}
+      ) as r_bad:
+        assert r_bad.status == 400
+  finally:
+    await runner.cleanup()
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_web_app_account_channel_prefix_and_distinct_filter(
+  tmp_path: Path,
+) -> None:
+  """Verify `POST /api/account/channel-prefix` and `category=distinct`."""
+  from dataclasses import replace
+
+  xt_dir = tmp_path / "xtream"
+  xt_dir.mkdir(parents=True)
+  (xt_dir / "bellhop_xtream_playlist.json").write_text(
+    json.dumps(
+      {
+        "lineup_info": {
+          "lineup_id": "CAN-1",
+          "provider": "Cable",
+          "all_category_id": "1",
+        },
+        "live_categories": [
+          {"category_id": "1", "category_name": "All"},
+          {"category_id": "2", "category_name": "Sports"},
+        ],
+        "live_streams": [
+          {
+            "num": 108,
+            "name": "RDS SD",
+            "stream_id": 108,
+            "epg_channel_id": "RDS.ca",
+            "category_id": "1",
+            "category_ids": [1],
+            "guide": {
+              "channel_id": "rds",
+              "is_duplicate": True,
+              "canonical_chno": 1108,
+            },
+          },
+          {
+            "num": 1108,
+            "name": "RDS HD",
+            "stream_id": 1108,
+            "epg_channel_id": "RDS.ca",
+            "category_id": "2",
+            "category_ids": [1, 2],
+            "guide": {
+              "channel_id": "rds",
+              "is_duplicate": False,
+              "canonical_chno": 1108,
+            },
+          },
+        ],
+      }
+    ),
+    encoding="utf-8",
+  )
+  store = LineupGuideStore(xt_dir)
+  acct_box = [
+    make_test_account(
+      account_id="admin",
+      email="admin@example.com",
+      web_password_hash=hash_web_password("secret"),
+    )
+  ]
+
+  def _set_prefix(account_id: str, value: bool | None) -> UserAccount:
+    norm = validate_prefix_channel_numbers(value)
+    assert account_id == "admin"
+    updated = replace(acct_box[0], prefix_channel_numbers=norm)
+    acct_box[0] = updated
+    return updated
+
+  auth = WebAuthManager(
+    WebAuthConfig(
+      accounts=acct_box,
+      accounts_provider=lambda: acct_box,
+      secret_file=tmp_path / "session.key",
+    )
+  )
+  app = WebGuideApp(
+    store,
+    auth=auth,
+    account_prefix_setter=_set_prefix,
+  )
+  await app.startup()
+  runner, port = await start_site(app.build_app(), "127.0.0.1", 0)
+  try:
+    async with new_test_session(f"http://127.0.0.1:{port}") as client:
+      async with client.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": "secret"},
+      ) as r_login:
+        assert r_login.status == 200
+
+      async with client.get("/api/lineup") as r_all:
+        data_all = await r_all.json()
+        assert [c["category_name"] for c in data_all["categories"]] == [
+          "Sports"
+        ]
+        assert [c["chno"] for c in data_all["channels"]] == [108, 1108]
+        assert data_all["channels"][1]["name"] == "RDS HD"
+        assert data_all["lineup"]["total_channels"] == 2
+
+      async with client.get("/api/lineup?category=distinct") as r_dist:
+        data_dist = await r_dist.json()
+        assert [c["chno"] for c in data_dist["channels"]] == [1108]
+
+      async with client.post(
+        "/api/account/channel-prefix", json={"prefix_channel_numbers": False}
+      ) as r_off:
+        assert r_off.status == 200
+        body = await r_off.json()
+        assert body["xtream_prefix_channel_numbers"] is False
+        assert body["effective_xtream_prefix_channel_numbers"] is False
+
+      async with client.post(
+        "/api/account/channel-prefix", json={"prefix_channel_numbers": None}
+      ) as r_rst:
+        assert r_rst.status == 200
+        body2 = await r_rst.json()
+        assert body2["xtream_prefix_channel_numbers"] is None
+        assert body2["effective_xtream_prefix_channel_numbers"] is True
+
+      async with client.post(
+        "/api/account/channel-prefix", json={"prefix_channel_numbers": "bad"}
       ) as r_bad:
         assert r_bad.status == 400
   finally:

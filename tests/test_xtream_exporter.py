@@ -158,7 +158,6 @@ async def test_phase6_xtream_export_collapsed_hd_and_passthrough_epg(
     ),
     lineup=LineupConfig(
       lineup_id="CAN-0000001-X",
-      collapse_sd_dupes=True,
     ),
     epg=EpgConfig(verify=True),
     output=OutputConfig(xtream_dir=Path("output/xtream")),
@@ -234,7 +233,7 @@ async def test_phase6_xtream_export_collapsed_hd_and_passthrough_epg(
 
   assert len(probed_urls) == 1
   assert res.emitted_streams == 2
-  assert res.emitted_categories == 2
+  assert res.emitted_categories == 3
   assert res.channels_with_official_logo == 2
   assert res.channels_with_guide_id == 2
   assert res.epg_verified is True
@@ -251,23 +250,28 @@ async def test_phase6_xtream_export_collapsed_hd_and_passthrough_epg(
   assert not (xt_dir / "get_epg.json").exists()
   assert not (xt_dir / "xmltv.xml").exists()
 
-  # 1. Inspect get_live_categories.json (Xtream player_api format)
+  # 1. Inspect get_live_categories.json (Option 1A: "1": "All" + semantic)
   cats = json.loads(res.live_categories_path.read_text(encoding="utf-8"))
   assert cats == [
     {
       "category_id": "1",
-      "category_name": "Francophone — Généraliste (Montréal) (1101)",
+      "category_name": "All",
       "parent_id": 0,
     },
     {
       "category_id": "2",
-      "category_name": "Sports (1108)",
+      "category_name": "Francophone — Généraliste (Montréal)",
+      "parent_id": 0,
+    },
+    {
+      "category_id": "3",
+      "category_name": "Sports",
       "parent_id": 0,
     },
   ]
 
-  # 2. Inspect get_live_streams.json (Xtream player_api format with official
-  #    Bell Fibe metadata)
+  # 2. Inspect get_live_streams.json (dial `stream_id = chno`, upstream ID in
+  #    `guide.upstream_stream_id`)
   streams = json.loads(res.live_streams_path.read_text(encoding="utf-8"))
   assert len(streams) == 2
 
@@ -275,14 +279,15 @@ async def test_phase6_xtream_export_collapsed_hd_and_passthrough_epg(
   assert s_ici["num"] == 1101
   assert s_ici["name"] == "ICI Radio-Canada Télé (Montréal)"
   assert s_ici["stream_type"] == "live"
-  assert s_ici["stream_id"] == 410101
+  assert s_ici["stream_id"] == 1101
+  assert s_ici["guide"]["upstream_stream_id"] == 410101
   assert s_ici["stream_icon"] == (
     "https://raw.githubusercontent.com/tv-logo/tv-logos/main/countries/canada/ici-tele-ca.png"
   )
   assert s_ici["epg_channel_id"] == "sd.10101"
   assert s_ici["guide"]["official_tvg_id"] == "ICITeleMontreal.ca"
-  assert s_ici["category_id"] == "1"
-  assert s_ici["category_ids"] == [1]
+  assert s_ici["category_id"] == "2"
+  assert s_ici["category_ids"] == [1, 2]
   assert s_ici["custom_sid"] == "1101"
   assert s_ici["direct_source"] == ""
   assert s_ici["guide"]["fallback_stream_ids"] == []
@@ -290,6 +295,7 @@ async def test_phase6_xtream_export_collapsed_hd_and_passthrough_epg(
 
   # 3. Inspect passthrough EPG metadata (no leaked URL creds) & round-trip.
   bundle = json.loads(res.bundle_path.read_text(encoding="utf-8"))
+  assert bundle["lineup_info"]["all_category_id"] == "1"
   assert bundle["server_info"]["xmltv_url"] == ""
   assert bundle["epg_guide"]["mode"] == "passthrough"
   assert bundle["epg_guide"]["xmltv_url"] == ""
@@ -300,12 +306,13 @@ async def test_phase6_xtream_export_collapsed_hd_and_passthrough_epg(
   roundtrip = load_catalog_from_json(res.bundle_path)
   assert roundtrip.account.username == "sub_user"
   assert roundtrip.categories == {
-    "1": "Francophone — Généraliste (Montréal) (1101)",
-    "2": "Sports (1108)",
+    "1": "All",
+    "2": "Francophone — Généraliste (Montréal)",
+    "3": "Sports",
   }
   assert [(s.num, s.name, s.stream_id) for s in roundtrip.streams] == [
-    (1101, "ICI Radio-Canada Télé (Montréal)", 410101),
-    (1108, "RDS", 410108),
+    (1101, "ICI Radio-Canada Télé (Montréal)", 1101),
+    (1108, "RDS", 1108),
   ]
 
 
@@ -406,7 +413,6 @@ upstream_xtream:
 pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: false
   epg:
     verify: true
 """,
@@ -429,6 +435,16 @@ pipeline:
   )
   assert [s["num"] for s in both_streams] == [101, 108, 1101, 1108]
   assert all(s["direct_source"] == "" for s in both_streams)
+  by_num = {int(s["num"]): s for s in both_streams}
+  assert by_num[101]["guide"]["is_duplicate"] is True
+  assert by_num[101]["guide"]["canonical_chno"] == 1101
+  assert by_num[101]["category_ids"] == [1]
+  assert by_num[101]["epg_channel_id"] == by_num[1101]["epg_channel_id"]
+  assert by_num[1101]["guide"]["is_duplicate"] is False
+  assert len(by_num[1101]["category_ids"]) == 2
+  assert by_num[108]["guide"]["is_duplicate"] is True
+  assert by_num[108]["guide"]["canonical_chno"] == 1108
+  assert by_num[108]["epg_channel_id"] == by_num[1108]["epg_channel_id"]
 
   bundle = json.loads(
     (xtream_dir / "bellhop_xtream_playlist.json").read_text(encoding="utf-8")
@@ -439,34 +455,37 @@ pipeline:
   assert not (xtream_dir / "xmltv.xml").exists()
   assert not (xtream_dir / "get_epg.json").exists()
 
-  # Now run `--phase export` with collapse_sd_dupes: true.
-  xtream_hd_dir = tmp_path / "output" / "xtream_hd"
-  cfg_hd_path = tmp_path / "config_hd.yaml"
-  cfg_hd_path.write_text(
+  # Re-running `--phase export` deterministically preserves Option 1A export.
+  xtream_reexport_dir = tmp_path / "output" / "xtream_reexport"
+  cfg_re_path = tmp_path / "config_re.yaml"
+  cfg_re_path.write_text(
     f"""\
 credentials_file: "{creds_path}"
 paths:
   state_dir: "{state_dir}"
-  xtream_output_dir: "{xtream_hd_dir}"
+  xtream_output_dir: "{xtream_reexport_dir}"
 upstream_xtream:
   server_url: "http://provider.example"
 pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: true
   epg:
     verify: false
 """,
     encoding="utf-8",
   )
   rc2 = cli_main(
-    ["run", "--config", str(cfg_hd_path), "--phase", "export", "--quiet"]
+    ["run", "--config", str(cfg_re_path), "--phase", "export", "--quiet"]
   )
   assert rc2 == 0
-  hd_streams = json.loads(
-    (xtream_hd_dir / "get_live_streams.json").read_text(encoding="utf-8")
+  re_streams = json.loads(
+    (xtream_reexport_dir / "get_live_streams.json").read_text(encoding="utf-8")
   )
-  assert [s["num"] for s in hd_streams] == [1101, 1108]
+  assert [s["num"] for s in re_streams] == [101, 108, 1101, 1108]
+  assert [s["num"] for s in re_streams if not s["guide"]["is_duplicate"]] == [
+    1101,
+    1108,
+  ]
 
 
 @pytest.mark.asyncio

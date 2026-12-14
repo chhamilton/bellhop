@@ -4,29 +4,31 @@ Exported Directory Layout (`output/xtream/<key>/`)
 --------------------------------------------------
 1. `get_live_categories.json` (`list[ExportedCategoryDict]`):
    ```json
-   [{ "category_id": "1", "category_name": "Francophone - Généralistes",
-   "parent_id": 0 }]
+   [
+     { "category_id": "1", "category_name": "All", "parent_id": 0 },
+     { "category_id": "2", "category_name": "French - Sports", "parent_id": 0 }
+   ]
    ```
 2. `get_live_streams.json` (`list[ExportedLiveStream]`):
    ```json
    [
      {
        "num": 1108,
-       "name": "RDS",
+       "name": "RDS HD",
        "stream_type": "live",
-       "stream_id": 410108,
+       "stream_id": 1108,
        "stream_icon": "https://.../rds-ca.png",
-       "epg_channel_id": "RDS.ca",
+       "epg_channel_id": "sd.58592",
        "added": "1763510400",
        "is_adult": 0,
        "category_id": "2",
-       "category_ids": [2],
-       "category_name": "Sports",
+       "category_ids": [1, 2],
+       "category_name": "French - Sports",
        "custom_sid": "1108",
        "tv_archive": 0,
        "direct_source": "",
        "tv_archive_duration": 0,
-       "callsign": "RDS",
+       "callsign": "RDSHD",
        "guide": {
          "lineup_id": "CAN-0000001-X",
          "provider": "Sample Fiber TV",
@@ -34,17 +36,20 @@ Exported Directory Layout (`output/xtream/<key>/`)
          "postal_prefix": "",
          "chno": 1108,
          "hd_chno": 1108,
-         "sd_chno": 108,
-         "official_name": "RDS",
-         "callsign": "RDS",
+         "sd_chno": null,
+         "official_name": "RDS HD",
+         "callsign": "RDSHD",
          "official_logo": "https://.../rds-ca.png",
-         "group_title": "Sports",
+         "group_title": "French - Sports",
          "language": "fr",
-         "epg_channel_id": "RDS.ca",
+         "epg_channel_id": "sd.58592",
          "official_tvg_id": "RDS.ca",
          "upstream_epg_channel_id": "RDS.ca",
-         "gracenote_station_id": "14873",
+         "upstream_stream_id": 410108,
+         "gracenote_station_id": "58592",
          "has_native_epg": true,
+         "is_duplicate": false,
+         "canonical_chno": 1108,
          "quality_tier": "fhd",
          "fallback_sources": []
        }
@@ -71,6 +76,7 @@ from urllib.parse import urlparse
 
 import aiohttp
 
+from bellhop.common.dial import default_channel_number, dial_sort_key
 from bellhop.common.export_bundle import (
   assign_unique_slot_epg_ids,
   resolve_preferred_epg_base_id,
@@ -89,12 +95,15 @@ from bellhop.epg.xmltv import (
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.models import MappedChannel, XtreamAccountInfo
 from bellhop.pipeline.playlist import (
-  _expand_entries_with_labels,
   _normalize_base_url,
   _resolve_stream_url,
-  resolve_group_display_map,
   resolve_playback_url,
 )
+from bellhop.pipeline.semantic_grouping import resolve_emitted_groups_and_dedup
+
+ALL_CATEGORY_ID = "1"
+ALL_CATEGORY_INT = 1
+ALL_CATEGORY_NAME = "All"
 
 
 class ExportedCategoryDict(TypedDict):
@@ -147,6 +156,9 @@ class ExportedStreamGuideMeta:
   channel_id: str = ""
   official_logo_dark: str = ""
   official_logo_light: str = ""
+  upstream_stream_id: int = 0
+  is_duplicate: bool = False
+  canonical_chno: int = 0
   fallback_sources: list[str] = field(default_factory=list)
   fallback_stream_ids: list[int] = field(default_factory=list)
 
@@ -323,21 +335,21 @@ def build_xtream_export_bundle(
   now_epoch = int(time.time())
   now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
-  entries = _expand_entries_with_labels(
-    mappings,
-    collapse_sd_dupes=config.lineup.collapse_sd_dupes,
+  active_mappings = sorted(
+    (m for m in mappings if m.selected is not None),
+    key=lambda m: dial_sort_key(m.channel.chno, m.channel.channel_number),
   )
-  group_labels = resolve_group_display_map(
-    mappings,
-    collapse_sd_dupes=config.lineup.collapse_sd_dupes,
-  )
+  plan = resolve_emitted_groups_and_dedup(active_mappings)
 
-  category_id_by_group: dict[str, str] = {}
-  categories: list[ExportedCategory] = []
-  for _chno, _ch_label, _name, mapped in entries:
-    if mapped.selected is None:
-      continue
-    grp = group_labels.get(mapped.channel.group, mapped.channel.group)
+  categories: list[ExportedCategory] = [
+    ExportedCategory(
+      category_id=ALL_CATEGORY_ID,
+      category_name=ALL_CATEGORY_NAME,
+      parent_id=0,
+    )
+  ]
+  category_id_by_group: dict[str, str] = {ALL_CATEGORY_NAME: ALL_CATEGORY_ID}
+  for grp in plan.semantic_categories:
     if grp not in category_id_by_group:
       cat_id = str(len(categories) + 1)
       category_id_by_group[grp] = cat_id
@@ -353,36 +365,51 @@ def build_xtream_export_bundle(
   parsed_url = urlparse(base_url)
   upstream_xmltv_url = ""
 
+  distinct_winners = [
+    m for m in active_mappings if not plan.is_duplicate_by_chno[m.channel.chno]
+  ]
   unique_epg_by_chno = assign_unique_slot_epg_ids(
     [
       (
-        chno,
-        mapped.channel.sd_chno,
-        _resolve_canonical_epg_id(mapped, chno=chno),
+        winner.channel.chno,
+        None,
+        _resolve_canonical_epg_id(winner, chno=winner.channel.chno),
       )
-      for chno, _ch_label, _name, mapped in entries
-      if mapped.selected is not None
+      for winner in distinct_winners
     ]
   )
 
   streams: list[ExportedLiveStream] = []
   channel_guides: dict[str, ExportedChannelGuideBinding] = {}
 
-  for chno, ch_label, display_name, mapped in entries:
-    if mapped.selected is None:
-      continue
-
+  for mapped in active_mappings:
+    assert mapped.selected is not None
     ch = mapped.channel
     cand = mapped.selected
     stream = cand.stream
-    grp_label = group_labels.get(ch.group, ch.group)
-    cat_id = category_id_by_group[grp_label]
-    cat_id_int = int(cat_id)
+    canon = plan.canonical_by_chno[ch.chno]
+    canon_ch = canon.channel
+    is_dup = plan.is_duplicate_by_chno[ch.chno]
 
-    official_logo = ch.logo or ""
-    official_logo_light = ch.logo_light or official_logo
+    sem_label = plan.semantic_group_by_chno[ch.chno]
+    sem_cat_id = category_id_by_group[sem_label]
+    sem_cat_int = int(sem_cat_id)
+    if is_dup:
+      cat_id = ALL_CATEGORY_ID
+      cat_ids = [ALL_CATEGORY_INT]
+    else:
+      cat_id = sem_cat_id
+      cat_ids = (
+        [ALL_CATEGORY_INT]
+        if sem_cat_int == ALL_CATEGORY_INT
+        else [ALL_CATEGORY_INT, sem_cat_int]
+      )
+
+    ch_label = ch.channel_number or default_channel_number(ch.chno)
+    official_logo = ch.logo or canon_ch.logo or ""
+    official_logo_light = ch.logo_light or canon_ch.logo_light or official_logo
     canonical_epg_id = unique_epg_by_chno.get(
-      chno, _resolve_canonical_epg_id(mapped)
+      canon_ch.chno, _resolve_canonical_epg_id(canon, chno=canon_ch.chno)
     )
     if xt.server_url:
       playback_url = stream.direct_source
@@ -414,45 +441,50 @@ def build_xtream_export_bundle(
       provider=lineup.provider,
       market=lineup.market,
       postal_prefix=lineup.postal_prefix,
-      chno=chno,
+      chno=ch.chno,
       channel_number=ch_label,
-      hd_chno=ch.chno,
-      sd_chno=ch.sd_chno,
-      official_name=display_name,
+      hd_chno=canon_ch.chno,
+      sd_chno=None,
+      official_name=ch.name,
       callsign=ch.callsign,
       official_logo=official_logo,
-      group_title=grp_label,
-      language=ch.language,
+      group_title=sem_label,
+      language=canon_ch.language or ch.language,
       epg_channel_id=canonical_epg_id,
-      official_tvg_id=ch.tvg_id,
+      official_tvg_id=canon_ch.tvg_id or ch.tvg_id,
       upstream_epg_channel_id=stream.epg_channel_id or None,
-      gracenote_station_id=ch.gracenote_station_id,
+      gracenote_station_id=(
+        canon_ch.gracenote_station_id or ch.gracenote_station_id
+      ),
       has_native_epg=cand.has_native_epg,
       quality_tier=cand.quality_tier,
-      channel_id=ch.channel_id,
+      channel_id=canon_ch.channel_id,
       official_logo_dark=official_logo,
       official_logo_light=official_logo_light,
+      upstream_stream_id=stream.stream_id,
+      is_duplicate=is_dup,
+      canonical_chno=canon_ch.chno,
       fallback_sources=fallback_sources,
       fallback_stream_ids=fallback_stream_ids,
     )
 
     streams.append(
       ExportedLiveStream(
-        num=chno,
-        name=display_name,
-        stream_id=stream.stream_id,
+        num=ch.chno,
+        name=ch.name,
+        stream_id=ch.chno,
         stream_icon=official_logo,
         epg_channel_id=canonical_epg_id,
         added=str(now_epoch),
         category_id=cat_id,
-        category_ids=[cat_id_int],
-        category_name=grp_label,
+        category_ids=cat_ids,
+        category_name=sem_label,
         custom_sid=ch_label,
         tv_archive=1 if stream.tv_archive else 0,
         direct_source=playback_url,
         callsign=ch.callsign,
         guide=guide_meta,
-        channel_id=ch.channel_id,
+        channel_id=canon_ch.channel_id,
       )
     )
 
@@ -460,21 +492,23 @@ def build_xtream_export_bundle(
     if existing_guide is None:
       channel_guides[canonical_epg_id] = ExportedChannelGuideBinding(
         epg_channel_id=canonical_epg_id,
-        chno=chno,
-        chnos=[chno],
-        name=display_name,
-        callsign=ch.callsign,
-        icon=official_logo,
-        group=ch.group,
-        language=ch.language,
-        gracenote_station_id=ch.gracenote_station_id,
+        chno=canon_ch.chno,
+        chnos=[ch.chno],
+        name=canon_ch.name,
+        callsign=canon_ch.callsign,
+        icon=canon_ch.logo or official_logo,
+        group=sem_label,
+        language=canon_ch.language or ch.language,
+        gracenote_station_id=(
+          canon_ch.gracenote_station_id or ch.gracenote_station_id
+        ),
         has_native_epg=cand.has_native_epg,
       )
     else:
       existing_guide.register_dial_position(
-        chno,
-        is_primary_hd=(chno == ch.chno),
-        display_name=display_name,
+        ch.chno,
+        is_primary_hd=(ch.chno == canon_ch.chno),
+        display_name=ch.name,
       )
 
   acc = account or XtreamAccountInfo(
@@ -516,7 +550,8 @@ def build_xtream_export_bundle(
     "provider": lineup.provider,
     "market": lineup.market,
     "postal_prefix": lineup.postal_prefix,
-    "collapse_sd_dupes": config.lineup.collapse_sd_dupes,
+    "all_category_id": ALL_CATEGORY_ID,
+    "distinct_channels": len(distinct_winners),
     "emitted_channels": len(streams),
     "emitted_categories": len(categories),
   }

@@ -61,6 +61,7 @@ interface PublicChannel {
   quality_tier: string;
   epg_channel_id: string;
   has_native_epg: boolean;
+  is_duplicate: boolean;
   stream_id: number;
   stream_url: string;
   hls_url: string;
@@ -153,6 +154,8 @@ interface AccountInfoResponse {
   effective_xtream_lineup: string;
   xtream_logo_theme: string | null;
   effective_xtream_logo_theme: string;
+  xtream_prefix_channel_numbers: boolean | null;
+  effective_xtream_prefix_channel_numbers: boolean;
   available_lineups: LineupOption[];
   player_urls: PlayerUrls;
 }

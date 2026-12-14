@@ -216,12 +216,18 @@ export const renderCardsSectionsHtml = (
   groups: readonly ChannelCategoryGroup[],
   timezone: string,
   theme: ThemeMode = currentUiTheme(),
+  opts: { hideHeaders?: boolean } = {},
 ): string => {
+  const hideHeaders = Boolean(opts.hideHeaders);
   let html = "";
   for (const grp of groups) {
     const cardsHtml = grp.channels
       .map((ch) => renderCardHtml(ch, timezone, theme))
       .join("");
+    if (hideHeaders || !grp.category_name) {
+      html += `<div class="cards-grid">${cardsHtml}</div>`;
+      continue;
+    }
     html += `
       <div class="category-section">
         <div class="category-section-header">
@@ -244,6 +250,8 @@ export const renderTimelineViewDom = (opts: {
   timelineOffsetSec: number;
   nowSec: number;
   theme?: ThemeMode;
+  hideCategoryHeaders?: boolean;
+  showCategoryChip?: boolean;
 }): void => {
   const {
     elTimelineView,
@@ -254,6 +262,8 @@ export const renderTimelineViewDom = (opts: {
     timelineOffsetSec,
     nowSec,
     theme = currentUiTheme(),
+    hideCategoryHeaders = false,
+    showCategoryChip = false,
   } = opts;
   const prevScrollLeft = elTimelineView.scrollLeft;
   const prevScrollTop = elTimelineView.scrollTop;
@@ -290,14 +300,16 @@ export const renderTimelineViewDom = (opts: {
   let rowsHtml = "";
 
   for (const grp of groups) {
-    rowsHtml += `
-      <div class="tl-category-row" style="width:${totalRowWidth}px;min-width:${totalRowWidth}px">
-        <div class="tl-cat-sticky">
-          <span>${escapeHtml(grp.category_name)}</span>
-          <span class="tl-cat-count">${grp.channels.length}</span>
+    if (!hideCategoryHeaders && grp.category_name) {
+      rowsHtml += `
+        <div class="tl-category-row" style="width:${totalRowWidth}px;min-width:${totalRowWidth}px">
+          <div class="tl-cat-sticky">
+            <span>${escapeHtml(grp.category_name)}</span>
+            <span class="tl-cat-count">${grp.channels.length}</span>
+          </div>
         </div>
-      </div>
-    `;
+      `;
+    }
 
     for (const ch of grp.channels) {
       let blocksHtml = "";
@@ -343,16 +355,21 @@ export const renderTimelineViewDom = (opts: {
               ? ch.quality_tier.toUpperCase()
               : "LIVE",
           );
+      const catChipHtml =
+        showCategoryChip && ch.category_name
+          ? `<div class="tl-ch-cat-row"><span class="tl-ch-cat" title="${escapeHtml(ch.category_name)}">${escapeHtml(ch.category_name)}</span></div>`
+          : "";
 
       const chLabel = formatChannelNumber(ch);
       rowsHtml += `
-        <div class="tl-row">
+        <div class="tl-row" style="width:${totalRowWidth}px;min-width:${totalRowWidth}px">
           <div class="tl-ch-cell" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="Watch ${escapeHtml(ch.name)} (channel ${escapeHtml(chLabel)})" title="${escapeHtml(`${chLabel} ${ch.name}`)}">
             <span class="tl-ch-num">${escapeHtml(chLabel)}</span>
             <div class="tl-logo">${renderLogoHtml(ch, theme)}</div>
             <div class="tl-ch-meta">
               <div class="tl-ch-name">${escapeHtml(ch.name)}</div>
               <div class="tl-ch-sub">${subLabel}</div>
+              ${catChipHtml}
             </div>
           </div>
           <div class="tl-track" style="width:${geom.trackWidthPx}px;min-width:${geom.trackWidthPx}px" data-chno="${ch.chno}">${blocksHtml}</div>

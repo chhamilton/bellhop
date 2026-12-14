@@ -48,6 +48,7 @@ class BundleGuideChannel:
   gracenote_station_id: str = ""
   channel_number: str = ""
   channel_id: str = ""
+  is_duplicate: bool = False
 
   def __post_init__(self) -> None:
     if not self.channel_id:
@@ -148,6 +149,7 @@ class ExportBundleGuideStore:
         gracenote_station_id=rec.gracenote_station_id,
         channel_number=rec.channel_number,
         channel_id=rec.channel_id,
+        is_duplicate=rec.is_duplicate,
       )
       for rec in bundle.streams
     ]

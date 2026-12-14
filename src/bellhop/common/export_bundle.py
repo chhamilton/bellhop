@@ -166,6 +166,9 @@ class ExportStreamRecord:
   channel_id: str = ""
   stream_icon_dark: str = ""
   stream_icon_light: str = ""
+  upstream_stream_id: int = 0
+  is_duplicate: bool = False
+  canonical_chno: int = 0
   fallback_sources: tuple[str, ...] = ()
   fallback_stream_ids: tuple[int, ...] = ()
 
@@ -174,6 +177,10 @@ class ExportStreamRecord:
       self.stream_icon_dark = self.stream_icon
     if not self.stream_icon_light:
       self.stream_icon_light = self.stream_icon_dark
+    if self.upstream_stream_id <= 0:
+      self.upstream_stream_id = self.stream_id
+    if self.canonical_chno <= 0:
+      self.canonical_chno = self.num
     if not self.channel_number:
       self.channel_number = default_channel_number(self.num)
     if not self.channel_id:
@@ -211,6 +218,7 @@ class ExportBundleData:
   exp_date: str | None = None
   is_trial: str = "0"
   xmltv_url: str = ""
+  all_category_id: str = ""
   categories: list[ExportCategoryRecord] = field(default_factory=list)
   streams: list[ExportStreamRecord] = field(default_factory=list)
   loaded_at: float = 0.0
@@ -420,7 +428,17 @@ class ExportBundleReader:
     streams: list[ExportStreamRecord] = []
     default_added = str(int(now))
     parsed_rows: list[
-      tuple[int, dict[str, Any], dict[str, Any], int | None, str, str, bool]
+      tuple[
+        int,
+        dict[str, Any],
+        dict[str, Any],
+        int | None,
+        str,
+        str,
+        bool,
+        bool,
+        int,
+      ]
     ] = []
     slot_specs: list[tuple[int, int | None, str]] = []
 
@@ -432,6 +450,8 @@ class ExportBundleReader:
       guide = as_str_dict(entry.get("guide"))
       sd_raw = guide.get("sd_chno")
       sd_chno = int(sd_raw) if sd_raw is not None else None
+      is_duplicate = bool(guide.get("is_duplicate", False))
+      canonical_chno = int(guide.get("canonical_chno") or num)
       raw_epg_id = str(
         entry.get("epg_channel_id") or guide.get("epg_channel_id") or ""
       ).strip()
@@ -443,20 +463,33 @@ class ExportBundleReader:
       has_native_epg = bool(guide.get("has_native_epg", bool(raw_epg_id)))
       official_tvg_id = str(guide.get("official_tvg_id") or "").strip()
       upstream_epg_id = str(guide.get("upstream_epg_channel_id") or "").strip()
-      base_epg_id = resolve_preferred_epg_base_id(
-        chno=num,
-        gracenote_station_id=gn_sid,
-        has_native_epg=has_native_epg,
-        upstream_epg_channel_id=upstream_epg_id,
-        official_tvg_id=official_tvg_id,
-        raw_epg_channel_id=raw_epg_id,
-      )
-      slot_specs.append((num, sd_chno, base_epg_id))
+      if not is_duplicate:
+        base_epg_id = resolve_preferred_epg_base_id(
+          chno=num,
+          gracenote_station_id=gn_sid,
+          has_native_epg=has_native_epg,
+          upstream_epg_channel_id=upstream_epg_id,
+          official_tvg_id=official_tvg_id,
+          raw_epg_channel_id=raw_epg_id,
+        )
+        slot_specs.append((num, sd_chno, base_epg_id))
       parsed_rows.append(
-        (num, entry, guide, sd_chno, gn_sid, raw_epg_id, has_native_epg)
+        (
+          num,
+          entry,
+          guide,
+          sd_chno,
+          gn_sid,
+          raw_epg_id,
+          has_native_epg,
+          is_duplicate,
+          canonical_chno,
+        )
       )
 
     unique_epg_by_chno = assign_unique_slot_epg_ids(slot_specs)
+    explicit_all_cat_id = str(lineup_info.get("all_category_id") or "").strip()
+    inferred_all_cat_id = ""
 
     for (
       num,
@@ -466,6 +499,8 @@ class ExportBundleReader:
       gn_sid,
       raw_epg_id,
       has_native_epg,
+      is_duplicate,
+      canonical_chno,
     ) in parsed_rows:
       cat_id = str(entry.get("category_id") or "1")
       existing_cat = cat_by_id.get(cat_id)
@@ -482,9 +517,15 @@ class ExportBundleReader:
         )
         cat_by_id[cat_id] = existing_cat
         categories.append(existing_cat)
-      existing_cat.channel_count += 1
 
-      epg_id = unique_epg_by_chno.get(num, raw_epg_id or f"bellhop.{num}.tv")
+      epg_lookup_num = (
+        canonical_chno
+        if (is_duplicate and canonical_chno in unique_epg_by_chno)
+        else num
+      )
+      epg_id = unique_epg_by_chno.get(
+        epg_lookup_num, raw_epg_id or f"bellhop.{epg_lookup_num}.tv"
+      )
       aliases: list[str] = [epg_id]
       if raw_epg_id and raw_epg_id not in aliases:
         aliases.append(raw_epg_id)
@@ -505,6 +546,12 @@ class ExportBundleReader:
 
       raw_stream_id = entry.get("stream_id")
       stream_id = int(raw_stream_id) if raw_stream_id is not None else 0
+      raw_upstream_sid = guide.get("upstream_stream_id")
+      upstream_stream_id = (
+        int(raw_upstream_sid)
+        if raw_upstream_sid is not None and int(raw_upstream_sid) > 0
+        else stream_id
+      )
 
       raw_fallback_ids = guide.get("fallback_stream_ids")
       parsed_fallback_ids: list[int] = []
@@ -528,6 +575,25 @@ class ExportBundleReader:
       else:
         category_ids = (1,)
 
+      if not explicit_all_cat_id and not inferred_all_cat_id:
+        first_cat = cat_by_id.get("1")
+        if (
+          first_cat is not None
+          and first_cat.category_name.strip().lower() == "all"
+          and 1 in category_ids
+          and (len(category_ids) > 1 or is_duplicate)
+        ):
+          inferred_all_cat_id = "1"
+
+      counted_cids: set[str] = set()
+      for cid_int in category_ids:
+        cid_str = str(cid_int)
+        if cid_str in cat_by_id and cid_str not in counted_cids:
+          cat_by_id[cid_str].channel_count += 1
+          counted_cids.add(cid_str)
+      if not counted_cids:
+        existing_cat.channel_count += 1
+
       raw_chno_label = guide.get("channel_number") or entry.get(
         "channel_number"
       )
@@ -542,7 +608,11 @@ class ExportBundleReader:
         or guide.get("official_logo")
         or ""
       )
-      icon_light = str(guide.get("official_logo_light") or icon_dark)
+      icon_light = str(
+        guide.get("official_logo_light")
+        or entry.get("stream_icon_light")
+        or icon_dark
+      )
       streams.append(
         ExportStreamRecord(
           num=num,
@@ -580,6 +650,9 @@ class ExportBundleReader:
             epg_channel_id=epg_id,
             chno=num,
           ),
+          upstream_stream_id=upstream_stream_id,
+          is_duplicate=is_duplicate,
+          canonical_chno=canonical_chno,
           fallback_sources=fallbacks,
           fallback_stream_ids=fallback_ids,
         )
@@ -593,6 +666,7 @@ class ExportBundleReader:
       else ("m3u8", "ts")
     )
     exp_raw = user_info.get("exp_date")
+    resolved_all_cat_id = explicit_all_cat_id or inferred_all_cat_id
 
     return ExportBundleData(
       initialized=True,
@@ -606,6 +680,7 @@ class ExportBundleReader:
       exp_date=str(exp_raw) if exp_raw is not None else None,
       is_trial=str(user_info.get("is_trial") or "0"),
       xmltv_url=resolved_xmltv_url,
+      all_category_id=resolved_all_cat_id,
       categories=categories,
       streams=streams,
       loaded_at=now,

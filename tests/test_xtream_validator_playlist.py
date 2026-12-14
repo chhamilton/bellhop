@@ -299,7 +299,7 @@ def test_playlist_numbering_modes_and_password_redaction(
       server_url="http://panel.example:8080",
       stream_format="ts",
     ),
-    lineup=LineupConfig(collapse_sd_dupes=False),
+    lineup=LineupConfig(),
     output=OutputConfig(),
   )
 
@@ -443,7 +443,6 @@ paths:
 pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: true
   epg:
     verify: false
 """,
@@ -459,11 +458,10 @@ pipeline:
   assert {1101, 1103, 1402}.issubset(emitted_chnos)
 
 
-def test_collapse_sd_dupes_keeps_hd_and_sd_only_channels(
+def test_full_lineup_and_canonical_dedup_keeps_all_slots_with_coalesced_epg(
   tmp_path: Path,
 ) -> None:
   _seed_playlist_sd_snapshot(tmp_path / "state1")
-  _seed_playlist_sd_snapshot(tmp_path / "state2")
   sample_json = tmp_path / "xtream_streams.json"
   sample_json.write_text(
     json.dumps(
@@ -499,7 +497,6 @@ accounts:
     encoding="utf-8",
   )
   xtream_full = tmp_path / "xtream1"
-  xtream_collapsed = tmp_path / "xtream2"
 
   cfg_full = tmp_path / "config_full.yaml"
   cfg_full.write_text(
@@ -514,7 +511,6 @@ paths:
 pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: false
   validation:
     enabled: false
   epg:
@@ -523,51 +519,27 @@ pipeline:
     encoding="utf-8",
   )
 
-  # 1. Default (collapse_sd_dupes: false): emits both 101 (SD) and 1101 (HD) +
-  #    148 + 901
+  # Emits full lineup {101, 148, 901, 1101}, marks SD mirror 101 duplicate
+  # pointing to canonical HD 1101, and coalesces their EPG ID.
   assert main(["-c", str(cfg_full), "--quiet"]) == 0
   full_streams = json.loads(
     (xtream_full / "get_live_streams.json").read_text(encoding="utf-8")
   )
-  full_chnos = {int(s["num"]) for s in full_streams}
-  assert {101, 1101, 148, 901}.issubset(full_chnos)
-
-  # 2. With collapse_sd_dupes: true in config.yaml: collapses 101 duplicate,
-  #    keeps 1101 HD + 148 & 901
-  cfg_collapsed = tmp_path / "config_collapsed.yaml"
-  cfg_collapsed.write_text(
-    f"""\
-credentials_file: "{creds_path}"
-paths:
-  cache_dir: "{tmp_path / "cache2"}"
-  state_dir: "{tmp_path / "state2"}"
-  seed_json: "{sample_json}"
-  report_path: "{tmp_path / "r2.json"}"
-  xtream_output_dir: "{xtream_collapsed}"
-pipeline:
-  lineup:
-    lineup_id: "CAN-0000001-X"
-    collapse_sd_dupes: true
-  validation:
-    enabled: false
-  epg:
-    verify: false
-""",
-    encoding="utf-8",
-  )
-  assert main(["run", "-c", str(cfg_collapsed), "--quiet"]) == 0
-  collapsed_streams = json.loads(
-    (xtream_collapsed / "get_live_streams.json").read_text(encoding="utf-8")
-  )
-  collapsed_chnos = {int(s["num"]) for s in collapsed_streams}
-  assert 101 not in collapsed_chnos
-  assert {1101, 148, 901}.issubset(collapsed_chnos)
+  by_no = {int(s["num"]): s for s in full_streams}
+  assert {101, 148, 901, 1101}.issubset(by_no)
+  assert by_no[101]["guide"]["is_duplicate"] is True
+  assert by_no[101]["guide"]["canonical_chno"] == 1101
+  assert by_no[101]["category_ids"] == [1]
+  assert by_no[101]["epg_channel_id"] == by_no[1101]["epg_channel_id"]
+  assert by_no[1101]["guide"]["is_duplicate"] is False
+  assert by_no[148]["guide"]["is_duplicate"] is False
+  assert by_no[901]["guide"]["is_duplicate"] is False
 
 
-def test_exported_group_dial_ranges_reflect_surviving_validated_channels(
+def test_exported_semantic_groups_preserve_surviving_validated_channels(
   tmp_path: Path,
 ) -> None:
-  """Verify every exported group shows `(lo–hi)` of surviving channels."""
+  """Verify exported semantic categories reflect surviving channels only."""
   from bellhop.pipeline.xtream_exporter import build_xtream_export_bundle
 
   lineup = CableLineup(
@@ -576,8 +548,7 @@ def test_exported_group_dial_ranges_reflect_surviving_validated_channels(
     market="Montréal, QC",
     postal_prefix="H3B",
     channels=[
-      # Science & Docs initially had no range, and ch 1520 failed validation ->
-      # (1522–1528)
+      # Unmatched channels are omitted; surviving groups drop empty buckets.
       LineupChannel(
         chno=1520, name="Dead Doc", group="Science & Docs", language="en"
       ),
@@ -587,30 +558,28 @@ def test_exported_group_dial_ranges_reflect_surviving_validated_channels(
       LineupChannel(
         chno=1528, name="Discovery", group="Science & Docs", language="en"
       ),
-      # Entertainment initially had stale raw range (1600–2309); 1600 & 2309
-      # failed -> (1602–1660)
       LineupChannel(
         chno=1600,
         name="Dead Lifestyle",
-        group="Entertainment & Lifestyle (1600–2309)",
+        group="Entertainment & Lifestyle",
         language="en",
       ),
       LineupChannel(
         chno=1602,
         name="HGTV",
-        group="Entertainment & Lifestyle (1600–2309)",
+        group="Entertainment & Lifestyle",
         language="en",
       ),
       LineupChannel(
         chno=1660,
         name="Slice",
-        group="Entertainment & Lifestyle (1600–2309)",
+        group="Entertainment & Lifestyle",
         language="en",
       ),
       LineupChannel(
         chno=2309,
         name="International Barker",
-        group="Entertainment & Lifestyle (1600–2309)",
+        group="Entertainment & Lifestyle",
         language="en",
       ),
     ],
@@ -654,23 +623,24 @@ def test_exported_group_dial_ranges_reflect_surviving_validated_channels(
 
   cfg = AppConfig(
     project_root=tmp_path,
-    lineup=LineupConfig(collapse_sd_dupes=True),
+    lineup=LineupConfig(),
   )
 
   report = build_report_dict(lineup, mappings, cfg)
   assert set(report["groups"].keys()) == {
-    "Science & Docs (1522–1528)",
-    "Entertainment & Lifestyle (1602–1660)",
+    "Science & Docs",
+    "Entertainment & Lifestyle",
   }
 
   xt_bundle = build_xtream_export_bundle(lineup, mappings, cfg)
   assert [c.category_name for c in xt_bundle.categories] == [
-    "Science & Docs (1522–1528)",
-    "Entertainment & Lifestyle (1602–1660)",
+    "All",
+    "Science & Docs",
+    "Entertainment & Lifestyle",
   ]
   assert {s.category_name for s in xt_bundle.streams} == {
-    "Science & Docs (1522–1528)",
-    "Entertainment & Lifestyle (1602–1660)",
+    "Science & Docs",
+    "Entertainment & Lifestyle",
   }
 
 

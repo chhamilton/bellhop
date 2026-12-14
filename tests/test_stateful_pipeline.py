@@ -40,12 +40,16 @@ from bellhop.pipeline.mapping_state import (
 from bellhop.pipeline.matching import (
   SideACacheDocument,
   SideACacheEntry,
+  SideBCacheDocument,
+  SideBCacheEntry,
   ThreeBandMatcher,
+  is_backup_stream,
   join_two_sided_candidates,
   run_side_b_cached,
 )
 from bellhop.pipeline.models import (
   LineupChannel,
+  ProbeResult,
   XtreamAccountInfo,
   XtreamStream,
 )
@@ -374,7 +378,6 @@ def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg(
     side_a=side_a,
     side_b=side_b,
     matcher=matcher,
-    effective_pins={},
     invalid_by_cid={},
     globally_invalid_ids=set(),
     prior_validation={},
@@ -499,7 +502,6 @@ def test_join_two_sided_prefers_primary_name_over_alt_and_band3_on_tie(
     side_a=side_a,
     side_b=side_b,
     matcher=matcher,
-    effective_pins={},
     invalid_by_cid={},
     globally_invalid_ids=set(),
     prior_validation={},
@@ -904,8 +906,323 @@ async def test_candidate_only_validation_and_native_epg_m3u8(
   mapped_list = mapping_document_to_mapped_channels(doc_day2, lineup)
   bundle = build_xtream_export_bundle(lineup, mapped_list, cfg)
   assert [s.num for s in bundle.streams] == [1101]
+  assert bundle.streams[0].stream_id == 1101
+  assert bundle.streams[0].guide.upstream_stream_id == 902
   assert bundle.streams[0].epg_channel_id == "ICITeleMontreal.ca"
   assert bundle.streams[0].direct_source == ""
-  assert bundle.streams[0].guide.sd_chno == 101
+  assert bundle.streams[0].guide.sd_chno is None
   assert bundle.streams[0].guide.fallback_stream_ids == [901]
   assert bundle.server_info["xmltv_url"] == ""
+
+
+def test_probe_result_probed_quality_tier_and_is_backup_stream() -> None:
+  """Verify measured resolution tiers and backup-tag detection helpers."""
+  assert (
+    ProbeResult(
+      stream_id=1, url="", ok=False, width=1920, height=1080
+    ).probed_quality_tier
+    is None
+  )
+  assert ProbeResult(stream_id=2, url="", ok=True).probed_quality_tier is None
+  assert (
+    ProbeResult(
+      stream_id=3, url="", ok=True, width=3840, height=2160
+    ).probed_quality_tier
+    == "4k"
+  )
+  assert (
+    ProbeResult(
+      stream_id=4, url="", ok=True, width=1920, height=1080
+    ).probed_quality_tier
+    == "fhd"
+  )
+  assert (
+    ProbeResult(
+      stream_id=5, url="", ok=True, width=1440, height=1080
+    ).probed_quality_tier
+    == "fhd"
+  )
+  assert (
+    ProbeResult(
+      stream_id=6, url="", ok=True, width=1280, height=720
+    ).probed_quality_tier
+    == "hd"
+  )
+  assert (
+    ProbeResult(
+      stream_id=7, url="", ok=True, width=720, height=576
+    ).probed_quality_tier
+    == "sd"
+  )
+  assert (
+    ProbeResult(
+      stream_id=8, url="", ok=True, width=640, height=360
+    ).probed_quality_tier
+    == "sd"
+  )
+
+  assert is_backup_stream([], "CA: TSN 1 ⁽ᴮᴷ⁾ ᴿᴬᵂ") is True
+  assert is_backup_stream(["(BK)"], "CA: TSN 2 RAW") is True
+  assert is_backup_stream([], "CA EN: CP24 HD (R) BACKUP") is True
+  assert is_backup_stream([], "US: ESPN [ALT2]") is True
+  assert is_backup_stream([], "Soccer: OL Lyonnes vs. BK Hacken FF") is False
+  assert is_backup_stream([], "US: ALTITUDE SPORTS FHD") is False
+
+
+def test_join_two_sided_prefers_probed_resolution_fps_and_demotes_backups(
+  tmp_path: Path,
+) -> None:
+  """Verify probe-first resolution/FPS ranking, backup demotion, & 4K gate."""
+  iptv_dir = make_mini_iptv_org_dir(
+    tmp_path / "iptv_quality",
+    extra_channels=[
+      {"id": "AMC.us", "name": "AMC", "country": "US"},
+      {"id": "TSN1.ca", "name": "TSN 1", "country": "CA"},
+      {"id": "SportsnetOne.ca", "name": "Sportsnet One", "country": "CA"},
+    ],
+    extra_feeds=[
+      {"channel": "AMC.us", "id": "SD", "name": "SD", "is_main": True},
+      {"channel": "TSN1.ca", "id": "SD", "name": "SD", "is_main": True},
+      {
+        "channel": "SportsnetOne.ca",
+        "id": "SD",
+        "name": "SD",
+        "is_main": True,
+      },
+    ],
+  )
+  matcher = ThreeBandMatcher.from_store(IptvOrgStore(iptv_dir))
+
+  ch_amc = LineupChannel(
+    chno=254,
+    channel_id="amc_hd",
+    gracenote_station_id="gn_amc",
+    name="AMC HD",
+    group="Movies",
+    language="en",
+    is_hd=True,
+  )
+  ch_tsn = LineupChannel(
+    chno=1401,
+    channel_id="tsn1_hd",
+    gracenote_station_id="gn_tsn1",
+    name="TSN HD",
+    group="Sports",
+    language="en",
+    is_hd=True,
+  )
+  ch_sn1_hd = LineupChannel(
+    chno=1409,
+    channel_id="sn1_hd",
+    gracenote_station_id="gn_sn1",
+    name="Sportsnet One HD",
+    group="Sports",
+    language="en",
+    is_hd=True,
+  )
+  ch_sn1_4k = LineupChannel(
+    chno=1396,
+    channel_id="sn1_4k",
+    gracenote_station_id="gn_sn1_4k",
+    name="Sportsnet One 4K",
+    group="Sports",
+    language="en",
+    is_hd=True,
+    is_4k=True,
+  )
+
+  streams = [
+    # AMC: #101 claims "4K" but probed 576p25 -> must lose to unprobed #102 HD,
+    # and #103 (probed 1080p60) must outrank unprobed #104 (claims "4K")!
+    XtreamStream(stream_id=101, name="CA EN: AMC 4K", category_name="CA"),
+    XtreamStream(stream_id=102, name="US: AMC HD", category_name="US"),
+    # TSN1: #201 is (BK) probed 360p30 + RAW -> loses to unprobed primary #203
+    XtreamStream(stream_id=201, name="CA: TSN 1 ⁽ᴮᴷ⁾ ᴿᴬᵂ", category_name="CA"),
+    XtreamStream(stream_id=202, name="CA: TSN 1 60FPS", category_name="CA"),
+    XtreamStream(stream_id=203, name="CA: TSN 1 ᴿᴬᵂ", category_name="CA"),
+    XtreamStream(stream_id=204, name="CA: TSN 1 HD", category_name="CA"),
+    # Sportsnet One: #301 claims "4K" but probed 1920x1080@59.94; #302 is HD.
+    XtreamStream(
+      stream_id=301, name="CA EN: SPORTSNET ONE 4K", category_name="CA"
+    ),
+    XtreamStream(
+      stream_id=302, name="CA EN: SPORTSNET ONE HD", category_name="CA"
+    ),
+  ]
+
+  side_a = SideACacheDocument(
+    fingerprint="sa_q",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      "gn_amc": SideACacheEntry(
+        station_id="gn_amc", status="matched", channel_id="AMC.us", feed_id="SD"
+      ),
+      "gn_tsn1": SideACacheEntry(
+        station_id="gn_tsn1",
+        status="matched",
+        channel_id="TSN1.ca",
+        feed_id="SD",
+      ),
+      "gn_sn1": SideACacheEntry(
+        station_id="gn_sn1",
+        status="matched",
+        channel_id="SportsnetOne.ca",
+        feed_id="SD",
+      ),
+      "gn_sn1_4k": SideACacheEntry(
+        station_id="gn_sn1_4k",
+        status="matched",
+        channel_id="SportsnetOne.ca",
+        feed_id="SD",
+      ),
+    },
+  )
+  side_b = SideBCacheDocument(
+    fingerprint="sb_q",
+    iptv_org_revision="mini-test-rev",
+    languages_digest="l1",
+    preprocess_digest="none",
+    overrides_digest="none",
+    entries={
+      ("CA", "CA EN: AMC 4K"): SideBCacheEntry(
+        category_name="CA",
+        stream_name="CA EN: AMC 4K",
+        status="matched",
+        channel_id="AMC.us",
+        feed_id="SD",
+        tech_tags=("4K",),
+      ),
+      ("US", "US: AMC HD"): SideBCacheEntry(
+        category_name="US",
+        stream_name="US: AMC HD",
+        status="matched",
+        channel_id="AMC.us",
+        feed_id="SD",
+        tech_tags=("HD",),
+      ),
+      ("CA", "CA: TSN 1 ⁽ᴮᴷ⁾ ᴿᴬᵂ"): SideBCacheEntry(
+        category_name="CA",
+        stream_name="CA: TSN 1 ⁽ᴮᴷ⁾ ᴿᴬᵂ",
+        status="matched",
+        channel_id="TSN1.ca",
+        feed_id="SD",
+        tech_tags=("(BK)", "RAW"),
+      ),
+      ("CA", "CA: TSN 1 60FPS"): SideBCacheEntry(
+        category_name="CA",
+        stream_name="CA: TSN 1 60FPS",
+        status="matched",
+        channel_id="TSN1.ca",
+        feed_id="SD",
+        tech_tags=("60FPS",),
+      ),
+      ("CA", "CA: TSN 1 ᴿᴬᵂ"): SideBCacheEntry(
+        category_name="CA",
+        stream_name="CA: TSN 1 ᴿᴬᵂ",
+        status="matched",
+        channel_id="TSN1.ca",
+        feed_id="SD",
+        tech_tags=("RAW",),
+      ),
+      ("CA", "CA: TSN 1 HD"): SideBCacheEntry(
+        category_name="CA",
+        stream_name="CA: TSN 1 HD",
+        status="matched",
+        channel_id="TSN1.ca",
+        feed_id="SD",
+        tech_tags=("HD",),
+      ),
+      ("CA", "CA EN: SPORTSNET ONE 4K"): SideBCacheEntry(
+        category_name="CA",
+        stream_name="CA EN: SPORTSNET ONE 4K",
+        status="matched",
+        channel_id="SportsnetOne.ca",
+        feed_id="SD",
+        tech_tags=("4K",),
+      ),
+      ("CA", "CA EN: SPORTSNET ONE HD"): SideBCacheEntry(
+        category_name="CA",
+        stream_name="CA EN: SPORTSNET ONE HD",
+        status="matched",
+        channel_id="SportsnetOne.ca",
+        feed_id="SD",
+        tech_tags=("HD",),
+      ),
+    },
+  )
+
+  prior_validation: dict[int, tuple[str, ProbeResult | None]] = {
+    101: (
+      "valid",
+      ProbeResult(
+        stream_id=101, url="", ok=True, width=720, height=576, fps=25.0
+      ),
+    ),
+    201: (
+      "valid",
+      ProbeResult(
+        stream_id=201,
+        url="",
+        ok=True,
+        width=640,
+        height=360,
+        fps=30.0,
+        audio_languages=["en"],
+      ),
+    ),
+    202: (
+      "valid",
+      ProbeResult(
+        stream_id=202, url="", ok=True, width=1280, height=720, fps=30.0
+      ),
+    ),
+    204: (
+      "valid",
+      ProbeResult(
+        stream_id=204, url="", ok=True, width=1920, height=1080, fps=59.94
+      ),
+    ),
+    301: (
+      "valid",
+      ProbeResult(
+        stream_id=301, url="", ok=True, width=1920, height=1080, fps=59.94
+      ),
+    ),
+  }
+
+  joined = join_two_sided_candidates(
+    [ch_amc, ch_tsn, ch_sn1_hd, ch_sn1_4k],
+    streams,
+    side_a=side_a,
+    side_b=side_b,
+    matcher=matcher,
+    invalid_by_cid={},
+    globally_invalid_ids=set(),
+    prior_validation=prior_validation,
+  )
+
+  # AMC: unprobed HD (#102) beats fake-4K probed 576p (#101); #101 shows "sd".
+  amc_cands = joined["amc_hd"]
+  assert [c.stream.stream_id for c in amc_cands] == [102, 101]
+  assert amc_cands[1].quality_tier == "sd"
+
+  # TSN1: #204 (probed 1080p60) > #202 (probed 720p30; bogus 60FPS ignored)
+  # > #203 (unprobed primary RAW) > #201 ((BK) probed 360p30, RAW omitted).
+  tsn_cands = joined["tsn1_hd"]
+  assert [c.stream.stream_id for c in tsn_cands] == [204, 202, 203, 201]
+  assert tsn_cands[0].quality_tier == "fhd"
+  assert "probed:hfr" in tsn_cands[0].reasons
+  assert "tech:60fps" not in tsn_cands[1].reasons
+  assert "tech:backup" in tsn_cands[3].reasons
+  assert "tech:raw" not in tsn_cands[3].reasons
+  assert "quality:probed_sd_low" in tsn_cands[3].reasons
+
+  # Sportsnet One 4K rejects probed-1080p #301 and unprobed non-4K #302 -> [].
+  assert joined["sn1_4k"] == []
+  # Sportsnet One HD keeps #301 (1080p@59.94, updated quality_tier="fhd")!
+  sn1_hd_cands = joined["sn1_hd"]
+  assert sn1_hd_cands[0].stream.stream_id == 301
+  assert sn1_hd_cands[0].quality_tier == "fhd"
+  assert sn1_hd_cands[0].score > sn1_hd_cands[1].score

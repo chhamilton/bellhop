@@ -28,8 +28,10 @@ from bellhop.common.accounts import (
   UserAccount,
   build_upstream_stream_url,
   effective_logo_theme,
+  effective_prefix_channel_numbers,
   validate_logo_theme,
   validate_new_web_password,
+  validate_prefix_channel_numbers,
 )
 from bellhop.common.api_contracts import (
   AccountInfoResponseDict,
@@ -177,6 +179,8 @@ class WebGuideApp:
     | None = None,
     account_logo_theme_setter: Callable[[str, str | None], UserAccount]
     | None = None,
+    account_prefix_setter: Callable[[str, bool | None], UserAccount]
+    | None = None,
     logos_dir: Path | None = None,
     email_sender: EmailSenderProtocol | None = None,
     email_sender_provider: Callable[[], EmailSenderProtocol | None]
@@ -227,6 +231,7 @@ class WebGuideApp:
     self._stream_creds_regenerator = stream_creds_regenerator
     self._account_lineup_setter = account_lineup_setter
     self._account_logo_theme_setter = account_logo_theme_setter
+    self._account_prefix_setter = account_prefix_setter
     self.logos_dir = logos_dir
     self._email_sender = email_sender
     self._email_sender_provider = email_sender_provider
@@ -365,6 +370,10 @@ class WebGuideApp:
     r.add_post("/api/account/lineup", protect(self._handle_account_lineup))
     r.add_post(
       "/api/account/logo-theme", protect(self._handle_account_logo_theme)
+    )
+    r.add_post(
+      "/api/account/channel-prefix",
+      protect(self._handle_account_channel_prefix),
     )
     r.add_get("/api/health", protect(self._handle_health))
     r.add_post("/api/epg/refresh", protect(self._handle_epg_refresh))
@@ -1226,6 +1235,10 @@ class WebGuideApp:
       ),
       "xtream_logo_theme": account.logo_theme,
       "effective_xtream_logo_theme": effective_logo_theme(account.logo_theme),
+      "xtream_prefix_channel_numbers": account.prefix_channel_numbers,
+      "effective_xtream_prefix_channel_numbers": (
+        effective_prefix_channel_numbers(account.prefix_channel_numbers)
+      ),
       "available_lineups": options,
       "player_urls": self._build_player_urls(request, account),
     }
@@ -1397,6 +1410,34 @@ class WebGuideApp:
       validate=validate_logo_theme,
     )
 
+  async def _handle_account_channel_prefix(
+    self, request: web.Request
+  ) -> web.StreamResponse:
+    if self._account_prefix_setter is None:
+      return json_response(
+        {
+          "error": "Channel number prefix selection is not writable in this mode."
+        },
+        status=HTTPStatus.NOT_IMPLEMENTED,
+      )
+    payload, err_resp = await self._read_json_object(request)
+    if err_resp is not None:
+      return err_resp
+    assert payload is not None
+    raw_val = payload.get("prefix_channel_numbers")
+    try:
+      target = validate_prefix_channel_numbers(raw_val)
+    except ValueError as exc:
+      return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+    session, _account = self._require_request_context(request)
+    try:
+      updated = await asyncio.to_thread(
+        self._account_prefix_setter, session.account_id, target
+      )
+    except (ValueError, KeyError) as exc:
+      return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+    return json_response(await self._account_info_payload(request, updated))
+
   def epg_status(self, *, now_ts: int | None = None) -> EpgStatusDict:
     """Return current runtime EPG refresh and coverage status."""
     if self.epg_refresher is not None:
@@ -1515,11 +1556,19 @@ class WebGuideApp:
       channels_out: list[PublicChannelDict] = []
       category_channel_count = 0
       for ch in snap.channels:
-        if (
+        if cat_filter == "distinct":
+          if ch.is_duplicate:
+            continue
+        elif (
           cat_filter
           and cat_filter != "all"
-          and ch.category_id != cat_filter
-          and ch.category_name.lower() != cat_filter.lower()
+          and (
+            ch.is_duplicate
+            or (
+              ch.category_id != cat_filter
+              and ch.category_name.lower() != cat_filter.lower()
+            )
+          )
         ):
           continue
         category_channel_count += 1

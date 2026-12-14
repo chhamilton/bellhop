@@ -13,6 +13,7 @@ from aiohttp import web
 from bellhop.common.accounts import (
   STREAM_CREDENTIAL_ALPHABET,
   STREAM_CREDENTIAL_LENGTH,
+  effective_prefix_channel_numbers,
   verify_web_password,
 )
 from bellhop.config import (
@@ -97,10 +98,7 @@ pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
     postal_code: "H3B1A1"
-    collapse_sd_dupes: true
     exclude_audio: true
-    pinned_streams:
-      1108: 410108
     excluded_channels: [1107]
   validation:
     enabled: false
@@ -119,9 +117,12 @@ pipeline:
   assert cfg.xtream.cache_dir == tmp_path / "custom_cache"
 
   assert cfg.lineup.lineup_id == "CAN-0000001-X"
-  assert cfg.lineup.collapse_sd_dupes is True
-  assert cfg.lineup.pinned_streams == {1108: 410108}
+  assert cfg.lineup.exclude_audio is True
   assert cfg.lineup.excluded_channels == {1107}
+  assert (
+    effective_prefix_channel_numbers(cfg.accounts[0].prefix_channel_numbers)
+    is True
+  )
   assert cfg.lineup.schedules_direct.username == "sd_account"
   assert cfg.lineup.schedules_direct.password == "sd_secret_password"
 
@@ -501,8 +502,10 @@ pipeline:
   assert stat.S_IMODE(creds_path.stat().st_mode) == 0o600
 
 
-def test_docker_template_and_collapse_sd_dupes(tmp_path: Path) -> None:
-  """Verify `docker/` templates load cleanly & preserve `collapse_sd_dupes`."""
+def test_docker_template_unknown_collapse_sd_dupes_and_channel_prefix(
+  tmp_path: Path,
+) -> None:
+  """Verify `docker/` templates, `collapse_sd_dupes`, & prefix setting."""
   repo_root = Path(__file__).resolve().parents[1]
   docker_cfg_src = (repo_root / "docker" / "config.docker.yaml").read_text(
     encoding="utf-8"
@@ -527,9 +530,17 @@ def test_docker_template_and_collapse_sd_dupes(tmp_path: Path) -> None:
   assert docker_cfg.config_warnings == ()
   assert len(docker_cfg.accounts) == 1
   assert docker_cfg.accounts[0].email == "admin@example.com"
+  assert docker_cfg.accounts[0].prefix_channel_numbers is None
+  assert (
+    effective_prefix_channel_numbers(
+      docker_cfg.accounts[0].prefix_channel_numbers
+    )
+    is True
+  )
 
-  cfg_path = tmp_path / "dedup_mode.yaml"
-  cfg_path.write_text(
+  # Legacy `collapse_sd_dupes` warns in lenient mode and fails under `strict`.
+  legacy_cfg_path = tmp_path / "legacy_collapse.yaml"
+  legacy_cfg_path.write_text(
     f"""\
 credentials_file: "{creds_copy}"
 pipeline:
@@ -539,80 +550,92 @@ pipeline:
 """,
     encoding="utf-8",
   )
-  parsed = load_config(cfg_path)
-  assert parsed.lineup.collapse_sd_dupes is False
+  warn_cfg = load_config(legacy_cfg_path, persist_credential_updates=False)
+  assert any("collapse_sd_dupes" in w for w in warn_cfg.config_warnings)
 
+  strict_cfg_path = tmp_path / "strict_collapse.yaml"
+  strict_cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_copy}"
+strict: true
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+    collapse_sd_dupes: true
+""",
+    encoding="utf-8",
+  )
+  with pytest.raises(ValueError, match="collapse_sd_dupes"):
+    load_config(strict_cfg_path, persist_credential_updates=False)
 
-def test_pinned_streams_rejects_booleans_and_top_level_fractional_dials(
-  tmp_path: Path,
-) -> None:
-  """Top-level pins require station-IDs (no dials) & booleans fail fast."""
-  creds_path = tmp_path / "credentials.yaml"
-  creds_path.write_text(
+  # Per-account `prefix_channel_numbers` parsing, validation, and ConfigManager.
+  pref_creds = tmp_path / "pref_creds.yaml"
+  pref_creds.write_text(
+    f"""\
+# Header comment preserved
+accounts:
+  admin:
+    email: "admin@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    xtream_username: "user1111"
+    xtream_password: "pass2222"
+    upstream_username: "up_admin"
+    upstream_password: "up_secret"
+    prefix_channel_numbers: false
+""",
+    encoding="utf-8",
+  )
+  pref_cfg_path = tmp_path / "pref_cfg.yaml"
+  pref_cfg_path.write_text(
+    f"""\
+credentials_file: "{pref_creds}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+""",
+    encoding="utf-8",
+  )
+  mgr = ConfigManager(pref_cfg_path)
+  assert mgr.get().accounts[0].prefix_channel_numbers is False
+  assert (
+    effective_prefix_channel_numbers(
+      mgr.get().accounts[0].prefix_channel_numbers
+    )
+    is False
+  )
+
+  updated_true = mgr.set_account_prefix_channel_numbers("admin", True)
+  assert updated_true.prefix_channel_numbers is True
+  assert load_config(pref_cfg_path).accounts[0].prefix_channel_numbers is True
+
+  cleared = mgr.set_account_prefix_channel_numbers("admin", None)
+  assert cleared.prefix_channel_numbers is None
+  assert (
+    effective_prefix_channel_numbers(
+      load_config(pref_cfg_path).accounts[0].prefix_channel_numbers
+    )
+    is True
+  )
+  assert "# Header comment preserved" in pref_creds.read_text(encoding="utf-8")
+
+  bad_creds = tmp_path / "bad_pref_creds.yaml"
+  bad_creds.write_text(
     f"""\
 accounts:
   admin:
     email: "admin@example.com"
     web_password_hash: "{TEST_PASSWORD_HASH}"
-    upstream_username: "up_admin"
-    upstream_password: "up_password"
+    prefix_channel_numbers: "not_a_bool"
 """,
     encoding="utf-8",
   )
-
-  # Top-level integer station ID normalizes into `pinned_channel_streams`.
-  ok_cfg = tmp_path / "ok.yaml"
-  ok_cfg.write_text(
-    """\
-credentials_file: "credentials.yaml"
-pipeline:
-  pinned_streams:
-    58646: 7001
-  default_lineup: "a"
-  lineups:
-    a:
-      lineup_id: "CAN-0000001-X"
-""",
+  bad_cfg = tmp_path / "bad_pref_cfg.yaml"
+  bad_cfg.write_text(
+    f'credentials_file: "{bad_creds}"\npipeline:\n  lineup:\n    lineup_id: "CAN-0000001-X"\n',
     encoding="utf-8",
   )
-  loaded = load_config(ok_cfg, persist_credential_updates=False)
-  assert loaded.state.pinned_channel_streams == {"58646": 7001}
-
-  for bad_yaml in (
-    # Boolean key or value under top-level pinned_streams
-    """\
-credentials_file: "credentials.yaml"
-pipeline:
-  pinned_streams:
-    "58646": true
-  lineup:
-    lineup_id: "CAN-0000001-X"
-""",
-    # Fractional dial key under top-level pinned_streams
-    """\
-credentials_file: "credentials.yaml"
-pipeline:
-  pinned_streams:
-    "206.1": 7001
-  default_lineup: "a"
-  lineups:
-    a:
-      lineup_id: "CAN-0000001-X"
-""",
-    # Boolean key under per-lineup pinned_streams
-    """\
-credentials_file: "credentials.yaml"
-pipeline:
-  lineup:
-    lineup_id: "CAN-0000001-X"
-    pinned_streams:
-      true: 7001
-""",
-  ):
-    bad_path = tmp_path / "bad.yaml"
-    bad_path.write_text(bad_yaml, encoding="utf-8")
-    with pytest.raises(ValueError):
-      load_config(bad_path, persist_credential_updates=False)
+  with pytest.raises(ValueError, match="prefix_channel_numbers"):
+    load_config(bad_cfg, persist_credential_updates=False)
 
 
 def test_xtream_server_public_host_and_port_validation(
@@ -863,10 +886,12 @@ credentials_file: "credentials.yaml"
 strict: false
 legacy_top_option: 42
 pipeline:
+  pinned_streams: {"58646": 7001}
   matching:
     upgrade_hysteresis_score: 5.0
   lineup:
     lineup_id: "CAN-0000001-X"
+    pinned_streams: {1108: 410108}
     numbering_mode: "both"
     backend: "yaml"
 """,
@@ -876,7 +901,11 @@ pipeline:
     loaded = load_config(lenient_cfg, persist_credential_updates=False)
 
   assert any("legacy_top_option" in w for w in loaded.config_warnings)
+  assert any("pipeline.pinned_streams" in w for w in loaded.config_warnings)
   assert any("pipeline.matching" in w for w in loaded.config_warnings)
+  assert any(
+    "pipeline.lineup.pinned_streams" in w for w in loaded.config_warnings
+  )
   assert any(
     "pipeline.lineup.numbering_mode" in w for w in loaded.config_warnings
   )
@@ -897,6 +926,21 @@ pipeline:
   )
   with pytest.raises(ValueError, match="numbering_mode"):
     load_config(strict_cfg, persist_credential_updates=False)
+
+  strict_pin_cfg = tmp_path / "strict_pin.yaml"
+  strict_pin_cfg.write_text(
+    """\
+credentials_file: "credentials.yaml"
+strict: true
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+    pinned_streams: {1108: 410108}
+""",
+    encoding="utf-8",
+  )
+  with pytest.raises(ValueError, match="pinned_streams"):
+    load_config(strict_pin_cfg, persist_credential_updates=False)
 
 
 def test_logo_config_account_theme_and_xmltv_logo_resolver(

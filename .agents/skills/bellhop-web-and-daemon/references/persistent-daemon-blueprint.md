@@ -31,4 +31,4 @@ Extend `WebGuideApp` with admin endpoints:
 ## 4. Web UI Additions (`Admin / Settings` Drawer or Tab)
 Add a clean **Settings & Sync Status** view alongside `Guide` and `Timeline`:
 - **Dashboard:** Last sync timestamp, channel coverage metrics, EPG item count, active tuner badge, and one-click buttons (`Sync Now (Skip Validation)`, `Dry-Run Preview`, `Full Off-Hours Validate`).
-- **Lineup Picker:** Search by postal/ZIP code (`schedules_direct`), add/manage `pipeline.lineups`, toggle `collapse_sd_dupes` / `exclude_audio`, and pin/exclude specific channel slots interactively.
+- **Lineup Picker:** Search by postal/ZIP code (`schedules_direct`), add/manage `pipeline.lineups`, toggle `exclude_audio`, and pin/exclude specific channel slots interactively.

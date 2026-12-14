@@ -164,19 +164,18 @@ def test_python_module_entrypoint_and_cli_error_branches(
     MappedChannel(channel=ch1, candidates=[c1], selected=c1),
     MappedChannel(channel=ch2, candidates=[], selected=None),
   ]
-  for collapse_dupes in (False, True):
-    cfg = AppConfig(
-      project_root=tmp_path,
-      lineup=LineupConfig(collapse_sd_dupes=collapse_dupes),
-    )
-    cli_ui.print_coverage_summary(
-      cli.console,
-      lu,
-      mappings,
-      tmp_path / "report.json",
-      cfg,
-      dry_run=False,
-    )
+  cfg = AppConfig(
+    project_root=tmp_path,
+    lineup=LineupConfig(),
+  )
+  cli_ui.print_coverage_summary(
+    cli.console,
+    lu,
+    mappings,
+    tmp_path / "report.json",
+    cfg,
+    dry_run=False,
+  )
   out_text = buf.getvalue()
   assert "Test Cable" in out_text
   assert "Sports" in out_text

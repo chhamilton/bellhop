@@ -1578,8 +1578,13 @@ async def test_pipeline_sync_skips_unmatched_and_hides_generic_upstream(
   tmp_path: Path,
 ) -> None:
   from bellhop.config import load_config
+  from bellhop.pipeline.iptv_org import IptvOrgStore
   from bellhop.pipeline.runner import PipelineRunner, PipelineRunOptions
-  from tests.conftest import TEST_PASSWORD_HASH, write_mock_sd_snapshot
+  from tests.conftest import (
+    TEST_PASSWORD_HASH,
+    make_mini_iptv_org_dir,
+    write_mock_sd_snapshot,
+  )
 
   color_png = _make_png_bytes(
     (120, 60), bg=(0, 0, 0, 0), fg=(30, 140, 220, 255), margin=8
@@ -1719,6 +1724,72 @@ accounts:
 """,
       encoding="utf-8",
     )
+    iptv_store = IptvOrgStore(
+      make_mini_iptv_org_dir(
+        tmp_path / "iptv_org",
+        extra_channels=[
+          {
+            "id": "AlphaNet.us",
+            "name": "Alpha Net",
+            "country": "US",
+            "categories": ["general"],
+          },
+          {
+            "id": "BetaNet.us",
+            "name": "Beta Net",
+            "country": "US",
+            "categories": ["general"],
+          },
+          {
+            "id": "GammaNet.us",
+            "name": "Gamma Net",
+            "country": "US",
+            "categories": ["general"],
+          },
+          {
+            "id": "DeltaNet.ca",
+            "name": "Delta Net",
+            "country": "CA",
+            "categories": ["general"],
+          },
+        ],
+        extra_feeds=[
+          {
+            "channel": "AlphaNet.us",
+            "id": "Main",
+            "name": "Main",
+            "is_main": True,
+            "broadcast_area": ["c/US"],
+            "languages": ["eng"],
+          },
+          {
+            "channel": "BetaNet.us",
+            "id": "Main",
+            "name": "Main",
+            "is_main": True,
+            "broadcast_area": ["c/US"],
+            "languages": ["eng"],
+          },
+          {
+            "channel": "GammaNet.us",
+            "id": "Main",
+            "name": "Main",
+            "is_main": True,
+            "broadcast_area": ["c/US"],
+            "languages": ["eng"],
+          },
+          {
+            "channel": "DeltaNet.ca",
+            "id": "Main",
+            "name": "Main",
+            "is_main": True,
+            "broadcast_area": ["c/CA"],
+            "languages": ["fra", "eng"],
+          },
+        ],
+      )
+    )
+
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(
       f"""\
@@ -1735,15 +1806,8 @@ pipeline:
   lineups:
     l1:
       lineup_id: "CAN-LINEUP1-X"
-      pinned_streams:
-        10: 1001
-        11: 1002
-        12: 1003
     l2:
       lineup_id: "CAN-LINEUP2-X"
-      pinned_streams:
-        20: 1001
-        24: 1004
   epg:
     verify: false
 """,
@@ -1752,6 +1816,7 @@ pipeline:
 
     res = await PipelineRunner(
       load_config(cfg_path),
+      iptv_org_store=iptv_store,
       logo_session_factory=srv.session_factory,
     ).run(PipelineRunOptions(skip_phases=["validate"]))
     assert res.logo_sync_stats is not None

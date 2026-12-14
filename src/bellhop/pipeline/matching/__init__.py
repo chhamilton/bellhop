@@ -52,14 +52,18 @@ from bellhop.pipeline.matching.side_caches import (
 )
 from bellhop.pipeline.matching.taxonomy import IptvOrgTaxonomy
 from bellhop.pipeline.matching.two_sided import (
+  JOIN_ALGO_VERSION,
   apply_lineup_filters,
   compute_projection_digest,
   extract_quality_tier,
+  is_4k_candidate_compatible,
+  is_backup_stream,
   join_two_sided_candidates,
   project_raw_sd_lineup,
 )
 
 __all__ = [
+  "JOIN_ALGO_VERSION",
   "MATCHER_ALGO_VERSION",
   "BindingHint",
   "ChannelInfo",
@@ -98,6 +102,8 @@ __all__ = [
   "feed_res_stem",
   "folded_norm",
   "infer_direction_from_stations",
+  "is_4k_candidate_compatible",
+  "is_backup_stream",
   "join_two_sided_candidates",
   "load_side_a_cache",
   "load_side_b_cache",

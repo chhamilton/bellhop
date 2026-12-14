@@ -32,7 +32,6 @@ from bellhop.common.text_utils import (
   is_offline_placeholder_url,
 )
 from bellhop.config import AppConfig, UserAccount
-from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.models import (
   MappedChannel,
   MatchCandidate,
@@ -218,6 +217,24 @@ def _parse_fps(rate_str: str | None) -> float | None:
     return None
 
 
+_PROBED_TIER_RANK: dict[str | None, int] = {
+  None: 0,
+  "sd": 1,
+  "hd": 2,
+  "fhd": 3,
+  "4k": 4,
+}
+
+
+def _probe_quality_sort_key(probe: ProbeResult) -> tuple[int, int, float]:
+  """Rank probed streams by resolution tier, pixel area, then FPS."""
+  return (
+    _PROBED_TIER_RANK.get(probe.probed_quality_tier, 0),
+    (probe.width or 0) * (probe.height or 0),
+    probe.fps or 0.0,
+  )
+
+
 class StreamValidator:
   """Validates candidate live streams via HTTP/HLS, ffprobe, & ffmpeg."""
 
@@ -246,18 +263,6 @@ class StreamValidator:
     )
     self._probe_cache: dict[int, ProbeResult] = {}
     self._inflight: dict[int, asyncio.Future[ProbeResult]] = {}
-    self._pinned_by_cid: dict[str, int] = dict(
-      config.state.pinned_channel_streams
-    )
-    for lu in config.lineups.values():
-      for cid, sid in lu.pinned_channel_streams.items():
-        self._pinned_by_cid.setdefault(cid, sid)
-    self._pinned_by_chno: dict[int, int] = (
-      dict(config.lineup.pinned_streams)
-      if not config.is_multi_lineup_layout
-      else {}
-    )
-    self._slot_pinned_by_cid: dict[str, int] = {}
     self.ffprobe_path: str | None = (
       shutil.which("ffprobe") if self.val_cfg.use_ffprobe else None
     )
@@ -270,47 +275,6 @@ class StreamValidator:
       logger.warning(
         "ffprobe not found on PATH; proceeding with Stage 1 HTTP/MPEG-TS/HLS stream checks only."
       )
-
-  def sync_lineup_pins(
-    self,
-    lineups: Sequence[CableLineup],
-    channel_pins: Mapping[str, int] | None = None,
-  ) -> None:
-    """Register per-lineup dial & mapping slot pins keyed by `channel_id`."""
-    resolved: dict[str, int] = {}
-    by_lu_id = {lu.lineup_id.strip().lower(): lu for lu in lineups}
-    single_lu = len(lineups) == 1
-    for lu_cfg in self.config.lineups.values():
-      matching_lu = (
-        lineups[0]
-        if (single_lu and len(self.config.lineups) == 1)
-        else by_lu_id.get(lu_cfg.lineup_id.strip().lower())
-      )
-      if matching_lu is not None and lu_cfg.pinned_streams:
-        for ch in matching_lu.channels:
-          if ch.chno in lu_cfg.pinned_streams:
-            resolved.setdefault(ch.channel_id, lu_cfg.pinned_streams[ch.chno])
-          elif ch.sd_chno is not None and ch.sd_chno in lu_cfg.pinned_streams:
-            resolved.setdefault(
-              ch.channel_id, lu_cfg.pinned_streams[ch.sd_chno]
-            )
-    if channel_pins:
-      resolved.update(channel_pins)
-    self._slot_pinned_by_cid = resolved
-
-  def _pinned_stream_for(self, mapped: MappedChannel) -> int | None:
-    cid = mapped.channel.channel_id
-    pinned_id = self._slot_pinned_by_cid.get(cid)
-    if pinned_id is not None:
-      return pinned_id
-    pinned_id = self._pinned_by_cid.get(cid)
-    if pinned_id is not None:
-      return pinned_id
-    if not self.config.is_multi_lineup_layout:
-      pinned_id = self._pinned_by_chno.get(mapped.channel.chno)
-      if pinned_id is None and mapped.channel.sd_chno is not None:
-        pinned_id = self._pinned_by_chno.get(mapped.channel.sd_chno)
-    return pinned_id
 
   def build_stream_url(self, stream: XtreamStream) -> str:
     xt = self.config.xtream
@@ -392,13 +356,12 @@ class StreamValidator:
 
     max_tries = self.val_cfg.max_candidates_per_channel
     last_probe: ProbeResult | None = None
+    fallback_sd: tuple[MatchCandidate, ProbeResult] | None = None
     fallback_mismatch: tuple[MatchCandidate, ProbeResult] | None = None
     allow_audio_only = (
       "audio" in mapped.channel.group.lower()
       or "music" in mapped.channel.group.lower()
     )
-
-    pinned_id = self._pinned_stream_for(mapped)
 
     for candidate in mapped.candidates[:max_tries]:
       mapped.probes_attempted += 1
@@ -411,10 +374,17 @@ class StreamValidator:
         last_probe = probe
         continue
 
+      probed_tier = probe.probed_quality_tier
       if (
-        self.val_cfg.check_audio_language
-        and candidate.stream.stream_id != pinned_id
+        mapped.channel.is_4k and probed_tier is not None and probed_tier != "4k"
       ):
+        last_probe = probe
+        continue
+
+      if probed_tier is not None:
+        candidate.quality_tier = probed_tier
+
+      if self.val_cfg.check_audio_language:
         compat, _ = check_audio_language_compatibility(
           mapped.channel.language,
           probe.audio_languages,
@@ -424,18 +394,37 @@ class StreamValidator:
           demoted_probe = clone_probe_with_language_mismatch(
             probe, mapped.channel.language
           )
-          if fallback_mismatch is None:
+          if fallback_mismatch is None or _probe_quality_sort_key(
+            demoted_probe
+          ) > _probe_quality_sort_key(fallback_mismatch[1]):
             fallback_mismatch = (candidate, demoted_probe)
           last_probe = demoted_probe
           continue
+
+      if (
+        not allow_audio_only
+        and not mapped.channel.is_4k
+        and probed_tier == "sd"
+      ):
+        if fallback_sd is None or _probe_quality_sort_key(
+          probe
+        ) > _probe_quality_sort_key(fallback_sd[1]):
+          fallback_sd = (candidate, probe)
+        last_probe = probe
+        continue
 
       mapped.selected = candidate
       mapped.probe = probe
       return
 
-    # If no language-compatible stream succeeded, fall back to the
-    # highest-ranked
-    # working stream that was demoted solely for audio-track language metadata.
+    # Fall back to best working SD stream before considering language-mismatched
+    # streams.
+    if fallback_sd is not None:
+      mapped.selected, mapped.probe = fallback_sd
+      return
+
+    # If no language-compatible stream succeeded, fall back to the highest
+    # quality working stream demoted solely for audio-track language metadata.
     if fallback_mismatch is not None:
       mapped.selected, mapped.probe = fallback_mismatch
       return

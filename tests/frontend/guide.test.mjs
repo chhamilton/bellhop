@@ -23,6 +23,7 @@ import {
   hasLineupUpdated,
   isValidTimezone,
   makeInitials,
+  matchesCategory,
   parseChannelParam,
   parseUrlState,
   qualityBadgeClass,
@@ -143,28 +144,59 @@ test("computeCategorySummaries and groupChannelsByCategory preserve category-rel
       up_next: null,
       schedule: [],
     },
+    {
+      chno: 108,
+      sd_chno: null,
+      is_duplicate: true,
+      name: "RDS SD",
+      callsign: "RDS",
+      category_id: "2",
+      category_name: "Sports",
+      now_playing: { title: "Canadiens", start_timestamp: 0, stop_timestamp: 100 },
+      up_next: null,
+      schedule: [],
+    },
   ];
 
-  // Unfiltered badges show plain totals, with Movies marked empty.
-  const unfiltered = computeCategorySummaries(categories, channels, "all", false, "");
+  // Unfiltered badges exclude duplicates in All Distinct & semantic groups,
+  // while Full Lineup ("all") includes all dial slots.
+  const unfiltered = computeCategorySummaries(
+    categories,
+    channels,
+    "distinct",
+    false,
+    "",
+  );
+  assert.equal(unfiltered[0].category_id, "distinct");
   assert.equal(unfiltered[0].badge, "3");
   assert.equal(unfiltered[0].countClass, "cat-count");
-  assert.equal(unfiltered[1].badge, "2");
-  assert.equal(unfiltered[3].badge, "0");
-  assert.equal(unfiltered[3].isEmpty, true);
-  assert.equal(unfiltered[3].countClass, "cat-count is-empty");
+  assert.equal(unfiltered[1].category_id, "all");
+  assert.equal(unfiltered[1].badge, "4");
+  assert.equal(unfiltered[2].badge, "2");
+  assert.equal(unfiltered[3].badge, "1");
+  assert.equal(unfiltered[4].badge, "0");
+  assert.equal(unfiltered[4].isEmpty, true);
+  assert.equal(unfiltered[4].countClass, "cat-count is-empty");
+
+  assert.equal(matchesCategory(channels[3], "all"), true);
+  assert.equal(matchesCategory(channels[3], "distinct"), false);
+  assert.equal(matchesCategory(channels[3], "2"), false);
 
   // With EPG-only filter active AND Sports selected, News still reports 1/2 matched!
   const filtered = computeCategorySummaries(categories, channels, "2", true, "");
   assert.equal(filtered[0].badge, "2/3");
   assert.equal(filtered[0].countClass, "cat-count is-matched");
-  assert.equal(filtered[1].badge, "1/2");
-  assert.equal(filtered[2].badge, "1/1");
-  assert.equal(filtered[2].isActive, true);
-  assert.equal(filtered[3].badge, "0/0");
-  assert.equal(filtered[3].countClass, "cat-count is-empty");
+  assert.equal(filtered[1].badge, "3/4");
+  assert.equal(filtered[2].badge, "1/2");
+  assert.equal(filtered[3].badge, "1/1");
+  assert.equal(filtered[3].isActive, true);
+  assert.equal(filtered[4].badge, "0/0");
+  assert.equal(filtered[4].countClass, "cat-count is-empty");
 
-  const groups = groupChannelsByCategory(channels, categories);
+  const groups = groupChannelsByCategory(
+    channels.filter((c) => !c.is_duplicate),
+    categories,
+  );
   assert.deepEqual(
     groups.map((g) => [g.category_id, g.channels.length]),
     [
@@ -221,11 +253,29 @@ test("parseUrlState, buildUrlQueryString, and computeTimelineGeometry round-trip
   );
   const subParsed = parseUrlState("?lineup=ota_east&ch=206.1", "", categories);
   assert.equal(subParsed.lineup, "ota_east");
+  assert.equal(subParsed.selectedCategory, "distinct");
   assert.equal(subParsed.pendingChannel, 1020601);
+  assert.equal(
+    parseUrlState("?cat=all", "", categories).selectedCategory,
+    "all",
+  );
   assert.equal(
     buildUrlQueryString({
       lineup: "ota_east",
       selectedCategory: "all",
+      hideEmptyGuide: false,
+      searchRaw: "",
+      viewMode: "cards",
+      timelineOffsetSec: 0,
+      streamMode: "mpegts",
+      activeChannel: { chno: 1020601, channel_number: "206.1" },
+    }),
+    "lineup=ota_east&cat=all&ch=206.1",
+  );
+  assert.equal(
+    buildUrlQueryString({
+      lineup: "ota_east",
+      selectedCategory: "distinct",
       hideEmptyGuide: false,
       searchRaw: "",
       viewMode: "cards",
@@ -238,7 +288,7 @@ test("parseUrlState, buildUrlQueryString, and computeTimelineGeometry round-trip
   assert.equal(
     buildUrlQueryString({
       lineup: "default",
-      selectedCategory: "all",
+      selectedCategory: "distinct",
       hideEmptyGuide: false,
       searchRaw: "",
       viewMode: "cards",

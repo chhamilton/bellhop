@@ -647,8 +647,12 @@ accounts:
       lineup_r = await client.get("/api/lineup")
       assert lineup_r.status_code == 200
       channels = lineup_r.json()["channels"]
-      assert len(channels) == 1
-      assert channels[0]["chno"] == 1101
+      assert len(channels) == 2
+      assert {ch["chno"] for ch in channels} == {101, 1101}
+      assert {ch["channel_id"] for ch in channels} == {"10101"}
+      distinct_r = await client.get("/api/lineup?category=distinct")
+      assert distinct_r.status_code == 200
+      assert [ch["chno"] for ch in distinct_r.json()["channels"]] == [1101]
 
       # Stream live MPEG-TS through single-tuner relay.
       async with client.stream("GET", "/api/stream/1101.ts?client=e2e") as st:
@@ -677,7 +681,7 @@ accounts:
         },
       )
       assert m3u_r.status_code == 200
-      assert "/live/e2e_xt_user/e2e_xt_password/710101.ts" in m3u_r.text
+      assert "/live/e2e_xt_user/e2e_xt_password/1101.ts" in m3u_r.text
 
       epg_r = await client.get(
         "/xmltv.php",
@@ -691,7 +695,7 @@ accounts:
       assert sock_path.exists()
       assert stat.S_IMODE(sock_path.stat().st_mode) == 0o600
       h1 = (await client.get("/api/health")).json()
-      assert h1["channel_count"] == 1
+      assert h1["channel_count"] == 2
 
       # 2b. Verify writer lock contention rejects a competing mutating run
       #     (exit 3) while `bellhop serve` continues serving reads cleanly.
@@ -813,8 +817,8 @@ accounts:
       )
       assert xt_streams2.status_code == 200
       assert {int(s["stream_id"]) for s in xt_streams2.json()} == {
-        710101,
-        710401,
+        1101,
+        1401,
       }
 
       m3u2 = await client.get(
@@ -826,7 +830,7 @@ accounts:
         },
       )
       assert m3u2.status_code == 200
-      assert "/live/e2e_xt_user/e2e_xt_password/710401.ts" in m3u2.text
+      assert "/live/e2e_xt_user/e2e_xt_password/1401.ts" in m3u2.text
 
       epg2 = await client.get(
         "/xmltv.php",
@@ -1216,7 +1220,7 @@ accounts:
       # 5. Verify IPC-reloaded lineup + pre-committed SQLite EPG WITHOUT
       #    calling `/api/epg/refresh`.
       h1 = (await client.get("/api/health")).json()
-      assert h1["channel_count"] == 1
+      assert h1["channel_count"] == 2
       assert h1["epg_program_count"] == 1
       assert h1["epg_status"]["refreshing"] is False
 
@@ -1367,7 +1371,7 @@ accounts:
       )
 
       h2 = (await client.get("/api/health")).json()
-      assert h2["channel_count"] == 2
+      assert h2["channel_count"] == 3
       assert h2["epg_program_count"] == 2
       assert h2["epg_status"]["refreshing"] is False
       assert h2["lineup_updated_at"] > h1["lineup_updated_at"]
@@ -1422,10 +1426,10 @@ accounts:
       )
       assert xt_streams.status_code == 200
       stream_ids = {int(s["stream_id"]) for s in xt_streams.json()}
-      assert 710101 in stream_ids
-      assert 710401 in stream_ids
+      assert 1101 in stream_ids
+      assert 1401 in stream_ids
       cbft_stream = next(
-        s for s in xt_streams.json() if int(s["stream_id"]) == 710101
+        s for s in xt_streams.json() if int(s["stream_id"]) == 1101
       )
       assert "/logos/" in cbft_stream["stream_icon"]
       logo_r = await client.get(urlsplit(cbft_stream["stream_icon"]).path)
@@ -1441,8 +1445,8 @@ accounts:
         },
       )
       assert xt_m3u.status_code == 200
-      assert "/live/container_xt/container_xt_pw/710101.ts" in xt_m3u.text
-      assert "/live/container_xt/container_xt_pw/710401.ts" in xt_m3u.text
+      assert "/live/container_xt/container_xt_pw/1101.ts" in xt_m3u.text
+      assert "/live/container_xt/container_xt_pw/1401.ts" in xt_m3u.text
 
       xt_epg = await client.get(
         "/xmltv.php",
@@ -1453,7 +1457,7 @@ accounts:
       assert "SportsCentre Live" in xt_epg.text
       assert "up_secret" not in xt_epg.text
 
-      xt_live = await client.get("/live/container_xt/container_xt_pw/710101.ts")
+      xt_live = await client.get("/live/container_xt/container_xt_pw/1101.ts")
       assert xt_live.status_code == 302
       assert (
         xt_live.headers["location"]

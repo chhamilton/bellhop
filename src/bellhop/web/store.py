@@ -96,6 +96,7 @@ class WebChannel:
   gracenote_station_id: str = ""
   channel_number: str = ""
   channel_id: str = ""
+  is_duplicate: bool = False
 
   def __post_init__(self) -> None:
     if not self.channel_id:
@@ -154,6 +155,7 @@ class WebChannel:
       "quality_tier": self.quality_tier,
       "epg_channel_id": self.epg_channel_id,
       "has_native_epg": self.has_native_epg,
+      "is_duplicate": self.is_duplicate,
       "stream_id": self.stream_id,
       "stream_url": f"/api/stream/{cid_q}.ts",
       "hls_url": f"/api/hls/{cid_q}/index.m3u8",
@@ -306,6 +308,10 @@ class LineupGuideStore:
         channel_count=cat.channel_count,
       )
       for cat in bundle_data.categories
+      if not (
+        bundle_data.all_category_id
+        and cat.category_id == bundle_data.all_category_id
+      )
     ]
 
     channels: list[WebChannel] = []
@@ -328,7 +334,7 @@ class LineupGuideStore:
         quality_tier=rec.quality_tier,
         epg_channel_id=rec.epg_channel_id,
         has_native_epg=rec.has_native_epg,
-        stream_id=rec.stream_id,
+        stream_id=rec.upstream_stream_id or rec.stream_id,
         direct_source=rec.direct_source,
         fallback_sources=list(rec.fallback_sources),
         fallback_stream_ids=rec.fallback_stream_ids,
@@ -336,17 +342,14 @@ class LineupGuideStore:
         gracenote_station_id=rec.gracenote_station_id,
         channel_number=rec.channel_number,
         channel_id=rec.channel_id,
+        is_duplicate=rec.is_duplicate,
       )
       channels.append(web_ch)
       channels_by_chno[rec.num] = web_ch
       existing = channels_by_id.get(web_ch.channel_id)
-      is_hd = rec.sd_chno is not None and rec.num != rec.sd_chno
-      existing_is_hd = (
-        existing is not None
-        and existing.sd_chno is not None
-        and existing.chno != existing.sd_chno
-      )
-      if existing is None or (is_hd and not existing_is_hd):
+      if existing is None or (
+        existing.is_duplicate and not web_ch.is_duplicate
+      ):
         channels_by_id[web_ch.channel_id] = web_ch
 
     channels.sort(key=lambda c: dial_sort_key(c.chno, c.channel_number))
@@ -445,7 +448,7 @@ class LineupGuideStore:
           "lineup_id": snap.lineup_id or spec.lineup_id,
           "provider": snap.provider,
           "market": snap.market,
-          "channel_count": len(snap.channels),
+          "channel_count": sum(1 for c in snap.channels if not c.is_duplicate),
           "is_default": spec.is_default,
         }
       )

@@ -174,16 +174,16 @@ async def test_schedules_direct_provider_discovery_pairing_and_matching(
     )
     lineup = project_raw_sd_lineup(res1.raw_lineup, side_a=sa, matcher=matcher)
 
-    # 5 raw slots (101, 1101, 108, 1108, 1109) paired into 3 unique networks
-    # (total_dial_positions=5)!
-    assert len(lineup.channels) == 3
+    # 5 raw slots (101, 1101, 108, 1108, 1109) are all preserved as full
+    # lineup channels (`total_dial_positions=5`, `sd_chno=None`).
+    assert len(lineup.channels) == 5
     assert lineup.total_dial_positions == 5
 
     ch_by_no = {c.chno: c for c in lineup.channels}
-    assert ch_by_no[1101].sd_chno == 101
+    assert ch_by_no[1101].sd_chno is None
     assert ch_by_no[1101].language == "fr"
-    assert ch_by_no[1108].sd_chno == 108
-    assert ch_by_no[1108].group == "Sports (1108–1109)"
+    assert ch_by_no[1108].sd_chno is None
+    assert ch_by_no[1108].group == "Sports"
 
     # Second call reuses monthly snapshot
     res2 = await retrieve_raw_lineup(cfg, provider=sd)
@@ -211,7 +211,6 @@ async def test_schedules_direct_provider_discovery_pairing_and_matching(
       side_a=sa,
       side_b=sb,
       matcher=matcher,
-      effective_pins={},
       invalid_by_cid={},
       globally_invalid_ids=set(),
       prior_validation={},
@@ -356,10 +355,10 @@ async def test_schedules_direct_provider_auth_reauth_auto_add_and_retrieval(
       [res.raw_lineup], matcher=matcher, cache_path=tmp_path / "sa2.json"
     )
     lu = project_raw_sd_lineup(res.raw_lineup, side_a=sa, matcher=matcher)
-    assert len(lu.channels) == 2
+    assert len(lu.channels) == 3
     assert lu.total_dial_positions == 3
     rds_ch = next(c for c in lu.channels if c.chno == 1108)
-    assert rds_ch.sd_chno == 108
+    assert rds_ch.sd_chno is None
     assert rds_ch.gracenote_station_id == "64201"
     assert rds_ch.language == "fr"
 
@@ -534,15 +533,16 @@ async def test_schedules_direct_real_world_pairing_and_ota_feed_enrichment(
       [raw_lu], matcher=matcher, cache_path=tmp_path / "sa_pair.json"
     )
     lu = project_raw_sd_lineup(raw_lu, side_a=sa, matcher=matcher)
-    # All 3 SD/HD pairs (101+1101, 111+1111, 554+1554) cleanly collapsed into 3
-    # unique networks!
-    assert [c.chno for c in lu.channels] == [1101, 1111, 1554]
+    # Cross-dial SD/HD pairs (101+1101, 111+1111, 554+1554) are all retained in
+    # projection for Full Lineup delivery and deduplicated at export.
+    assert [c.chno for c in lu.channels] == [101, 111, 554, 1101, 1111, 1554]
     by_no = {c.chno: c for c in lu.channels}
-    assert by_no[1101].sd_chno == 101
+    assert by_no[1101].sd_chno is None
     assert by_no[1101].name == "CBFT-DT"
     assert by_no[1101].tvg_id == "IciRadioCanadaTele.ca"
-    assert by_no[1111].sd_chno == 111
-    assert by_no[1554].sd_chno == 554
+    assert by_no[101].tvg_id == "IciRadioCanadaTele.ca"
+    assert by_no[1111].sd_chno is None
+    assert by_no[1554].sd_chno is None
 
 
 @pytest.mark.asyncio
@@ -621,13 +621,12 @@ async def test_retrieve_cable_lineup_filters_excluded_channels_post_pairing_with
     ],
   )
 
-  # Run 1 reads snapshot & excludes paired SD/HD 101+1101 and music 901.
+  # Run 1 reads snapshot & excludes 101 (explicit) and music 901, keeping 1101.
   cfg_excl_music = AppConfig(
     project_root=tmp_path,
     state=StateConfig(state_dir=state_dir),
     lineup=LineupConfig(
       lineup_id="CAN-0000099-X",
-      collapse_sd_dupes=True,
       exclude_audio=True,
       excluded_channels={101},
     ),
@@ -642,16 +641,15 @@ async def test_retrieve_cable_lineup_filters_excluded_channels_post_pairing_with
     excluded_channels=cfg_excl_music.lineup.excluded_channels,
     exclude_audio=cfg_excl_music.lineup.exclude_audio,
   )
-  assert [c.chno for c in filtered1.channels] == []
+  assert [c.chno for c in filtered1.channels] == [1101]
 
-  # Run 2 reads the SAME unfiltered snapshot -> uncollapsed & unfiltered has all
-  # 3 channels; collapsing with excluded_channels={101} removes paired HD 1101.
+  # Run 2 reads the SAME unfiltered snapshot without exclusions -> retains all
+  # 3 projected channels (101, 901, 1101).
   cfg_unfiltered = AppConfig(
     project_root=tmp_path,
     state=StateConfig(state_dir=state_dir),
     lineup=LineupConfig(
       lineup_id="CAN-0000099-X",
-      collapse_sd_dupes=False,
       exclude_audio=False,
       excluded_channels=set(),
     ),
@@ -665,8 +663,9 @@ async def test_retrieve_cable_lineup_filters_excluded_channels_post_pairing_with
     exclude_audio=cfg_unfiltered.lineup.exclude_audio,
   )
   assert [(c.chno, c.sd_chno) for c in filtered2.channels] == [
+    (101, None),
     (901, None),
-    (1101, 101),
+    (1101, None),
   ]
 
   paired_excluded = apply_lineup_filters(
@@ -674,7 +673,7 @@ async def test_retrieve_cable_lineup_filters_excluded_channels_post_pairing_with
     excluded_channels={101},
     exclude_audio=False,
   )
-  assert [c.chno for c in paired_excluded.channels] == [901]
+  assert [c.chno for c in paired_excluded.channels] == [901, 1101]
 
 
 def test_sd_simulcast_collapse_bounded_pairing_and_same_cid_exclusions() -> (

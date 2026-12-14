@@ -202,7 +202,13 @@ export const formatChannelParam = (ch) => {
     }
     return formatChannelParam(ch.chno);
 };
-export const matchesCategory = (ch, catFilter) => catFilter === "all" || ch.category_id === catFilter;
+export const matchesCategory = (ch, catFilter) => {
+    if (catFilter === "all")
+        return true;
+    if (catFilter === "distinct")
+        return !ch.is_duplicate;
+    return !ch.is_duplicate && ch.category_id === catFilter;
+};
 export const matchesSecondaryFilters = (ch, hideEmptyGuide, searchQuery) => {
     if (hideEmptyGuide && !hasGuideData(ch)) {
         return false;
@@ -225,14 +231,31 @@ export const computeCategorySummaries = (categories, channels, selectedCategory,
             return "cat-count is-matched";
         return "cat-count";
     };
+    const distinctChannels = channels.filter((ch) => !ch.is_duplicate);
+    const distinctTotal = distinctChannels.length;
+    const distinctMatched = filtering
+        ? distinctChannels.filter((ch) => matchesSecondaryFilters(ch, hideEmptyGuide, searchQuery)).length
+        : distinctTotal;
     const allTotal = channels.length;
     const allMatched = filtering
         ? channels.filter((ch) => matchesSecondaryFilters(ch, hideEmptyGuide, searchQuery)).length
         : allTotal;
     const items = [
         {
+            category_id: "distinct",
+            category_name: "All Distinct",
+            total: distinctTotal,
+            matched: distinctMatched,
+            badge: filtering
+                ? `${distinctMatched}/${distinctTotal}`
+                : String(distinctTotal),
+            countClass: countClassFor(distinctMatched),
+            isActive: selectedCategory === "distinct",
+            isEmpty: distinctMatched === 0,
+        },
+        {
             category_id: "all",
-            category_name: "All Channels",
+            category_name: "Full Lineup",
             total: allTotal,
             matched: allMatched,
             badge: filtering ? `${allMatched}/${allTotal}` : String(allTotal),
@@ -293,7 +316,9 @@ export const groupChannelsByCategory = (channels, categories) => {
     return ordered;
 };
 export const resolveSelectedCategory = (rawCat, categories) => {
-    if (!rawCat || rawCat === "all")
+    if (!rawCat || rawCat === "distinct")
+        return "distinct";
+    if (rawCat === "all")
         return "all";
     if (categories.length === 0)
         return rawCat;
@@ -301,7 +326,7 @@ export const resolveSelectedCategory = (rawCat, categories) => {
     if (byId)
         return String(byId.category_id);
     const byName = categories.find((c) => String(c.category_name || "").toLowerCase() === rawCat.toLowerCase());
-    return byName ? String(byName.category_id) : "all";
+    return byName ? String(byName.category_id) : "distinct";
 };
 export const parseUrlState = (search, hash, categories) => {
     const searchStr = search.startsWith("?") ? search.slice(1) : search;
@@ -311,7 +336,7 @@ export const parseUrlState = (search, hash, categories) => {
     const rawCat = (params.get("cat") || "").trim();
     const selectedCategory = rawCat
         ? resolveSelectedCategory(rawCat, categories)
-        : "all";
+        : "distinct";
     const rawEpg = (params.get("epg") || params.get("hide_empty") || "")
         .trim()
         .toLowerCase();
@@ -349,7 +374,7 @@ export const buildUrlQueryString = (opts) => {
     if (lineup && lineup !== "default") {
         params.set("lineup", lineup);
     }
-    if (opts.selectedCategory && opts.selectedCategory !== "all") {
+    if (opts.selectedCategory && opts.selectedCategory !== "distinct") {
         params.set("cat", opts.selectedCategory);
     }
     if (opts.hideEmptyGuide) {

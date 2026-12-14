@@ -9,7 +9,6 @@ Diagnostics Report Schema (`output/lineup_report.json`)
   "provider": "Sample Fiber TV",
   "market": "Sample Market",
   "postal_prefix": "",
-  "collapse_sd_dupes": true,
   "validation_skipped": false,
   "summary": {
     "total_catalog_streams": 420,
@@ -37,18 +36,11 @@ Diagnostics Report Schema (`output/lineup_report.json`)
 
 from __future__ import annotations
 
-import re
-from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from bellhop.common.dial import (
-  default_channel_number,
-  dial_major,
-  dial_sort_key,
-)
 from bellhop.common.file_utils import write_private_json
 from bellhop.config import AppConfig, UserAccount
 from bellhop.pipeline.lineup_loader import CableLineup
@@ -58,26 +50,9 @@ from bellhop.pipeline.models import (
   ProbeResultDict,
   XtreamStream,
 )
+from bellhop.pipeline.semantic_grouping import resolve_emitted_groups_and_dedup
 
 ChannelReportStatus = Literal["active", "failed_validation", "unmatched"]
-
-TRAILING_DIAL_RANGE_RE = re.compile(r"\s*\(\d+(?:[–-]\d+)?\)\s*$")
-
-
-def strip_dial_range_suffix(group_title: str) -> str:
-  """Strip trailing `(lo–hi)` or `(chno)` dial-range suffix from title."""
-  return TRAILING_DIAL_RANGE_RE.sub("", group_title).strip()
-
-
-def format_group_with_dial_range(raw_group: str, chnos: Sequence[int]) -> str:
-  """Format `raw_group` with surviving `(min–max)` or `(chno)` range."""
-  base = strip_dial_range_suffix(raw_group) or raw_group.strip() or "General"
-  if not chnos:
-    return raw_group.strip() or base
-  majors = [dial_major(c) for c in chnos]
-  lo = min(majors)
-  hi = max(majors)
-  return f"{base} ({lo}–{hi})" if lo != hi else f"{base} ({lo})"
 
 
 def _normalize_base_url(server_url: str) -> str:
@@ -131,69 +106,6 @@ def resolve_playback_url(
   ):
     return mapped.probe.url
   return _resolve_stream_url(stream, config, account=acct)
-
-
-def _expand_entries_with_labels(
-  mappings: list[MappedChannel],
-  *,
-  collapse_sd_dupes: bool = True,
-) -> list[tuple[int, str, str, MappedChannel]]:
-  """Expand mapped channels into `(chno, ch_num, name, mapped)` tuples."""
-  entries: list[tuple[int, str, str, MappedChannel]] = []
-
-  for mapped in mappings:
-    ch = mapped.channel
-    ch_label = ch.channel_number or default_channel_number(ch.chno)
-    if (
-      not collapse_sd_dupes and ch.sd_chno is not None and ch.sd_chno != ch.chno
-    ):
-      entries.append((ch.sd_chno, str(ch.sd_chno), ch.name, mapped))
-    entries.append((ch.chno, ch_label, ch.name, mapped))
-
-  entries.sort(key=lambda item: dial_sort_key(item[0], item[1]))
-  return entries
-
-
-def _expand_entries_by_numbering(
-  mappings: list[MappedChannel],
-  *,
-  collapse_sd_dupes: bool = True,
-) -> list[tuple[int, str, MappedChannel]]:
-  """Expand mapped channels into `(chno, display_name, mapped)` tuples."""
-  return [
-    (chno, name, mapped)
-    for chno, _label, name, mapped in _expand_entries_with_labels(
-      mappings,
-      collapse_sd_dupes=collapse_sd_dupes,
-    )
-  ]
-
-
-def resolve_group_display_map(
-  mappings: list[MappedChannel],
-  *,
-  collapse_sd_dupes: bool = True,
-) -> dict[str, str]:
-  """Map each `channel.group` key to its surviving `(lo–hi)` title."""
-  entries = _expand_entries_by_numbering(
-    mappings,
-    collapse_sd_dupes=collapse_sd_dupes,
-  )
-  active_chnos_by_group: dict[str, list[int]] = {}
-  all_chnos_by_group: dict[str, list[int]] = {}
-  for chno, _name, mapped in entries:
-    grp = mapped.channel.group
-    all_chnos_by_group.setdefault(grp, []).append(chno)
-    if mapped.selected is not None:
-      active_chnos_by_group.setdefault(grp, []).append(chno)
-
-  resolved: dict[str, str] = {}
-  for grp, all_chnos in all_chnos_by_group.items():
-    surviving = active_chnos_by_group.get(grp)
-    resolved[grp] = format_group_with_dial_range(
-      grp, surviving if surviving else all_chnos
-    )
-  return resolved
 
 
 @dataclass(slots=True)
@@ -323,7 +235,6 @@ class LineupDiagnosticsReport:
   provider: str
   market: str
   postal_prefix: str
-  collapse_sd_dupes: bool
   validation_skipped: bool
   summary: ReportSummaryStats
   groups: dict[str, GroupCoverageStats] = field(default_factory=dict)
@@ -337,7 +248,6 @@ class LineupDiagnosticsReport:
       "provider": self.provider,
       "market": self.market,
       "postal_prefix": self.postal_prefix,
-      "collapse_sd_dupes": self.collapse_sd_dupes,
       "validation_skipped": self.validation_skipped,
       "summary": self.summary.to_dict(),
       "groups": {k: v.to_dict() for k, v in self.groups.items()},
@@ -358,6 +268,7 @@ def build_diagnostics_report(
   mapping_summary: dict[str, Any] | None = None,
 ) -> LineupDiagnosticsReport:
   """Build a strongly-typed `LineupDiagnosticsReport` from mapped channels."""
+  resolve_emitted_groups_and_dedup(mappings)
   total_slots = len(mappings)
   matched_slots = sum(1 for m in mappings if m.candidates)
   active_slots = sum(1 for m in mappings if m.selected is not None)
@@ -372,16 +283,12 @@ def build_diagnostics_report(
   quality_counts: dict[str, int] = {}
   groups: dict[str, GroupCoverageStats] = {}
   channels_report: list[ReportChannelRecord] = []
-  group_labels = resolve_group_display_map(
-    mappings,
-    collapse_sd_dupes=config.lineup.collapse_sd_dupes,
-  )
 
   pipe_acct = config.pipeline_account
   secret_pw = pipe_acct.upstream_password if pipe_acct is not None else ""
   for m in mappings:
     ch = m.channel
-    grp_label = group_labels.get(ch.group, ch.group)
+    grp_label = ch.group.strip() or "Broadcast & Networks"
     g_stats = groups.setdefault(grp_label, GroupCoverageStats())
     status = g_stats.record(m)
 
@@ -424,32 +331,20 @@ def build_diagnostics_report(
     round((native_epg_slots / active_slots) * 100.0, 1) if active_slots else 0.0
   )
 
-  dial_entries = _expand_entries_by_numbering(
-    [m for m in mappings if m.selected is not None],
-    collapse_sd_dupes=config.lineup.collapse_sd_dupes,
-  )
-  total_dial_slots = len(
-    _expand_entries_by_numbering(
-      mappings,
-      collapse_sd_dupes=config.lineup.collapse_sd_dupes,
-    )
-  )
-
   return LineupDiagnosticsReport(
     generated_at=datetime.now(timezone.utc).isoformat(),
     lineup_id=lineup.lineup_id,
     provider=lineup.provider,
     market=lineup.market,
     postal_prefix=lineup.postal_prefix,
-    collapse_sd_dupes=config.lineup.collapse_sd_dupes,
     validation_skipped=validation_skipped,
     summary=ReportSummaryStats(
       total_catalog_streams=total_catalog_streams,
       total_lineup_channels=total_slots,
-      total_dial_positions=total_dial_slots,
+      total_dial_positions=total_slots,
       candidates_matched=matched_slots,
       active_channels_emitted=active_slots,
-      active_dial_positions_emitted=len(dial_entries),
+      active_dial_positions_emitted=active_slots,
       active_with_native_epg=native_epg_slots,
       native_epg_percent=epg_pct,
       quality_distribution=quality_counts,

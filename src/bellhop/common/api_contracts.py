@@ -56,6 +56,7 @@ class PublicChannelDict(TypedDict):
   quality_tier: str
   epg_channel_id: str
   has_native_epg: bool
+  is_duplicate: bool
   stream_id: int
   stream_url: str
   hls_url: str
@@ -190,6 +191,8 @@ class AccountInfoResponseDict(TypedDict):
   effective_xtream_lineup: str
   xtream_logo_theme: str | None
   effective_xtream_logo_theme: str
+  xtream_prefix_channel_numbers: bool | None
+  effective_xtream_prefix_channel_numbers: bool
   available_lineups: list[LineupOptionDict]
   player_urls: PlayerUrlsDict
 

@@ -1084,7 +1084,7 @@ html, body {
 .tl-row {
   display: flex;
   border-bottom: 1px solid var(--border-subtle);
-  min-height: 60px;
+  min-height: 66px;
 }
 
 .tl-row:hover .tl-ch-cell {
@@ -1101,7 +1101,7 @@ html, body {
   background: var(--tl-ch-bg);
   border-right: 1px solid var(--pill-border);
   box-shadow: var(--tl-sticky-shadow);
-  padding: 7px 10px;
+  padding: 5px 10px;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -1162,6 +1162,27 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
   margin-top: 1px;
+}
+
+.tl-ch-cat-row {
+  margin-top: 2px;
+  min-width: 0;
+}
+
+.tl-ch-cat {
+  display: inline-block;
+  max-width: 100%;
+  font-size: 0.62rem;
+  line-height: 1.25;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--pill-bg);
+  border: 1px solid var(--pill-border);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
 }
 
 .tl-track {
@@ -2203,7 +2224,8 @@ html, body {
   .tl-ch-name {
     font-size: 0.68rem;
   }
-  .tl-ch-sub {
+  .tl-ch-sub,
+  .tl-ch-cat-row {
     display: none;
   }
   .tl-cat-sticky {

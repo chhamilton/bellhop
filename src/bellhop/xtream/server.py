@@ -51,6 +51,8 @@ from bellhop.common.accounts import (
   build_upstream_stream_url,
   build_upstream_xmltv_url,
   effective_logo_theme,
+  effective_prefix_channel_numbers,
+  format_xtream_channel_name,
 )
 from bellhop.common.dial import default_channel_number, m3u_tvg_chno
 from bellhop.common.export_bundle import (
@@ -220,6 +222,17 @@ class PassthroughStream:
   channel_id: str = ""
   stream_icon_dark: str = ""
   stream_icon_light: str = ""
+  upstream_stream_id: int = 0
+  is_duplicate: bool = False
+  category_id_set: frozenset[str] = field(init=False, repr=False)
+
+  def __post_init__(self) -> None:
+    if self.upstream_stream_id <= 0:
+      self.upstream_stream_id = self.stream_id
+    ids = {str(cid) for cid in self.category_ids if cid is not None}
+    if self.category_id.strip():
+      ids.add(self.category_id.strip())
+    self.category_id_set = frozenset(ids)
 
   def icon_for_theme(self, logo_theme: str = "dark", base_url: str = "") -> str:
     """Resolve logo URL for `logo_theme` (`'dark'` or `'light'`)."""
@@ -231,12 +244,18 @@ class PassthroughStream:
     return resolve_logo_url(raw, base_url=base_url)
 
   def to_player_api_dict(
-    self, *, base_url: str = "", logo_theme: str = "dark"
+    self,
+    *,
+    base_url: str = "",
+    logo_theme: str = "dark",
+    prefix_channel_numbers: bool = True,
   ) -> PlayerApiStreamDict:
     """Serialize public `player_api.php` stream without `upstream_url`."""
     return {
       "num": self.num,
-      "name": self.name,
+      "name": format_xtream_channel_name(
+        self.name, self.channel_number, prefix=prefix_channel_numbers
+      ),
       "stream_type": self.stream_type,
       "stream_id": self.stream_id,
       "stream_icon": self.icon_for_theme(logo_theme, base_url),
@@ -270,6 +289,7 @@ class XtreamExportSnapshot:
   exp_date: str | None = None
   is_trial: str = "0"
   xmltv_url: str = ""
+  all_category_id: str = ""
   categories: list[PassthroughCategory] = field(default_factory=list)
   streams: list[PassthroughStream] = field(default_factory=list)
   stream_by_id: dict[int, PassthroughStream] = field(default_factory=dict)
@@ -279,8 +299,8 @@ class XtreamExportSnapshot:
   _live_streams_bytes_lock: threading.Lock = field(
     default_factory=threading.Lock, init=False, repr=False
   )
-  _live_streams_bytes_cache: dict[tuple[str, str, LogoTheme], bytes] = field(
-    default_factory=dict, init=False, repr=False
+  _live_streams_bytes_cache: dict[tuple[str, str, LogoTheme, bool], bytes] = (
+    field(default_factory=dict, init=False, repr=False)
   )
 
   def __post_init__(self) -> None:
@@ -288,7 +308,7 @@ class XtreamExportSnapshot:
       cat_id
       for cat_id in (
         *(c.category_id.strip() for c in self.categories),
-        *(s.category_id.strip() for s in self.streams),
+        *(cid for s in self.streams for cid in s.category_id_set),
       )
       if cat_id
     )
@@ -299,6 +319,7 @@ class XtreamExportSnapshot:
     *,
     base_url: str = "",
     logo_theme: LogoTheme = "dark",
+    prefix_channel_numbers: bool = True,
   ) -> bytes:
     """Return pre-serialized UTF-8 JSON bytes for `get_live_streams`."""
     key = category_id.strip()
@@ -306,15 +327,20 @@ class XtreamExportSnapshot:
       return b"[]"
     norm_base = base_url.rstrip("/")
     norm_theme = effective_logo_theme(logo_theme)
-    cache_key = (key, norm_base, norm_theme)
+    prefix_flag = bool(prefix_channel_numbers)
+    cache_key = (key, norm_base, norm_theme, prefix_flag)
     with self._live_streams_bytes_lock:
       cached = self._live_streams_bytes_cache.get(cache_key)
       if cached is not None:
         return cached
     payload = [
-      s.to_player_api_dict(base_url=norm_base, logo_theme=norm_theme)
+      s.to_player_api_dict(
+        base_url=norm_base,
+        logo_theme=norm_theme,
+        prefix_channel_numbers=prefix_flag,
+      )
       for s in self.streams
-      if not key or s.category_id == key
+      if not key or key in s.category_id_set
     ]
     encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     with self._live_streams_bytes_lock:
@@ -461,6 +487,8 @@ class XtreamExportStore:
         stream_icon_light=(
           rec.stream_icon_light or rec.stream_icon_dark or rec.stream_icon
         ),
+        upstream_stream_id=rec.upstream_stream_id or stream_id,
+        is_duplicate=rec.is_duplicate,
       )
       streams.append(normalized)
       stream_by_id.setdefault(stream_id, normalized)
@@ -476,6 +504,7 @@ class XtreamExportStore:
       exp_date=bundle_data.exp_date,
       is_trial=bundle_data.is_trial,
       xmltv_url=bundle_data.xmltv_url,
+      all_category_id=bundle_data.all_category_id,
       categories=categories,
       streams=streams,
       stream_by_id=stream_by_id,
@@ -494,6 +523,18 @@ def _resolve_request_logo_theme(
   if raw in {"dark", "light"}:
     return "light" if raw == "light" else "dark"
   return effective_logo_theme(account.logo_theme)
+
+
+def _resolve_request_prefix_channel_numbers(
+  params: Mapping[str, str], account: UserAccount
+) -> bool:
+  """Resolve channel-number name prefix from `?prefix_chno=` or account."""
+  raw = params.get("prefix_chno", "").strip().lower()
+  if raw in {"1", "true", "yes", "on"}:
+    return True
+  if raw in {"0", "false", "no", "off"}:
+    return False
+  return effective_prefix_channel_numbers(account.prefix_channel_numbers)
 
 
 class XtreamPassthroughServer:
@@ -769,7 +810,7 @@ class XtreamPassthroughServer:
         server_url,
         account.upstream_username,
         account.upstream_password,
-        item.stream_id,
+        item.upstream_stream_id or item.stream_id,
         ext=fmt,
       )
     if item.upstream_url:
@@ -928,8 +969,12 @@ class XtreamPassthroughServer:
       cat_filter = params.get("category_id", "").strip()
       base = self.format_public_base_url(request.headers)
       logo_theme = _resolve_request_logo_theme(params, acct)
+      prefix_chno = _resolve_request_prefix_channel_numbers(params, acct)
       body_bytes = snap.get_live_streams_json_bytes(
-        cat_filter, base_url=base, logo_theme=logo_theme
+        cat_filter,
+        base_url=base,
+        logo_theme=logo_theme,
+        prefix_channel_numbers=prefix_chno,
       )
       return bytes_response(body_bytes, "application/json; charset=utf-8")
 
@@ -990,6 +1035,7 @@ class XtreamPassthroughServer:
     snap = await self.store.async_get_snapshot(lineup_key=lkey)
     base = self.format_public_base_url(request.headers)
     logo_theme = _resolve_request_logo_theme(params, acct)
+    prefix_chno = _resolve_request_prefix_channel_numbers(params, acct)
     user_info, server_info = self._build_user_and_server_info(
       snap, request.headers, account=acct
     )
@@ -999,7 +1045,11 @@ class XtreamPassthroughServer:
         "server_info": server_info,
         "categories": {"live": [c.to_dict() for c in snap.categories]},
         "available_channels": {
-          str(s.num): s.to_player_api_dict(base_url=base, logo_theme=logo_theme)
+          str(s.num): s.to_player_api_dict(
+            base_url=base,
+            logo_theme=logo_theme,
+            prefix_channel_numbers=prefix_chno,
+          )
           for s in snap.streams
         },
       }
@@ -1112,15 +1162,24 @@ class XtreamPassthroughServer:
     *,
     base_url: str = "",
     logo_theme: LogoTheme = "dark",
+    prefix_channel_numbers: bool = True,
+    category_name_override: str | None = None,
   ) -> str:
+    display_name = format_xtream_channel_name(
+      stream.name, stream.channel_number, prefix=prefix_channel_numbers
+    )
     return _build_extinf_plus(
       num=stream.num,
       channel_number=stream.channel_number,
       epg_channel_id=stream.epg_channel_id,
-      name=stream.name,
+      name=display_name,
       gracenote_station_id=stream.gracenote_station_id,
       stream_icon=stream.icon_for_theme(logo_theme, base_url),
-      category_name=stream.category_name,
+      category_name=(
+        category_name_override
+        if category_name_override is not None
+        else stream.category_name
+      ),
       language=stream.language,
     )
 
@@ -1162,9 +1221,21 @@ class XtreamPassthroughServer:
       if raw_cats
       else set()
     )
+    all_cat_name = next(
+      (
+        c.category_name
+        for c in snap.categories
+        if snap.all_category_id and c.category_id == snap.all_category_id
+      ),
+      "All",
+    )
+    show_all_group = bool(
+      snap.all_category_id and allowed_cats == {snap.all_category_id}
+    )
 
     base = self.format_public_base_url(request.headers)
     logo_theme = _resolve_request_logo_theme(params, acct)
+    prefix_chno = _resolve_request_prefix_channel_numbers(params, acct)
     raw_logo_bg = params.get("logo_bg", "").strip().lower()
     epg_url = self._build_self_xmltv_url(
       request.headers, account=acct, logo_bg=raw_logo_bg
@@ -1184,15 +1255,28 @@ class XtreamPassthroughServer:
       lines = ["#EXTM3U"]
 
     for s in snap.streams:
-      if allowed_cats and s.category_id not in allowed_cats:
+      if allowed_cats:
+        if not (allowed_cats & s.category_id_set):
+          continue
+      elif s.is_duplicate:
         continue
       stream_url = f"{base}/live/{user_q}/{passwd_q}/{s.stream_id}.{ext}"
       if is_plus:
+        cat_label = all_cat_name if show_all_group else s.category_name
         lines.append(
-          self._render_extinf_plus(s, base_url=base, logo_theme=logo_theme)
+          self._render_extinf_plus(
+            s,
+            base_url=base,
+            logo_theme=logo_theme,
+            prefix_channel_numbers=prefix_chno,
+            category_name_override=cat_label,
+          )
         )
       else:
-        safe_name = sanitize_single_line_text(s.name)
+        display_name = format_xtream_channel_name(
+          s.name, s.channel_number, prefix=prefix_chno
+        )
+        safe_name = sanitize_single_line_text(display_name)
         lines.append(f"#EXTINF:-1,{safe_name}")
       lines.append(stream_url)
 

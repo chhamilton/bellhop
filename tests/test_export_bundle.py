@@ -235,3 +235,72 @@ def test_resolve_channel_id_strips_legacy_sd_suffixes() -> None:
   assert resolve_channel_id(tvg_id="sd.58646.202", chno=202) == "58646"
   assert resolve_channel_id(epg_channel_id="RDS.ca", chno=1108) == "id-rds.ca"
   assert resolve_channel_id(chno=1108) == "ch-1108"
+
+
+def test_export_bundle_option1a_all_category_dedup_and_coalesced_epg(
+  tmp_path: Path,
+) -> None:
+  """Verify Option 1A counts, `is_duplicate` parsing, & EPG coalescing."""
+  bundle_dir = tmp_path / "opt1a"
+  bundle_dir.mkdir()
+  (bundle_dir / "bellhop_xtream_playlist.json").write_text(
+    json.dumps(
+      {
+        "lineup_info": {
+          "lineup_id": "CAN-1",
+          "provider": "Cable",
+          "all_category_id": "1",
+        },
+        "live_categories": [
+          {"category_id": "1", "category_name": "All"},
+          {"category_id": "2", "category_name": "Shopping"},
+        ],
+        "live_streams": [
+          {
+            "num": 215,
+            "name": "TSC",
+            "stream_id": 215,
+            "epg_channel_id": "TSC.ca",
+            "category_id": "1",
+            "category_ids": [1],
+            "guide": {
+              "channel_id": "tsc-canon",
+              "gracenote_station_id": "gn-hd",
+              "upstream_stream_id": 9001,
+              "is_duplicate": True,
+              "canonical_chno": 1614,
+            },
+          },
+          {
+            "num": 1614,
+            "name": "TSC HD",
+            "stream_id": 1614,
+            "epg_channel_id": "TSC.ca",
+            "category_id": "2",
+            "category_ids": [1, 2],
+            "guide": {
+              "channel_id": "tsc-canon",
+              "gracenote_station_id": "gn-hd",
+              "upstream_stream_id": 9001,
+              "is_duplicate": False,
+              "canonical_chno": 1614,
+            },
+          },
+        ],
+      }
+    ),
+    encoding="utf-8",
+  )
+
+  bundle = ExportBundleReader(bundle_dir).read()
+  assert bundle.all_category_id == "1"
+  assert [(c.category_id, c.channel_count) for c in bundle.categories] == [
+    ("1", 2),
+    ("2", 1),
+  ]
+  by_no = {s.num: s for s in bundle.streams}
+  assert by_no[215].is_duplicate is True
+  assert by_no[215].canonical_chno == 1614
+  assert by_no[215].upstream_stream_id == 9001
+  assert by_no[1614].is_duplicate is False
+  assert by_no[215].epg_channel_id == by_no[1614].epg_channel_id
