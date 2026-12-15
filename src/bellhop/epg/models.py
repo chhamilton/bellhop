@@ -131,6 +131,16 @@ class ProgramItem:
       "start_timestamp": self.start_timestamp,
       "stop_timestamp": self.stop_timestamp,
     }
+    if self.episode_num:
+      d["episode_num"] = self.episode_num
+    if self.air_date:
+      d["air_date"] = self.air_date
+    if self.rating:
+      d["rating"] = self.rating
+    if self.is_new:
+      d["is_new"] = True
+    if self.is_live_airing:
+      d["is_live_airing"] = True
     if (
       now_ts is not None
       and self.start_timestamp > 0

@@ -247,18 +247,29 @@
       <!-- Current & Upcoming EPG Guide Drawer inside Overlay -->
       <div class="player-epg-panel">
         <div class="player-now-col">
-          <div class="epg-section-label">ON NOW</div>
+          <div class="epg-section-label">PROGRAM DETAILS</div>
           <div id="player-now-title" class="player-now-title">No schedule data</div>
-          <div id="player-now-time" class="player-now-time"></div>
-          <div id="player-progress-wrap" class="progress-track" hidden>
-            <div id="player-progress-bar" class="progress-fill"></div>
-          </div>
-          <p id="player-now-desc" class="player-now-desc"></p>
+          <div id="player-program-body" class="program-modal-body"></div>
         </div>
         <div class="player-upcoming-col">
-          <div class="epg-section-label">UPCOMING GUIDE</div>
+          <div class="epg-section-label">GUIDE SCHEDULE</div>
           <div id="player-upcoming-list" class="player-upcoming-list"></div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Program Guide Details Modal -->
+  <div id="program-overlay" class="program-overlay" hidden aria-modal="true" role="dialog" aria-labelledby="program-modal-title">
+    <div id="program-backdrop" class="program-backdrop"></div>
+    <div class="program-modal">
+      <div class="program-modal-header">
+        <div id="program-channel-ident" class="program-channel-ident"></div>
+        <button id="close-program-btn" class="modal-close-btn" type="button" title="Close Program Details (Esc)" aria-label="Close program details">&times;</button>
+      </div>
+      <div class="program-modal-content">
+        <h2 id="program-modal-title" class="program-modal-title">Program Details</h2>
+        <div id="program-modal-body" class="program-modal-body"></div>
       </div>
     </div>
   </div>

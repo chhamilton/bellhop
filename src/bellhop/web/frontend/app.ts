@@ -26,6 +26,8 @@ import {
   readTimelineStickyColWidthPx,
   renderCardsSectionsHtml,
   renderCategoriesHtml,
+  renderProgramChannelIdentHtml,
+  renderProgramDetailInto,
   renderTimelineViewDom,
   restoreFocus,
   syncRenderedLogoThemes,
@@ -60,6 +62,93 @@ interface AppState {
 
 export interface GuideAppHandle {
   destroy: () => void;
+}
+
+interface ProgramModalControllerDeps {
+  elOverlay: HTMLElement | null;
+  elBackdrop: HTMLElement | null;
+  elCloseBtn: HTMLButtonElement | null;
+  elChannelIdent: HTMLElement | null;
+  elTitle: HTMLElement | null;
+  elBody: HTMLElement | null;
+  elTimelineBody: HTMLElement;
+  getChannels: () => readonly PublicChannel[];
+  getTimezone: () => string;
+}
+
+class ProgramModalController {
+  private readonly deps: ProgramModalControllerDeps;
+  private activeDetail: { chno: number; program: ProgramItem } | null = null;
+  private lastFocused: HTMLElement | null = null;
+
+  constructor(deps: ProgramModalControllerDeps) {
+    this.deps = deps;
+    this.deps.elBackdrop?.addEventListener("click", () => {
+      this.close();
+    });
+    this.deps.elCloseBtn?.addEventListener("click", () => {
+      this.close();
+    });
+  }
+
+  isOpen(): boolean {
+    return Boolean(this.deps.elOverlay && !this.deps.elOverlay.hidden);
+  }
+
+  render(nowSec = Math.floor(Date.now() / 1000)): void {
+    if (!this.activeDetail) return;
+    const detail = this.activeDetail;
+    const ch = this.deps.getChannels().find((c) => c.chno === detail.chno);
+    if (!ch) return;
+    if (this.deps.elChannelIdent) {
+      this.deps.elChannelIdent.innerHTML = renderProgramChannelIdentHtml(ch);
+    }
+    renderProgramDetailInto({
+      elTitle: this.deps.elTitle,
+      elBody: this.deps.elBody,
+      channel: ch,
+      program: detail.program,
+      timezone: this.deps.getTimezone(),
+      nowSec,
+    });
+  }
+
+  open(
+    chno: number,
+    progIdx: number,
+    triggerEl?: HTMLElement | null,
+  ): void {
+    if (!this.deps.elOverlay) return;
+    const ch = this.deps.getChannels().find((c) => c.chno === chno);
+    if (!ch) return;
+    const prog = ch.schedule[progIdx];
+    if (!prog) return;
+    if (this.deps.elOverlay.hidden) {
+      this.lastFocused =
+        triggerEl || (document.activeElement as HTMLElement | null);
+    }
+    this.activeDetail = { chno, program: prog };
+    this.render();
+    this.deps.elOverlay.hidden = false;
+    this.deps.elCloseBtn?.focus();
+  }
+
+  close({ restore = true }: { restore?: boolean } = {}): void {
+    if (!this.deps.elOverlay || this.deps.elOverlay.hidden) return;
+    const prevChno = this.activeDetail?.chno;
+    this.deps.elOverlay.hidden = true;
+    this.activeDetail = null;
+    if (restore) {
+      const fallbackEl =
+        prevChno !== undefined
+          ? this.deps.elTimelineBody.querySelector<HTMLElement>(
+              `.tl-ch-cell[data-chno="${prevChno}"]`,
+            )
+          : null;
+      restoreFocus(this.lastFocused, fallbackEl);
+    }
+    this.lastFocused = null;
+  }
 }
 
 export const initGuideApp = (): GuideAppHandle => {
@@ -152,6 +241,20 @@ export const initGuideApp = (): GuideAppHandle => {
   ) as HTMLButtonElement | null;
   const elSettingsOverlay = document.getElementById("settings-overlay");
   const elOverlay = requireEl<HTMLElement>("player-overlay");
+  const elProgramOverlay = document.getElementById("program-overlay");
+  const programModal = new ProgramModalController({
+    elOverlay: elProgramOverlay,
+    elBackdrop: document.getElementById("program-backdrop"),
+    elCloseBtn: document.getElementById(
+      "close-program-btn",
+    ) as HTMLButtonElement | null,
+    elChannelIdent: document.getElementById("program-channel-ident"),
+    elTitle: document.getElementById("program-modal-title"),
+    elBody: document.getElementById("program-modal-body"),
+    elTimelineBody,
+    getChannels: () => state.channels,
+    getTimezone: () => state.timezone,
+  });
 
   const updateClock = (): void => {
     try {
@@ -514,10 +617,7 @@ export const initGuideApp = (): GuideAppHandle => {
     elPlayerLivePill: requireEl<HTMLElement>("player-live-pill"),
     elPlayerCategory: requireEl<HTMLElement>("player-category"),
     elPlayerNowTitle: requireEl<HTMLElement>("player-now-title"),
-    elPlayerNowTime: requireEl<HTMLElement>("player-now-time"),
-    elPlayerProgressWrap: requireEl<HTMLElement>("player-progress-wrap"),
-    elPlayerProgressBar: requireEl<HTMLElement>("player-progress-bar"),
-    elPlayerNowDesc: requireEl<HTMLElement>("player-now-desc"),
+    elPlayerProgramBody: requireEl<HTMLElement>("player-program-body"),
     elPlayerUpcomingList: requireEl<HTMLElement>("player-upcoming-list"),
     elSettingsOverlay,
     requireEl,
@@ -784,6 +884,7 @@ export const initGuideApp = (): GuideAppHandle => {
 
   document.querySelectorAll<HTMLElement>("[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      programModal.close({ restore: false });
       document
         .querySelectorAll<HTMLElement>("[data-view]")
         .forEach((b) => b.classList.remove("active"));
@@ -812,6 +913,7 @@ export const initGuideApp = (): GuideAppHandle => {
     elLineupSelect.addEventListener("change", () => {
       const nextKey = elLineupSelect.value.trim();
       if (!nextKey || nextKey === state.activeLineup) return;
+      programModal.close({ restore: false });
       if (!elOverlay.hidden) {
         state.activeChannel = null;
         void player.closeOverlay({ updateUrl: false });
@@ -861,15 +963,40 @@ export const initGuideApp = (): GuideAppHandle => {
     }
   });
 
-  elTimelineBody.addEventListener("click", handleChannelClick);
+  const activateTimelineItem = (item: HTMLElement): boolean => {
+    if (item.classList.contains("tl-prog")) {
+      const chno = Number(item.dataset["chno"]);
+      const progIdx = Number(item.dataset["progIdx"]);
+      if (Number.isFinite(chno) && Number.isInteger(progIdx) && progIdx >= 0) {
+        programModal.open(chno, progIdx, item);
+        return true;
+      }
+      return false;
+    }
+    if (item.classList.contains("tl-ch-cell") && item.dataset["chno"]) {
+      programModal.close({ restore: false });
+      player.openChannelOverlay(item.dataset["chno"]);
+      return true;
+    }
+    return false;
+  };
+
+  elTimelineBody.addEventListener("click", (e: MouseEvent) => {
+    const el = e.target as HTMLElement | null;
+    const item = el ? el.closest<HTMLElement>(".tl-prog, .tl-ch-cell") : null;
+    if (item) {
+      activateTimelineItem(item);
+    }
+  });
   elTimelineBody.addEventListener("keydown", (e: KeyboardEvent) => {
     const el = e.target as HTMLElement | null;
-    const item = el ? el.closest<HTMLElement>("[data-chno]") : null;
+    const item = el ? el.closest<HTMLElement>(".tl-ch-cell, .tl-prog") : null;
     if (!item) return;
 
     if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      player.openChannelOverlay(item.dataset["chno"]);
+      if (activateTimelineItem(item)) {
+        e.preventDefault();
+      }
       return;
     }
 
@@ -878,9 +1005,7 @@ export const initGuideApp = (): GuideAppHandle => {
 
     if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
       const rowItems = Array.from(
-        row.querySelectorAll<HTMLElement>(
-          ".tl-ch-cell, .tl-prog, .tl-empty-hint",
-        ),
+        row.querySelectorAll<HTMLElement>(".tl-ch-cell, .tl-prog"),
       );
       const idx = rowItems.indexOf(item);
       if (idx === -1) return;
@@ -937,6 +1062,7 @@ export const initGuideApp = (): GuideAppHandle => {
         state.availableLineups.find((l) => l.is_default)?.key ||
         state.activeLineup;
       if (nextLineup && nextLineup !== state.activeLineup) {
+        programModal.close({ restore: false });
         if (!elOverlay.hidden) {
           state.activeChannel = null;
           void player.closeOverlay({ updateUrl: false });
@@ -961,6 +1087,7 @@ export const initGuideApp = (): GuideAppHandle => {
     applyFiltersAndRender();
 
     if (targetChno !== null) {
+      programModal.close({ restore: false });
       if (!state.activeChannel || state.activeChannel.chno !== targetChno) {
         player.openChannelOverlay(targetChno, { updateUrl: false });
       }
@@ -972,15 +1099,15 @@ export const initGuideApp = (): GuideAppHandle => {
 
   // Delegated capture-phase fallback for broken channel logo images (CSP-safe).
   const onDocumentImageError = (event: Event): void => {
-      const target = event.target;
-      if (!(target instanceof HTMLImageElement)) return;
-      const fallback = target.dataset["logoFallback"];
-      if (fallback === undefined) return;
-      const span = document.createElement("span");
-      span.className = "logo-fallback";
-      span.textContent = fallback || "TV";
-      target.replaceWith(span);
-    };
+    const target = event.target;
+    if (!(target instanceof HTMLImageElement)) return;
+    const fallback = target.dataset["logoFallback"];
+    if (fallback === undefined) return;
+    const span = document.createElement("span");
+    span.className = "logo-fallback";
+    span.textContent = fallback || "TV";
+    target.replaceWith(span);
+  };
   document.addEventListener("error", onDocumentImageError, true);
 
   // Global keyboard shortcuts & modal focus traps.
@@ -1014,6 +1141,16 @@ export const initGuideApp = (): GuideAppHandle => {
       } else if (e.key === "ArrowDown" && !inInput) {
         e.preventDefault();
         player.stepChannel(1);
+      }
+      return;
+    }
+
+    if (elProgramOverlay && programModal.isOpen()) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        programModal.close();
+      } else if (e.key === "Tab") {
+        trapFocusInContainer(elProgramOverlay, e);
       }
       return;
     }
@@ -1063,6 +1200,10 @@ export const initGuideApp = (): GuideAppHandle => {
         timelineOffsetSec: state.timelineOffsetSec,
         nowSec,
       });
+      player.tickOverlayEpg(nowSec);
+    }
+    if (programModal.isOpen()) {
+      programModal.render(nowSec);
     }
   }, 30000);
 

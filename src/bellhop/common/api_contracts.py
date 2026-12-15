@@ -27,6 +27,11 @@ class ProgramItemDict(_ProgramItemRequiredDict, total=False):
   sub_title: str
   description: str
   category: str
+  episode_num: str
+  air_date: str
+  rating: str
+  is_new: bool
+  is_live_airing: bool
   progress_pct: float
   is_live: bool
 

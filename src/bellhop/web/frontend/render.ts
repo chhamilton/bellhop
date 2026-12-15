@@ -9,11 +9,19 @@ import {
   TIMELINE_SLOT_COUNT,
   TIMELINE_SLOT_SEC,
   TIMELINE_STICKY_COL_DEFAULT_PX,
+  computeProgramProgressPct,
   computeTimelineGeometry,
   escapeHtml,
+  formatAirDateMeta,
   formatChannelNumber,
+  formatDurationMinutes,
+  formatProgramDate,
+  formatProgramSubtitle,
   formatTime,
+  formatTimeRange,
+  isProgramLive,
   makeInitials,
+  programKey,
   qualityBadgeClass,
 } from "./guide_logic.js";
 
@@ -152,18 +160,19 @@ export const renderCategoriesHtml = (
     )
     .join("");
 
+const renderQualityBadgeHtml = (tier: string | null | undefined): string => {
+  const qTier = tier && tier !== "unknown" ? tier.toUpperCase() : "";
+  return qTier
+    ? `<span class="quality-badge ${qualityBadgeClass(tier)}">${escapeHtml(qTier)}</span>`
+    : "";
+};
+
 export const renderCardHtml = (
   ch: PublicChannel,
   timezone: string,
   theme: ThemeMode = currentUiTheme(),
 ): string => {
-  const qTier =
-    ch.quality_tier && ch.quality_tier !== "unknown"
-      ? ch.quality_tier.toUpperCase()
-      : "";
-  const qBadge = qTier
-    ? `<span class="quality-badge ${qualityBadgeClass(ch.quality_tier)}">${escapeHtml(qTier)}</span>`
-    : "";
+  const qBadge = renderQualityBadgeHtml(ch.quality_tier);
   const csText = ch.callsign ? `${escapeHtml(ch.callsign)} • ` : "";
 
   let epgHtml = `<div class="epg-empty">Live stream ready — no schedule listing at this hour</div>`;
@@ -179,7 +188,7 @@ export const renderCardHtml = (
     epgHtml = `
       <div class="epg-now-header">
         <div class="epg-now-title" title="${escapeHtml(np.title)}">${escapeHtml(np.title)}</div>
-        <div class="epg-now-time">${formatTime(np.start_timestamp, timezone)}–${formatTime(np.stop_timestamp, timezone)}</div>
+        <div class="epg-now-time">${formatTimeRange(np.start_timestamp, np.stop_timestamp, timezone)}</div>
       </div>
       <div class="progress-track"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>
       ${descRow}
@@ -316,8 +325,9 @@ export const renderTimelineViewDom = (opts: {
       const sched = ch.schedule || [];
       let renderedAny = false;
 
-      for (const p of sched) {
-        if (!p.start_timestamp || !p.stop_timestamp) continue;
+      for (let schedIdx = 0; schedIdx < sched.length; schedIdx += 1) {
+        const p = sched[schedIdx];
+        if (!p || !p.start_timestamp || !p.stop_timestamp) continue;
         if (
           p.stop_timestamp <= geom.windowStart ||
           p.start_timestamp >= geom.windowEnd
@@ -333,19 +343,24 @@ export const renderTimelineViewDom = (opts: {
           28,
           (clampedStop - clampedStart) * geom.pxPerSec - 3,
         );
-        const isLive = p.start_timestamp <= nowSec && nowSec < p.stop_timestamp;
-        const tip = `${p.title} (${formatTime(p.start_timestamp, timezone)}–${formatTime(p.stop_timestamp, timezone)})${p.description ? `\n${p.description}` : ""}`;
+        const isLive = isProgramLive(p, nowSec);
+        const timeRange = formatTimeRange(
+          p.start_timestamp,
+          p.stop_timestamp,
+          timezone,
+        );
+        const tip = `${p.title} (${timeRange})${p.description ? `\n${p.description}` : ""}`;
 
         blocksHtml += `
-          <div class="tl-prog ${isLive ? "is-live" : ""}" style="left:${leftPx.toFixed(1)}px;width:${widthPx.toFixed(1)}px" title="${escapeHtml(tip)}" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="${escapeHtml(`${p.title} on ${ch.name}`)}">
+          <div class="tl-prog ${isLive ? "is-live" : ""}" style="left:${leftPx.toFixed(1)}px;width:${widthPx.toFixed(1)}px" title="${escapeHtml(tip)}" data-chno="${ch.chno}" data-prog-idx="${schedIdx}" tabindex="0" role="button" aria-haspopup="dialog" aria-label="${escapeHtml(`Program details: ${p.title} on ${ch.name}`)}">
             <div class="tl-prog-title">${escapeHtml(p.title)}</div>
-            <div class="tl-prog-time">${formatTime(p.start_timestamp, timezone)}–${formatTime(p.stop_timestamp, timezone)}</div>
+            <div class="tl-prog-time">${timeRange}</div>
           </div>
         `;
       }
 
       if (!renderedAny) {
-        blocksHtml += `<div class="tl-empty-hint" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="Watch ${escapeHtml(ch.name)}">Live broadcast — click to watch ${escapeHtml(ch.name)}</div>`;
+        blocksHtml += `<div class="tl-empty-hint">No guide listings for this time window</div>`;
       }
 
       const subLabel = ch.callsign
@@ -363,7 +378,7 @@ export const renderTimelineViewDom = (opts: {
       const chLabel = formatChannelNumber(ch);
       rowsHtml += `
         <div class="tl-row" style="width:${totalRowWidth}px;min-width:${totalRowWidth}px">
-          <div class="tl-ch-cell" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="Watch ${escapeHtml(ch.name)} (channel ${escapeHtml(chLabel)})" title="${escapeHtml(`${chLabel} ${ch.name}`)}">
+          <div class="tl-ch-cell" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="Watch ${escapeHtml(ch.name)} (channel ${escapeHtml(chLabel)})" title="Watch ${escapeHtml(`${chLabel} ${ch.name}`)}">
             <span class="tl-ch-num">${escapeHtml(chLabel)}</span>
             <div class="tl-logo">${renderLogoHtml(ch, theme)}</div>
             <div class="tl-ch-meta">
@@ -372,7 +387,7 @@ export const renderTimelineViewDom = (opts: {
               ${catChipHtml}
             </div>
           </div>
-          <div class="tl-track" style="width:${geom.trackWidthPx}px;min-width:${geom.trackWidthPx}px" data-chno="${ch.chno}">${blocksHtml}</div>
+          <div class="tl-track" style="width:${geom.trackWidthPx}px;min-width:${geom.trackWidthPx}px">${blocksHtml}</div>
         </div>
       `;
     }
@@ -436,4 +451,215 @@ export const updateLiveProgressInPlace = (opts: {
       bodyLine.style.left = `${(stickyWidthPx + geom.nowOffsetPx).toFixed(1)}px`;
     }
   }
+};
+
+export const renderProgramChannelIdentHtml = (
+  ch: PublicChannel,
+  theme: ThemeMode = currentUiTheme(),
+): string => {
+  const chLabel = formatChannelNumber(ch);
+  const qBadge = renderQualityBadgeHtml(ch.quality_tier);
+  const subParts = [ch.callsign, ch.category_name].filter(
+    (part): part is string => Boolean(part && part.trim()),
+  );
+  const subHtml = subParts.length
+    ? `<div class="program-ch-sub">${escapeHtml(subParts.join(" • "))}</div>`
+    : "";
+
+  return `
+    <div class="program-logo-box">${renderLogoHtml(ch, theme)}</div>
+    <div class="program-ch-meta">
+      <div class="program-ch-title-row">
+        <span class="chno-pill">${escapeHtml(chLabel)}</span>
+        <span class="program-ch-name">${escapeHtml(ch.name)}</span>
+        ${qBadge}
+      </div>
+      ${subHtml}
+    </div>
+  `;
+};
+
+const renderProgramBadgesHtml = (
+  p: ProgramItem,
+  isLiveNow: boolean,
+): string => {
+  const badges: string[] = [];
+  if (isLiveNow) {
+    badges.push('<span class="program-badge is-on-now">ON NOW</span>');
+  }
+  if (p.is_live_airing) {
+    badges.push('<span class="program-badge is-live-event">LIVE</span>');
+  }
+  if (p.is_new) {
+    badges.push('<span class="program-badge is-new">NEW</span>');
+  }
+  if (p.episode_num && p.episode_num.trim()) {
+    badges.push(
+      `<span class="program-badge is-episode">${escapeHtml(p.episode_num.trim())}</span>`,
+    );
+  }
+  if (p.rating && p.rating.trim()) {
+    badges.push(
+      `<span class="program-badge is-rating">${escapeHtml(p.rating.trim())}</span>`,
+    );
+  }
+  return badges.length ? `<div class="program-badges">${badges.join("")}</div>` : "";
+};
+
+const collectProgramMetaItems = (
+  channel: PublicChannel,
+  p: ProgramItem | null,
+): Array<{ label: string; value: string }> => {
+  const metaItems: Array<{ label: string; value: string }> = [];
+  if (p?.category && p.category.trim()) {
+    metaItems.push({ label: "Genre", value: p.category.trim() });
+  }
+  const airMeta = p ? formatAirDateMeta(p.air_date) : null;
+  if (airMeta) {
+    metaItems.push(airMeta);
+  }
+  if (channel.language && channel.language.trim()) {
+    metaItems.push({
+      label: "Language",
+      value: channel.language.trim().toUpperCase(),
+    });
+  }
+  return metaItems;
+};
+
+const renderProgramMetaGridHtml = (
+  items: readonly { label: string; value: string }[],
+): string => {
+  if (items.length === 0) return "";
+  return `<dl class="program-meta-grid">${items
+    .map(
+      (item) =>
+        `<div class="program-meta-item"><dt>${escapeHtml(item.label)}</dt><dd>${escapeHtml(item.value)}</dd></div>`,
+    )
+    .join("")}</dl>`;
+};
+
+export const renderProgramDetailBodyHtml = (opts: {
+  channel: PublicChannel;
+  program: ProgramItem | null;
+  timezone: string;
+  nowSec: number;
+}): string => {
+  const { channel, program: p, timezone, nowSec } = opts;
+  const metaHtml = renderProgramMetaGridHtml(
+    collectProgramMetaItems(channel, p),
+  );
+
+  if (!p) {
+    return `
+      <div class="program-schedule-block">
+        <div class="program-schedule-row">
+          <span class="program-schedule-time">Live Broadcast</span>
+        </div>
+      </div>
+      <p class="program-desc-empty">No program description listed for this time slot.</p>
+      ${metaHtml}
+    `;
+  }
+
+  const subtitle = formatProgramSubtitle(p.sub_title, p.episode_num, p.air_date);
+  const subtitleHtml = subtitle
+    ? `<div class="program-modal-subtitle">${escapeHtml(subtitle)}</div>`
+    : "";
+
+  const isLiveNow = isProgramLive(p, nowSec);
+  const badgesHtml = renderProgramBadgesHtml(p, isLiveNow);
+
+  const dateStr = formatProgramDate(p.start_timestamp, timezone);
+  const timeRange = formatTimeRange(
+    p.start_timestamp,
+    p.stop_timestamp,
+    timezone,
+  );
+  const durStr = formatDurationMinutes(p.start_timestamp, p.stop_timestamp);
+  const windowLabel = [dateStr, timeRange].filter(Boolean).join(" • ");
+  const timingSummary = durStr ? `${windowLabel} (${durStr})` : windowLabel;
+
+  let liveProgressHtml = "";
+  let remainingHtml = "";
+  if (isLiveNow) {
+    const pct = computeProgramProgressPct(p, nowSec);
+    const leftMin = Math.max(1, Math.ceil((p.stop_timestamp - nowSec) / 60));
+    remainingHtml = `<span class="program-time-remaining">${leftMin} min left</span>`;
+    liveProgressHtml = `<div class="progress-track"><div class="progress-fill" style="width:${pct.toFixed(1)}%"></div></div>`;
+  }
+
+  const descText = (p.description || "").trim();
+  const descHtml = descText
+    ? `<p class="program-desc-full">${escapeHtml(descText)}</p>`
+    : '<p class="program-desc-empty">No program description available.</p>';
+
+  return `
+    ${subtitleHtml}
+    ${badgesHtml}
+    <div class="program-schedule-block">
+      <div class="program-schedule-row">
+        <span class="program-schedule-time">${escapeHtml(timingSummary)}</span>
+        ${remainingHtml}
+      </div>
+      ${liveProgressHtml}
+    </div>
+    ${descHtml}
+    ${metaHtml}
+  `;
+};
+
+export const renderProgramDetailInto = (opts: {
+  elTitle: HTMLElement | null;
+  elBody: HTMLElement | null;
+  channel: PublicChannel;
+  program: ProgramItem | null;
+  timezone: string;
+  nowSec: number;
+}): void => {
+  const { elTitle, elBody, channel, program, timezone, nowSec } = opts;
+  if (elTitle) {
+    elTitle.textContent = program ? program.title : channel.name;
+  }
+  if (elBody) {
+    elBody.innerHTML = renderProgramDetailBodyHtml({
+      channel,
+      program,
+      timezone,
+      nowSec,
+    });
+  }
+};
+
+export const renderPlayerGuideListHtml = (opts: {
+  entries: readonly ProgramItem[];
+  nowProgram: ProgramItem | null;
+  selectedIndex: number;
+  timezone: string;
+  nowSec: number;
+}): string => {
+  const { entries, nowProgram, selectedIndex, timezone, nowSec } = opts;
+  if (entries.length === 0) {
+    return '<div class="epg-empty">No upcoming listings available.</div>';
+  }
+  const nowKey = nowProgram ? programKey(nowProgram) : null;
+  return entries
+    .map((p, idx) => {
+      const timeRange = formatTimeRange(
+        p.start_timestamp,
+        p.stop_timestamp,
+        timezone,
+      );
+      const isLive =
+        (nowKey !== null && programKey(p) === nowKey) ||
+        isProgramLive(p, nowSec);
+      const isSelected = idx === selectedIndex;
+      return `
+        <button type="button" class="upcoming-item${isSelected ? " is-selected" : ""}${isLive ? " is-live" : ""}" data-guide-idx="${idx}" aria-pressed="${isSelected ? "true" : "false"}">
+          <span class="upcoming-time">${escapeHtml(timeRange)}</span>
+          ${isLive ? '<span class="upcoming-now-pill">NOW</span>' : ""}
+          <span class="upcoming-title" title="${escapeHtml(p.title)}">${escapeHtml(p.title)}</span>
+        </button>`;
+    })
+    .join("");
 };

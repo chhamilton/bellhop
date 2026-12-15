@@ -100,10 +100,7 @@ function buildAppHarness({
   const playerLivePill = reg("span", "player-live-pill");
   const playerCategory = reg("span", "player-category");
   const playerNowTitle = reg("span", "player-now-title");
-  const playerNowTime = reg("span", "player-now-time");
-  const playerProgressWrap = reg("div", "player-progress-wrap");
-  const playerProgressBar = reg("div", "player-progress-bar");
-  const playerNowDesc = reg("div", "player-now-desc");
+  const playerProgramBody = reg("div", "player-program-body");
   const playerUpcoming = reg("div", "player-upcoming-list");
   const closePlayerBtn = reg("button", "close-player-btn");
   const fullscreenBtn = reg("button", "fullscreen-btn");
@@ -142,10 +139,7 @@ function buildAppHarness({
     playerLivePill,
     playerCategory,
     playerNowTitle,
-    playerNowTime,
-    playerProgressWrap,
-    playerProgressBar,
-    playerNowDesc,
+    playerProgramBody,
     playerUpcoming,
   ]) {
     overlay.appendChild(child);
@@ -156,6 +150,23 @@ function buildAppHarness({
   const settingsOverlay = reg("div", "settings-overlay", { hidden: true });
   const settingsCloseBtn = reg("button", "close-settings-btn");
   settingsOverlay.appendChild(settingsCloseBtn);
+
+  // Program Details Modal DOM
+  const programOverlay = reg("div", "program-overlay", { hidden: true });
+  const programBackdrop = reg("div", "program-backdrop");
+  const programChannelIdent = reg("div", "program-channel-ident");
+  const closeProgramBtn = reg("button", "close-program-btn");
+  const programTitle = reg("h2", "program-modal-title");
+  const programBody = reg("div", "program-modal-body");
+  for (const child of [
+    programBackdrop,
+    programChannelIdent,
+    closeProgramBtn,
+    programTitle,
+    programBody,
+  ]) {
+    programOverlay.appendChild(child);
+  }
 
   for (const el of [
     sidebarToggleBtn,
@@ -191,6 +202,7 @@ function buildAppHarness({
   timelineView.appendChild(timelineBody);
   doc.body.appendChild(workspace);
   doc.body.appendChild(overlay);
+  doc.body.appendChild(programOverlay);
   doc.body.appendChild(settingsOverlay);
 
   const windowListeners = new Map();
@@ -374,6 +386,16 @@ function buildAppHarness({
       viewCardsBtn,
       viewGridBtn,
       overlay,
+      videoEl,
+      playerNowTitle,
+      playerProgramBody,
+      playerUpcoming,
+      programOverlay,
+      programBackdrop,
+      programChannelIdent,
+      closeProgramBtn,
+      programTitle,
+      programBody,
       modeTsBtn,
       modeHlsBtn,
       settingsOverlay,
@@ -618,12 +640,15 @@ test("app.js initializes state from URL, supports filtering, timeline nav, short
       await harness.els.resetFiltersBtn.dispatch("click");
       assert.equal(harness.els.searchInput.value, "");
 
-      // Switch to grid and exercise ArrowRight/ArrowLeft/ArrowUp/ArrowDown/Enter on timeline rows.
+      // Switch to grid and exercise ArrowRight/ArrowLeft/ArrowUp/ArrowDown on timeline rows.
       await harness.els.viewGridBtn.dispatch("click");
+      const resetNowBtn = harness.els.timelineHeader.querySelector('[data-tl-shift="0"]');
+      await harness.els.timelineHeader.dispatch("click", { target: resetNowBtn });
       const firstCell = harness.els.timelineBody.querySelector(".tl-ch-cell");
       firstCell.focus();
       await harness.els.timelineBody.dispatch("keydown", { key: "ArrowRight", target: firstCell });
       assert.notEqual(harness.doc.activeElement, firstCell);
+      assert.ok(harness.doc.activeElement.classList.contains("tl-prog"));
       await harness.els.timelineBody.dispatch("keydown", { key: "ArrowLeft", target: harness.doc.activeElement });
       assert.equal(harness.doc.activeElement, firstCell);
       await harness.els.timelineBody.dispatch("keydown", { key: "ArrowDown", target: firstCell });
@@ -1446,6 +1471,372 @@ test("app.js renders All Distinct vs Full Lineup without section headers and sho
         harness.els.cardsView.querySelectorAll(".section-header").length,
         0,
       );
+    } finally {
+      appHandle.destroy();
+    }
+  });
+});
+
+test("app.js opens program detail pop-up from timeline entries and launches tuner only from channel identifier", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const fullDesc =
+    "Extended championship broadcast coverage including pregame interviews and overtime rules breakdown.";
+  const payload = {
+    server_timestamp: nowSec,
+    active_lineup: "bell_fibe",
+    available_lineups: [
+      { key: "bell_fibe", label: "Bell Fibe MTL", lineup_id: "CAN-BELLFIBE-MTL-X", provider: "Bell Fibe", market: "Montreal", channel_count: 2, is_default: true },
+      { key: "directv_vt", label: "DirecTV", lineup_id: "USA-DITV500-X", provider: "DIRECTV", market: "US", channel_count: 1, is_default: false },
+    ],
+    lineup: {
+      provider: "Bell Fibe",
+      market: "Montreal",
+      lineup_id: "CAN-BELLFIBE-MTL-X",
+      timezone: "UTC",
+      lineup_updated_at: 100,
+    },
+    epg_status: { refreshing: false },
+    categories: [{ category_id: "2", category_name: "Sports" }],
+    channels: [
+      {
+        channel_id: "58592",
+        chno: 1108,
+        channel_number: "1108",
+        sd_chno: 108,
+        name: "RDS",
+        callsign: "RDS",
+        category_id: "2",
+        category_name: "Sports",
+        language: "fr",
+        logo: "https://example.com/rds.png",
+        quality_tier: "fhd",
+        epg_channel_id: "rds.ca",
+        stream_id: 108,
+        stream_url: "/api/stream/58592.ts",
+        hls_url: "/api/hls/58592/index.m3u8",
+        now_playing: {
+          title: "Hockey",
+          sub_title: "S04E02 · Match 1",
+          description: fullDesc,
+          category: "Hockey",
+          episode_num: "S04E02",
+          air_date: "2026-12-14",
+          rating: "G",
+          is_new: true,
+          is_live_airing: true,
+          start_timestamp: nowSec - 600,
+          stop_timestamp: nowSec + 1200,
+          progress_pct: 33.3,
+        },
+        up_next: null,
+        schedule: [
+          {
+            title: "Hockey",
+            sub_title: "S04E02 · Match 1",
+            description: fullDesc,
+            category: "Hockey",
+            episode_num: "S04E02",
+            air_date: "2026-12-14",
+            rating: "G",
+            is_new: true,
+            is_live_airing: true,
+            start_timestamp: nowSec - 600,
+            stop_timestamp: nowSec + 1200,
+          },
+          {
+            title: "Late Recap",
+            description: "Highlight reel.",
+            start_timestamp: nowSec + 1200,
+            stop_timestamp: nowSec + 3000,
+          },
+        ],
+      },
+      {
+        channel_id: "99999",
+        chno: 1120,
+        channel_number: "1120",
+        sd_chno: null,
+        name: "No Guide TV",
+        callsign: "NGTV",
+        category_id: "2",
+        category_name: "Sports",
+        language: "en",
+        logo: "",
+        quality_tier: "hd",
+        epg_channel_id: "",
+        stream_id: 120,
+        stream_url: "/api/stream/99999.ts",
+        hls_url: "/api/hls/99999/index.m3u8",
+        now_playing: null,
+        up_next: null,
+        schedule: [],
+      },
+    ],
+  };
+
+  const harness = buildAppHarness({
+    search: "?view=grid",
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => ({ auth_required: false, authenticated: true }) };
+      }
+      if (url.startsWith("/api/lineup")) {
+        return { ok: true, status: 200, json: async () => payload };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  await harness.runWithGlobals(async () => {
+    const appHandle = initGuideApp();
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const progs = harness.els.timelineBody.querySelectorAll(".tl-prog");
+      assert.equal(progs.length, 2);
+
+      // 1. Clicking empty track or empty hint launches neither player nor program modal.
+      const emptyHint = harness.els.timelineBody.querySelector(".tl-empty-hint");
+      const emptyTrack = harness.els.timelineBody.querySelectorAll(".tl-track")[1];
+      await harness.els.timelineBody.dispatch("click", { target: emptyHint });
+      await harness.els.timelineBody.dispatch("click", { target: emptyTrack });
+      assert.equal(harness.els.overlay.hidden, true);
+      assert.equal(harness.els.programOverlay.hidden, true);
+
+      // 2. Clicking a program title inside .tl-prog opens program detail modal, NOT player.
+      const progTitleEl = progs[0].querySelector(".tl-prog-title");
+      progs[0].focus();
+      await harness.els.timelineBody.dispatch("click", { target: progTitleEl });
+      assert.equal(harness.els.overlay.hidden, true);
+      assert.equal(harness.els.programOverlay.hidden, false);
+      assert.equal(harness.els.programTitle.textContent, "Hockey");
+      assert.ok(harness.els.programChannelIdent.innerHTML.includes("RDS"));
+      assert.ok(harness.els.programBody.innerHTML.includes(fullDesc));
+      assert.ok(harness.els.programBody.innerHTML.includes("S04E02"));
+      assert.ok(harness.els.programBody.innerHTML.includes("2026-12-14"));
+      assert.ok(harness.els.programBody.innerHTML.includes("Match 1"));
+      assert.equal(harness.doc.activeElement, harness.els.closeProgramBtn);
+
+      // 30s tick updates open modal & Tab traps focus cleanly inside modal.
+      for (const { fn } of [...harness.intervals.values()]) {
+        await fn();
+      }
+      const tabEv = await harness.win.dispatch("keydown", {
+        key: "Tab",
+        target: harness.els.closeProgramBtn,
+      });
+      assert.equal(tabEv.defaultPrevented, true);
+
+      // Escape closes program modal and restores focus to .tl-prog.
+      const escEv = await harness.win.dispatch("keydown", {
+        key: "Escape",
+        target: harness.els.closeProgramBtn,
+      });
+      assert.equal(escEv.defaultPrevented, true);
+      assert.equal(harness.els.programOverlay.hidden, true);
+      assert.equal(harness.doc.activeElement, progs[0]);
+
+      // 3. Keyboard Enter on second .tl-prog opens its modal; backdrop click closes it.
+      const enterEv = await harness.els.timelineBody.dispatch("keydown", {
+        key: "Enter",
+        target: progs[1],
+      });
+      assert.equal(enterEv.defaultPrevented, true);
+      assert.equal(harness.els.programOverlay.hidden, false);
+      assert.equal(harness.els.programTitle.textContent, "Late Recap");
+      assert.equal(harness.els.overlay.hidden, true);
+
+      await harness.els.programBackdrop.dispatch("click");
+      assert.equal(harness.els.programOverlay.hidden, true);
+
+      // View switch also closes an open program modal.
+      await harness.els.timelineBody.dispatch("click", { target: progs[0] });
+      assert.equal(harness.els.programOverlay.hidden, false);
+      await harness.els.viewCardsBtn.dispatch("click");
+      assert.equal(harness.els.programOverlay.hidden, true);
+      await harness.els.viewGridBtn.dispatch("click");
+
+      // Close button works, and clicking .tl-ch-cell launches player overlay.
+      const freshProg = harness.els.timelineBody.querySelector(".tl-prog");
+      await harness.els.timelineBody.dispatch("click", { target: freshProg });
+      assert.equal(harness.els.programOverlay.hidden, false);
+      await harness.els.closeProgramBtn.dispatch("click");
+      assert.equal(harness.els.programOverlay.hidden, true);
+
+      const chCell = harness.els.timelineBody.querySelector(".tl-ch-cell");
+      const chNameSpan = chCell.querySelector(".tl-ch-name");
+      await harness.els.timelineBody.dispatch("click", { target: chNameSpan });
+      assert.equal(harness.els.overlay.hidden, false);
+      await harness.win.dispatch("keydown", { key: "Escape", target: harness.els.overlay });
+      assert.equal(harness.els.overlay.hidden, true);
+
+      // Lineup switch closes an open program modal.
+      await harness.els.timelineBody.dispatch("click", { target: harness.els.timelineBody.querySelector(".tl-prog") });
+      assert.equal(harness.els.programOverlay.hidden, false);
+      harness.els.lineupSelect.value = "directv_vt";
+      await harness.els.lineupSelect.dispatch("change");
+      await flushMicrotasks();
+      assert.equal(harness.els.programOverlay.hidden, true);
+    } finally {
+      appHandle.destroy();
+    }
+  });
+});
+
+test("player overlay uses shared program details body and updates in place on guide entry clicks", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = {
+    lineup: {
+      provider: "Bell Fibe",
+      market: "Montreal",
+      lineup_id: "CAN-BELLFIBE-MTL-X",
+      timezone: "UTC",
+      lineup_updated_at: 100,
+    },
+    epg_status: { refreshing: false },
+    categories: [{ category_id: "2", category_name: "Sports" }],
+    channels: [
+      {
+        channel_id: "54321",
+        chno: 1108,
+        channel_number: "1108",
+        sd_chno: 108,
+        name: "RDS",
+        callsign: "RDS",
+        category_id: "2",
+        category_name: "Sports",
+        language: "fr",
+        logo: "",
+        quality_tier: "fhd",
+        epg_channel_id: "RDS.ca",
+        stream_id: 108,
+        stream_url: "/api/stream/54321.ts",
+        hls_url: "/api/hls/54321/index.m3u8",
+        now_playing: {
+          title: "Hockey Live",
+          sub_title: "Match 1",
+          description: "Live third period coverage.",
+          category: "Sports",
+          episode_num: "S04E02",
+          air_date: "2026-12-14",
+          rating: "PG",
+          is_new: true,
+          is_live_airing: true,
+          start_timestamp: nowSec - 600,
+          stop_timestamp: nowSec + 1200,
+        },
+        up_next: {
+          title: "Late Recap",
+          description: "Full nightly highlights.",
+          category: "News",
+          start_timestamp: nowSec + 1200,
+          stop_timestamp: nowSec + 3000,
+        },
+        schedule: [
+          {
+            title: "Hockey Live",
+            sub_title: "Match 1",
+            description: "Live third period coverage.",
+            category: "Sports",
+            episode_num: "S04E02",
+            air_date: "2026-12-14",
+            rating: "PG",
+            is_new: true,
+            is_live_airing: true,
+            start_timestamp: nowSec - 600,
+            stop_timestamp: nowSec + 1200,
+          },
+          {
+            title: "Late Recap",
+            description: "Full nightly highlights.",
+            category: "News",
+            start_timestamp: nowSec + 1200,
+            stop_timestamp: nowSec + 3000,
+          },
+        ],
+      },
+    ],
+  };
+
+  const harness = buildAppHarness({
+    search: "?view=grid",
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => ({ auth_required: false, authenticated: true }) };
+      }
+      if (url.startsWith("/api/lineup")) {
+        return { ok: true, status: 200, json: async () => payload };
+      }
+      if (url.startsWith("/api/epg/")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ programs: payload.channels[0].schedule }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  let videoLoadCount = 0;
+  const origLoad = harness.els.videoEl.load.bind(harness.els.videoEl);
+  harness.els.videoEl.load = () => {
+    videoLoadCount += 1;
+    origLoad();
+  };
+
+  await harness.runWithGlobals(async () => {
+    const appHandle = initGuideApp();
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const chCell = harness.els.timelineBody.querySelector(".tl-ch-cell");
+      await harness.els.timelineBody.dispatch("click", { target: chCell });
+      await flushMicrotasks();
+
+      assert.equal(harness.els.overlay.hidden, false);
+      assert.equal(harness.els.playerNowTitle.textContent, "Hockey Live");
+      assert.ok(harness.els.playerProgramBody.innerHTML.includes("ON NOW"));
+      assert.ok(harness.els.playerProgramBody.innerHTML.includes("Live third period coverage."));
+      assert.ok(harness.els.playerProgramBody.innerHTML.includes("S04E02"));
+
+      const guideButtons = harness.els.playerUpcoming.querySelectorAll("[data-guide-idx]");
+      assert.equal(guideButtons.length, 2);
+      assert.equal(guideButtons[0].classList.contains("is-selected"), true);
+      assert.equal(guideButtons[0].getAttribute("aria-pressed"), "true");
+      assert.equal(guideButtons[1].classList.contains("is-selected"), false);
+      assert.equal(guideButtons[1].getAttribute("aria-pressed"), "false");
+
+      const loadsBeforeGuideClick = videoLoadCount;
+      // Clicking child span inside second button uses real FakeElement.closest() & querySelectorAll()
+      const secondTitleSpan = guideButtons[1].querySelector(".upcoming-title");
+      await harness.els.playerUpcoming.dispatch("click", { target: secondTitleSpan });
+
+      assert.equal(harness.els.playerNowTitle.textContent, "Late Recap");
+      assert.ok(!harness.els.playerProgramBody.innerHTML.includes("ON NOW"));
+      assert.ok(harness.els.playerProgramBody.innerHTML.includes("Full nightly highlights."));
+      assert.equal(guideButtons[0].classList.contains("is-selected"), false);
+      assert.equal(guideButtons[0].getAttribute("aria-pressed"), "false");
+      assert.equal(guideButtons[1].classList.contains("is-selected"), true);
+      assert.equal(guideButtons[1].getAttribute("aria-pressed"), "true");
+      assert.equal(videoLoadCount, loadsBeforeGuideClick);
+
+      // 30s tick preserves selected upcoming program without crashing or resetting back to NOW
+      for (const { fn } of [...harness.intervals.values()]) {
+        await fn();
+      }
+      assert.equal(harness.els.playerNowTitle.textContent, "Late Recap");
+
+      // Clicking NOW row returns to Hockey Live
+      const firstTimeSpan = guideButtons[0].querySelector(".upcoming-time");
+      await harness.els.playerUpcoming.dispatch("click", { target: firstTimeSpan });
+      assert.equal(harness.els.playerNowTitle.textContent, "Hockey Live");
+      assert.ok(harness.els.playerProgramBody.innerHTML.includes("ON NOW"));
+      assert.equal(guideButtons[0].classList.contains("is-selected"), true);
+      assert.equal(guideButtons[1].classList.contains("is-selected"), false);
+      assert.equal(videoLoadCount, loadsBeforeGuideClick);
     } finally {
       appHandle.destroy();
     }

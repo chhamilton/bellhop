@@ -42,6 +42,11 @@ interface ProgramItem {
   sub_title?: string;
   description?: string;
   category?: string;
+  episode_num?: string;
+  air_date?: string;
+  rating?: string;
+  is_new?: boolean;
+  is_live_airing?: boolean;
   progress_pct?: number;
   is_live?: boolean;
 }

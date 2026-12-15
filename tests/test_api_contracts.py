@@ -191,6 +191,11 @@ xtream_server:
           category="Sports",
           start_timestamp=now_ts - 600,
           stop_timestamp=now_ts + 1800,
+          episode_num="S01E02",
+          air_date="2026-12-01",
+          rating="G",
+          is_new=True,
+          is_live_airing=True,
         )
       ]
     },
@@ -219,10 +224,22 @@ xtream_server:
       assert lineup_r.status_code == 200
       validate_typed_dict_payload(lineup_r.json(), LineupApiResponseDict)
       assert "logo_light" in lineup_r.json()["channels"][0]
+      lineup_prog = lineup_r.json()["channels"][0]["schedule"][0]
+      assert lineup_prog["episode_num"] == "S01E02"
+      assert lineup_prog["air_date"] == "2026-12-01"
+      assert lineup_prog["rating"] == "G"
+      assert lineup_prog["is_new"] is True
+      assert lineup_prog["is_live_airing"] is True
 
       epg_r = await client.get("/api/epg/1108")
       assert epg_r.status_code == 200
       validate_typed_dict_payload(epg_r.json(), ChannelEpgResponseDict)
+      epg_prog = epg_r.json()["programs"][0]
+      assert epg_prog["episode_num"] == "S01E02"
+      assert epg_prog["air_date"] == "2026-12-01"
+      assert epg_prog["rating"] == "G"
+      assert epg_prog["is_new"] is True
+      assert epg_prog["is_live_airing"] is True
 
       acct_r = await client.get("/api/account")
       assert acct_r.status_code == 200

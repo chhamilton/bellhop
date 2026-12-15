@@ -10,6 +10,7 @@ export const TIMELINE_SLOT_WIDTH_PX = 240;
 export const TIMELINE_SLOT_SEC = 1800;
 export const DEFAULT_UPDATE_CHECK_INTERVAL_MS = 60000;
 export const SUBCHANNEL_CHNO_BASE = 1_000_000;
+export const MAX_PLAYER_GUIDE_ENTRIES = 12;
 export const escapeHtml = (str) => {
     if (str === null || str === undefined || str === "")
         return "";
@@ -83,15 +84,11 @@ export const resolveDisplayTimezone = (opts) => {
     }
     return "UTC";
 };
-export const formatTime = (ts, timezone) => {
+const formatTimestampWithIntl = (ts, baseOpts, timezone, fallback) => {
     if (!ts)
         return "";
     try {
-        const fmtOpts = {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: false,
-        };
+        const fmtOpts = { ...baseOpts };
         const tz = String(timezone || "").trim();
         if (tz) {
             fmtOpts.timeZone = tz;
@@ -99,9 +96,96 @@ export const formatTime = (ts, timezone) => {
         return new Intl.DateTimeFormat("en-CA", fmtOpts).format(new Date(ts * 1000));
     }
     catch {
-        const d = new Date(ts * 1000);
-        return d.toTimeString().slice(0, 5);
+        return fallback(new Date(ts * 1000));
     }
+};
+export const formatTime = (ts, timezone) => formatTimestampWithIntl(ts, { hour: "2-digit", minute: "2-digit", hour12: false }, timezone, (d) => d.toTimeString().slice(0, 5));
+export const formatProgramDate = (ts, timezone) => formatTimestampWithIntl(ts, { weekday: "short", month: "short", day: "numeric" }, timezone, (d) => d.toDateString());
+export const formatTimeRange = (startTs, stopTs, timezone) => {
+    const startStr = formatTime(startTs, timezone);
+    const stopStr = formatTime(stopTs, timezone);
+    return startStr && stopStr ? `${startStr}–${stopStr}` : startStr || stopStr;
+};
+export const programKey = (p) => `${p.start_timestamp}:${p.stop_timestamp}:${p.title}`;
+export const isProgramLive = (p, nowSec) => p.start_timestamp > 0 &&
+    p.stop_timestamp > p.start_timestamp &&
+    p.start_timestamp <= nowSec &&
+    nowSec < p.stop_timestamp;
+export const computeProgramProgressPct = (p, nowSec) => {
+    const pct = ((nowSec - p.start_timestamp) /
+        Math.max(1, p.stop_timestamp - p.start_timestamp)) *
+        100;
+    return Math.min(100, Math.max(0, pct));
+};
+export const buildPlayerGuideEntries = (programs, nowProgram, nowSec, maxEntries = MAX_PLAYER_GUIDE_ENTRIES) => {
+    const entries = [];
+    const nowKey = nowProgram ? programKey(nowProgram) : null;
+    if (nowProgram && maxEntries > 0) {
+        entries.push(nowProgram);
+    }
+    for (const p of programs) {
+        if (entries.length >= maxEntries)
+            break;
+        if (p.start_timestamp > nowSec && programKey(p) !== nowKey) {
+            entries.push(p);
+        }
+    }
+    return entries;
+};
+export const resolveSelectedProgramIndex = (entries, selectedKey, nowProgram) => {
+    if (selectedKey !== null) {
+        const matchIdx = entries.findIndex((p) => programKey(p) === selectedKey);
+        if (matchIdx !== -1) {
+            return matchIdx;
+        }
+    }
+    if (nowProgram !== null) {
+        return entries.findIndex((p) => programKey(p) === programKey(nowProgram));
+    }
+    return -1;
+};
+export const formatDurationMinutes = (startTs, stopTs) => {
+    if (!Number.isFinite(startTs) || !Number.isFinite(stopTs) || stopTs <= startTs) {
+        return "";
+    }
+    const mins = Math.round((stopTs - startTs) / 60);
+    if (!(mins > 0))
+        return "";
+    if (mins < 60)
+        return `${mins} min`;
+    const hrs = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return rem === 0 ? `${hrs} hr` : `${hrs} hr ${rem} min`;
+};
+export const formatProgramSubtitle = (subTitle, episodeNum, airDate) => {
+    const sub = String(subTitle || "").trim();
+    if (!sub)
+        return "";
+    const air = String(airDate || "").trim();
+    if (air && sub === air)
+        return "";
+    const ep = String(episodeNum || "").trim();
+    if (ep) {
+        if (sub.toLowerCase() === ep.toLowerCase())
+            return "";
+        if (sub.toLowerCase().startsWith(ep.toLowerCase())) {
+            const rem = sub.slice(ep.length);
+            const sepMatch = /^\s*[·•:\-–—]\s*/.exec(rem);
+            if (sepMatch) {
+                return rem.slice(sepMatch[0].length).trim();
+            }
+        }
+    }
+    return sub;
+};
+export const formatAirDateMeta = (airDate) => {
+    const trimmed = String(airDate || "").trim();
+    if (!trimmed)
+        return null;
+    if (/^\d{4}$/.test(trimmed)) {
+        return { label: "Release Year", value: trimmed };
+    }
+    return { label: "Original Air Date", value: trimmed };
 };
 export const computeTimelineGeometry = (nowSec, timelineOffsetSec) => {
     const baseHalfHour = Math.floor(nowSec / TIMELINE_SLOT_SEC) * TIMELINE_SLOT_SEC;
@@ -132,25 +216,20 @@ export const refreshScheduleWindows = (channels, nowSec) => {
         const sched = ch.schedule || [];
         if (sched.length === 0)
             continue;
-        const prevKey = ch.now_playing
-            ? `${ch.now_playing.start_timestamp}:${ch.now_playing.title}`
-            : "";
+        const prevKey = ch.now_playing ? programKey(ch.now_playing) : "";
         let nowP = null;
         let nextP = null;
         for (const p of sched) {
             if (p.stop_timestamp && p.stop_timestamp <= nowSec)
                 continue;
-            if (!nowP && p.start_timestamp <= nowSec && nowSec < p.stop_timestamp) {
-                const pct = ((nowSec - p.start_timestamp) /
-                    Math.max(1, p.stop_timestamp - p.start_timestamp)) *
-                    100;
-                nowP = { ...p, progress_pct: Math.min(100, Math.max(0, pct)) };
+            if (!nowP && isProgramLive(p, nowSec)) {
+                nowP = { ...p, progress_pct: computeProgramProgressPct(p, nowSec) };
             }
             else if (!nextP && p.start_timestamp >= nowSec) {
                 nextP = p;
             }
         }
-        const nextKey = nowP ? `${nowP.start_timestamp}:${nowP.title}` : "";
+        const nextKey = nowP ? programKey(nowP) : "";
         if (prevKey !== nextKey) {
             boundaryCrossed = true;
         }

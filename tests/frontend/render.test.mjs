@@ -12,6 +12,10 @@ import {
   renderCardsSectionsHtml,
   renderCategoriesHtml,
   renderLogoHtml,
+  renderPlayerGuideListHtml,
+  renderProgramChannelIdentHtml,
+  renderProgramDetailBodyHtml,
+  renderProgramDetailInto,
   renderTimelineViewDom,
   restoreFocus,
   syncRenderedLogoThemes,
@@ -421,6 +425,17 @@ test("renderTimelineViewDom and updateLiveProgressInPlace render grid & update p
       assert.ok(elTimelineBody.innerHTML.includes("LIVE</div>"));
       assert.ok(elTimelineBody.innerHTML.includes("Period 2"));
       assert.ok(!elTimelineBody.innerHTML.includes("Old Show"));
+      const progs = elTimelineBody.querySelectorAll(".tl-prog");
+      assert.equal(progs.length, 2);
+      assert.equal(progs[0].dataset.progIdx, "1");
+      assert.equal(progs[0].getAttribute("aria-haspopup"), "dialog");
+      assert.equal(progs[1].dataset.progIdx, "2");
+      for (const tr of elTimelineBody.querySelectorAll(".tl-track")) {
+        assert.equal(tr.dataset.chno, undefined);
+      }
+      const emptyHint = elTimelineBody.querySelector(".tl-empty-hint");
+      assert.equal(emptyHint.dataset.chno, undefined);
+      assert.equal(emptyHint.getAttribute("tabindex"), null);
 
       // Advance in place in grid mode -> moves NOW indicators without rebuilding DOM.
       const beforeBadgeLeft = elTimelineHeader.querySelector(".tl-now-badge").style.left;
@@ -503,4 +518,172 @@ test("renderLogoHtml and syncRenderedLogoThemes select and swap dark/light logo 
   assert.equal(img.src, "/logos/light00000000002.png");
   syncRenderedLogoThemes(wrap, "dark");
   assert.equal(img.src, "/logos/dark000000000001.png");
+});
+
+test("renderProgramChannelIdentHtml and renderProgramDetailBodyHtml render rich escaped metadata", () => {
+  const ch = makeChannel({
+    chno: 1108,
+    name: 'RDS <"Live">',
+    callsign: "RDS",
+    category_name: "Sports",
+    language: "fr",
+    quality_tier: "fhd",
+  });
+  const identHtml = renderProgramChannelIdentHtml(ch, "dark");
+  assert.ok(identHtml.includes("1108"));
+  assert.ok(identHtml.includes("RDS &lt;&quot;Live&quot;&gt;"));
+  assert.ok(identHtml.includes("FHD"));
+  assert.ok(identHtml.includes("RDS • Sports"));
+
+  const nowSec = 1_764_001_200;
+  const fullDesc =
+    "Full untruncated broadcast description <tag> with enough detail to wrap naturally in the modal body.";
+  const liveBody = renderProgramDetailBodyHtml({
+    channel: ch,
+    program: {
+      title: "HockeyNight",
+      sub_title: "S02E05 · Playoffs Game 1",
+      description: fullDesc,
+      category: "Sports, Hockey",
+      episode_num: "S02E05",
+      air_date: "2026-12-01",
+      rating: "PG",
+      is_new: true,
+      is_live_airing: true,
+      start_timestamp: nowSec - 600,
+      stop_timestamp: nowSec + 1200,
+    },
+    timezone: "UTC",
+    nowSec,
+  });
+  assert.ok(liveBody.includes("Playoffs Game 1"));
+  assert.ok(!liveBody.includes("S02E05 · Playoffs Game 1"));
+  assert.ok(liveBody.includes("ON NOW"));
+  assert.ok(liveBody.includes(">LIVE</span>"));
+  assert.ok(liveBody.includes(">NEW</span>"));
+  assert.ok(liveBody.includes(">S02E05</span>"));
+  assert.ok(liveBody.includes(">PG</span>"));
+  assert.ok(liveBody.includes("30 min"));
+  assert.ok(liveBody.includes("20 min left"));
+  assert.ok(liveBody.includes("width:33.3%"));
+  assert.ok(liveBody.includes("Full untruncated broadcast description &lt;tag&gt;"));
+  assert.ok(liveBody.includes("Sports, Hockey"));
+  assert.ok(liveBody.includes("Original Air Date"));
+  assert.ok(liveBody.includes("2026-12-01"));
+  assert.ok(liveBody.includes(">FR</dd>"));
+  assert.ok(!liveBody.includes("Watch Live"));
+
+  const sparseBody = renderProgramDetailBodyHtml({
+    channel: makeChannel({ language: "" }),
+    program: {
+      title: "Classic Film",
+      sub_title: "1994",
+      description: "",
+      air_date: "1994",
+      start_timestamp: nowSec + 3600,
+      stop_timestamp: nowSec + 9000,
+    },
+    timezone: "UTC",
+    nowSec,
+  });
+  assert.ok(!sparseBody.includes("program-modal-subtitle"));
+  assert.ok(!sparseBody.includes("ON NOW"));
+  assert.ok(sparseBody.includes("1 hr 30 min"));
+  assert.ok(sparseBody.includes("Release Year"));
+  assert.ok(sparseBody.includes("No program description available."));
+
+  const nullProgBody = renderProgramDetailBodyHtml({
+    channel: ch,
+    program: null,
+    timezone: "UTC",
+    nowSec,
+  });
+  assert.ok(nullProgBody.includes("Live Broadcast"));
+  assert.ok(
+    nullProgBody.includes("No program description listed for this time slot."),
+  );
+  assert.ok(nullProgBody.includes(">FR</dd>"));
+  assert.ok(!nullProgBody.includes("progress-track"));
+
+  const nullProgNoLang = renderProgramDetailBodyHtml({
+    channel: makeChannel({ language: "" }),
+    program: null,
+    timezone: "UTC",
+    nowSec,
+  });
+  assert.ok(!nullProgNoLang.includes("program-meta-grid"));
+});
+
+test("renderPlayerGuideListHtml renders clickable schedule buttons with NOW pill and selection state", () => {
+  const nowSec = 1_764_001_200;
+  assert.equal(
+    renderPlayerGuideListHtml({
+      entries: [],
+      nowProgram: null,
+      selectedIndex: -1,
+      timezone: "UTC",
+      nowSec,
+    }),
+    '<div class="epg-empty">No upcoming listings available.</div>',
+  );
+
+  const liveProg = {
+    title: "Live <News>",
+    start_timestamp: nowSec - 600,
+    stop_timestamp: nowSec + 1200,
+  };
+  const nextProg = {
+    title: "Next <Movie>",
+    start_timestamp: nowSec + 1200,
+    stop_timestamp: nowSec + 4800,
+  };
+
+  const html = renderPlayerGuideListHtml({
+    entries: [liveProg, nextProg],
+    nowProgram: liveProg,
+    selectedIndex: 1,
+    timezone: "UTC",
+    nowSec,
+  });
+  assert.ok(html.includes('data-guide-idx="0"'));
+  assert.ok(html.includes('data-guide-idx="1"'));
+  assert.ok(
+    html.includes(
+      'class="upcoming-item is-live" data-guide-idx="0" aria-pressed="false"',
+    ),
+  );
+  assert.ok(
+    html.includes(
+      'class="upcoming-item is-selected" data-guide-idx="1" aria-pressed="true"',
+    ),
+  );
+  assert.ok(html.includes('<span class="upcoming-now-pill">NOW</span>'));
+  assert.ok(html.includes("Live &lt;News&gt;"));
+  assert.ok(html.includes("Next &lt;Movie&gt;"));
+
+  const doc = new FakeDocument();
+  const titleEl = doc.createElement("h2");
+  const bodyEl = doc.createElement("div");
+  const ch = makeChannel({ name: "CBC News", language: "en" });
+  renderProgramDetailInto({
+    elTitle: titleEl,
+    elBody: bodyEl,
+    channel: ch,
+    program: liveProg,
+    timezone: "UTC",
+    nowSec,
+  });
+  assert.equal(titleEl.textContent, "Live <News>");
+  assert.ok(bodyEl.innerHTML.includes("ON NOW"));
+
+  renderProgramDetailInto({
+    elTitle: titleEl,
+    elBody: bodyEl,
+    channel: ch,
+    program: null,
+    timezone: "UTC",
+    nowSec,
+  });
+  assert.equal(titleEl.textContent, "CBC News");
+  assert.ok(bodyEl.innerHTML.includes("Live Broadcast"));
 });

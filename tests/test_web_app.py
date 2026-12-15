@@ -840,6 +840,11 @@ def test_wcag_aa_contrast_landmarks_and_keyboard_a11y_contracts() -> None:
   assert (
     'id="player-overlay"' in index_html
     and 'aria-labelledby="player-name"' in index_html
+    and 'id="player-program-body"' in index_html
+  )
+  assert (
+    'id="program-overlay"' in index_html
+    and 'aria-labelledby="program-modal-title"' in index_html
   )
   assert (
     'id="channel-counter" class="meta-text" aria-live="polite"' in index_html
@@ -857,6 +862,7 @@ def test_wcag_aa_contrast_landmarks_and_keyboard_a11y_contracts() -> None:
     'id="settings-status" class="settings-status" role="status"' in index_html
   )
   assert 'aria-label="Close player"' in index_html
+  assert 'aria-label="Close program details"' in index_html
   assert 'aria-label="Close account drawer"' in index_html
 
   # 2. Focus trap, focus restore & Timeline keyboard navigation in compiled JS

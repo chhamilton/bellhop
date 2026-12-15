@@ -10,26 +10,37 @@ import test from "node:test";
 
 import {
   DEFAULT_UPDATE_CHECK_INTERVAL_MS,
+  MAX_PLAYER_GUIDE_ENTRIES,
   TIMELINE_STICKY_COL_DEFAULT_PX,
+  buildPlayerGuideEntries,
   buildUrlQueryString,
   computeCategorySummaries,
+  computeProgramProgressPct,
   computeTimelineGeometry,
   createLineupUpdatePoller,
   escapeHtml,
+  formatAirDateMeta,
   formatChannelParam,
+  formatDurationMinutes,
+  formatProgramDate,
+  formatProgramSubtitle,
   formatTime,
+  formatTimeRange,
   groupChannelsByCategory,
   hasEpgUpdated,
   hasLineupUpdated,
+  isProgramLive,
   isValidTimezone,
   makeInitials,
   matchesCategory,
   parseChannelParam,
   parseUrlState,
+  programKey,
   qualityBadgeClass,
   refreshScheduleWindows,
   resolveBrowserTimezone,
   resolveDisplayTimezone,
+  resolveSelectedProgramIndex,
 } from "../../src/bellhop/web/static/guide_logic.js";
 
 test("escapeHtml, makeInitials, and qualityBadgeClass format safely", () => {
@@ -465,4 +476,97 @@ test("timezone helpers prefer browser timezone, honor override, and fall back sa
   assert.equal(formatTime(1704110400, "UTC"), "12:00");
   assert.equal(formatTime(1704110400, "America/Toronto"), "07:00");
   assert.match(formatTime(1704110400, ""), /^\d{2}:\d{2}$/);
+});
+
+test("program detail formatting helpers deduplicate episode/year metadata cleanly", () => {
+  assert.equal(
+    formatProgramSubtitle("S02E05 · Multiple Sclerosis", "S02E05", "2020-11-06"),
+    "Multiple Sclerosis",
+  );
+  assert.equal(
+    formatProgramSubtitle("s02e05: Part Two", "S02E05", "2020-11-06"),
+    "Part Two",
+  );
+  assert.equal(formatProgramSubtitle("S02E05", "S02E05", ""), "");
+  assert.equal(formatProgramSubtitle("2008", "", "2008"), "");
+  assert.equal(formatProgramSubtitle("Stand by Your Man", "", ""), "Stand by Your Man");
+  assert.equal(formatProgramSubtitle("", "S01E01", ""), "");
+
+  assert.equal(formatDurationMinutes(1000, 1000), "");
+  assert.equal(formatDurationMinutes(1000, 2800), "30 min");
+  assert.equal(formatDurationMinutes(1000, 4600), "1 hr");
+  assert.equal(formatDurationMinutes(1000, 6400), "1 hr 30 min");
+
+  assert.equal(formatProgramDate(0, "UTC"), "");
+  assert.ok(formatProgramDate(1704110400, "UTC").includes("Jan"));
+
+  assert.equal(formatAirDateMeta(""), null);
+  assert.deepEqual(formatAirDateMeta("2008"), {
+    label: "Release Year",
+    value: "2008",
+  });
+  assert.deepEqual(formatAirDateMeta("2020-11-06"), {
+    label: "Original Air Date",
+    value: "2020-11-06",
+  });
+});
+
+test("canonical program helpers evaluate live windows, progress, guide entries, and selection cleanly", () => {
+  const nowSec = 1_704_110_700; // 12:05 UTC on 2024-01-01
+  const liveProg = {
+    title: "Midday News",
+    start_timestamp: nowSec - 300,
+    stop_timestamp: nowSec + 900,
+  };
+  const nextProg = {
+    title: "Afternoon Game",
+    start_timestamp: nowSec + 900,
+    stop_timestamp: nowSec + 4500,
+  };
+  const zeroStart = {
+    title: "Invalid",
+    start_timestamp: 0,
+    stop_timestamp: nowSec + 500,
+  };
+
+  assert.equal(programKey(liveProg), `${liveProg.start_timestamp}:${liveProg.stop_timestamp}:Midday News`);
+  assert.equal(isProgramLive(liveProg, nowSec), true);
+  assert.equal(isProgramLive(liveProg, liveProg.start_timestamp), true);
+  assert.equal(isProgramLive(liveProg, liveProg.stop_timestamp), false);
+  assert.equal(isProgramLive(nextProg, nowSec), false);
+  assert.equal(isProgramLive(zeroStart, nowSec), false);
+
+  assert.equal(computeProgramProgressPct(liveProg, nowSec), 25);
+  assert.equal(computeProgramProgressPct(liveProg, liveProg.start_timestamp - 100), 0);
+  assert.equal(computeProgramProgressPct(liveProg, liveProg.stop_timestamp + 100), 100);
+
+  assert.equal(formatTimeRange(1704110400, 1704114000, "UTC"), "12:00–13:00");
+  assert.equal(formatTimeRange(1704110400, 0, "UTC"), "12:00");
+  assert.equal(formatTimeRange(0, 0, "UTC"), "");
+
+  // Deduplicates nowProgram from future schedule and enforces MAX_PLAYER_GUIDE_ENTRIES
+  const manyFuture = Array.from({ length: MAX_PLAYER_GUIDE_ENTRIES + 4 }, (_, i) => ({
+    title: `Future ${i}`,
+    start_timestamp: nowSec + 1000 + i * 1800,
+    stop_timestamp: nowSec + 2800 + i * 1800,
+  }));
+  const pastProg = {
+    title: "Past",
+    start_timestamp: nowSec - 3600,
+    stop_timestamp: nowSec - 1800,
+  };
+  const entries = buildPlayerGuideEntries(
+    [pastProg, liveProg, ...manyFuture],
+    liveProg,
+    nowSec,
+  );
+  assert.equal(entries.length, MAX_PLAYER_GUIDE_ENTRIES);
+  assert.equal(entries[0].title, "Midday News");
+  assert.equal(entries[1].title, "Future 0");
+
+  // Selection resolution keeps valid selectedKey, else falls back to nowProgram or -1
+  assert.equal(resolveSelectedProgramIndex(entries, programKey(entries[2]), liveProg), 2);
+  assert.equal(resolveSelectedProgramIndex(entries, "missing:key", liveProg), 0);
+  assert.equal(resolveSelectedProgramIndex([entries[1]], "missing:key", liveProg), -1);
+  assert.equal(resolveSelectedProgramIndex([entries[1]], null, null), -1);
 });

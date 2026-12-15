@@ -1,13 +1,161 @@
 /**
  * Single-tuner live video player overlay controller (`mpegts.js` & `hls.js`).
  */
-import { escapeHtml, formatChannelNumber, formatTime, parseChannelParam, qualityBadgeClass, } from "./guide_logic.js";
-import { renderLogoHtml, restoreFocus } from "./render.js";
+import { MAX_PLAYER_GUIDE_ENTRIES, buildPlayerGuideEntries, formatChannelNumber, isProgramLive, parseChannelParam, programKey, qualityBadgeClass, resolveSelectedProgramIndex, } from "./guide_logic.js";
+import { renderLogoHtml, renderPlayerGuideListHtml, renderProgramDetailInto, restoreFocus, } from "./render.js";
+export { MAX_PLAYER_GUIDE_ENTRIES };
 const errorMessage = (err) => err instanceof Error ? err.message : String(err);
 export const MPEGTS_STASH_INITIAL_BYTES = 384 * 1024;
 export const MPEGTS_PREROLL_TARGET_SEC = 1.8;
 export const MPEGTS_PREROLL_POLL_MS = 150;
 export const MPEGTS_PREROLL_TIMEOUT_MS = 3500;
+const resetScrollTop = (el) => {
+    if (el && "scrollTop" in el) {
+        el.scrollTop = 0;
+    }
+};
+export class PlayerGuidePanel {
+    deps;
+    entries = [];
+    nowProgram = null;
+    selectedKey = null;
+    constructor(deps) {
+        this.deps = deps;
+        this.deps.elList.addEventListener("click", (e) => {
+            const ch = this.deps.getActiveChannel();
+            if (!ch)
+                return;
+            const target = e.target;
+            const item = target
+                ? typeof target.closest === "function"
+                    ? target.closest("[data-guide-idx]")
+                    : target.dataset["guideIdx"] !== undefined
+                        ? target
+                        : null
+                : null;
+            if (!item)
+                return;
+            const rawIdx = item.dataset["guideIdx"];
+            if (rawIdx === undefined)
+                return;
+            const idx = Number(rawIdx);
+            if (Number.isInteger(idx)) {
+                this.selectIndex(ch, idx);
+            }
+        });
+    }
+    reset() {
+        this.entries = [];
+        this.nowProgram = null;
+        this.selectedKey = null;
+        resetScrollTop(this.deps.elTitle.parentElement);
+        resetScrollTop(this.deps.elList.parentElement);
+    }
+    async loadForChannel(ch) {
+        this.renderState(ch, ch.schedule || []);
+        try {
+            const channelKey = ch.channel_id || String(ch.chno);
+            const resp = await fetch(this.deps.withLineupQuery(`/api/epg/${encodeURIComponent(channelKey)}`));
+            if (!resp.ok)
+                return;
+            const data = (await resp.json());
+            const active = this.deps.getActiveChannel();
+            const activeKey = active ? active.channel_id || String(active.chno) : "";
+            if (active && activeKey === channelKey && Array.isArray(data.programs)) {
+                this.renderState(active, data.programs);
+            }
+        }
+        catch {
+            // Keep locally cached schedule if EPG detail fetch fails.
+        }
+    }
+    tick(ch, nowSec = Math.floor(Date.now() / 1000)) {
+        const selectedIdx = resolveSelectedProgramIndex(this.entries, this.selectedKey, this.nowProgram);
+        if (selectedIdx === -1) {
+            this.selectedKey = null;
+        }
+        const selectedProg = selectedIdx >= 0
+            ? (this.entries[selectedIdx] ?? null)
+            : this.nowProgram;
+        renderProgramDetailInto({
+            elTitle: this.deps.elTitle,
+            elBody: this.deps.elBody,
+            channel: ch,
+            program: selectedProg,
+            timezone: this.deps.getTimezone(),
+            nowSec,
+        });
+    }
+    selectIndex(ch, idx, nowSec = Math.floor(Date.now() / 1000)) {
+        if (!Number.isInteger(idx) || idx < 0 || idx >= this.entries.length) {
+            return;
+        }
+        const chosen = this.entries[idx];
+        if (!chosen)
+            return;
+        const isNowEntry = this.nowProgram !== null &&
+            programKey(chosen) === programKey(this.nowProgram);
+        this.selectedKey = isNowEntry ? null : programKey(chosen);
+        renderProgramDetailInto({
+            elTitle: this.deps.elTitle,
+            elBody: this.deps.elBody,
+            channel: ch,
+            program: chosen,
+            timezone: this.deps.getTimezone(),
+            nowSec,
+        });
+        resetScrollTop(this.deps.elTitle.parentElement);
+        if (!this.syncListSelectionInPlace(idx)) {
+            this.deps.elList.innerHTML = renderPlayerGuideListHtml({
+                entries: this.entries,
+                nowProgram: this.nowProgram,
+                selectedIndex: idx,
+                timezone: this.deps.getTimezone(),
+                nowSec,
+            });
+        }
+    }
+    renderState(ch, programs, nowSec = Math.floor(Date.now() / 1000)) {
+        const nowProg = programs.find((p) => isProgramLive(p, nowSec)) || ch.now_playing || null;
+        this.nowProgram = nowProg;
+        this.entries = buildPlayerGuideEntries(programs, nowProg, nowSec);
+        const selectedIdx = resolveSelectedProgramIndex(this.entries, this.selectedKey, nowProg);
+        if (selectedIdx === -1) {
+            this.selectedKey = null;
+        }
+        const selectedProg = selectedIdx >= 0 ? (this.entries[selectedIdx] ?? null) : nowProg;
+        renderProgramDetailInto({
+            elTitle: this.deps.elTitle,
+            elBody: this.deps.elBody,
+            channel: ch,
+            program: selectedProg,
+            timezone: this.deps.getTimezone(),
+            nowSec,
+        });
+        this.deps.elList.innerHTML = renderPlayerGuideListHtml({
+            entries: this.entries,
+            nowProgram: nowProg,
+            selectedIndex: selectedIdx,
+            timezone: this.deps.getTimezone(),
+            nowSec,
+        });
+    }
+    syncListSelectionInPlace(selectedIdx) {
+        if (typeof this.deps.elList.querySelectorAll !== "function") {
+            return false;
+        }
+        const items = Array.from(this.deps.elList.querySelectorAll("[data-guide-idx]"));
+        if (items.length === 0) {
+            return false;
+        }
+        for (const item of items) {
+            const isSelected = Number(item.dataset["guideIdx"]) === selectedIdx;
+            item.classList.toggle("is-selected", isSelected);
+            item.setAttribute("aria-pressed", isSelected ? "true" : "false");
+        }
+        return true;
+    }
+}
 export const getBufferedRunwaySec = (video) => {
     const buffered = video.buffered;
     if (!buffered || buffered.length === 0)
@@ -26,7 +174,7 @@ export const getBufferedRunwaySec = (video) => {
     return 0;
 };
 export const createPlayerController = (deps) => {
-    const { pageClientId, state, elOverlay, elBackdrop, elPlayerStage, elVideo, elUnmuteBtn, elClickPlayBox, elClickPlayBtn, elSpinner, elStatusText, elErrorBox, elErrorText, elPlayerLogoWrap, elPlayerChno, elPlayerName, elPlayerQuality, elPlayerLivePill, elPlayerCategory, elPlayerNowTitle, elPlayerNowTime, elPlayerProgressWrap, elPlayerProgressBar, elPlayerNowDesc, elPlayerUpcomingList, elSettingsOverlay, requireEl, syncUrlFromState, syncModeButtons, withLineupQuery = (basePath) => basePath, } = deps;
+    const { pageClientId, state, elOverlay, elBackdrop, elPlayerStage, elVideo, elUnmuteBtn, elClickPlayBox, elClickPlayBtn, elSpinner, elStatusText, elErrorBox, elErrorText, elPlayerLogoWrap, elPlayerChno, elPlayerName, elPlayerQuality, elPlayerLivePill, elPlayerCategory, elPlayerNowTitle, elPlayerProgramBody, elPlayerUpcomingList, elSettingsOverlay, requireEl, syncUrlFromState, syncModeButtons, withLineupQuery = (basePath) => basePath, } = deps;
     let mpegtsPlayer = null;
     let hlsPlayer = null;
     let autoMuted = false;
@@ -37,6 +185,14 @@ export const createPlayerController = (deps) => {
     let preRollPollTimer = null;
     let preRollTimeoutTimer = null;
     let activePreRollCheck = null;
+    const guidePanel = new PlayerGuidePanel({
+        elTitle: elPlayerNowTitle,
+        elBody: elPlayerProgramBody,
+        elList: elPlayerUpcomingList,
+        getTimezone: () => state.timezone,
+        getActiveChannel: () => state.activeChannel,
+        withLineupQuery,
+    });
     const clearPreRollTimers = () => {
         if (preRollPollTimer !== null) {
             globalThis.clearInterval(preRollPollTimer);
@@ -147,68 +303,14 @@ export const createPlayerController = (deps) => {
             }
         }
     };
-    const populateOverlayEpg = async (ch) => {
-        const renderProgramPanel = (programs) => {
-            const nowSec = Math.floor(Date.now() / 1000);
-            const tz = state.timezone;
-            const nowProg = programs.find((p) => p.start_timestamp <= nowSec && nowSec < p.stop_timestamp) || ch.now_playing;
-            const upcoming = programs
-                .filter((p) => p.start_timestamp > nowSec)
-                .slice(0, 6);
-            if (nowProg) {
-                elPlayerNowTitle.textContent = nowProg.title;
-                elPlayerNowTime.textContent = `${formatTime(nowProg.start_timestamp, tz)} – ${formatTime(nowProg.stop_timestamp, tz)}`;
-                const pct = ((nowSec - nowProg.start_timestamp) /
-                    Math.max(1, nowProg.stop_timestamp - nowProg.start_timestamp)) *
-                    100;
-                elPlayerProgressWrap.hidden = false;
-                elPlayerProgressBar.style.width = `${Math.min(100, Math.max(0, pct)).toFixed(1)}%`;
-                elPlayerNowDesc.textContent =
-                    nowProg.description || "Live broadcast in progress.";
-            }
-            else {
-                elPlayerNowTitle.textContent = ch.name;
-                elPlayerNowTime.textContent = "Live Broadcast";
-                elPlayerProgressWrap.hidden = true;
-                elPlayerNowDesc.textContent =
-                    "No program description listed for this time slot.";
-            }
-            if (upcoming.length > 0) {
-                elPlayerUpcomingList.innerHTML = upcoming
-                    .map((p) => `
-            <div class="upcoming-item">
-              <span class="upcoming-time">${formatTime(p.start_timestamp, tz)}–${formatTime(p.stop_timestamp, tz)}</span>
-              <span class="upcoming-title" title="${escapeHtml(p.title)}">${escapeHtml(p.title)}</span>
-            </div>`)
-                    .join("");
-            }
-            else {
-                elPlayerUpcomingList.innerHTML = `<div class="epg-empty">No upcoming listings available.</div>`;
-            }
-        };
-        renderProgramPanel(ch.schedule || []);
-        try {
-            const channelKey = ch.channel_id || String(ch.chno);
-            const resp = await fetch(withLineupQuery(`/api/epg/${encodeURIComponent(channelKey)}`));
-            if (resp.ok) {
-                const data = (await resp.json());
-                const activeKey = state.activeChannel
-                    ? state.activeChannel.channel_id || String(state.activeChannel.chno)
-                    : "";
-                if (state.activeChannel &&
-                    activeKey === channelKey &&
-                    Array.isArray(data.programs)) {
-                    renderProgramPanel(data.programs);
-                }
-            }
-        }
-        catch {
-            // Keep locally cached schedule if EPG detail fetch fails.
-        }
-    };
     const refreshActiveOverlayEpg = () => {
         if (!elOverlay.hidden && state.activeChannel) {
-            void populateOverlayEpg(state.activeChannel);
+            void guidePanel.loadForChannel(state.activeChannel);
+        }
+    };
+    const tickOverlayEpg = (nowSec = Math.floor(Date.now() / 1000)) => {
+        if (!elOverlay.hidden && state.activeChannel) {
+            guidePanel.tick(state.activeChannel, nowSec);
         }
     };
     const attemptPlayback = async (playFn) => {
@@ -432,6 +534,7 @@ export const createPlayerController = (deps) => {
             lastFocusedBeforePlayer = document.activeElement;
         }
         state.activeChannel = ch;
+        guidePanel.reset();
         elPlayerLogoWrap.innerHTML = renderLogoHtml(ch);
         elPlayerChno.textContent = formatChannelNumber(ch);
         elPlayerName.textContent = ch.name;
@@ -452,7 +555,7 @@ export const createPlayerController = (deps) => {
         if (updateUrl) {
             syncUrlFromState({ replace: replaceUrl });
         }
-        void populateOverlayEpg(ch);
+        void guidePanel.loadForChannel(ch);
         startPlayback(ch, { preferMuted: fromDeepLink });
     };
     const closeOverlay = async ({ updateUrl = true, replaceUrl = false, } = {}) => {
@@ -460,6 +563,7 @@ export const createPlayerController = (deps) => {
             await exitActiveFullscreen();
         }
         state.activeChannel = null;
+        guidePanel.reset();
         elOverlay.hidden = true;
         if (!elSettingsOverlay || elSettingsOverlay.hidden) {
             document.body.style.overflow = "";
@@ -589,6 +693,7 @@ export const createPlayerController = (deps) => {
         openChannelOverlay,
         closeOverlay,
         refreshActiveOverlayEpg,
+        tickOverlayEpg,
         toggleFullscreen,
         stepChannel,
         destroyActivePlayers,
