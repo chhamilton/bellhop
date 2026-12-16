@@ -449,8 +449,9 @@ export const matchesSecondaryFilters = (
   }
   if (searchQuery) {
     const nowTitle = ch.now_playing ? ch.now_playing.title.toLowerCase() : "";
+    const nowSub = (ch.now_playing?.sub_title || "").toLowerCase();
     const chLabel = formatChannelNumber(ch).toLowerCase();
-    const hay = `${chLabel} ${ch.chno} ${ch.sd_chno ?? ""} ${ch.name.toLowerCase()} ${(ch.callsign || "").toLowerCase()} ${ch.category_name.toLowerCase()} ${nowTitle}`;
+    const hay = `${chLabel} ${ch.chno} ${ch.sd_chno ?? ""} ${ch.name.toLowerCase()} ${(ch.callsign || "").toLowerCase()} ${ch.category_name.toLowerCase()} ${nowTitle} ${nowSub}`;
     if (!hay.includes(searchQuery)) return false;
   }
   return true;

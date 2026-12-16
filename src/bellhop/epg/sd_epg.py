@@ -786,8 +786,6 @@ class SchedulesDirectEpgClient:
           continue
         seq += 1
         title = str(p_meta["title"])
-        if air.get("live") and "live" not in title.lower():
-          title = f"Live: {title}"
         raw_items.append(
           ProgramItem(
             id=f"sd-{seq}",

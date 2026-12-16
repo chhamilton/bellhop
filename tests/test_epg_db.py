@@ -18,7 +18,11 @@ from bellhop.epg.db import (
   SdLineupRecord,
   SdStationRow,
 )
-from bellhop.epg.models import ProgramItem
+from bellhop.epg.models import (
+  ProgramItem,
+  extract_sports_matchup,
+  format_display_title,
+)
 from bellhop.epg.xmltv import parse_xmltv_for_channels
 
 
@@ -776,4 +780,301 @@ def test_xmltv_export_scopes_sql_to_snapshot_and_strips_c0_controls(
   assert len(progs) == 1
   assert progs[0].findtext("title") == "Clean Title"
   assert progs[0].findtext("desc") == "Desc body"
+  db.close()
+
+
+def test_format_display_title_and_extract_sports_matchup() -> None:
+  """Verify sports matchup promotion, clause cleanup, and non-sport guards."""
+  # EN/FR/ES sports games promote matchup cleanly after colon
+  assert (
+    format_display_title(
+      "Hockey LNH",
+      "Oilers d'Edmonton c. Canadiens de Montréal",
+      category="Hockey",
+    )
+    == "Hockey LNH: Oilers d'Edmonton c. Canadiens de Montréal"
+  )
+  assert (
+    format_display_title(
+      "NHL Hockey",
+      "Toronto Maple Leafs at Minnesota Wild",
+      category="Hockey",
+    )
+    == "NHL Hockey: Toronto Maple Leafs at Minnesota Wild"
+  )
+  assert (
+    format_display_title(
+      "Fútbol Americano NFL",
+      "Pittsburgh Steelers vs. Jacksonville Jaguars",
+      category="Football",
+    )
+    == "Fútbol Americano NFL: Pittsburgh Steelers vs. Jacksonville Jaguars"
+  )
+  assert (
+    format_display_title(
+      "Soccer",
+      "Lyon contre Marseille",
+      category="Soccer",
+    )
+    == "Soccer: Lyon contre Marseille"
+  )
+  assert (
+    format_display_title(
+      "Fútbol Copa",
+      "América contra Chivas",
+      category="Soccer",
+    )
+    == "Fútbol Copa: América contra Chivas"
+  )
+
+  # Strip verbose feed/event/round clauses while keeping hyphenated team names.
+  assert (
+    format_display_title(
+      "NFL Football",
+      "Monday Night Football with Peyton and Eli: Pittsburgh Steelers at Jacksonville Jaguars",
+      category="Football",
+    )
+    == "NFL Football: Pittsburgh Steelers at Jacksonville Jaguars"
+  )
+  assert (
+    format_display_title(
+      "NHL Hockey",
+      "Unobstructed Views: Tampa Bay Lightning at Pittsburgh Penguins",
+      category="Hockey",
+    )
+    == "NHL Hockey: Tampa Bay Lightning at Pittsburgh Penguins"
+  )
+  assert (
+    format_display_title(
+      "2026 Dallas Open Tennis",
+      "Final - Ben Shelton VS TaylorFritz",
+      category="Tennis",
+    )
+    == "2026 Dallas Open Tennis: Ben Shelton VS TaylorFritz"
+  )
+  assert (
+    format_display_title(
+      "Cricket Highlights",
+      "IL T20 2026: Knight Riders vs Capitals - 30th Match",
+      category="Cricket",
+    )
+    == "Cricket Highlights: Knight Riders vs Capitals"
+  )
+  assert (
+    format_display_title(
+      "Cricket Highlights",
+      "Afghanistan vs Bangladesh: Only Test, Day 5",
+      category="Cricket",
+    )
+    == "Cricket Highlights: Afghanistan vs Bangladesh"
+  )
+
+  # Episodic / classic replays strip SxxExx + year/event clause prefix
+  assert (
+    format_display_title(
+      "Raptors Game in an Hour",
+      "S2026E79 · 2026: Toronto Raptors at Charlotte Hornets",
+      category="Classic sport event, Basketball",
+      episode_num="S2026E79",
+    )
+    == "Raptors Game in an Hour: Toronto Raptors at Charlotte Hornets"
+  )
+  assert (
+    format_display_title(
+      "90 in 30",
+      "S2026E543 · Ligue 1 2026-27: Paris Saint-Germain vs. Paris FC",
+      category="Classic sport event, Soccer",
+      episode_num="S2026E543",
+    )
+    == "90 in 30: Paris Saint-Germain vs. Paris FC"
+  )
+  assert (
+    format_display_title(
+      "Dodgers Rewind",
+      "S2026E11 · 2026: Dodgers @ Blue Jays",
+      category="Baseball, Classic sport event",
+      episode_num="S2026E11",
+    )
+    == "Dodgers Rewind: Dodgers @ Blue Jays"
+  )
+  assert (
+    format_display_title(
+      "College Football",
+      "NCAA Division II Tournament: UNC-Pembroke at Ferris State",
+      category="Playoff sports, Football",
+    )
+    == "College Football: UNC-Pembroke at Ferris State"
+  )
+  assert (
+    format_display_title(
+      "Iowa Football Classic",
+      "S2026E05 · 2026; Nebraska at Iowa",
+      category="Classic sport event, Football",
+      episode_num="S2026E05",
+    )
+    == "Iowa Football Classic: Nebraska at Iowa"
+  )
+
+  # Placeholder guards: skip when BOTH sides are unknown, allow one-sided TBD
+  assert (
+    extract_sports_matchup(
+      "IL T20 2026: TBC vs TBC - Qualifier 1",
+      category="Cricket",
+    )
+    == ""
+  )
+  assert extract_sports_matchup("TBD at TBD", category="Football") == ""
+  assert (
+    format_display_title(
+      "NFL Playoff",
+      "Kansas City Chiefs vs. TBD",
+      category="Football",
+    )
+    == "NFL Playoff: Kansas City Chiefs vs. TBD"
+  )
+
+  # Already-in-title idempotency and non-sports / excluded co-genre guards
+  assert (
+    format_display_title(
+      "BKFC Fight Night - Pague vs. Richman",
+      "Pague vs. Richman",
+      category="Boxing",
+    )
+    == "BKFC Fight Night - Pague vs. Richman"
+  )
+  assert (
+    format_display_title(
+      "Midsomer Murders",
+      "S11E01 · Shot at Dawn",
+      category="Crime drama, Mystery",
+      episode_num="S11E01",
+    )
+    == "Midsomer Murders"
+  )
+  assert (
+    format_display_title(
+      "Divorce Court",
+      "S28E65 · Smith vs. Jones",
+      category="Reality, Law",
+      episode_num="S28E65",
+    )
+    == "Divorce Court"
+  )
+  assert (
+    format_display_title(
+      "This is Paris",
+      "Ligue 1 2026-27: Toulouse vs. Paris Saint-Germain",
+      category="Sports talk, Soccer, Documentary",
+    )
+    == "This is Paris"
+  )
+  assert (
+    format_display_title(
+      "PGA Tour Golf",
+      "Grant Thornton Invitational, Final Round",
+      category="Golf",
+    )
+    == "PGA Tour Golf"
+  )
+
+
+def test_epg_db_promotes_sports_matchup_titles_at_read_and_export(
+  tmp_path: Path,
+) -> None:
+  """Verify SQLite keeps raw title while read/Xtream/XMLTV promote matchups."""
+  db_path = tmp_path / "epg.sqlite3"
+  db = EpgDatabase(db_path)
+  now_ts = 1_800_000_000
+  snap = _StubSnapshot(
+    channels=(
+      _StubChannel(
+        chno=1108,
+        name="RDS",
+        callsign="RDS",
+        epg_channel_id="RDS.ca",
+        gracenote_station_id="92000108",
+      ),
+    )
+  )
+  cid = "92000108"
+  db.replace_guide_schedules(
+    snap=snap,
+    programs_by_channel_id={
+      cid: [
+        ProgramItem(
+          id="sp-1",
+          channel_id="RDS.ca",
+          title="Hockey LNH",
+          sub_title="S2026E12 · LNH: Oilers d'Edmonton c. Canadiens de Montréal",
+          description="Match en direct du Centre Bell.",
+          category="Hockey",
+          episode_num="S2026E12",
+          start_timestamp=now_ts - 300,
+          stop_timestamp=now_ts + 3300,
+          is_live_airing=True,
+        ),
+        ProgramItem(
+          id="talk-1",
+          channel_id="RDS.ca",
+          title="Chivas en Fox",
+          sub_title="Guadalajara vs. Cruz Azul",
+          description="Talk show preview.",
+          category="Soccer, Talk",
+          start_timestamp=now_ts + 3300,
+          stop_timestamp=now_ts + 5400,
+        ),
+      ]
+    },
+    fetched_at=float(now_ts),
+  )
+
+  # Raw SQLite row retains unmutated title and sub_title
+  with sqlite3.connect(db_path) as raw_conn:
+    raw_titles = [
+      row[0]
+      for row in raw_conn.execute(
+        "SELECT title FROM guide_airings ORDER BY start_ts ASC"
+      )
+    ]
+  assert raw_titles == ["Hockey LNH", "Chivas en Fox"]
+
+  # Single-channel schedule query & window query both return display title
+  sched = db.query_channel_schedule(cid, "RDS.ca", min_stop_ts=now_ts - 600)
+  expected_hockey = "Hockey LNH: Oilers d'Edmonton c. Canadiens de Montréal"
+  assert sched[0].title == expected_hockey
+  assert sched[0].is_live_airing is True
+  assert (
+    sched[0].sub_title
+    == "S2026E12 · LNH: Oilers d'Edmonton c. Canadiens de Montréal"
+  )
+  assert sched[1].title == "Chivas en Fox"
+
+  win = db.query_channels_window(
+    [cid], min_stop_ts=now_ts - 600, max_start_ts=now_ts + 7200
+  )
+  assert win[cid][0].title == expected_hockey
+  assert win[cid][1].title == "Chivas en Fox"
+
+  # Xtream short EPG encodes display title cleanly
+  import base64
+
+  xtream = db.query_xtream_epg_listings(
+    channel_id=cid, epg_channel_id="RDS.ca", now_ts=now_ts
+  )
+  assert base64.b64decode(xtream[0]["title"]).decode("utf-8") == expected_hockey
+  assert base64.b64decode(xtream[1]["title"]).decode("utf-8") == "Chivas en Fox"
+
+  # XMLTV output emits display <title>, stripped <sub-title>, and <live/>
+  xml_str = b"".join(db.iter_xmltv_chunks(snap)).decode("utf-8")
+  root = ElementTree.fromstring(xml_str)
+  progs = root.findall("programme")
+  assert len(progs) == 2
+  assert progs[0].findtext("title") == expected_hockey
+  assert (
+    progs[0].findtext("sub-title")
+    == "LNH: Oilers d'Edmonton c. Canadiens de Montréal"
+  )
+  assert progs[0].find("live") is not None
+  assert progs[1].findtext("title") == "Chivas en Fox"
+  assert progs[1].findtext("sub-title") == "Guadalajara vs. Cruz Azul"
   db.close()

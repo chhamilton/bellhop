@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -517,9 +518,15 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
       cid_by_chno[1285], "sd.9200009999"
     )
     assert wptz_progs[0].title == "NBC 5 News at Noon"
-    assert king_progs[0].title == "Live: Seahawks Pre-Game"
+    assert king_progs[0].title == "Seahawks Pre-Game: 49ers vs. Seahawks"
     assert king_progs[0].sub_title == "49ers vs. Seahawks"
     assert king_progs[0].is_live_airing is True
+    with sqlite3.connect(refresher.db.db_path) as raw_conn:
+      raw_king = raw_conn.execute(
+        "SELECT title FROM guide_airings WHERE channel_id = ? LIMIT 1",
+        (cid_by_chno[1285],),
+      ).fetchone()
+    assert raw_king is not None and raw_king[0] == "Seahawks Pre-Game"
 
     # 4. `2621 Intl Specialty` (absent from SD) is seamlessly backfilled from
     #    upstream XMLTV!
@@ -618,7 +625,11 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
         async with client.get(f"{base_url}/api/epg/1285") as r1285:
           assert r1285.status == 200
           j1285 = await r1285.json()
-          assert j1285["programs"][0]["title"] == "Live: Seahawks Pre-Game"
+          assert (
+            j1285["programs"][0]["title"]
+            == "Seahawks Pre-Game: 49ers vs. Seahawks"
+          )
+          assert j1285["programs"][0]["is_live_airing"] is True
 
         async with client.get(
           f"{base_url}/player_api.php",
@@ -666,7 +677,8 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
           assert "Et si c'était toi?" in xml_body
           assert "Dune: Part Two" in xml_body
           assert "NBC 5 News at Noon" in xml_body
-          assert "Live: Seahawks Pre-Game" in xml_body
+          assert "Seahawks Pre-Game: 49ers vs. Seahawks" in xml_body
+          assert "Live: Seahawks Pre-Game" not in xml_body
           assert "Global World Cinema" in xml_body
           assert "Inferior XMLTV Scraper HBO Listing" not in xml_body
           assert '<channel id="sd.9200002511">' in xml_body

@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import heapq
 import json
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -19,6 +20,217 @@ from bellhop.epg.constants import MAX_XMLTV_DECOMPRESSED_BYTES
 
 _BUMPER_OVERLAP_SEC = 300
 DEFAULT_LINEUP_KEY = "default"
+
+_SPORT_GENRES: frozenset[str] = frozenset(
+  {
+    "action sports",
+    "archery",
+    "arm wrestling",
+    "auto racing",
+    "badminton",
+    "baseball",
+    "basketball",
+    "beach volleyball",
+    "billiards",
+    "bowling",
+    "boxing",
+    "classic sport event",
+    "cricket",
+    "curling",
+    "cycling",
+    "darts",
+    "diving",
+    "equestrian",
+    "field hockey",
+    "figure skating",
+    "football",
+    "footvolley",
+    "freestyle skiing",
+    "golf",
+    "gymnastics",
+    "handball",
+    "hockey",
+    "horse racing",
+    "lacrosse",
+    "martial arts",
+    "mixed martial arts",
+    "motorcycle racing",
+    "motorsports",
+    "mountain biking",
+    "multi-sport event",
+    "olympics",
+    "pelota vasca",
+    "pickleball",
+    "playoff sports",
+    "polo",
+    "pro wrestling",
+    "racquet",
+    "rodeo",
+    "rugby",
+    "sailing",
+    "shooting",
+    "skateboarding",
+    "skiing",
+    "snooker",
+    "snowboarding",
+    "soccer",
+    "softball",
+    "sports",
+    "sports event",
+    "sumo wrestling",
+    "surfing",
+    "swimming",
+    "table tennis",
+    "tennis",
+    "track/field",
+    "triathlon",
+    "volleyball",
+    "water polo",
+    "water skiing",
+    "watersports",
+    "weightlifting",
+    "wrestling",
+  }
+)
+
+_NON_MATCHUP_GENRES: frozenset[str] = frozenset(
+  {
+    "sports talk",
+    "sports non-event",
+    "documentary",
+    "biography",
+    "drama",
+    "comedy",
+    "comedy drama",
+    "movie",
+    "reality",
+    "competition reality",
+    "game show",
+    "interview",
+    "talk",
+    "news",
+    "newsmagazine",
+    "sitcom",
+    "animated",
+    "children",
+    "how-to",
+    "travel",
+    "history",
+    "american history",
+  }
+)
+
+_MATCHUP_SEP_RE = re.compile(
+  r"\s+(?:vs\.?|v\.|at|@|c\.|contre|contra)\s+",
+  re.IGNORECASE,
+)
+_EPISODE_PREFIX_RE = re.compile(
+  r"^S\d+E\d+\s*[·•:\-–—]\s*",
+  re.IGNORECASE,
+)
+_EPISODE_SEP_RE = re.compile(r"^\s*[·•:\-–—]\s*")
+_CLAUSE_SPLIT_RE = re.compile(r"\s*[:;]\s*|\s+[-–—]{1,2}\s+")
+_PLACEHOLDER_SIDES: frozenset[str] = frozenset(
+  {
+    "tbd",
+    "tbc",
+    "tba",
+    "to be announced",
+    "to be determined",
+    "teams tba",
+    "teams tbd",
+  }
+)
+
+
+def _strip_episode_prefix(sub_title: str, episode_num: str = "") -> str:
+  cleaned = sub_title.strip()
+  ep = episode_num.strip()
+  if ep:
+    if cleaned.casefold() == ep.casefold():
+      return ""
+    if cleaned.casefold().startswith(ep.casefold()):
+      rem = cleaned[len(ep) :]
+      sep_match = _EPISODE_SEP_RE.match(rem)
+      if sep_match is not None:
+        return rem[sep_match.end() :].strip()
+  return _EPISODE_PREFIX_RE.sub("", cleaned).strip()
+
+
+def _is_placeholder_matchup(clause: str) -> bool:
+  parts = _MATCHUP_SEP_RE.split(clause, maxsplit=1)
+  if len(parts) != 2:
+    return False
+  left = parts[0].strip(" .").casefold()
+  right = parts[1].strip(" .").casefold()
+  return left in _PLACEHOLDER_SIDES and right in _PLACEHOLDER_SIDES
+
+
+def extract_sports_matchup(
+  sub_title: str,
+  *,
+  category: str = "",
+  episode_num: str = "",
+) -> str:
+  """Extract a concise team/opponent matchup from a sports subtitle.
+
+  Args:
+    sub_title: Raw program subtitle string.
+    category: Comma-delimited program genres.
+    episode_num: Optional formatted season/episode code (`SxxExx`).
+
+  Returns:
+    The extracted matchup clause, or `""` when the entry is not a sports
+    matchup or contains only placeholder opponents on both sides.
+  """
+  genres = {g.strip().casefold() for g in category.split(",") if g.strip()}
+  if not (genres & _SPORT_GENRES) or (genres & _NON_MATCHUP_GENRES):
+    return ""
+
+  cleaned = _strip_episode_prefix(sub_title, episode_num)
+  if not cleaned or _MATCHUP_SEP_RE.search(cleaned) is None:
+    return ""
+
+  clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(cleaned) if c.strip()]
+  matchup = next(
+    (c for c in reversed(clauses) if _MATCHUP_SEP_RE.search(c) is not None),
+    cleaned,
+  )
+  if _is_placeholder_matchup(matchup):
+    return ""
+  return matchup
+
+
+def format_display_title(
+  title: str,
+  sub_title: str = "",
+  *,
+  category: str = "",
+  episode_num: str = "",
+) -> str:
+  """Promote extracted sports matchup opponents onto `title` at export time.
+
+  Args:
+    title: Raw program title stored in the EPG database.
+    sub_title: Raw program subtitle.
+    category: Comma-delimited program genres.
+    episode_num: Optional formatted season/episode code (`SxxExx`).
+
+  Returns:
+    Display title (`"{title}: {matchup}"` for sports matchups), or stripped
+    `title` unchanged.
+  """
+  base = title.strip()
+  if not base:
+    return ""
+  matchup = extract_sports_matchup(
+    sub_title,
+    category=category,
+    episode_num=episode_num,
+  )
+  if not matchup or matchup.casefold() in base.casefold():
+    return base
+  return f"{base}: {matchup}"
 
 
 def parse_xmltv_ts(raw: str) -> int:
@@ -163,7 +375,7 @@ def _program_quality_key(
   item: ProgramItem, seq_idx: int
 ) -> tuple[int, int, int, int]:
   return (
-    1 if "live" in item.title.lower() else 0,
+    1 if (item.is_live_airing or "live" in item.title.lower()) else 0,
     len(item.description),
     len(item.sub_title),
     seq_idx,

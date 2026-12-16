@@ -1559,7 +1559,9 @@ pipeline:
         assert summary.matched_channels >= 1
         assert summary.fetched_programs == 2
         assert any(
-          p.title == "Live: Téléjournal" and p.sub_title == "S03E04 · soir"
+          p.title == "Téléjournal"
+          and p.is_live_airing is True
+          and p.sub_title == "S03E04 · soir"
           for progs in summary.programs_by_channel_id.values()
           for p in progs
         )

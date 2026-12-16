@@ -48,6 +48,7 @@ from bellhop.epg.models import (
   GuideSnapshotProto,
   ProgramItem,
   channel_storage_id,
+  format_display_title,
   reconcile_non_overlapping_schedule,
 )
 
@@ -216,6 +217,38 @@ def _xml_text(value: str, *, escape_quotes: bool = False) -> str:
     xml_escape(cleaned, {'"': "&quot;"})
     if escape_quotes
     else xml_escape(cleaned)
+  )
+
+
+def _row_to_program_item(
+  row: tuple[Any, ...],
+  *,
+  channel_id: str,
+  col_offset: int = 0,
+) -> ProgramItem:
+  raw_title = str(row[col_offset + 1])
+  raw_sub = str(row[col_offset + 2])
+  raw_cat = str(row[col_offset + 4])
+  raw_ep = str(row[col_offset + 7])
+  return ProgramItem(
+    id=str(row[col_offset]),
+    channel_id=channel_id,
+    title=format_display_title(
+      raw_title,
+      raw_sub,
+      category=raw_cat,
+      episode_num=raw_ep,
+    ),
+    sub_title=raw_sub,
+    description=str(row[col_offset + 3]),
+    category=raw_cat,
+    start_timestamp=int(row[col_offset + 5]),
+    stop_timestamp=int(row[col_offset + 6]),
+    episode_num=raw_ep,
+    air_date=str(row[col_offset + 8]),
+    rating=str(row[col_offset + 9]),
+    is_new=bool(row[col_offset + 10]),
+    is_live_airing=bool(row[col_offset + 11]),
   )
 
 
@@ -750,24 +783,7 @@ class EpgDatabase:
     item_channel_id = (
       resolved_eid or matched_cid or (f"ch.{chno}" if chno > 0 else cleaned)
     )
-    return [
-      ProgramItem(
-        id=str(r[0]),
-        channel_id=item_channel_id,
-        title=str(r[1]),
-        sub_title=str(r[2]),
-        description=str(r[3]),
-        category=str(r[4]),
-        start_timestamp=int(r[5]),
-        stop_timestamp=int(r[6]),
-        episode_num=str(r[7]),
-        air_date=str(r[8]),
-        rating=str(r[9]),
-        is_new=bool(r[10]),
-        is_live_airing=bool(r[11]),
-      )
-      for r in rows
-    ]
+    return [_row_to_program_item(r, channel_id=item_channel_id) for r in rows]
 
   def query_channels_window(
     self,
@@ -806,23 +822,7 @@ class EpgDatabase:
           bucket = out.setdefault(cid, [])
           if len(bucket) >= per_channel_limit:
             continue
-          bucket.append(
-            ProgramItem(
-              id=str(r[1]),
-              channel_id=cid,
-              title=str(r[2]),
-              sub_title=str(r[3]),
-              description=str(r[4]),
-              category=str(r[5]),
-              start_timestamp=int(r[6]),
-              stop_timestamp=int(r[7]),
-              episode_num=str(r[8]),
-              air_date=str(r[9]),
-              rating=str(r[10]),
-              is_new=bool(r[11]),
-              is_live_airing=bool(r[12]),
-            )
-          )
+          bucket.append(_row_to_program_item(r, channel_id=cid, col_offset=1))
     return out
 
   def query_xtream_epg_listings(
@@ -967,15 +967,22 @@ class EpgDatabase:
             stop_ts = int(r[2])
             if start_ts <= 0 or stop_ts <= start_ts:
               continue
+            sub_raw = str(r[4] or "")
+            raw_cat = str(r[6] or "")
+            ep_num = str(r[7] or "").strip()
+            display_title = format_display_title(
+              str(r[3]),
+              sub_raw,
+              category=raw_cat,
+              episode_num=ep_num,
+            )
             for cid in target_cids:
               esc_cid = _xml_text(cid, escape_quotes=True)
               prog = (
                 f'  <programme start="{_format_xmltv_ts(start_ts)}" '
                 f'stop="{_format_xmltv_ts(stop_ts)}" channel="{esc_cid}">\n'
-                f"    <title>{_xml_text(str(r[3]))}</title>\n"
+                f"    <title>{_xml_text(display_title)}</title>\n"
               )
-              sub_raw = str(r[4] or "")
-              ep_num = str(r[7] or "").strip()
               if ep_num and sub_raw == ep_num:
                 sub_clean = ""
               elif ep_num and sub_raw.startswith(f"{ep_num} · "):
@@ -989,7 +996,6 @@ class EpgDatabase:
               air_date = str(r[8] or "").strip()
               if air_date:
                 prog += f"    <date>{_xml_text(air_date)}</date>\n"
-              raw_cat = str(r[6] or "")
               if raw_cat:
                 for cat_tok in [
                   c.strip() for c in raw_cat.split(",") if c.strip()

@@ -33,6 +33,7 @@ import {
   isValidTimezone,
   makeInitials,
   matchesCategory,
+  matchesSecondaryFilters,
   parseChannelParam,
   parseUrlState,
   programKey,
@@ -569,4 +570,23 @@ test("canonical program helpers evaluate live windows, progress, guide entries, 
   assert.equal(resolveSelectedProgramIndex(entries, "missing:key", liveProg), 0);
   assert.equal(resolveSelectedProgramIndex([entries[1]], "missing:key", liveProg), -1);
   assert.equal(resolveSelectedProgramIndex([entries[1]], null, null), -1);
+
+  const sportsCh = {
+    chno: 1108,
+    channel_number: "1108",
+    sd_chno: 108,
+    name: "RDS",
+    callsign: "RDS",
+    category_name: "Sports",
+    now_playing: {
+      title: "Hockey LNH",
+      sub_title: "Oilers d'Edmonton c. Canadiens de Montréal",
+      start_timestamp: nowSec - 300,
+      stop_timestamp: nowSec + 900,
+    },
+    up_next: null,
+    schedule: [],
+  };
+  assert.equal(matchesSecondaryFilters(sportsCh, false, "canadiens"), true);
+  assert.equal(matchesSecondaryFilters(sportsCh, false, "leafs"), false);
 });

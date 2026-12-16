@@ -920,6 +920,32 @@ def test_wcag_aa_contrast_landmarks_and_keyboard_a11y_contracts() -> None:
     ratio = _contrast(_var(light_block, tok), light_bg)
     assert ratio >= 4.5, f"Light {tok} contrast {ratio:.2f} < 4.5"
 
+  # 4. Mobile stacked player EPG layout prevents description overlap and wraps
+  #    long unbroken words cleanly.
+  desc_match = re.search(
+    r"^\.program-desc-full\s*\{([^}]*)\}", styles_css, flags=re.MULTILINE
+  )
+  assert desc_match is not None
+  assert "overflow-wrap: break-word;" in desc_match.group(1)
+
+  media_900_block = styles_css.split("@media (max-width: 900px)", 1)[1].split(
+    "@media (max-width: 768px)", 1
+  )[0]
+  epg_panel_match = re.search(
+    r"\.player-epg-panel\s*\{([^}]*)\}", media_900_block
+  )
+  assert epg_panel_match is not None
+  assert "display: flex;" in epg_panel_match.group(1)
+  assert "flex-direction: column;" in epg_panel_match.group(1)
+
+  cols_match = re.search(
+    r"\.player-now-col,\s*\.player-upcoming-col\s*\{([^}]*)\}",
+    media_900_block,
+  )
+  assert cols_match is not None
+  assert "flex: 0 0 auto;" in cols_match.group(1)
+  assert "min-height: auto;" in cols_match.group(1)
+
 
 @pytest.mark.asyncio
 async def test_hot_reload_bumps_lineup_updated_at_and_refetches_epg_on_lineup_change(
@@ -1317,6 +1343,30 @@ def test_epg_priority_fallback_and_weighted_interval_deoverlapping(
     a.start_timestamp < a.stop_timestamp <= b.start_timestamp
     for a, b in zip(clean, clean[1:], strict=False)
   )
+
+  # Identical timestamps & metadata prefer `is_live_airing=True` without prefix.
+  live_winner = reconcile_non_overlapping_schedule(
+    [
+      ProgramItem(
+        id="tape-1",
+        channel_id="RDS.ca",
+        title="NHL Hockey",
+        start_timestamp=base,
+        stop_timestamp=base + 3600,
+        is_live_airing=False,
+      ),
+      ProgramItem(
+        id="live-1",
+        channel_id="RDS.ca",
+        title="NHL Hockey",
+        start_timestamp=base,
+        stop_timestamp=base + 3600,
+        is_live_airing=True,
+      ),
+    ]
+  )
+  assert len(live_winner) == 1
+  assert live_winner[0].id == "live-1"
 
 
 @pytest.mark.asyncio
