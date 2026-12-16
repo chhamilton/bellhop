@@ -47,7 +47,7 @@ from bellhop.pipeline.semantic_grouping import assign_semantic_groups
 from bellhop.xtream.client import XtreamStream
 
 PROJECTION_ALGO_VERSION = 2
-JOIN_ALGO_VERSION = 2
+JOIN_ALGO_VERSION = 3
 
 _HD_TITLE_TOKEN_RE = re.compile(
   r"\b(?:HD|FHD|4K|UHD|DT|SD|Channel|Network|Television|TV|Feed|Satellite)\b",
@@ -488,17 +488,17 @@ def is_4k_candidate_compatible(
   return title_tier == "4k"
 
 
-def score_quality_and_tech(
-  tech_tags: Sequence[str],
-  stream_name: str,
+def score_probe_and_tech_modifiers(
+  *,
+  title_tier: str,
+  probed_tier: str | None,
   probe: ProbeResult | None,
-  val_status: str,
-) -> tuple[str, float, list[str]]:
-  """Compute `(effective_tier, score_delta, reasons)` from probe or tags."""
-  title_tier = extract_quality_tier(tech_tags, stream_name)
-  probed_tier = probe.probed_quality_tier if probe is not None else None
-  eff_tier = probed_tier if probed_tier is not None else title_tier
-
+  has_raw: bool,
+  has_title_60fps: bool,
+  is_validated: bool,
+  is_backup: bool = False,
+) -> tuple[float, list[str]]:
+  """Compute `(score_delta, reasons)` for quality tier, tech tags, & probe."""
   score_delta = 0.0
   reasons: list[str] = []
 
@@ -514,12 +514,12 @@ def score_quality_and_tech(
       score_delta += PROBED_QUALITY_BONUS[probed_tier]
       reasons.append(f"quality:probed_{probed_tier}")
   else:
-    score_delta += UNPROBED_QUALITY_BONUS.get(title_tier, 5.0)
+    score_delta += UNPROBED_QUALITY_BONUS.get(
+      title_tier, UNPROBED_QUALITY_BONUS["unknown"]
+    )
     reasons.append(f"quality:{title_tier}")
 
-  norm_tags = [unicodedata.normalize("NFKC", t).upper() for t in tech_tags]
-  norm_name_u = unicodedata.normalize("NFKC", stream_name).upper()
-  if any("RAW" in t for t in norm_tags) or "RAW" in norm_name_u:
+  if has_raw:
     if probed_tier == "sd":
       pass
     elif probed_tier is not None:
@@ -533,26 +533,58 @@ def score_quality_and_tech(
     if probe.fps >= PROBED_HFR_FPS_THRESHOLD:
       score_delta += PROBED_HFR_BONUS
       reasons.append("probed:hfr")
-  elif any("60FPS" in t for t in norm_tags) or "60FPS" in norm_name_u:
+  elif has_title_60fps:
     score_delta += TITLE_60FPS_BONUS
     reasons.append("tech:60fps")
 
-  if is_backup_stream(tech_tags, stream_name):
+  if is_backup:
     score_delta -= BACKUP_STREAM_PENALTY
     reasons.append("tech:backup")
 
-  if val_status == "valid":
+  if is_validated:
     score_delta += VALIDATED_HEALTHY_BONUS
     reasons.append("validated_healthy")
 
+  return score_delta, reasons
+
+
+def score_quality_and_tech(
+  tech_tags: Sequence[str],
+  stream_name: str,
+  probe: ProbeResult | None,
+  val_status: str,
+) -> tuple[str, float, list[str]]:
+  """Compute `(effective_tier, score_delta, reasons)` from probe or tags."""
+  title_tier = extract_quality_tier(tech_tags, stream_name)
+  probed_tier = probe.probed_quality_tier if probe is not None else None
+  eff_tier = probed_tier if probed_tier is not None else title_tier
+
+  norm_tags = [unicodedata.normalize("NFKC", t).upper() for t in tech_tags]
+  norm_name_u = unicodedata.normalize("NFKC", stream_name).upper()
+  has_raw = any("RAW" in t for t in norm_tags) or "RAW" in norm_name_u
+  has_title_60fps = (
+    any("60FPS" in t for t in norm_tags) or "60FPS" in norm_name_u
+  )
+
+  score_delta, reasons = score_probe_and_tech_modifiers(
+    title_tier=title_tier,
+    probed_tier=probed_tier,
+    probe=probe,
+    has_raw=has_raw,
+    has_title_60fps=has_title_60fps,
+    is_validated=val_status == "valid",
+    is_backup=is_backup_stream(tech_tags, stream_name),
+  )
   return eff_tier, score_delta, reasons
 
 
 def _side_b_match_precision(sb: SideBCacheEntry) -> tuple[float, int, str]:
   """Return `(score_bonus, sort_rank, reason)` for Side B match precision."""
   step = sb.step or ""
+  if sb.band == "Override" and sb.is_fallback:
+    return (0.0, 5, "match:override_fallback")
   if sb.band == "Override":
-    return (3.0, 0, "match:override")
+    return (2.0, 1, "match:override")
   if sb.band == "Band1" and "primary" in step and "replaced" not in step:
     return (2.0, 1, "match:primary")
   if sb.band == "Band2" and "replaced" not in step:
@@ -598,7 +630,7 @@ def join_two_sided_candidates(
     cid_invalid = invalid_by_cid.get(ch.channel_id, set())
     sa = side_a.entries.get(ch.gracenote_station_id or ch.channel_id)
     ranked: list[
-      tuple[tuple[bool, bool, float, int, bool, int], MatchCandidate]
+      tuple[tuple[bool, bool, bool, float, int, int], MatchCandidate]
     ] = []
     seen_sids: set[int] = set()
 
@@ -640,11 +672,6 @@ def join_two_sided_candidates(
         score += qt_score
         reasons.extend(qt_reasons)
 
-        has_epg = bool(stream.epg_channel_id.strip())
-        if has_epg:
-          score += 4.0
-          reasons.append("native_epg")
-
         precision_bonus, precision_rank, precision_reason = (
           _side_b_match_precision(sb)
         )
@@ -656,16 +683,16 @@ def join_two_sided_candidates(
           score=round(score, 2),
           reasons=reasons,
           quality_tier=q_tier,
-          has_native_epg=has_epg,
+          is_fallback=sb.is_fallback,
         )
         ranked.append(
           (
             (
               stream.stream_id in globally_invalid_ids,
               stream.stream_id in cid_invalid,
+              sb.is_fallback,
               -mc.score,
               precision_rank,
-              not has_epg,
               stream.stream_id,
             ),
             mc,

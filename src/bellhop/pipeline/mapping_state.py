@@ -15,7 +15,6 @@ Persistent Mapping Schema (`state/channel_mapping.json`, `schema_version = 2`)
     "total_lineup_slots": 120,
     "matched_slots": 115,
     "unmatched_slots": 5,
-    "slots_with_native_epg": 90,
     "unique_candidate_streams": 240,
     "raw_catalog_streams": 420,
     "candidate_reduction_percent": 42.86
@@ -37,7 +36,6 @@ Persistent Mapping Schema (`state/channel_mapping.json`, `schema_version = 2`)
         {
           "stream_id": 410108,
           "name": "CA FR: RDS FHD",
-          "has_native_epg": true,
           "quality_tier": "fhd",
           "score": 136.5,
           "validation_status": "valid",
@@ -78,7 +76,6 @@ from bellhop.pipeline.matching.side_caches import (
 from bellhop.pipeline.matching.two_sided import (
   JOIN_ALGO_VERSION,
   PROBED_HFR_BONUS,
-  PROBED_HFR_FPS_THRESHOLD,
   PROBED_QUALITY_BONUS,
   PROBED_SD_LOW_BONUS,
   RAW_PROBED_BONUS,
@@ -87,6 +84,7 @@ from bellhop.pipeline.matching.two_sided import (
   UNPROBED_QUALITY_BONUS,
   VALIDATED_HEALTHY_BONUS,
   join_two_sided_candidates,
+  score_probe_and_tech_modifiers,
 )
 from bellhop.pipeline.models import (
   LineupChannel,
@@ -97,8 +95,9 @@ from bellhop.pipeline.models import (
   ProbeResult,
   XtreamAccountInfo,
   XtreamStream,
+  is_audio_group,
 )
-from bellhop.pipeline.playlist import _resolve_stream_url
+from bellhop.pipeline.playlist import resolve_stream_url
 from bellhop.pipeline.validator import (
   ProgressCallback,
   StreamValidator,
@@ -141,18 +140,13 @@ def _candidate_url_fingerprint(
     return compute_url_fingerprint(direct)
   if config.xtream.server_url.strip():
     return compute_url_fingerprint(
-      _resolve_stream_url(stream, config, account=account)
+      resolve_stream_url(stream, config, account=account)
     )
   return ""
 
 
 def _is_audio_lang_mismatch(cand: CandidateRecord) -> bool:
   return bool(cand.probe is not None and cand.probe.audio_language_mismatch)
-
-
-def _is_audio_group(group: str) -> bool:
-  low = group.lower()
-  return "audio" in low or "music" in low
 
 
 def _unmask_secret(url: str, secret: str) -> str:
@@ -169,17 +163,17 @@ def _resolve_candidate_direct_source(
 ) -> str:
   if config.xtream.server_url:
     return stream.direct_source
-  return _resolve_stream_url(stream, config, account=account)
+  return resolve_stream_url(stream, config, account=account)
 
 
 def _candidate_sort_key(
   cand: CandidateRecord,
-) -> tuple[bool, bool, float, bool, int]:
+) -> tuple[bool, bool, bool, float, int]:
   return (
     cand.validation_status == "invalid",
+    cand.is_fallback,
     _is_audio_lang_mismatch(cand),
     -cand.score,
-    not cand.has_native_epg,
     cand.stream_id,
   )
 
@@ -194,13 +188,13 @@ class CandidateRecord:
   stream_icon: str = ""
   epg_channel_id: str = ""
   direct_source: str = ""
-  has_native_epg: bool = False
   quality_tier: str = "unknown"
   score: float = 0.0
   reasons: list[str] = field(default_factory=list)
   validation_status: str = "unvalidated"  # "unvalidated", "valid", "invalid"
   probe: ProbeResult | None = None
   url_fingerprint: str = ""
+  is_fallback: bool = False
 
   def to_xtream_stream(self) -> XtreamStream:
     return XtreamStream(
@@ -218,7 +212,7 @@ class CandidateRecord:
       score=self.score,
       reasons=list(self.reasons),
       quality_tier=self.quality_tier,
-      has_native_epg=self.has_native_epg,
+      is_fallback=self.is_fallback,
     )
 
   def to_dict(self, *, redact_secret: str = "") -> dict[str, Any]:
@@ -234,13 +228,13 @@ class CandidateRecord:
       "stream_icon": self.stream_icon,
       "epg_channel_id": self.epg_channel_id,
       "direct_source": self.direct_source,
-      "has_native_epg": self.has_native_epg,
       "quality_tier": self.quality_tier,
       "score": self.score,
       "reasons": self.reasons,
       "validation_status": self.validation_status,
       "probe": probe_dict,
       "url_fingerprint": self.url_fingerprint,
+      "is_fallback": self.is_fallback,
     }
 
   @classmethod
@@ -253,7 +247,6 @@ class CandidateRecord:
       stream_icon=str(data.get("stream_icon", "")),
       epg_channel_id=str(data.get("epg_channel_id", "")),
       direct_source=str(data.get("direct_source", "")),
-      has_native_epg=bool(data.get("has_native_epg", False)),
       quality_tier=str(data.get("quality_tier", "unknown")),
       score=float(data.get("score", 0.0)),
       reasons=[str(r) for r in data.get("reasons", [])],
@@ -262,6 +255,7 @@ class CandidateRecord:
       if isinstance(probe_raw, dict)
       else None,
       url_fingerprint=str(data.get("url_fingerprint", "")),
+      is_fallback=bool(data.get("is_fallback", False)),
     )
 
 
@@ -400,7 +394,6 @@ class MappingUpdateSummary:
   total_lineup_slots: int = 0
   matched_slots: int = 0
   unmatched_slots: int = 0
-  slots_with_native_epg: int = 0
   new_slots: int = 0
   unchanged_slots: int = 0
   upgraded_slots: int = 0
@@ -436,7 +429,6 @@ class MappingUpdateSummary:
       "total_lineup_slots": self.total_lineup_slots,
       "matched_slots": self.matched_slots,
       "unmatched_slots": self.unmatched_slots,
-      "slots_with_native_epg": self.slots_with_native_epg,
       "new_slots": self.new_slots,
       "unchanged_slots": self.unchanged_slots,
       "upgraded_slots": self.upgraded_slots,
@@ -470,7 +462,6 @@ class MappingUpdateSummary:
       total_lineup_slots=int(data.get("total_lineup_slots") or 0),
       matched_slots=int(data.get("matched_slots") or 0),
       unmatched_slots=int(data.get("unmatched_slots") or 0),
-      slots_with_native_epg=int(data.get("slots_with_native_epg") or 0),
       new_slots=int(data.get("new_slots") or 0),
       unchanged_slots=int(data.get("unchanged_slots") or 0),
       upgraded_slots=int(data.get("upgraded_slots") or 0),
@@ -682,7 +673,7 @@ def _build_invalid_by_channel(
   audio_bad_by_lang: dict[str, set[int]] = {}
   invalid_by_cid: dict[str | int, set[int]] = {}
   for ch in channels:
-    allow_ao = _is_audio_group(ch.group)
+    allow_ao = is_audio_group(ch.group)
     if check_audio_language and not allow_ao and valid_with_audio:
       lang_key = ch.language.strip().lower()
       slot_bad = audio_bad_by_lang.get(lang_key)
@@ -711,7 +702,7 @@ def merge_lineups_unique_channels(
       buckets.setdefault(ch.channel_id, []).append(ch)
 
   def _rep_rank(c: LineupChannel) -> tuple[int, int, int, int, int, str]:
-    non_audio = 0 if _is_audio_group(c.group) else 1
+    non_audio = 0 if is_audio_group(c.group) else 1
     has_logo = 1 if c.logo else 0
     is_hd = 1 if (c.is_hd or (1000 <= c.chno < 1_000_000)) else 0
     has_cs = 1 if c.callsign else 0
@@ -821,15 +812,12 @@ def _tally_summary_slots(
 ) -> None:
   matched = 0
   unmatched = 0
-  native_epg = 0
   unchanged = 0
   cands_updated = 0
   for slot in slots:
     sel = slot.selected_candidate()
     if sel is not None:
       matched += 1
-      if sel.has_native_epg:
-        native_epg += 1
     else:
       unmatched += 1
     if slot.change_status == "unchanged":
@@ -847,7 +835,6 @@ def _tally_summary_slots(
         summary.replaced_invalid_slots += 1
   summary.matched_slots = matched
   summary.unmatched_slots = unmatched
-  summary.slots_with_native_epg = native_epg
   summary.unchanged_slots = unchanged
   summary.candidates_updated_slots = cands_updated
 
@@ -889,7 +876,6 @@ def apply_url_only_update(
       )
       cand.stream_icon = stream.stream_icon
       cand.epg_channel_id = stream.epg_channel_id
-      cand.has_native_epg = bool(stream.epg_channel_id.strip())
       new_fp = _candidate_url_fingerprint(stream, config, account=pipe_acct)
       old_fp = cand.url_fingerprint
       if old_fp and new_fp != old_fp:
@@ -914,7 +900,9 @@ def apply_url_only_update(
         slot.change_detail = (
           f"Candidate URL changed; invalidated {len(slot_invalidated)} probe(s)"
         )
-    else:
+    elif slot.preferred_stream_id is None or slot.change_status == "unmatched":
+      slot.change_status = "unmatched"
+    elif slot.change_status != "upgraded_pending_validation":
       slot.change_status = "unchanged"
 
   _tally_summary_slots(
@@ -922,6 +910,171 @@ def apply_url_only_update(
   )
   doc.last_summary.url_invalidated_streams = len(invalidated_sids)
   return len(invalidated_sids)
+
+
+def _apply_fast_path_reconciliation(
+  existing: MappingDocument,
+  *,
+  lineups_seq: Sequence[CableLineup],
+  primary_lu: CableLineup,
+  unique_channels: Sequence[LineupChannel],
+  catalog: XtreamCatalog,
+  config: AppConfig,
+  side_a: SideACacheDocument,
+  side_b: SideBCacheDocument,
+  membership_digest: str,
+  now: str,
+  shared_probes: dict[int, ProbeResult] | None,
+  on_progress: PipelineProgressCallback | None,
+) -> MappingDocument:
+  invalidated_count = apply_url_only_update(
+    existing,
+    lineups_seq,
+    catalog,
+    config,
+    shared_probes=shared_probes,
+  )
+  fast_mode = "url_only" if invalidated_count > 0 else "unchanged"
+  existing.lineup_id = primary_lu.lineup_id
+  existing.provider = primary_lu.provider
+  existing.market = primary_lu.market
+  existing.updated_at = now
+  existing.last_summary.was_empty_initial_run = False
+  existing.last_summary.total_lineup_slots = len(unique_channels)
+  existing.last_summary.new_slots = 0
+  existing.last_summary.upgraded_slots = 0
+  existing.last_summary.replaced_missing_slots = 0
+  existing.last_summary.replaced_invalid_slots = 0
+  existing.last_summary.removed_channel_ids = []
+  existing.last_summary.removed_lineup_chnos = []
+  existing.last_summary.raw_catalog_streams = len(catalog.streams)
+  existing.last_summary.unique_candidate_streams = len(
+    existing.unique_candidate_stream_ids()
+  )
+  existing.last_summary.side_a_fingerprint = side_a.fingerprint
+  existing.last_summary.side_b_fingerprint = side_b.fingerprint
+  existing.last_summary.iptv_org_revision = side_a.iptv_org_revision
+  existing.last_summary.catalog_membership_digest = membership_digest
+  existing.last_summary.side_a_cache_hit = True
+  existing.last_summary.side_b_cache_hit = True
+  existing.last_summary.fast_path = fast_mode
+  existing.last_summary.url_invalidated_streams = invalidated_count
+  existing.last_summary.join_algo_version = JOIN_ALGO_VERSION
+  if on_progress is not None:
+    total_n = len(unique_channels)
+    on_progress(
+      PipelineProgressEvent(
+        stage="match",
+        message="Joining SD & IPTV matches",
+        completed=total_n,
+        total=total_n,
+        detail=f"{fast_mode} ({invalidated_count} URL probes invalidated)",
+        finished=True,
+      )
+    )
+  return existing
+
+
+def _apply_audio_language_scoring(
+  probe: ProbeResult,
+  *,
+  expected_lang: str,
+  allow_audio_only: bool,
+  score: float,
+  reasons: list[str],
+  clone_mismatch: bool,
+) -> tuple[float, ProbeResult, bool]:
+  compat, verified = check_audio_language_compatibility(
+    expected_lang,
+    probe.audio_languages,
+    allow_audio_only=allow_audio_only,
+  )
+  if not compat:
+    updated_probe = (
+      clone_probe_with_language_mismatch(probe, expected_lang)
+      if clone_mismatch
+      else probe
+    )
+    reasons.append(
+      f"audio_lang_mismatch:{','.join(updated_probe.audio_languages)}!={expected_lang}"
+    )
+    return round(score - AUDIO_LANG_MISMATCH_PENALTY, 2), updated_probe, False
+  if verified:
+    norm_expected = (
+      normalize_audio_language_code(expected_lang) or expected_lang
+    )
+    reasons.append(f"audio_lang_verified:{norm_expected}")
+    return round(score + VERIFIED_AUDIO_LANG_BONUS, 2), probe, True
+  return score, probe, True
+
+
+def _build_candidate_records_for_channel(
+  ch: LineupChannel,
+  matched: Sequence[MatchCandidate],
+  *,
+  prior_validation: Mapping[int, tuple[str, ProbeResult | None]],
+  config: AppConfig,
+  pipe_acct: UserAccount | None,
+  pipe_secret: str,
+) -> list[CandidateRecord]:
+  allow_audio_only = is_audio_group(ch.group)
+  cand_records: list[CandidateRecord] = []
+  for mc in matched:
+    val_status, prev_probe = prior_validation.get(
+      mc.stream.stream_id, ("unvalidated", None)
+    )
+    resolved_url = _resolve_candidate_direct_source(
+      mc.stream, config, account=pipe_acct
+    )
+    url_fp = _candidate_url_fingerprint(mc.stream, config, account=pipe_acct)
+    slot_probe: ProbeResult | None = None
+    if prev_probe is not None:
+      clean_url = _unmask_secret(prev_probe.url, pipe_secret)
+      slot_probe = replace(
+        prev_probe,
+        url=clean_url,
+        audio_languages=list(prev_probe.audio_languages),
+      )
+
+    adj_score = mc.score
+    adj_reasons = list(mc.reasons)
+
+    if (
+      slot_probe is not None
+      and slot_probe.ok
+      and config.validation.check_audio_language
+    ):
+      adj_score, slot_probe, compat = _apply_audio_language_scoring(
+        slot_probe,
+        expected_lang=ch.language,
+        allow_audio_only=allow_audio_only,
+        score=adj_score,
+        reasons=adj_reasons,
+        clone_mismatch=True,
+      )
+      if not compat:
+        val_status = "valid"
+
+    cand_records.append(
+      CandidateRecord(
+        stream_id=mc.stream.stream_id,
+        name=mc.stream.name,
+        category_name=mc.stream.category_name,
+        stream_icon=mc.stream.stream_icon,
+        epg_channel_id=mc.stream.epg_channel_id,
+        direct_source=resolved_url,
+        quality_tier=mc.quality_tier,
+        score=adj_score,
+        reasons=adj_reasons,
+        validation_status=val_status,
+        probe=slot_probe,
+        url_fingerprint=url_fp,
+        is_fallback=mc.is_fallback,
+      )
+    )
+
+  cand_records.sort(key=_candidate_sort_key)
+  return cand_records
 
 
 def reconcile_two_sided_mapping(
@@ -975,52 +1128,20 @@ def reconcile_two_sided_mapping(
     and set(existing.channels) == {ch.channel_id for ch in unique_channels}
   )
   if can_fast_path and existing is not None:
-    invalidated_count = apply_url_only_update(
+    return _apply_fast_path_reconciliation(
       existing,
-      lineups_seq,
-      catalog,
-      config,
+      lineups_seq=lineups_seq,
+      primary_lu=primary_lu,
+      unique_channels=unique_channels,
+      catalog=catalog,
+      config=config,
+      side_a=side_a,
+      side_b=side_b,
+      membership_digest=membership_digest,
+      now=now,
       shared_probes=shared_probes,
+      on_progress=on_progress,
     )
-    fast_mode = "url_only" if invalidated_count > 0 else "unchanged"
-    existing.lineup_id = primary_lu.lineup_id
-    existing.provider = primary_lu.provider
-    existing.market = primary_lu.market
-    existing.updated_at = now
-    existing.last_summary.was_empty_initial_run = False
-    existing.last_summary.total_lineup_slots = len(unique_channels)
-    existing.last_summary.new_slots = 0
-    existing.last_summary.upgraded_slots = 0
-    existing.last_summary.replaced_missing_slots = 0
-    existing.last_summary.replaced_invalid_slots = 0
-    existing.last_summary.removed_channel_ids = []
-    existing.last_summary.removed_lineup_chnos = []
-    existing.last_summary.raw_catalog_streams = len(catalog.streams)
-    existing.last_summary.unique_candidate_streams = len(
-      existing.unique_candidate_stream_ids()
-    )
-    existing.last_summary.side_a_fingerprint = side_a.fingerprint
-    existing.last_summary.side_b_fingerprint = side_b.fingerprint
-    existing.last_summary.iptv_org_revision = side_a.iptv_org_revision
-    existing.last_summary.catalog_membership_digest = membership_digest
-    existing.last_summary.side_a_cache_hit = True
-    existing.last_summary.side_b_cache_hit = True
-    existing.last_summary.fast_path = fast_mode
-    existing.last_summary.url_invalidated_streams = invalidated_count
-    existing.last_summary.join_algo_version = JOIN_ALGO_VERSION
-    if on_progress is not None:
-      total_n = len(unique_channels)
-      on_progress(
-        PipelineProgressEvent(
-          stage="match",
-          message="Joining SD & IPTV matches",
-          completed=total_n,
-          total=total_n,
-          detail=f"{fast_mode} ({invalidated_count} URL probes invalidated)",
-          finished=True,
-        )
-      )
-    return existing
 
   is_initial = existing is None or len(existing.channels) == 0
   base_created = (
@@ -1112,81 +1233,18 @@ def reconcile_two_sided_mapping(
   )
 
   for ch in unique_channels:
-    allow_audio_only = _is_audio_group(ch.group)
-
-    matched = multipass_by_cid.get(ch.channel_id, [])
-    cand_records: list[CandidateRecord] = []
-    for mc in matched:
-      val_status, prev_probe = prior_validation.get(
-        mc.stream.stream_id, ("unvalidated", None)
-      )
-      resolved_url = _resolve_candidate_direct_source(
-        mc.stream, config, account=pipe_acct
-      )
-      url_fp = _candidate_url_fingerprint(mc.stream, config, account=pipe_acct)
-      slot_probe: ProbeResult | None = None
-      if prev_probe is not None:
-        clean_url = _unmask_secret(prev_probe.url, pipe_secret)
-        slot_probe = replace(
-          prev_probe,
-          url=clean_url,
-          audio_languages=list(prev_probe.audio_languages),
-        )
-
-      adj_score = mc.score
-      adj_reasons = list(mc.reasons)
-
-      if (
-        slot_probe is not None
-        and slot_probe.ok
-        and config.validation.check_audio_language
-      ):
-        compat, verified = check_audio_language_compatibility(
-          ch.language,
-          slot_probe.audio_languages,
-          allow_audio_only=allow_audio_only,
-        )
-        if not compat:
-          val_status = "valid"
-          slot_probe = clone_probe_with_language_mismatch(
-            slot_probe, ch.language
-          )
-          adj_score = round(adj_score - AUDIO_LANG_MISMATCH_PENALTY, 2)
-          adj_reasons.append(
-            f"audio_lang_mismatch:{','.join(slot_probe.audio_languages)}!={ch.language}"
-          )
-        elif verified:
-          norm_expected = (
-            normalize_audio_language_code(ch.language) or ch.language
-          )
-          adj_score = round(adj_score + VERIFIED_AUDIO_LANG_BONUS, 2)
-          adj_reasons.append(f"audio_lang_verified:{norm_expected}")
-
-      cand_records.append(
-        CandidateRecord(
-          stream_id=mc.stream.stream_id,
-          name=mc.stream.name,
-          category_name=mc.stream.category_name,
-          stream_icon=mc.stream.stream_icon,
-          epg_channel_id=mc.stream.epg_channel_id,
-          direct_source=resolved_url,
-          has_native_epg=mc.has_native_epg,
-          quality_tier=mc.quality_tier,
-          score=adj_score,
-          reasons=adj_reasons,
-          validation_status=val_status,
-          probe=slot_probe,
-          url_fingerprint=url_fp,
-        )
-      )
-
-    cand_records.sort(key=_candidate_sort_key)
-
-    prior_slot = prev_channels.get(ch.channel_id)
+    cand_records = _build_candidate_records_for_channel(
+      ch,
+      multipass_by_cid.get(ch.channel_id, []),
+      prior_validation=prior_validation,
+      config=config,
+      pipe_acct=pipe_acct,
+      pipe_secret=pipe_secret,
+    )
     slot = _reconcile_single_slot(
       ch=ch,
       candidates=cand_records,
-      old_slot=prior_slot,
+      old_slot=prev_channels.get(ch.channel_id),
       catalog_ids=catalog_ids,
     )
     new_channels[ch.channel_id] = slot
@@ -1335,12 +1393,17 @@ def _reconcile_single_slot(
     prev_in_cands.validation_status == "valid"
     and top.validation_status != "valid"
   ):
+    reason_desc = (
+      f"native candidate replacing fallback #{prev_id}"
+      if prev_in_cands.is_fallback and not top.is_fallback
+      else f"{score_gain:+.1f} pts"
+    )
     return _slot(
       preferred_stream_id=prev_id,
       preferred_source="validated",
       change_status="upgraded_pending_validation",
       change_detail=(
-        f"Queued higher-ranked #{top.stream_id} (+{score_gain:.1f} pts) for validation; "
+        f"Queued higher-ranked #{top.stream_id} ({reason_desc}) for validation; "
         f"keeping verified #{prev_id} until validated"
       ),
     )
@@ -1403,57 +1466,26 @@ def _reconcile_candidate_probe_scoring(
     else:
       kept_reasons.append(r)
 
-  if probed_tier is not None:
-    if probed_tier == "sd" and 0 < (pr.height or 0) < 480:
-      score += PROBED_SD_LOW_BONUS
-      kept_reasons.append("quality:probed_sd_low")
-    else:
-      score += PROBED_QUALITY_BONUS[probed_tier]
-      kept_reasons.append(f"quality:probed_{probed_tier}")
-  else:
-    score += UNPROBED_QUALITY_BONUS.get(
-      cand.quality_tier, UNPROBED_QUALITY_BONUS["unknown"]
-    )
-    kept_reasons.append(f"quality:{cand.quality_tier}")
-
-  if had_raw:
-    if probed_tier == "sd":
-      pass
-    elif probed_tier is not None:
-      score += RAW_PROBED_BONUS
-      kept_reasons.append("tech:raw_probed")
-    else:
-      score += RAW_UNPROBED_BONUS
-      kept_reasons.append("tech:raw")
-
-  if pr.fps is not None and pr.fps > 0:
-    if pr.fps >= PROBED_HFR_FPS_THRESHOLD:
-      score += PROBED_HFR_BONUS
-      kept_reasons.append("probed:hfr")
-  elif had_title_60fps:
-    score += TITLE_60FPS_BONUS
-    kept_reasons.append("tech:60fps")
-
-  score += VALIDATED_HEALTHY_BONUS
-  kept_reasons.append("validated_healthy")
+  mod_delta, mod_reasons = score_probe_and_tech_modifiers(
+    title_tier=cand.quality_tier,
+    probed_tier=probed_tier,
+    probe=pr,
+    has_raw=had_raw,
+    has_title_60fps=had_title_60fps,
+    is_validated=True,
+  )
+  score += mod_delta
+  kept_reasons.extend(mod_reasons)
 
   if check_audio_language:
-    compat, verified = check_audio_language_compatibility(
-      expected_lang,
-      pr.audio_languages,
+    score, _, _ = _apply_audio_language_scoring(
+      pr,
+      expected_lang=expected_lang,
       allow_audio_only=allow_audio_only,
+      score=score,
+      reasons=kept_reasons,
+      clone_mismatch=False,
     )
-    if not compat:
-      score -= AUDIO_LANG_MISMATCH_PENALTY
-      kept_reasons.append(
-        f"audio_lang_mismatch:{','.join(pr.audio_languages)}!={expected_lang}"
-      )
-    elif verified:
-      norm_expected = (
-        normalize_audio_language_code(expected_lang) or expected_lang
-      )
-      score += VERIFIED_AUDIO_LANG_BONUS
-      kept_reasons.append(f"audio_lang_verified:{norm_expected}")
 
   cand.score = round(score, 2)
   cand.reasons = kept_reasons
@@ -1466,7 +1498,7 @@ def _sync_slot_validation(
   *,
   check_audio_language: bool = True,
 ) -> None:
-  allow_audio_only = _is_audio_group(slot.group)
+  allow_audio_only = is_audio_group(slot.group)
   is_4k_slot = bool(mapped.channel.is_4k)
   had_non_4k_ok = False
   kept_candidates: list[CandidateRecord] = []
@@ -1689,7 +1721,7 @@ async def validate_mapping_candidates(
     on_channel_start=_wrapped_start if on_progress is not None else None,
   )
 
-  # Final sync pass across all probed channels
+  # Propagate probes completed by later channels onto any earlier sharing slot.
   for mapped in mappings_to_probe:
     sl = slot_by_cid.get(mapped.channel.channel_id)
     if sl is not None:

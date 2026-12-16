@@ -10,16 +10,13 @@ Catalog Snapshot Schema (`state/catalogs/iptv_catalog_<sha256_16>.json`)
   },
   "categories": { "1": "CA: Francophone", ... },
   "stream_count": 420,
-  "streams_with_native_epg": 310,
   "last_diff": {
     "added_count": 0,
     "removed_count": 0,
     "renamed_count": 0,
-    "epg_updated_count": 0,
     "added_stream_ids": [],
     "removed_stream_ids": [],
     "renamed_stream_ids": [],
-    "epg_updated_stream_ids": [],
     "has_changes": false
   },
   "streams": [ /* XtreamStream dicts */ ]
@@ -59,7 +56,6 @@ class CatalogDiff:
   added_stream_ids: list[int] = field(default_factory=list)
   removed_stream_ids: list[int] = field(default_factory=list)
   renamed_stream_ids: list[int] = field(default_factory=list)
-  epg_updated_stream_ids: list[int] = field(default_factory=list)
 
   @property
   def has_changes(self) -> bool:
@@ -67,7 +63,6 @@ class CatalogDiff:
       self.added_stream_ids
       or self.removed_stream_ids
       or self.renamed_stream_ids
-      or self.epg_updated_stream_ids
     )
 
   def to_dict(self) -> dict[str, Any]:
@@ -75,11 +70,9 @@ class CatalogDiff:
       "added_count": len(self.added_stream_ids),
       "removed_count": len(self.removed_stream_ids),
       "renamed_count": len(self.renamed_stream_ids),
-      "epg_updated_count": len(self.epg_updated_stream_ids),
       "added_stream_ids": self.added_stream_ids[:200],
       "removed_stream_ids": self.removed_stream_ids[:200],
       "renamed_stream_ids": self.renamed_stream_ids[:200],
-      "epg_updated_stream_ids": self.epg_updated_stream_ids[:200],
       "has_changes": self.has_changes,
     }
 
@@ -91,9 +84,6 @@ class CatalogDiff:
       added_stream_ids=[int(x) for x in data.get("added_stream_ids", [])],
       removed_stream_ids=[int(x) for x in data.get("removed_stream_ids", [])],
       renamed_stream_ids=[int(x) for x in data.get("renamed_stream_ids", [])],
-      epg_updated_stream_ids=[
-        int(x) for x in data.get("epg_updated_stream_ids", [])
-      ],
     )
 
 
@@ -104,7 +94,6 @@ class CatalogFetchResult:
   catalog: XtreamCatalog
   from_cache: bool
   age_hours: float
-  streams_with_native_epg: int
   diff: CatalogDiff
   snapshot_path: Path
 
@@ -113,7 +102,7 @@ def compute_catalog_diff(
   previous_streams: list[XtreamStream] | None,
   current_streams: list[XtreamStream],
 ) -> CatalogDiff:
-  """Compute stream additions, removals, renames, and native EPG updates."""
+  """Compute stream additions, removals, and renames."""
   if previous_streams is None:
     return CatalogDiff(added_stream_ids=[s.stream_id for s in current_streams])
 
@@ -123,26 +112,18 @@ def compute_catalog_diff(
   added = sorted(set(curr_map) - set(prev_map))
   removed = sorted(set(prev_map) - set(curr_map))
   renamed: list[int] = []
-  epg_updated: list[int] = []
 
   for sid in sorted(set(curr_map) & set(prev_map)):
     p = prev_map[sid]
     c = curr_map[sid]
     if p.name != c.name or p.category_name != c.category_name:
       renamed.append(sid)
-    if p.epg_channel_id != c.epg_channel_id:
-      epg_updated.append(sid)
 
   return CatalogDiff(
     added_stream_ids=added,
     removed_stream_ids=removed,
     renamed_stream_ids=renamed,
-    epg_updated_stream_ids=epg_updated,
   )
-
-
-def _count_native_epg(streams: list[XtreamStream]) -> int:
-  return sum(1 for s in streams if bool(s.epg_channel_id.strip()))
 
 
 def _save_catalog_state(
@@ -160,7 +141,6 @@ def _save_catalog_state(
     "account": asdict(catalog.account),
     "categories": catalog.categories,
     "stream_count": len(catalog.streams),
-    "streams_with_native_epg": _count_native_epg(catalog.streams),
     "last_diff": diff.to_dict(),
     "streams": [asdict(s) for s in catalog.streams],
   }
@@ -216,7 +196,6 @@ async def fetch_daily_iptv_catalog(
       catalog=loaded,
       from_cache=True,
       age_hours=0.0,
-      streams_with_native_epg=_count_native_epg(loaded.streams),
       diff=diff,
       snapshot_path=snap_path,
     )
@@ -237,7 +216,6 @@ async def fetch_daily_iptv_catalog(
       catalog=previous_catalog,
       from_cache=True,
       age_hours=round(snap_age_sec / 3600.0, 2),
-      streams_with_native_epg=_count_native_epg(previous_catalog.streams),
       diff=cached_diff,
       snapshot_path=snap_path,
     )
@@ -263,7 +241,6 @@ async def fetch_daily_iptv_catalog(
       catalog=previous_catalog,
       from_cache=True,
       age_hours=round(snap_age_sec / 3600.0, 2),
-      streams_with_native_epg=_count_native_epg(previous_catalog.streams),
       diff=cached_diff,
       snapshot_path=snap_path,
     )
@@ -277,7 +254,6 @@ async def fetch_daily_iptv_catalog(
     catalog=fresh,
     from_cache=fresh.from_cache,
     age_hours=0.0,
-    streams_with_native_epg=_count_native_epg(fresh.streams),
     diff=diff,
     snapshot_path=snap_path,
   )

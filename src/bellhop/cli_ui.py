@@ -333,7 +333,6 @@ def print_catalog_panel(
       f"[bold]Connections:[/bold]      {acc.active_connections} active / {acc.max_connections} max\n"
       f"[bold]Categories:[/bold]       {len(res.catalog.categories)}  |  "
       f"[bold]Live Streams:[/bold] {len(res.catalog.streams):,}\n"
-      f"[bold]Native Guide IDs:[/bold] {res.streams_with_native_epg:,} streams carry native epg_channel_id\n"
       f"[bold]Daily Diff:[/bold]       +{len(d.added_stream_ids):,} added, "
       f"-{len(d.removed_stream_ids):,} removed, ~{len(d.renamed_stream_ids):,} renamed\n"
       f"[bold]Source:[/bold]           {src}\n"
@@ -396,8 +395,7 @@ def print_mapping_panel(
       f"[bold]Mode:[/bold]                {run_mode}\n"
       f"[bold]Two-Sided Cache:[/bold]     Side A={sa_state}, Side B={sb_state}{fp_note}\n"
       f"[bold]Lineup ID:[/bold]           {doc.lineup_id} ({doc.provider} — {doc.market})\n"
-      f"[bold]Matched Slots:[/bold]       [green]{s.matched_slots}[/green] / {s.total_lineup_slots} "
-      f"([cyan]{s.slots_with_native_epg}[/cyan] with native provider EPG)\n"
+      f"[bold]Matched Slots:[/bold]       [green]{s.matched_slots}[/green] / {s.total_lineup_slots}\n"
       f"[bold]Slot Changes:[/bold]        +{s.new_slots} new, ={s.unchanged_slots} unchanged, "
       f"↑{s.upgraded_slots} upgraded, ↻{s.replaced_missing_slots + s.replaced_invalid_slots} replaced, "
       f"~{s.candidates_updated_slots} alts updated, -{len(s.removed_lineup_chnos)} pruned\n"
@@ -480,7 +478,6 @@ def print_coverage_summary(
   )
   table.add_column("Channel Group", style="bold")
   table.add_column("Active", style="green", justify="right")
-  table.add_column("Native EPG", style="cyan", justify="right")
   table.add_column("Unmatched", style="red", justify="right")
   table.add_column("Total", justify="right")
 
@@ -492,13 +489,8 @@ def print_coverage_summary(
   for grp_name in ordered_group_names:
     items = groups[grp_name]
     active = sum(1 for m in items if m.selected is not None)
-    epg = sum(
-      1 for m in items if m.selected is not None and m.selected.has_native_epg
-    )
     unmatched = sum(1 for m in items if m.selected is None)
-    table.add_row(
-      grp_name, str(active), str(epg), str(unmatched), str(len(items))
-    )
+    table.add_row(grp_name, str(active), str(unmatched), str(len(items)))
 
   total_slots = len(mappings)
   total_active = sum(1 for m in mappings if m.selected is not None)
@@ -508,18 +500,13 @@ def print_coverage_summary(
     if m.selected is not None
     and not plan.is_duplicate_by_chno.get(m.channel.chno)
   )
-  total_epg = sum(
-    1 for m in mappings if m.selected is not None and m.selected.has_native_epg
-  )
   total_unmatched = sum(1 for m in mappings if m.selected is None)
   pct = (total_active / total_slots * 100.0) if total_slots else 0.0
-  epg_pct = (total_epg / total_active * 100.0) if total_active else 0.0
 
   table.add_section()
   table.add_row(
     f"[bold]TOTAL ({pct:.1f}%)[/bold]",
     f"[bold green]{total_active}[/bold green]",
-    f"[bold cyan]{total_epg} ({epg_pct:.0f}%)[/bold cyan]",
     f"[bold red]{total_unmatched}[/bold red]",
     f"[bold]{total_slots}[/bold]",
   )
@@ -532,7 +519,7 @@ def print_coverage_summary(
     Panel.fit(
       f"[bold cyan]JSON Report:[/bold cyan]     {report_path}\n"
       f"[bold]Matched Slots:[/bold]   {total_active}/{total_slots} ({pct:.1f}%), "
-      f"{total_distinct} distinct networks ({total_epg} native provider EPG)\n"
+      f"{total_distinct} distinct networks\n"
       f"[bold]Delivery Mode:[/bold]   Full Lineup + deduplicated semantic groups "
       f"served dynamically via `bellhop serve`",
       title="Phase (5) — Lineup Coverage & Diagnostics (`export`)",

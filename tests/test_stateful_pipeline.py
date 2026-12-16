@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import aiohttp
 import pytest
 from aiohttp import web
 
@@ -31,13 +32,17 @@ from bellhop.pipeline.lineup_retriever import (
   retrieve_raw_lineup,
 )
 from bellhop.pipeline.mapping_state import (
+  CandidateRecord,
   ChannelMappingSlot,
   MappingDocument,
+  MappingUpdateSummary,
+  compute_catalog_membership_digest,
   mapping_document_to_mapped_channels,
   reconcile_two_sided_mapping,
   validate_mapping_candidates,
 )
 from bellhop.pipeline.matching import (
+  JOIN_ALGO_VERSION,
   SideACacheDocument,
   SideACacheEntry,
   SideBCacheDocument,
@@ -45,10 +50,13 @@ from bellhop.pipeline.matching import (
   ThreeBandMatcher,
   is_backup_stream,
   join_two_sided_candidates,
+  load_side_b_cache,
   run_side_b_cached,
 )
 from bellhop.pipeline.models import (
   LineupChannel,
+  MappedChannel,
+  MatchCandidate,
   ProbeResult,
   XtreamAccountInfo,
   XtreamStream,
@@ -191,7 +199,6 @@ async def test_daily_iptv_fetcher_cadence_and_diff(tmp_path: Path) -> None:
   assert cdiff.added_stream_ids == [3]
   assert cdiff.removed_stream_ids == [2]
   assert cdiff.renamed_stream_ids == [1]
-  assert cdiff.epg_updated_stream_ids == [1]
 
   calls = {"n": 0}
 
@@ -237,7 +244,6 @@ async def test_daily_iptv_fetcher_cadence_and_diff(tmp_path: Path) -> None:
   async with MockHttpServer(api_handler) as mock, mock.new_session() as client:
     r1 = await fetch_daily_iptv_catalog(cfg, client=client)
     assert not r1.from_cache
-    assert r1.streams_with_native_epg == 1
     assert calls["n"] == 3
 
     # Subsequent run within 24h reuses daily snapshot with 0 HTTP calls
@@ -246,7 +252,7 @@ async def test_daily_iptv_fetcher_cadence_and_diff(tmp_path: Path) -> None:
     assert calls["n"] == 3
 
 
-def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg(
+def test_matcher_prefers_higher_quality_and_ignores_native_epg(
   tmp_path: Path,
 ) -> None:
   ch_noovo = LineupChannel(
@@ -286,13 +292,13 @@ def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg(
       stream_id=2,
       name="CA FR: NOOVO HD",
       category_name="CA| FR",
-      epg_channel_id="",
+      epg_channel_id="Noovo.ca",
     ),
     XtreamStream(
       stream_id=3,
       name="CA FR: NOOVO FHD 60FPS",
       category_name="CA| FR",
-      epg_channel_id="Noovo.ca",
+      epg_channel_id="",
     ),
     # Mislabeled EPG from real provider panel
     XtreamStream(
@@ -305,7 +311,7 @@ def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg(
       stream_id=412881,
       name="CA FR: SUPER ECRAN 4 HD",
       category_name="CA| FR",
-      epg_channel_id="SuperEcran4.ca",
+      epg_channel_id="",
     ),
   ]
 
@@ -384,14 +390,15 @@ def test_matcher_prefers_native_epg_and_higher_quality_and_filters_bad_epg(
   )
   noovo_cands = joined[ch_noovo.channel_id]
   assert [c.stream.stream_id for c in noovo_cands] == [3, 2, 1]
-  assert noovo_cands[0].has_native_epg is True
+  assert all("native_epg" not in c.reasons for c in noovo_cands)
   assert noovo_cands[0].quality_tier == "fhd"
   assert noovo_cands[2].quality_tier == "sd"
 
   # Télé-Mag must NOT match SUPER ECRAN 4 despite epg_channel_id="Telemag.ca"
   assert joined[ch_telemag.channel_id] == []
 
-  # Super Écran 4 prefers #412881 (HD) over #412880 (unknown quality tier)
+  # Super Écran 4 prefers #412881 (HD, no EPG) over #412880 (unknown tier,
+  # bogus EPG)
   se4_cands = joined[ch_se4.channel_id]
   assert se4_cands[0].stream.stream_id == 412881
 
@@ -752,7 +759,7 @@ def test_incremental_rough_mapping_updates(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_candidate_only_validation_and_native_epg_m3u8(
+async def test_candidate_only_validation_and_xtream_export(
   tmp_path: Path,
 ) -> None:
   lineup = CableLineup(
@@ -908,6 +915,7 @@ async def test_candidate_only_validation_and_native_epg_m3u8(
   assert [s.num for s in bundle.streams] == [1101]
   assert bundle.streams[0].stream_id == 1101
   assert bundle.streams[0].guide.upstream_stream_id == 902
+  assert bundle.streams[0].guide.upstream_epg_channel_id == "ICITeleMontreal.ca"
   assert bundle.streams[0].epg_channel_id == "ICITeleMontreal.ca"
   assert bundle.streams[0].direct_source == ""
   assert bundle.streams[0].guide.sd_chno is None
@@ -1226,3 +1234,568 @@ def test_join_two_sided_prefers_probed_resolution_fps_and_demotes_backups(
   assert sn1_hd_cands[0].stream.stream_id == 301
   assert sn1_hd_cands[0].quality_tier == "fhd"
   assert sn1_hd_cands[0].score > sn1_hd_cands[1].score
+
+
+@pytest.mark.asyncio
+async def test_fallback_overrides_and_normal_override_precision_ranking(
+  tmp_path: Path,
+) -> None:
+  """Verify fallback overrides sort behind native streams and ties hold."""
+  iptv_dir = make_mini_iptv_org_dir(
+    tmp_path / "iptv_fb",
+    extra_channels=[
+      {"id": "WNetwork.ca", "name": "W Network", "country": "CA"},
+      {"id": "StarzEncore.us", "name": "Starz Encore", "country": "US"},
+      {"id": "OnlySwap.us", "name": "Only Swap Network", "country": "US"},
+    ],
+    extra_feeds=[
+      {
+        "channel": "WNetwork.ca",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "languages": ["eng"],
+      },
+      {
+        "channel": "StarzEncore.us",
+        "id": "East",
+        "name": "East",
+        "is_main": True,
+        "languages": ["eng"],
+      },
+      {
+        "channel": "OnlySwap.us",
+        "id": "Main",
+        "name": "Main",
+        "is_main": True,
+        "languages": ["eng"],
+      },
+    ],
+  )
+  matcher = ThreeBandMatcher.from_store(IptvOrgStore(iptv_dir))
+
+  ov_path = tmp_path / "overrides.yaml"
+  ov_path.write_text(
+    """\
+version: 1
+playlist: "test"
+overrides:
+  - id: swap_showcase_is_w
+    group_regex: "^CA$"
+    title_regex: "SHOWCASE"
+    channel: "WNetwork.ca@Main"
+    fallback: true
+  - id: normal_starz_alias
+    group_regex: "^US$"
+    title_regex: "ENCORE STARZ"
+    channel: "StarzEncore.us@East"
+  - id: swap_only_mislabeled
+    group_regex: "^US$"
+    title_regex: "MISLABELED SOURCE"
+    channel: "OnlySwap.us@Main"
+    fallback: true
+""",
+    encoding="utf-8",
+  )
+
+  streams = [
+    # WNetwork: fallback override has 1080p60 + validated_healthy + EPG,
+    # while native Band1 primary is unprobed SD with no EPG — native wins!
+    XtreamStream(
+      stream_id=1,
+      name="CA: SHOWCASE",
+      category_name="CA",
+      epg_channel_id="Showcase.ca",
+    ),
+    XtreamStream(
+      stream_id=2,
+      name="CA: W Network SD",
+      category_name="CA",
+    ),
+    # StarzEncore: normal override (HD) ties Band1 primary on precision so
+    # higher-quality Band1 primary (FHD) wins without an artificial override
+    # bonus. Also verify upstream epg_channel_id adds 0 points.
+    XtreamStream(
+      stream_id=3,
+      name="US: ENCORE STARZ HD",
+      category_name="US",
+      epg_channel_id="StarzEncore.us",
+    ),
+    XtreamStream(
+      stream_id=4,
+      name="US: STARZ ENCORE FHD",
+      category_name="US",
+    ),
+    # OnlySwap: swap-only salvage when no native stream exists
+    XtreamStream(
+      stream_id=5,
+      name="US: MISLABELED SOURCE",
+      category_name="US",
+    ),
+  ]
+
+  sb_path = tmp_path / "sb_fb.json"
+  side_b, recomputed = run_side_b_cached(
+    streams,
+    matcher=matcher,
+    cache_path=sb_path,
+    overrides_file=ov_path,
+  )
+  assert recomputed is True
+  loaded_sb = load_side_b_cache(sb_path)
+  assert loaded_sb is not None
+  assert loaded_sb.entries[("CA", "CA: SHOWCASE")].is_fallback is True
+  assert loaded_sb.entries[("US", "US: ENCORE STARZ HD")].is_fallback is False
+  assert loaded_sb.entries[("CA", "CA: W Network SD")].is_fallback is False
+
+  ch_w = LineupChannel(
+    chno=1,
+    name="W Network",
+    group="Entertainment",
+    language="en",
+    channel_id="ch_w",
+    gracenote_station_id="ch_w",
+  )
+  ch_starz = LineupChannel(
+    chno=2,
+    name="Starz Encore",
+    group="Movies",
+    language="en",
+    channel_id="ch_starz",
+    gracenote_station_id="ch_starz",
+  )
+  ch_swap = LineupChannel(
+    chno=3,
+    name="Only Swap",
+    group="Entertainment",
+    language="en",
+    channel_id="ch_swap",
+    gracenote_station_id="ch_swap",
+  )
+  side_a = SideACacheDocument(
+    fingerprint="sa-fb",
+    iptv_org_revision=matcher.revision,
+    languages_digest="l1",
+    overrides_digest="none",
+    entries={
+      "ch_w": SideACacheEntry(
+        station_id="ch_w",
+        status="matched",
+        channel_id="WNetwork.ca",
+        feed_id="Main",
+      ),
+      "ch_starz": SideACacheEntry(
+        station_id="ch_starz",
+        status="matched",
+        channel_id="StarzEncore.us",
+        feed_id="East",
+      ),
+      "ch_swap": SideACacheEntry(
+        station_id="ch_swap",
+        status="matched",
+        channel_id="OnlySwap.us",
+        feed_id="Main",
+      ),
+    },
+  )
+  prior = {
+    1: (
+      "valid",
+      ProbeResult(
+        stream_id=1, url="", ok=True, width=1920, height=1080, fps=59.94
+      ),
+    ),
+  }
+
+  joined = join_two_sided_candidates(
+    [ch_w, ch_starz, ch_swap],
+    streams,
+    side_a=side_a,
+    side_b=loaded_sb,
+    matcher=matcher,
+    invalid_by_cid={},
+    globally_invalid_ids=set(),
+    prior_validation=prior,
+  )
+
+  # Native #2 outranks validated 1080p60 fallback #1
+  assert [c.stream.stream_id for c in joined["ch_w"]] == [2, 1]
+  assert joined["ch_w"][0].is_fallback is False
+  assert joined["ch_w"][1].is_fallback is True
+  assert "match:override_fallback" in joined["ch_w"][1].reasons
+
+  # Starz: normal override (#3) ties primary precision (+2.0), receives no
+  # native_epg bonus, and loses cleanly to FHD primary (#4)
+  assert [c.stream.stream_id for c in joined["ch_starz"]] == [4, 3]
+  assert all("native_epg" not in c.reasons for c in joined["ch_starz"])
+  assert "match:override" in joined["ch_starz"][1].reasons
+
+  # Swap-only station keeps #5
+  assert [c.stream.stream_id for c in joined["ch_swap"]] == [5]
+  assert joined["ch_swap"][0].is_fallback is True
+
+  # Reconcile upgrades validated fallback #1 -> unvalidated native #2 safely via
+  # `upgraded_pending_validation` without ugly `+-` point diffs, AND immediately
+  # upgrades to validated native #2 once validated!
+  lu = CableLineup(
+    lineup_id="CAN-0000001-X",
+    provider="Test",
+    market="MTL",
+    postal_prefix="H3B",
+    channels=[ch_w],
+  )
+  cfg = AppConfig(
+    project_root=tmp_path,
+    accounts=(make_test_account(upstream_username="u", upstream_password="p"),),
+    xtream=XtreamConfig(server_url="http://panel.example"),
+  )
+  cat_w = XtreamCatalog(
+    account=XtreamAccountInfo(username="u"),
+    categories={},
+    streams=streams[:2],
+  )
+  old_doc = MappingDocument(
+    lineup_id="CAN-0000001-X",
+    channels={
+      "ch_w": ChannelMappingSlot(
+        chno=1,
+        channel_id="ch_w",
+        name="W Network",
+        preferred_stream_id=1,
+        preferred_source="validated",
+        change_status="unchanged",
+        candidates=[
+          CandidateRecord(
+            stream_id=1,
+            name="CA: SHOWCASE",
+            score=130.0,
+            validation_status="valid",
+            is_fallback=True,
+          ),
+        ],
+      )
+    },
+  )
+  rec_pending = reconcile_two_sided_mapping(
+    old_doc,
+    lu,
+    cat_w,
+    cfg,
+    side_a=side_a,
+    side_b=loaded_sb,
+    matcher=matcher,
+    shared_validation={1: prior[1]},
+  )
+  sl_pending = rec_pending.channels["ch_w"]
+  assert sl_pending.change_status == "upgraded_pending_validation"
+  assert sl_pending.preferred_stream_id == 1
+  assert "native candidate replacing fallback #1" in sl_pending.change_detail
+  assert "+-" not in sl_pending.change_detail
+
+  # Fallback overrides must suppress bogus upstream_epg_channel_id on export,
+  # while normal matched streams preserve it.
+  pending_bundle = build_xtream_export_bundle(
+    lu, mapping_document_to_mapped_channels(rec_pending, lu), cfg
+  )
+  assert pending_bundle.streams[0].guide.upstream_epg_channel_id is None
+
+  probe_native_ok = ProbeResult(
+    stream_id=2, url="", ok=True, width=1280, height=720, fps=29.97
+  )
+  rec_done = reconcile_two_sided_mapping(
+    old_doc,
+    lu,
+    cat_w,
+    cfg,
+    side_a=side_a,
+    side_b=loaded_sb,
+    matcher=matcher,
+    shared_validation={1: prior[1], 2: ("valid", probe_native_ok)},
+  )
+  sl_done = rec_done.channels["ch_w"]
+  assert sl_done.change_status == "upgraded"
+  assert sl_done.preferred_stream_id == 2
+  assert sl_done.preferred_source == "validated"
+
+
+@pytest.mark.asyncio
+async def test_validator_prefers_native_sd_over_fallback_and_falls_back_when_all_native_fail(
+  tmp_path: Path,
+) -> None:
+  """Verify validator avoids promoting fallback over working native SD."""
+  ch_native_sd = LineupChannel(
+    chno=10,
+    name="Native SD Keeps",
+    group="General",
+    language="en",
+    channel_id="ch_10",
+  )
+  ch_all_fail = LineupChannel(
+    chno=11,
+    name="Fallback Salvage",
+    group="General",
+    language="en",
+    channel_id="ch_11",
+  )
+  ts_data = _ts_payload(40)
+  probed: list[int] = []
+
+  def handler(req: web.Request) -> web.Response:
+    sid_str = req.path.rsplit("/", 1)[-1].split(".")[0]
+    sid = int(sid_str)
+    probed.append(sid)
+    if sid in {101, 102, 202}:
+      return web.Response(
+        status=200, headers={"Content-Type": "video/mp2t"}, body=ts_data
+      )
+    return web.Response(status=503, text="Dead")
+
+  cfg = AppConfig(
+    project_root=tmp_path,
+    accounts=(make_test_account(upstream_username="u", upstream_password="p"),),
+    xtream=XtreamConfig(server_url="http://panel.example"),
+    validation=ValidationConfig(
+      concurrency=1,
+      inter_probe_delay_sec=0.0,
+      min_bytes_to_read=2048,
+      use_ffprobe=False,
+    ),
+  )
+
+  # Native candidate #101 probes SD, fallback candidate #102 should NOT even be
+  # probed because working native SD exists!
+  m1 = MappedChannel(
+    channel=ch_native_sd,
+    candidates=[
+      MatchCandidate(
+        stream=XtreamStream(stream_id=101, name="Native SD"),
+        score=115.0,
+        quality_tier="sd",
+        is_fallback=False,
+      ),
+      MatchCandidate(
+        stream=XtreamStream(stream_id=102, name="Swap Fallback"),
+        score=120.0,
+        quality_tier="hd",
+        is_fallback=True,
+      ),
+    ],
+  )
+  # All native candidates fail (#201 -> 503), so validator probes fallback #202.
+  m2 = MappedChannel(
+    channel=ch_all_fail,
+    candidates=[
+      MatchCandidate(
+        stream=XtreamStream(stream_id=201, name="Dead Native"),
+        score=120.0,
+        quality_tier="hd",
+        is_fallback=False,
+      ),
+      MatchCandidate(
+        stream=XtreamStream(stream_id=202, name="Working Swap Fallback"),
+        score=100.0,
+        quality_tier="hd",
+        is_fallback=True,
+      ),
+    ],
+  )
+
+  class _InjectSdValidator(StreamValidator):
+    async def probe_stream(
+      self,
+      stream: XtreamStream,
+      client: aiohttp.ClientSession,
+      *,
+      allow_audio_only: bool = False,
+    ) -> ProbeResult:
+      res = await super().probe_stream(
+        stream, client, allow_audio_only=allow_audio_only
+      )
+      if stream.stream_id == 101 and res.ok:
+        res.width = 720
+        res.height = 480
+      return res
+
+  async with MockHttpServer(handler) as mock:
+    validator = _InjectSdValidator(
+      cfg,
+      XtreamAccountInfo(username="u", max_connections=1),
+      session_factory=mock.session_factory,
+    )
+    validator.val_cfg.use_ffprobe = False
+    await validator.validate_mappings([m1, m2])
+
+  assert m1.selected is not None and m1.selected.stream.stream_id == 101
+  assert 102 not in probed
+  assert m2.selected is not None and m2.selected.stream.stream_id == 202
+  assert probed == [101, 201, 202]
+
+
+def test_fast_path_reconcile_preserves_pending_and_unmatched_slots(
+  tmp_path: Path,
+) -> None:
+  """URL-only fast path must preserve pending validation and unmatched slots."""
+  iptv_dir = make_mini_iptv_org_dir(tmp_path / "iptv_fast")
+  matcher = ThreeBandMatcher.from_store(IptvOrgStore(iptv_dir))
+
+  ch_pending = LineupChannel(
+    chno=1101,
+    name="Pending Channel",
+    group="General",
+    language="en",
+    gracenote_station_id="st_pending",
+  )
+  ch_unmatched = LineupChannel(
+    chno=1102,
+    name="Unmatched Channel",
+    group="General",
+    language="en",
+    gracenote_station_id="st_unmatched",
+  )
+  ch_stable = LineupChannel(
+    chno=1103,
+    name="Stable Channel",
+    group="General",
+    language="en",
+    gracenote_station_id="st_stable",
+  )
+  lineup = CableLineup(
+    lineup_id="CAN-0000001-X",
+    provider="Test",
+    market="MTL",
+    postal_prefix="H3B",
+    channels=[ch_pending, ch_unmatched, ch_stable],
+  )
+  catalog = XtreamCatalog(
+    account=XtreamAccountInfo(username="u"),
+    categories={},
+    streams=[
+      XtreamStream(stream_id=1, name="Fallback", direct_source="http://s/1.ts"),
+      XtreamStream(stream_id=2, name="Native", direct_source="http://s/2.ts"),
+      XtreamStream(stream_id=3, name="Dead", direct_source="http://s/3.ts"),
+      XtreamStream(stream_id=4, name="Stable", direct_source="http://s/4.ts"),
+    ],
+  )
+  membership_digest = compute_catalog_membership_digest(catalog)
+  side_a = SideACacheDocument(
+    fingerprint="fp_a",
+    iptv_org_revision=matcher.revision,
+    languages_digest="lang_d",
+    overrides_digest="ov_d",
+  )
+  side_b = SideBCacheDocument(
+    fingerprint="fp_b",
+    iptv_org_revision=matcher.revision,
+    languages_digest="lang_d",
+    preprocess_digest="prep_d",
+    overrides_digest="ov_d",
+  )
+
+  existing = MappingDocument(
+    lineup_id="CAN-0000001-X",
+    channels={
+      ch_pending.channel_id: ChannelMappingSlot(
+        chno=ch_pending.chno,
+        channel_id=ch_pending.channel_id,
+        name=ch_pending.name,
+        group=ch_pending.group,
+        language=ch_pending.language,
+        gracenote_station_id=ch_pending.gracenote_station_id,
+        preferred_stream_id=1,
+        preferred_source="validated",
+        change_status="upgraded_pending_validation",
+        candidates=[
+          CandidateRecord(
+            stream_id=2,
+            name="Native",
+            direct_source="http://s/2.ts",
+            score=120.0,
+            validation_status="unvalidated",
+          ),
+          CandidateRecord(
+            stream_id=1,
+            name="Fallback",
+            direct_source="http://s/1.ts",
+            score=110.0,
+            validation_status="valid",
+            is_fallback=True,
+          ),
+        ],
+      ),
+      ch_unmatched.channel_id: ChannelMappingSlot(
+        chno=ch_unmatched.chno,
+        channel_id=ch_unmatched.channel_id,
+        name=ch_unmatched.name,
+        group=ch_unmatched.group,
+        language=ch_unmatched.language,
+        gracenote_station_id=ch_unmatched.gracenote_station_id,
+        preferred_stream_id=None,
+        preferred_source="none",
+        change_status="unmatched",
+        candidates=[
+          CandidateRecord(
+            stream_id=3,
+            name="Dead",
+            direct_source="http://s/3.ts",
+            score=100.0,
+            validation_status="invalid",
+          ),
+        ],
+      ),
+      ch_stable.channel_id: ChannelMappingSlot(
+        chno=ch_stable.chno,
+        channel_id=ch_stable.channel_id,
+        name=ch_stable.name,
+        group=ch_stable.group,
+        language=ch_stable.language,
+        gracenote_station_id=ch_stable.gracenote_station_id,
+        preferred_stream_id=4,
+        preferred_source="validated",
+        change_status="upgraded",
+        candidates=[
+          CandidateRecord(
+            stream_id=4,
+            name="Stable",
+            direct_source="http://s/4.ts",
+            score=125.0,
+            validation_status="valid",
+          ),
+        ],
+      ),
+    },
+    last_summary=MappingUpdateSummary(
+      join_algo_version=JOIN_ALGO_VERSION,
+      side_a_fingerprint=side_a.fingerprint,
+      side_b_fingerprint=side_b.fingerprint,
+      iptv_org_revision=side_a.iptv_org_revision,
+      catalog_membership_digest=membership_digest,
+    ),
+  )
+
+  cfg = AppConfig(
+    project_root=tmp_path,
+    lineups={"default": LineupConfig(lineup_id="CAN-0000001-X")},
+    xtream=XtreamConfig(server_url=""),
+  )
+  doc_out = reconcile_two_sided_mapping(
+    existing,
+    lineup,
+    catalog,
+    cfg,
+    side_a=side_a,
+    side_b=side_b,
+    matcher=matcher,
+    side_a_recomputed=False,
+    side_b_recomputed=False,
+  )
+
+  assert doc_out.last_summary.fast_path == "unchanged"
+  pending_out = doc_out.channels[ch_pending.channel_id]
+  assert pending_out.change_status == "upgraded_pending_validation"
+  assert pending_out.needs_validation(only_changed=True) is True
+  unmatched_out = doc_out.channels[ch_unmatched.channel_id]
+  assert unmatched_out.change_status == "unmatched"
+  assert unmatched_out.needs_validation(only_changed=True) is True
+  stable_out = doc_out.channels[ch_stable.channel_id]
+  assert stable_out.change_status == "unchanged"
+  assert stable_out.needs_validation(only_changed=True) is False

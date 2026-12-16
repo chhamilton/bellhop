@@ -1332,7 +1332,6 @@ pipeline:
     ),
     from_cache=True,
     age_hours=1.0,
-    streams_with_native_epg=0,
     diff=CatalogDiff(),
     snapshot_path=tmp_path / "cat.json",
   )

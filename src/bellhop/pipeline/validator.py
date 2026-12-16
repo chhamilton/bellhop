@@ -38,7 +38,9 @@ from bellhop.pipeline.models import (
   ProbeResult,
   XtreamAccountInfo,
   XtreamStream,
+  is_audio_group,
 )
+from bellhop.pipeline.playlist import resolve_stream_url
 
 logger = logging.getLogger(__name__)
 
@@ -277,27 +279,8 @@ class StreamValidator:
       )
 
   def build_stream_url(self, stream: XtreamStream) -> str:
-    xt = self.config.xtream
-    acct = self.pipeline_account
-    if (
-      xt.server_url
-      and acct is not None
-      and acct.upstream_username
-      and acct.upstream_password
-    ):
-      return stream.build_url(
-        xt.server_url,
-        acct.upstream_username,
-        acct.upstream_password,
-        xt.stream_format,
-      )
-    if stream.direct_source:
-      return stream.direct_source
-    return stream.build_url(
-      xt.server_url or "http://localhost",
-      acct.upstream_username if acct is not None else "user",
-      acct.upstream_password if acct is not None else "pass",
-      xt.stream_format,
+    return resolve_stream_url(
+      stream, self.config, account=self.pipeline_account
     )
 
   async def validate_mappings(
@@ -358,12 +341,13 @@ class StreamValidator:
     last_probe: ProbeResult | None = None
     fallback_sd: tuple[MatchCandidate, ProbeResult] | None = None
     fallback_mismatch: tuple[MatchCandidate, ProbeResult] | None = None
-    allow_audio_only = (
-      "audio" in mapped.channel.group.lower()
-      or "music" in mapped.channel.group.lower()
-    )
+    allow_audio_only = is_audio_group(mapped.channel.group)
 
     for candidate in mapped.candidates[:max_tries]:
+      if candidate.is_fallback and (
+        fallback_sd is not None or fallback_mismatch is not None
+      ):
+        break
       mapped.probes_attempted += 1
       probe = await self.probe_stream(
         candidate.stream,

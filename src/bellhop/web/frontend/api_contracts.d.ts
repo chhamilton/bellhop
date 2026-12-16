@@ -65,7 +65,6 @@ interface PublicChannel {
   language: string;
   quality_tier: string;
   epg_channel_id: string;
-  has_native_epg: boolean;
   is_duplicate: boolean;
   stream_id: number;
   stream_url: string;

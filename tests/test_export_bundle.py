@@ -98,7 +98,6 @@ def test_export_bundle_reader_fallbacks_and_category_synthesis(
             "epg_channel_id": "CFCF.ca",
             "official_tvg_id": "CTVMtl.ca",
             "upstream_epg_channel_id": "cfcf.up",
-            "has_native_epg": True,
             "fallback_sources": [
               "http://up.example/live/u/***/404.ts",
               "http://up.example/live/u/p/405.ts",

@@ -28,13 +28,13 @@ Each side recomputes **only** when its own inputs or shared matcher artifacts ch
 - **Side A recomputes** when raw SD lineup metadata or configured SD override files change.
 - **Side B recomputes** when the unique set of `(category, title)` pairs, `upstream_xtream.preprocess_file`, or `upstream_xtream.overrides_file` changes.
 - **Both recompute** when the pinned `iptv-org` dataset manifest, language strip profiles (`src/bellhop/data/languages/`), or `MATCHER_ALGO_VERSION` change, or when running `bellhop run --reset-mapping`.
-- **URL-only refreshes:** If stream URLs change without changing `(category, title)`, Bellhop updates candidate URLs in `state/channel_mapping.json` and invalidates affected stream validations in place without re-running matching.
+- **URL-only refreshes:** If stream URLs change without changing `(category, title)`, Bellhop updates candidate URLs in `state/channel_mapping.json` and invalidates affected stream validations in place (while preserving queued `upgraded_pending_validation` and `unmatched` slots) without re-running matching.
 
 ## 3. Three-Band Matching Engine
 
 Both Side A and Side B pass `MatchQuery` objects through `ThreeBandMatcher` (`src/bellhop/pipeline/matching/engine.py`):
 
-1. **Band 0 — Manual Overrides (`overrides.py`):** Exact canonical assignments (`channel: "Channel.cc"` or `"Channel.cc@Feed"`) or explicit exclusions (`drop: true`).
+1. **Band 0 — Manual Overrides (`overrides.py`):** Exact canonical assignments (`channel: "Channel.cc"` or `"Channel.cc@Feed"`, optionally marked `fallback: true` for provider-mislabeled swaps) or explicit exclusions (`drop: true`).
 2. **Band 1 — Normalized Name & Alias Lookup:** Exact hash lookups against indexed `iptv-org` names, `alt_names`, callsigns, and feed labels. Language-specific article and media-noun stripping uses external YAML profiles in [`src/bellhop/data/languages/`](src/bellhop/data/languages/) (`eng.yaml`, `fra.yaml`, `spa.yaml`). Add `<iso639_3>.yaml` to support another language without modifying code.
 3. **Band 2 — Prefix & Token Fallbacks:** Conservative fallback matching when Band 1 yields no direct hit (for example, stripping recognized prefix tokens or recovering unambiguous callsign/brand variants).
 4. **Band 3 — Disambiguation & Feed Selection:** Evaluates priority-ordered `BindingHint` conjuncts (`country`, `region`, `subdivision`, `lang`, `fast`), feed direction/timezone alignment (e.g., East/West/Pacific), and `is_main` preference to select the winning `(channel_id, feed_id)`.
@@ -78,10 +78,11 @@ overrides:
     group_regex: '^CA\s*\|'           # optional category/group regex
     title_regex: '^CTV\s+Montreal\b'  # optional stream/station title regex
     channel: "CFCF.ca@SD"             # "Channel.cc" or "Channel.cc@Feed"
+    fallback: false                   # optional: true demotes provider-mislabeled swaps below working native streams
     max_matches: 1                    # defaults to 1 when `channel` is set
   - id: drop_barker
     title_regex: '\bBarker\b'
-    drop: true                        # mutually exclusive with `channel`
+    drop: true                        # mutually exclusive with `channel` and `fallback`
 ```
 
 ### Rule Diagnostics & `strict: true`
@@ -95,7 +96,7 @@ After joining Side A and Side B into global channels (`two_sided.py` and `mappin
 
 - **Subchannels & Simulcast Projection:** ATSC/cable subchannels (`5.1`, `206-1`) encode to `1_000_000 + major * 100 + minor` (with ordinal inference on ordered SD maps) while preserving fractional display dials. Same-dial SD/HD simulcasts collapse onto HD; cross-dial SD/HD/mirror slots remain intact in projection and deduplicate onto canonical HD winners (`HD > non-SD > +1000/+600 offset > tier > lowest dial`) during Phase 5 export (`resolve_emitted_groups_and_dedup`).
 - **Semantic Grouping & Filters:** Channels receive pure semantic `(Language × Genre)` groups via [`semantic_grouping.py`](src/bellhop/pipeline/semantic_grouping.py) (`SEMANTIC_GROUP_MIN_COUNT = 4` language/theme split, dedicated `Shopping`/`Religious` buckets, single-language minority pool naming) and optional `excluded_channels` / `exclude_audio` filters.
-- **Candidate Ordering:** Joined streams rank by canonical feed alignment, **measured `ffprobe` resolution and frame rate over provider title tags** (`4K` > `FHD` > `HD` > `SD`, with sub-480p SD penalized), backup-stream demotion (`(BK)`, `⁽ᴮᴷ⁾`, `BACKUP`), and validated health (`state/stream_probes.json`), while `is_4k` stations require genuine 4K-eligible feeds and reject probed non-4K streams without tainting non-4K slots. Compatible unvalidated/fallback streams stay ordered below verified higher-tier ones.
+- **Candidate Ordering:** Joined streams rank by canonical feed alignment, **measured `ffprobe` resolution and frame rate over provider title tags** (`4K` > `FHD` > `HD` > `SD`, with sub-480p SD penalized), backup-stream demotion (`(BK)`, `⁽ᴮᴷ⁾`, `BACKUP`), and validated health (`state/stream_probes.json`), while `is_4k` stations require genuine 4K-eligible feeds and reject probed non-4K streams without tainting non-4K slots. Normal Band 0 overrides tie `Band1` primary exact-name precision, whereas `fallback: true` overrides (used for provider-mislabeled swaps) sort strictly behind all working native candidates so they only apply when no working native stream exists.
 
 ## 6. Pinned `iptv-org` Dataset & Code Map
 

@@ -490,6 +490,53 @@ overrides:
       matcher.channels,
       matcher.feeds_by_key,
     )
+  with pytest.raises(ValueError, match="must be a boolean"):
+    PlaylistOverrides.from_rules(
+      [
+        {
+          "id": "bad_fb_type",
+          "title_regex": "x",
+          "channel": "RDS.ca",
+          "fallback": "yes",
+        }
+      ],
+      matcher.channels,
+      matcher.feeds_by_key,
+    )
+  with pytest.raises(ValueError, match="cannot combine `drop: true`"):
+    PlaylistOverrides.from_rules(
+      [
+        {
+          "id": "bad_drop_fb",
+          "title_regex": "x",
+          "drop": True,
+          "fallback": True,
+        }
+      ],
+      matcher.channels,
+      matcher.feeds_by_key,
+    )
+
+  # Fallback flag defaults to False and propagates on matched rules
+  fb_ov = PlaylistOverrides.from_rules(
+    [
+      {"id": "norm_rds", "title_regex": "RDS", "channel": "RDS.ca"},
+      {
+        "id": "swap_tsn",
+        "title_regex": "TSN\\s+One",
+        "channel": "TSN1.ca",
+        "fallback": True,
+      },
+    ],
+    matcher.channels,
+    matcher.feeds_by_key,
+  )
+  assert fb_ov.rules[0].fallback is False
+  assert fb_ov.rules[1].fallback is True
+  r_norm = matcher.match(prep.parse("CA", "CA FR: RDS"), overrides=fb_ov)
+  r_swap = matcher.match(prep.parse("CA", "CA EN: TSN One"), overrides=fb_ov)
+  assert r_norm.is_fallback is False
+  assert r_swap.channel_id == "TSN1.ca" and r_swap.is_fallback is True
 
 
 def test_three_band_matcher_sd_importer_and_logo_ranking() -> None:

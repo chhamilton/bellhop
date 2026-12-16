@@ -86,9 +86,7 @@ LEAF_GENRE_PRIORITY: tuple[tuple[str, str], ...] = (
 _PRIORITY_BY_LEAF: dict[str, tuple[int, str]] = {
   leaf: (idx, macro) for idx, (leaf, macro) in enumerate(LEAF_GENRE_PRIORITY)
 }
-MACRO_GENRE_MAP: dict[str, str] = {
-  leaf: macro for leaf, macro in LEAF_GENRE_PRIORITY
-}
+MACRO_GENRE_MAP: dict[str, str] = dict(LEAF_GENRE_PRIORITY)
 _GENRE_ORDER_INDEX: dict[str, int] = {
   name: idx for idx, name in enumerate(GENRE_EDITORIAL_ORDER)
 }

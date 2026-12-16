@@ -212,7 +212,7 @@ class MatchCandidate:
   score: float
   reasons: list[str] = field(default_factory=list)
   quality_tier: str = "unknown"
-  has_native_epg: bool = False
+  is_fallback: bool = False
 
 
 @dataclass(slots=True)
@@ -239,18 +239,6 @@ class ProbeResult:
   fps: float | None = None
   error: str | None = None
   checked_at: str = ""
-
-  @property
-  def resolution_label(self) -> str:
-    if self.height:
-      if self.height >= 2160:
-        return "4K"
-      if self.height >= 1080:
-        return "1080p"
-      if self.height >= 720:
-        return "720p"
-      return f"{self.height}p"
-    return ""
 
   @property
   def probed_quality_tier(self) -> str | None:
@@ -337,6 +325,12 @@ class ProbeResult:
       error=str(data["error"]) if data.get("error") is not None else None,
       checked_at=str(data.get("checked_at", "")),
     )
+
+
+def is_audio_group(group: str) -> bool:
+  """Return True if a channel group represents audio-only/music channels."""
+  low = group.lower()
+  return "audio" in low or "music" in low
 
 
 @dataclass(slots=True)

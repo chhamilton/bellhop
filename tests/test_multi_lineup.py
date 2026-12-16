@@ -862,8 +862,6 @@ async def test_multi_lineup_pipeline_runner_v2_shared_probes_and_bundles(
           {
             "stream_id": 7001,
             "name": "CA EN: Shared Sports Network HD",
-            "epg_channel_id": "SHARED.ca",
-            "has_native_epg": True,
             "quality_tier": "hd",
             "score": 1000.0,
           }
@@ -1268,7 +1266,6 @@ async def test_unified_serve_multi_lineup_web_and_xtream_choosers_e2e(
           "guide": {
             "language": "en",
             "quality_tier": "hd",
-            "has_native_epg": True,
             "gracenote_station_id": "71001",
           },
         }
@@ -1295,7 +1292,6 @@ async def test_unified_serve_multi_lineup_web_and_xtream_choosers_e2e(
           "guide": {
             "language": "en",
             "quality_tier": "hd",
-            "has_native_epg": True,
             "gracenote_station_id": "72001",
           },
         }

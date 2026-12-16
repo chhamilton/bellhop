@@ -129,7 +129,6 @@ async def test_live_http_endpoints_conform_to_generated_ts_contracts(
               "callsign": None,
               "language": "fr",
               "quality_tier": "fhd",
-              "has_native_epg": True,
             },
           }
         ],

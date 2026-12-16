@@ -35,8 +35,6 @@ def resolve_preferred_epg_base_id(
   *,
   chno: int,
   gracenote_station_id: str | None = "",
-  has_native_epg: bool = False,
-  upstream_epg_channel_id: str | None = "",
   official_tvg_id: str | None = "",
   raw_epg_channel_id: str | None = "",
 ) -> str:
@@ -47,14 +45,9 @@ def resolve_preferred_epg_base_id(
   raw_id = (raw_epg_channel_id or "").strip()
   if raw_id:
     return raw_id
-  up_id = (upstream_epg_channel_id or "").strip()
-  if has_native_epg and up_id:
-    return up_id
   off_id = (official_tvg_id or "").strip()
   if off_id:
     return off_id
-  if up_id:
-    return up_id
   return f"bellhop.{chno}.tv"
 
 
@@ -148,7 +141,6 @@ class ExportStreamRecord:
   stream_type: str
   stream_icon: str
   epg_channel_id: str
-  has_native_epg: bool
   epg_aliases: tuple[str, ...]
   added: str
   is_adult: int
@@ -190,6 +182,158 @@ class ExportStreamRecord:
         epg_channel_id=self.epg_channel_id,
         chno=self.num,
       )
+
+
+@dataclass(slots=True)
+class _ParsedStreamRow:
+  num: int
+  entry: dict[str, Any]
+  guide: dict[str, Any]
+  sd_chno: int | None
+  gn_sid: str
+  raw_epg_id: str
+  official_tvg_id: str
+  is_duplicate: bool
+  canonical_chno: int
+
+
+def _parse_raw_categories(
+  raw_categories: Sequence[Any],
+) -> tuple[list[ExportCategoryRecord], dict[str, ExportCategoryRecord]]:
+  cat_by_id: dict[str, ExportCategoryRecord] = {}
+  categories: list[ExportCategoryRecord] = []
+  for raw_cat in raw_categories:
+    item = as_str_dict(raw_cat)
+    cid = str(item.get("category_id") or "").strip()
+    cname = str(item.get("category_name") or "General").strip() or "General"
+    if cid and cid not in cat_by_id:
+      cat = ExportCategoryRecord(
+        category_id=cid,
+        category_name=cname,
+        parent_id=int(item.get("parent_id") or 0),
+      )
+      cat_by_id[cid] = cat
+      categories.append(cat)
+  return categories, cat_by_id
+
+
+def _parse_fallback_stream_ids(raw_fallback_ids: object) -> tuple[int, ...]:
+  parsed: list[int] = []
+  if not isinstance(raw_fallback_ids, list):
+    return ()
+  for raw_fid in raw_fallback_ids:
+    if isinstance(raw_fid, bool):
+      continue
+    try:
+      fid = int(raw_fid)
+    except (TypeError, ValueError):
+      continue
+    if fid > 0 and fid not in parsed:
+      parsed.append(fid)
+  return tuple(parsed)
+
+
+def _build_stream_record(
+  row: _ParsedStreamRow,
+  *,
+  cat_id: str,
+  cat_name: str,
+  category_ids: tuple[int, ...],
+  unique_epg_by_chno: Mapping[int, str],
+  default_added: str,
+) -> ExportStreamRecord:
+  entry = row.entry
+  guide = row.guide
+  epg_lookup_num = (
+    row.canonical_chno
+    if (row.is_duplicate and row.canonical_chno in unique_epg_by_chno)
+    else row.num
+  )
+  epg_id = unique_epg_by_chno.get(
+    epg_lookup_num, row.raw_epg_id or f"bellhop.{epg_lookup_num}.tv"
+  )
+  aliases: list[str] = [epg_id]
+  for alias in (
+    row.raw_epg_id,
+    row.official_tvg_id,
+    str(guide.get("upstream_epg_channel_id") or "").strip(),
+  ):
+    if alias and alias not in aliases:
+      aliases.append(alias)
+
+  callsign_raw = entry.get("callsign") or guide.get("callsign")
+  raw_fallbacks = guide.get("fallback_sources")
+  fallbacks = (
+    tuple(str(u) for u in raw_fallbacks if u and "***" not in str(u))
+    if isinstance(raw_fallbacks, list)
+    else ()
+  )
+
+  raw_stream_id = entry.get("stream_id")
+  stream_id = int(raw_stream_id) if raw_stream_id is not None else 0
+  raw_upstream_sid = guide.get("upstream_stream_id")
+  upstream_stream_id = (
+    int(raw_upstream_sid)
+    if raw_upstream_sid is not None and int(raw_upstream_sid) > 0
+    else stream_id
+  )
+
+  raw_chno_label = guide.get("channel_number") or entry.get("channel_number")
+  channel_number = default_channel_number(
+    row.num,
+    str(raw_chno_label) if raw_chno_label is not None else None,
+  )
+  icon_dark = str(
+    guide.get("official_logo_dark")
+    or entry.get("stream_icon")
+    or guide.get("official_logo")
+    or ""
+  )
+  icon_light = str(
+    guide.get("official_logo_light")
+    or entry.get("stream_icon_light")
+    or icon_dark
+  )
+
+  return ExportStreamRecord(
+    num=row.num,
+    sd_chno=row.sd_chno,
+    name=str(entry.get("name") or f"Channel {row.num}"),
+    callsign=str(callsign_raw) if callsign_raw else None,
+    stream_id=stream_id,
+    stream_type=str(entry.get("stream_type") or "live"),
+    stream_icon=icon_dark,
+    stream_icon_dark=icon_dark,
+    stream_icon_light=icon_light,
+    epg_channel_id=epg_id,
+    epg_aliases=tuple(aliases),
+    added=str(entry.get("added") or default_added),
+    is_adult=int(entry.get("is_adult") or 0),
+    category_id=cat_id,
+    category_ids=category_ids,
+    category_name=cat_name,
+    custom_sid=str(entry.get("custom_sid") or channel_number),
+    tv_archive=int(entry.get("tv_archive") or 0),
+    tv_archive_duration=int(entry.get("tv_archive_duration") or 0),
+    language=str(guide.get("language") or entry.get("language") or "").strip(),
+    quality_tier=str(guide.get("quality_tier") or "unknown"),
+    gracenote_station_id=row.gn_sid,
+    direct_source=str(entry.get("direct_source") or "").strip(),
+    channel_number=channel_number,
+    channel_id=resolve_channel_id(
+      channel_id=str(entry.get("channel_id") or guide.get("channel_id") or ""),
+      gracenote_station_id=row.gn_sid,
+      epg_channel_id=epg_id,
+      chno=row.num,
+    ),
+    upstream_stream_id=upstream_stream_id,
+    is_duplicate=row.is_duplicate,
+    canonical_chno=row.canonical_chno,
+    fallback_sources=fallbacks,
+    fallback_stream_ids=_parse_fallback_stream_ids(
+      guide.get("fallback_stream_ids")
+    ),
+  )
 
 
 @dataclass(frozen=True, slots=True)
@@ -410,36 +554,11 @@ class ExportBundleReader:
         loaded_at=now,
       )
 
-    cat_by_id: dict[str, ExportCategoryRecord] = {}
-    categories: list[ExportCategoryRecord] = []
-    for raw_cat in raw_categories:
-      item = as_str_dict(raw_cat)
-      cid = str(item.get("category_id") or "").strip()
-      cname = str(item.get("category_name") or "General").strip() or "General"
-      if cid and cid not in cat_by_id:
-        cat = ExportCategoryRecord(
-          category_id=cid,
-          category_name=cname,
-          parent_id=int(item.get("parent_id") or 0),
-        )
-        cat_by_id[cid] = cat
-        categories.append(cat)
+    categories, cat_by_id = _parse_raw_categories(raw_categories)
 
     streams: list[ExportStreamRecord] = []
     default_added = str(int(now))
-    parsed_rows: list[
-      tuple[
-        int,
-        dict[str, Any],
-        dict[str, Any],
-        int | None,
-        str,
-        str,
-        bool,
-        bool,
-        int,
-      ]
-    ] = []
+    parsed_rows: list[_ParsedStreamRow] = []
     slot_specs: list[tuple[int, int | None, str]] = []
 
     for idx, raw_entry in enumerate(raw_streams):
@@ -460,30 +579,26 @@ class ExportBundleReader:
         or entry.get("gracenote_station_id")
         or ""
       ).strip()
-      has_native_epg = bool(guide.get("has_native_epg", bool(raw_epg_id)))
       official_tvg_id = str(guide.get("official_tvg_id") or "").strip()
-      upstream_epg_id = str(guide.get("upstream_epg_channel_id") or "").strip()
       if not is_duplicate:
         base_epg_id = resolve_preferred_epg_base_id(
           chno=num,
           gracenote_station_id=gn_sid,
-          has_native_epg=has_native_epg,
-          upstream_epg_channel_id=upstream_epg_id,
           official_tvg_id=official_tvg_id,
           raw_epg_channel_id=raw_epg_id,
         )
         slot_specs.append((num, sd_chno, base_epg_id))
       parsed_rows.append(
-        (
-          num,
-          entry,
-          guide,
-          sd_chno,
-          gn_sid,
-          raw_epg_id,
-          has_native_epg,
-          is_duplicate,
-          canonical_chno,
+        _ParsedStreamRow(
+          num=num,
+          entry=entry,
+          guide=guide,
+          sd_chno=sd_chno,
+          gn_sid=gn_sid,
+          raw_epg_id=raw_epg_id,
+          official_tvg_id=official_tvg_id,
+          is_duplicate=is_duplicate,
+          canonical_chno=canonical_chno,
         )
       )
 
@@ -491,22 +606,12 @@ class ExportBundleReader:
     explicit_all_cat_id = str(lineup_info.get("all_category_id") or "").strip()
     inferred_all_cat_id = ""
 
-    for (
-      num,
-      entry,
-      guide,
-      sd_chno,
-      gn_sid,
-      raw_epg_id,
-      has_native_epg,
-      is_duplicate,
-      canonical_chno,
-    ) in parsed_rows:
-      cat_id = str(entry.get("category_id") or "1")
+    for row in parsed_rows:
+      cat_id = str(row.entry.get("category_id") or "1")
       existing_cat = cat_by_id.get(cat_id)
       cat_name = str(
-        entry.get("category_name")
-        or guide.get("group_title")
+        row.entry.get("category_name")
+        or row.guide.get("group_title")
         or (existing_cat.category_name if existing_cat is not None else None)
         or "General"
       )
@@ -518,56 +623,7 @@ class ExportBundleReader:
         cat_by_id[cat_id] = existing_cat
         categories.append(existing_cat)
 
-      epg_lookup_num = (
-        canonical_chno
-        if (is_duplicate and canonical_chno in unique_epg_by_chno)
-        else num
-      )
-      epg_id = unique_epg_by_chno.get(
-        epg_lookup_num, raw_epg_id or f"bellhop.{epg_lookup_num}.tv"
-      )
-      aliases: list[str] = [epg_id]
-      if raw_epg_id and raw_epg_id not in aliases:
-        aliases.append(raw_epg_id)
-      official_tvg_id = str(guide.get("official_tvg_id") or "").strip()
-      if official_tvg_id and official_tvg_id not in aliases:
-        aliases.append(official_tvg_id)
-      upstream_epg_id = str(guide.get("upstream_epg_channel_id") or "").strip()
-      if has_native_epg and upstream_epg_id and upstream_epg_id not in aliases:
-        aliases.append(upstream_epg_id)
-
-      callsign_raw = entry.get("callsign") or guide.get("callsign")
-      raw_fallbacks = guide.get("fallback_sources")
-      fallbacks = (
-        tuple(str(u) for u in raw_fallbacks if u and "***" not in str(u))
-        if isinstance(raw_fallbacks, list)
-        else ()
-      )
-
-      raw_stream_id = entry.get("stream_id")
-      stream_id = int(raw_stream_id) if raw_stream_id is not None else 0
-      raw_upstream_sid = guide.get("upstream_stream_id")
-      upstream_stream_id = (
-        int(raw_upstream_sid)
-        if raw_upstream_sid is not None and int(raw_upstream_sid) > 0
-        else stream_id
-      )
-
-      raw_fallback_ids = guide.get("fallback_stream_ids")
-      parsed_fallback_ids: list[int] = []
-      if isinstance(raw_fallback_ids, list):
-        for raw_fid in raw_fallback_ids:
-          if isinstance(raw_fid, bool):
-            continue
-          try:
-            fid = int(raw_fid)
-          except (TypeError, ValueError):
-            continue
-          if fid > 0 and fid not in parsed_fallback_ids:
-            parsed_fallback_ids.append(fid)
-      fallback_ids = tuple(parsed_fallback_ids)
-
-      raw_cat_ids = entry.get("category_ids")
+      raw_cat_ids = row.entry.get("category_ids")
       if isinstance(raw_cat_ids, list) and raw_cat_ids:
         category_ids = tuple(int(x) for x in raw_cat_ids)
       elif cat_id.isdigit():
@@ -581,7 +637,7 @@ class ExportBundleReader:
           first_cat is not None
           and first_cat.category_name.strip().lower() == "all"
           and 1 in category_ids
-          and (len(category_ids) > 1 or is_duplicate)
+          and (len(category_ids) > 1 or row.is_duplicate)
         ):
           inferred_all_cat_id = "1"
 
@@ -594,67 +650,14 @@ class ExportBundleReader:
       if not counted_cids:
         existing_cat.channel_count += 1
 
-      raw_chno_label = guide.get("channel_number") or entry.get(
-        "channel_number"
-      )
-      channel_number = default_channel_number(
-        num,
-        str(raw_chno_label) if raw_chno_label is not None else None,
-      )
-
-      icon_dark = str(
-        guide.get("official_logo_dark")
-        or entry.get("stream_icon")
-        or guide.get("official_logo")
-        or ""
-      )
-      icon_light = str(
-        guide.get("official_logo_light")
-        or entry.get("stream_icon_light")
-        or icon_dark
-      )
       streams.append(
-        ExportStreamRecord(
-          num=num,
-          sd_chno=sd_chno,
-          name=str(entry.get("name") or f"Channel {num}"),
-          callsign=str(callsign_raw) if callsign_raw else None,
-          stream_id=stream_id,
-          stream_type=str(entry.get("stream_type") or "live"),
-          stream_icon=icon_dark,
-          stream_icon_dark=icon_dark,
-          stream_icon_light=icon_light,
-          epg_channel_id=epg_id,
-          has_native_epg=has_native_epg,
-          epg_aliases=tuple(aliases),
-          added=str(entry.get("added") or default_added),
-          is_adult=int(entry.get("is_adult") or 0),
-          category_id=cat_id,
+        _build_stream_record(
+          row,
+          cat_id=cat_id,
+          cat_name=cat_name,
           category_ids=category_ids,
-          category_name=cat_name,
-          custom_sid=str(entry.get("custom_sid") or channel_number),
-          tv_archive=int(entry.get("tv_archive") or 0),
-          tv_archive_duration=int(entry.get("tv_archive_duration") or 0),
-          language=str(
-            guide.get("language") or entry.get("language") or ""
-          ).strip(),
-          quality_tier=str(guide.get("quality_tier") or "unknown"),
-          gracenote_station_id=gn_sid,
-          direct_source=str(entry.get("direct_source") or "").strip(),
-          channel_number=channel_number,
-          channel_id=resolve_channel_id(
-            channel_id=str(
-              entry.get("channel_id") or guide.get("channel_id") or ""
-            ),
-            gracenote_station_id=gn_sid,
-            epg_channel_id=epg_id,
-            chno=num,
-          ),
-          upstream_stream_id=upstream_stream_id,
-          is_duplicate=is_duplicate,
-          canonical_chno=canonical_chno,
-          fallback_sources=fallbacks,
-          fallback_stream_ids=fallback_ids,
+          unique_epg_by_chno=unique_epg_by_chno,
+          default_added=default_added,
         )
       )
 

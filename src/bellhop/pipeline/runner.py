@@ -273,9 +273,6 @@ def _lineup_mapping_summary(
   raw_catalog_streams: int,
 ) -> dict[str, Any]:
   matched_slots = sum(1 for m in mappings if m.selected is not None)
-  slots_with_native = sum(
-    1 for m in mappings if m.selected is not None and m.selected.has_native_epg
-  )
   unique_cand_ids = {c.stream.stream_id for m in mappings for c in m.candidates}
   status_counts = {
     "new": 0,
@@ -299,7 +296,6 @@ def _lineup_mapping_summary(
     "total_lineup_slots": len(lineup.channels),
     "matched_slots": matched_slots,
     "unmatched_slots": len(lineup.channels) - matched_slots,
-    "slots_with_native_epg": slots_with_native,
     "new_slots": status_counts["new"],
     "unchanged_slots": status_counts["unchanged"],
     "upgraded_slots": status_counts["upgraded"],
@@ -1140,7 +1136,8 @@ class PipelineRunner:
           total=export_total,
           detail=item.label or key,
         )
-        assert item.lineup is not None and item.mapping_doc is not None
+        assert item.lineup is not None
+        assert item.mapping_doc is not None
         any_validated = any(
           sl.preferred_source == "validated"
           for sl in item.mapping_doc.channels.values()

@@ -80,7 +80,6 @@ def _write_sample_xtream_dir(xt_dir: Path, _now_ts: int = 0) -> None:
         "sd_chno": 101,
         "language": "fr",
         "quality_tier": "hd",
-        "has_native_epg": True,
       },
     },
     {
@@ -98,7 +97,6 @@ def _write_sample_xtream_dir(xt_dir: Path, _now_ts: int = 0) -> None:
         "sd_chno": 401,
         "language": "en",
         "quality_tier": "fhd",
-        "has_native_epg": True,
       },
     },
   ]
@@ -1075,7 +1073,6 @@ async def test_hot_reload_bumps_lineup_updated_at_and_refetches_epg_on_lineup_ch
               "callsign": "ASN-C",
               "language": "en",
               "quality_tier": "hd",
-              "has_native_epg": True,
             },
           }
         )
@@ -1140,7 +1137,6 @@ def test_epg_priority_fallback_and_weighted_interval_deoverlapping(
         "guide": {
           "callsign": "HBOCAN",
           "official_tvg_id": "Cinemax.us",
-          "has_native_epg": True,
         },
       },
       {
@@ -1154,7 +1150,6 @@ def test_epg_priority_fallback_and_weighted_interval_deoverlapping(
         "guide": {
           "callsign": "MAX",
           "official_tvg_id": "Cinemax.us",
-          "has_native_epg": True,
         },
       },
       {
@@ -1168,7 +1163,6 @@ def test_epg_priority_fallback_and_weighted_interval_deoverlapping(
         "guide": {
           "callsign": "BBCW",
           "official_tvg_id": "BBCNews.uk",
-          "has_native_epg": False,
         },
       },
     ],

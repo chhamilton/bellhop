@@ -86,7 +86,6 @@ class WebChannel:
   language: str
   quality_tier: str
   epg_channel_id: str
-  has_native_epg: bool
   stream_id: int
   direct_source: str
   logo_light: str = ""
@@ -154,7 +153,6 @@ class WebChannel:
       "language": self.language,
       "quality_tier": self.quality_tier,
       "epg_channel_id": self.epg_channel_id,
-      "has_native_epg": self.has_native_epg,
       "is_duplicate": self.is_duplicate,
       "stream_id": self.stream_id,
       "stream_url": f"/api/stream/{cid_q}.ts",
@@ -333,7 +331,6 @@ class LineupGuideStore:
         language=rec.language or "en",
         quality_tier=rec.quality_tier,
         epg_channel_id=rec.epg_channel_id,
-        has_native_epg=rec.has_native_epg,
         stream_id=rec.upstream_stream_id or rec.stream_id,
         direct_source=rec.direct_source,
         fallback_sources=list(rec.fallback_sources),

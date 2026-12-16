@@ -210,6 +210,7 @@ class SideBCacheEntry:
   step: str | None = None
   raw_title: str = ""
   tech_tags: tuple[str, ...] = ()
+  is_fallback: bool = False
 
   @property
   def key(self) -> tuple[str, str]:
@@ -232,6 +233,7 @@ class SideBCacheEntry:
       step=str(raw["step"]) if raw.get("step") else None,
       raw_title=str(raw.get("raw_title") or ""),
       tech_tags=tuple(str(t) for t in (raw.get("tech_tags") or ())),
+      is_fallback=bool(raw.get("is_fallback", False)),
     )
 
 
@@ -554,6 +556,7 @@ def run_side_b_cached(
       step=res.step,
       raw_title=parsed.raw_title,
       tech_tags=parsed.tech_tags,
+      is_fallback=res.is_fallback,
     )
 
   prep_diag = (

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
   from bellhop.pipeline.matching.taxonomy import IptvOrgTaxonomy
 
-MATCHER_ALGO_VERSION = 1
+MATCHER_ALGO_VERSION = 2
 
 DiagnosticKind = Literal["zero_hit", "over_match"]
 
@@ -420,6 +420,7 @@ class MatchResult:
   feed_id: str | None = None
   band: str | None = None
   step: str | None = None
+  is_fallback: bool = False
 
 
 class ChannelStatusGroup(str, enum.Enum):

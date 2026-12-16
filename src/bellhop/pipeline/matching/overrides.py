@@ -36,6 +36,7 @@ _VALID_OVERRIDE_RULE_KEYS = frozenset(
     "title_regex",
     "channel",
     "drop",
+    "fallback",
     "note",
     "max_matches",
   }
@@ -53,7 +54,138 @@ class OverrideRule:
   channel_id: str | None
   feed_id: str | None
   drop: bool
+  fallback: bool = False
   max_matches: int | None = None
+
+
+def _resolve_override_target(
+  rid: str,
+  chan_raw: str,
+  channels: dict[str, ChannelInfo],
+  feeds_by_key: dict[tuple[str, str], FeedInfo],
+) -> tuple[str, str | None]:
+  target = chan_raw.strip()
+  if "@" in target:
+    cid_part, fid_part = target.split("@", 1)
+    cid = cid_part.strip()
+    fid: str | None = fid_part.strip()
+    if not cid or not fid:
+      raise ValueError(f"Override {rid!r} invalid canonical target {target!r}")
+  else:
+    cid = target
+    fid = None
+
+  ch = channels.get(cid)
+  if ch is None:
+    raise ValueError(f"Override {rid!r} references unknown channel_id {cid!r}")
+  if ch.closed is not None:
+    if ch.replaced_by:
+      raise ValueError(
+        f"Override {rid!r} targets closed channel {cid!r}; "
+        f"use replacement {ch.replaced_by!r} instead"
+      )
+    raise ValueError(
+      f"Override {rid!r} targets permanently closed channel {cid!r}; "
+      "use `drop: true` instead"
+    )
+  if fid is not None and (cid, fid) not in feeds_by_key:
+    raise ValueError(
+      f"Override {rid!r} references unknown feed {fid!r} on {cid!r}"
+    )
+  return cid, fid
+
+
+def _parse_override_rule(
+  entry: dict[str, Any],
+  idx: int,
+  seen_ids: set[str],
+  seen_source_ids: set[str],
+  channels: dict[str, ChannelInfo],
+  feeds_by_key: dict[tuple[str, str], FeedInfo],
+) -> OverrideRule:
+  rid = validate_rule_mapping(
+    entry,
+    idx,
+    seen_ids,
+    valid_keys=_VALID_OVERRIDE_RULE_KEYS,
+    label="Override entry",
+    dup_label="override `id`",
+  )
+
+  sid_raw = entry.get("source_id")
+  sid_val: str | None = None
+  if sid_raw is not None:
+    if not isinstance(sid_raw, str) or not sid_raw.strip():
+      raise ValueError(
+        f"Override {rid!r} `source_id` must be a non-empty string"
+      )
+    sid_val = sid_raw.strip()
+
+  g_re = compile_optional_regex(
+    entry.get("group_regex"),
+    field="group_regex",
+    rid=rid,
+    label="Override",
+    flags=re.IGNORECASE,
+    non_empty_str=True,
+  )
+  t_re = compile_optional_regex(
+    entry.get("title_regex"),
+    field="title_regex",
+    rid=rid,
+    label="Override",
+    flags=re.IGNORECASE,
+    non_empty_str=True,
+  )
+  if sid_val is None and t_re is None:
+    raise ValueError(
+      f"Override {rid!r} must specify `source_id` or `title_regex`"
+    )
+  if sid_val is not None and g_re is None and t_re is None:
+    if sid_val in seen_source_ids:
+      raise ValueError(f"Duplicate bare `source_id` {sid_val!r} (rule {rid!r})")
+    seen_source_ids.add(sid_val)
+
+  drop_raw = entry.get("drop", False)
+  if not isinstance(drop_raw, bool):
+    raise ValueError(f"Override {rid!r} `drop` must be a boolean")
+  fallback_raw = entry.get("fallback", False)
+  if not isinstance(fallback_raw, bool):
+    raise ValueError(f"Override {rid!r} `fallback` must be a boolean")
+  if drop_raw and fallback_raw:
+    raise ValueError(
+      f"Override {rid!r} cannot combine `drop: true` with `fallback: true`"
+    )
+  chan_raw = entry.get("channel")
+  if chan_raw is not None and not isinstance(chan_raw, str):
+    raise ValueError(f"Override {rid!r} `channel` must be a string")
+  has_chan = chan_raw is not None and bool(chan_raw.strip())
+  if has_chan == drop_raw:
+    raise ValueError(
+      f"Override {rid!r} must set exactly one of `channel` or `drop: true`"
+    )
+
+  max_matches = parse_max_matches(
+    entry.get("max_matches"), rid, label="Override"
+  )
+
+  cid: str | None = None
+  fid: str | None = None
+  if has_chan:
+    assert chan_raw is not None
+    cid, fid = _resolve_override_target(rid, chan_raw, channels, feeds_by_key)
+
+  return OverrideRule(
+    rule_id=rid,
+    source_id=sid_val,
+    group_regex=g_re,
+    title_regex=t_re,
+    channel_id=cid,
+    feed_id=fid,
+    drop=drop_raw,
+    fallback=fallback_raw,
+    max_matches=max_matches,
+  )
 
 
 class PlaylistOverrides:
@@ -66,121 +198,14 @@ class PlaylistOverrides:
     channels: dict[str, ChannelInfo],
     feeds_by_key: dict[tuple[str, str], FeedInfo],
   ) -> None:
-    rules: list[OverrideRule] = []
     seen_ids: set[str] = set()
     seen_source_ids: set[str] = set()
-    for idx, entry in enumerate(raw_rules):
-      rid = validate_rule_mapping(
-        entry,
-        idx,
-        seen_ids,
-        valid_keys=_VALID_OVERRIDE_RULE_KEYS,
-        label="Override entry",
-        dup_label="override `id`",
+    self.rules: tuple[OverrideRule, ...] = tuple(
+      _parse_override_rule(
+        entry, idx, seen_ids, seen_source_ids, channels, feeds_by_key
       )
-
-      sid_raw = entry.get("source_id")
-      sid_val: str | None = None
-      if sid_raw is not None:
-        if not isinstance(sid_raw, str) or not sid_raw.strip():
-          raise ValueError(
-            f"Override {rid!r} `source_id` must be a non-empty string"
-          )
-        sid_val = sid_raw.strip()
-
-      g_re = compile_optional_regex(
-        entry.get("group_regex"),
-        field="group_regex",
-        rid=rid,
-        label="Override",
-        flags=re.IGNORECASE,
-        non_empty_str=True,
-      )
-      t_re = compile_optional_regex(
-        entry.get("title_regex"),
-        field="title_regex",
-        rid=rid,
-        label="Override",
-        flags=re.IGNORECASE,
-        non_empty_str=True,
-      )
-      if sid_val is None and t_re is None:
-        raise ValueError(
-          f"Override {rid!r} must specify `source_id` or `title_regex`"
-        )
-      if sid_val is not None and g_re is None and t_re is None:
-        if sid_val in seen_source_ids:
-          raise ValueError(
-            f"Duplicate bare `source_id` {sid_val!r} (rule {rid!r})"
-          )
-        seen_source_ids.add(sid_val)
-
-      drop_raw = entry.get("drop", False)
-      if not isinstance(drop_raw, bool):
-        raise ValueError(f"Override {rid!r} `drop` must be a boolean")
-      chan_raw = entry.get("channel")
-      if chan_raw is not None and not isinstance(chan_raw, str):
-        raise ValueError(f"Override {rid!r} `channel` must be a string")
-      has_chan = chan_raw is not None and bool(chan_raw.strip())
-      if has_chan == drop_raw:
-        raise ValueError(
-          f"Override {rid!r} must set exactly one of `channel` or `drop: true`"
-        )
-
-      max_matches = parse_max_matches(
-        entry.get("max_matches"), rid, label="Override"
-      )
-
-      cid: str | None = None
-      fid: str | None = None
-      if has_chan:
-        assert chan_raw is not None
-        target = chan_raw.strip()
-        if "@" in target:
-          cid_part, fid_part = target.split("@", 1)
-          cid = cid_part.strip()
-          fid = fid_part.strip()
-          if not cid or not fid:
-            raise ValueError(
-              f"Override {rid!r} invalid canonical target {target!r}"
-            )
-        else:
-          cid = target
-
-        ch = channels.get(cid)
-        if ch is None:
-          raise ValueError(
-            f"Override {rid!r} references unknown channel_id {cid!r}"
-          )
-        if ch.closed is not None:
-          if ch.replaced_by:
-            raise ValueError(
-              f"Override {rid!r} targets closed channel {cid!r}; "
-              f"use replacement {ch.replaced_by!r} instead"
-            )
-          raise ValueError(
-            f"Override {rid!r} targets permanently closed channel {cid!r}; "
-            "use `drop: true` instead"
-          )
-        if fid is not None and (cid, fid) not in feeds_by_key:
-          raise ValueError(
-            f"Override {rid!r} references unknown feed {fid!r} on {cid!r}"
-          )
-
-      rules.append(
-        OverrideRule(
-          rule_id=rid,
-          source_id=sid_val,
-          group_regex=g_re,
-          title_regex=t_re,
-          channel_id=cid,
-          feed_id=fid,
-          drop=drop_raw,
-          max_matches=max_matches,
-        )
-      )
-
-    self.rules: tuple[OverrideRule, ...] = tuple(rules)
+      for idx, entry in enumerate(raw_rules)
+    )
     self.hit_counts: collections.Counter[str] = collections.Counter()
     self.matched_keys: dict[str, list[str]] = collections.defaultdict(list)
     self.matched_key_sets: dict[str, set[str]] = collections.defaultdict(set)
@@ -358,5 +383,6 @@ class PlaylistOverrides:
         feed_id=fid,
         band="Override",
         step=f"override:{rule.rule_id}",
+        is_fallback=rule.fallback,
       )
     return None

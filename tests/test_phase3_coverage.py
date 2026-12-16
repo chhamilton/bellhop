@@ -556,23 +556,6 @@ async def test_lineup_providers_and_pipeline_models_edge_cases(
   assert safe_int("bad", 7) == 7
   assert safe_float("1.25", 0.0) == 1.25
   assert safe_float("bad", 2.0) == 2.0
-  assert (
-    ProbeResult(stream_id=1, url="u", ok=True, height=2160).resolution_label
-    == "4K"
-  )
-  assert (
-    ProbeResult(stream_id=1, url="u", ok=True, height=1080).resolution_label
-    == "1080p"
-  )
-  assert (
-    ProbeResult(stream_id=1, url="u", ok=True, height=720).resolution_label
-    == "720p"
-  )
-  assert (
-    ProbeResult(stream_id=1, url="u", ok=True, height=480).resolution_label
-    == "480p"
-  )
-  assert ProbeResult(stream_id=1, url="u", ok=True).resolution_label == ""
 
   assert parse_sd_map_channel({}, fallback_seq=5) == DialNumber(
     chno=5, major=5, minor=0, display="5"

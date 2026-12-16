@@ -78,12 +78,10 @@ def sanitize_next_url(raw_next: str | None) -> str:
     or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded_path)
   ):
     return "/"
-  if (
-    decoded_path == "/login"
-    or decoded_path.startswith("/login/")
-    or decoded_path == "/reset-password"
-    or decoded_path.startswith("/reset-password/")
-  ):
+  if decoded_path in {
+    "/login",
+    "/reset-password",
+  } or decoded_path.startswith(("/login/", "/reset-password/")):
     return "/"
   return cleaned
 

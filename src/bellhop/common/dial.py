@@ -134,11 +134,6 @@ def dial_sort_key(chno: int, channel_number: str = "") -> tuple[int, int, int]:
   return (major, minor, chno)
 
 
-def dial_major(chno: int, channel_number: str = "") -> int:
-  """Return the primary integer dial major for `chno` / `channel_number`."""
-  return dial_sort_key(chno, channel_number)[0]
-
-
 def m3u_tvg_chno(chno: int, channel_number: str = "") -> str:
   """Format channel number for M3U `tvg-chno` (normalizing `-` to `.`)."""
   return default_channel_number(chno, channel_number).replace("-", ".")

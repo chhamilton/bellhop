@@ -17,8 +17,6 @@ Diagnostics Report Schema (`output/lineup_report.json`)
     "candidates_matched": 115,
     "active_channels_emitted": 115,
     "active_dial_positions_emitted": 115,
-    "active_with_native_epg": 90,
-    "native_epg_percent": 78.3,
     "quality_distribution": { "4k": 4, "fhd": 25, "hd": 80, "unknown": 4,
     "sd": 2 },
     "failed_validation": 0,
@@ -26,7 +24,7 @@ Diagnostics Report Schema (`output/lineup_report.json`)
     "coverage_percent": 95.8
   },
   "groups": {
-    "Sports": { "total": 28, "active": 27, "native_epg": 22,
+    "Sports": { "total": 28, "active": 27,
     "failed_validation": 0, "unmatched": 1 }
   },
   "channels": [ /* ReportChannelRecord entries */ ]
@@ -55,19 +53,13 @@ from bellhop.pipeline.semantic_grouping import resolve_emitted_groups_and_dedup
 ChannelReportStatus = Literal["active", "failed_validation", "unmatched"]
 
 
-def _normalize_base_url(server_url: str) -> str:
-  base = server_url.strip().rstrip("/")
-  if base and not base.startswith(("http://", "https://")):
-    return f"http://{base}"
-  return base
-
-
-def _resolve_stream_url(
+def resolve_stream_url(
   stream: XtreamStream,
   config: AppConfig,
   *,
   account: UserAccount | None = None,
 ) -> str:
+  """Build upstream playback URL for `stream` using config and `account`."""
   xt = config.xtream
   acct = account or config.pipeline_account
   u_user = acct.upstream_username if acct else ""
@@ -98,14 +90,14 @@ def resolve_playback_url(
   u_pass = acct.upstream_password if acct else ""
   stream = mapped.selected.stream
   if xt.server_url and u_user and u_pass:
-    return _resolve_stream_url(stream, config, account=acct)
+    return resolve_stream_url(stream, config, account=acct)
   if (
     mapped.probe is not None
     and mapped.probe.url
     and "***" not in mapped.probe.url
   ):
     return mapped.probe.url
-  return _resolve_stream_url(stream, config, account=acct)
+  return resolve_stream_url(stream, config, account=acct)
 
 
 @dataclass(slots=True)
@@ -114,7 +106,6 @@ class GroupCoverageStats:
 
   total: int = 0
   active: int = 0
-  native_epg: int = 0
   failed_validation: int = 0
   unmatched: int = 0
 
@@ -122,8 +113,6 @@ class GroupCoverageStats:
     self.total += 1
     if mapped.selected is not None:
       self.active += 1
-      if mapped.selected.has_native_epg:
-        self.native_epg += 1
       return "active"
     if mapped.candidates:
       self.failed_validation += 1
@@ -142,8 +131,6 @@ class ReportCandidateInfo:
   stream_id: int
   name: str
   category_name: str
-  epg_channel_id: str
-  has_native_epg: bool
   quality_tier: str
   score: float
   reasons: list[str]
@@ -154,8 +141,6 @@ class ReportCandidateInfo:
       stream_id=cand.stream.stream_id,
       name=cand.stream.name,
       category_name=cand.stream.category_name,
-      epg_channel_id=cand.stream.epg_channel_id,
-      has_native_epg=cand.has_native_epg,
       quality_tier=cand.quality_tier,
       score=cand.score,
       reasons=list(cand.reasons),
@@ -215,8 +200,6 @@ class ReportSummaryStats:
   candidates_matched: int
   active_channels_emitted: int
   active_dial_positions_emitted: int
-  active_with_native_epg: int
-  native_epg_percent: float
   quality_distribution: dict[str, int]
   failed_validation: int
   unmatched: int
@@ -268,13 +251,10 @@ def build_diagnostics_report(
   mapping_summary: dict[str, Any] | None = None,
 ) -> LineupDiagnosticsReport:
   """Build a strongly-typed `LineupDiagnosticsReport` from mapped channels."""
-  resolve_emitted_groups_and_dedup(mappings)
+  plan = resolve_emitted_groups_and_dedup(mappings)
   total_slots = len(mappings)
   matched_slots = sum(1 for m in mappings if m.candidates)
   active_slots = sum(1 for m in mappings if m.selected is not None)
-  native_epg_slots = sum(
-    1 for m in mappings if m.selected is not None and m.selected.has_native_epg
-  )
   failed_validation_slots = sum(
     1 for m in mappings if m.candidates and m.selected is None
   )
@@ -288,7 +268,11 @@ def build_diagnostics_report(
   secret_pw = pipe_acct.upstream_password if pipe_acct is not None else ""
   for m in mappings:
     ch = m.channel
-    grp_label = ch.group.strip() or "Broadcast & Networks"
+    grp_label = (
+      plan.semantic_group_by_chno.get(ch.chno)
+      or ch.group.strip()
+      or "Broadcast & Networks"
+    )
     g_stats = groups.setdefault(grp_label, GroupCoverageStats())
     status = g_stats.record(m)
 
@@ -327,9 +311,6 @@ def build_diagnostics_report(
   coverage_pct = (
     round((active_slots / total_slots) * 100.0, 1) if total_slots else 0.0
   )
-  epg_pct = (
-    round((native_epg_slots / active_slots) * 100.0, 1) if active_slots else 0.0
-  )
 
   return LineupDiagnosticsReport(
     generated_at=datetime.now(timezone.utc).isoformat(),
@@ -345,8 +326,6 @@ def build_diagnostics_report(
       candidates_matched=matched_slots,
       active_channels_emitted=active_slots,
       active_dial_positions_emitted=active_slots,
-      active_with_native_epg=native_epg_slots,
-      native_epg_percent=epg_pct,
       quality_distribution=quality_counts,
       failed_validation=failed_validation_slots,
       unmatched=unmatched_slots,

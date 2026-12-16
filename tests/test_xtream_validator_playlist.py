@@ -591,7 +591,6 @@ def test_exported_semantic_groups_preserve_surviving_validated_channels(
       score=100.0,
       reasons=["exact"],
       quality_tier="hd",
-      has_native_epg=False,
     )
 
   ch_map = {c.chno: c for c in lineup.channels}

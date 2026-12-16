@@ -871,11 +871,7 @@ class ThreeBandMatcher:
       for f in eligible:
         fid_l = f.id.casefold()
         for pref in _TZ_PREFIXES:
-          if (
-            fid_l == pref
-            or fid_l.startswith(f"{pref}hd")
-            or fid_l.startswith(f"{pref}sd")
-          ):
+          if fid_l == pref or fid_l.startswith((f"{pref}hd", f"{pref}sd")):
             tz_seen.add(pref)
             break
       if len(tz_seen) >= 2:

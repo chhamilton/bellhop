@@ -379,7 +379,6 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
             "callsign": "AMITELE",
             "language": "fr",
             "gracenote_station_id": "9266073169",
-            "has_native_epg": False,
           },
         },
         {
@@ -394,7 +393,6 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
             "callsign": "WPTZ",
             "language": "en",
             "gracenote_station_id": "9200002511",
-            "has_native_epg": False,
           },
         },
         {
@@ -409,7 +407,6 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
             "callsign": "KING",
             "language": "en",
             "gracenote_station_id": "9200009999",
-            "has_native_epg": False,
           },
         },
         {
@@ -423,7 +420,6 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
           "guide": {
             "callsign": "HBOCAN",
             "language": "en",
-            "has_native_epg": True,
           },
         },
         {
@@ -437,7 +433,6 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
           "guide": {
             "callsign": "INTLSP",
             "language": "en",
-            "has_native_epg": True,
           },
         },
       ],

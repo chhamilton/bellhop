@@ -47,7 +47,6 @@ Exported Directory Layout (`output/xtream/<key>/`)
          "upstream_epg_channel_id": "RDS.ca",
          "upstream_stream_id": 410108,
          "gracenote_station_id": "58592",
-         "has_native_epg": true,
          "is_duplicate": false,
          "canonical_chno": 1108,
          "quality_tier": "fhd",
@@ -72,10 +71,11 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypedDict
-from urllib.parse import urlparse
+from urllib.parse import ParseResult, urlparse
 
 import aiohttp
 
+from bellhop.common.accounts import UserAccount, normalize_upstream_base_url
 from bellhop.common.dial import default_channel_number, dial_sort_key
 from bellhop.common.export_bundle import (
   assign_unique_slot_epg_ids,
@@ -95,9 +95,8 @@ from bellhop.epg.xmltv import (
 from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.models import MappedChannel, XtreamAccountInfo
 from bellhop.pipeline.playlist import (
-  _normalize_base_url,
-  _resolve_stream_url,
   resolve_playback_url,
+  resolve_stream_url,
 )
 from bellhop.pipeline.semantic_grouping import resolve_emitted_groups_and_dedup
 
@@ -149,10 +148,9 @@ class ExportedStreamGuideMeta:
   language: str
   epg_channel_id: str
   official_tvg_id: str | None
-  upstream_epg_channel_id: str | None
   gracenote_station_id: str | None
-  has_native_epg: bool
   quality_tier: str
+  upstream_epg_channel_id: str | None = None
   channel_id: str = ""
   official_logo_dark: str = ""
   official_logo_light: str = ""
@@ -225,7 +223,6 @@ class ExportedChannelGuideBinding:
   group: str
   language: str
   gracenote_station_id: str | None
-  has_native_epg: bool
 
   def register_dial_position(
     self,
@@ -312,15 +309,100 @@ def _resolve_canonical_epg_id(
 ) -> str:
   """Choose canonical EPG channel ID for Xtream JSON passthrough."""
   ch = mapped.channel
-  cand = mapped.selected
-  stream = cand.stream if cand is not None else None
   return resolve_preferred_epg_base_id(
     chno=chno if chno is not None else ch.chno,
     gracenote_station_id=ch.gracenote_station_id,
-    has_native_epg=cand.has_native_epg if cand is not None else False,
-    upstream_epg_channel_id=stream.epg_channel_id if stream is not None else "",
     official_tvg_id=ch.tvg_id or "",
   )
+
+
+def _collect_fallback_candidates(
+  mapped: MappedChannel,
+  *,
+  active_stream_id: int,
+  playback_url: str,
+  config: AppConfig,
+  account: UserAccount | None,
+) -> tuple[list[str], list[int]]:
+  fallback_sources: list[str] = []
+  fallback_stream_ids: list[int] = []
+  use_server_url = bool(config.xtream.server_url)
+  for alt_cand in mapped.candidates:
+    alt_id = alt_cand.stream.stream_id
+    if (
+      alt_id
+      and alt_id != active_stream_id
+      and alt_id not in fallback_stream_ids
+    ):
+      fallback_stream_ids.append(alt_id)
+    alt_url = (
+      alt_cand.stream.direct_source
+      if use_server_url
+      else resolve_stream_url(alt_cand.stream, config, account=account)
+    )
+    if alt_url and alt_url != playback_url and alt_url not in fallback_sources:
+      fallback_sources.append(alt_url)
+  return fallback_sources, fallback_stream_ids
+
+
+def _build_bundle_info_blocks(
+  lineup: CableLineup,
+  *,
+  account: XtreamAccountInfo | None,
+  pipe_acct: UserAccount | None,
+  parsed_url: ParseResult,
+  now_epoch: int,
+  now_iso: str,
+  upstream_xmltv_url: str,
+  distinct_count: int,
+  stream_count: int,
+  category_count: int,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+  acc = account or XtreamAccountInfo(
+    username=(pipe_acct.upstream_username if pipe_acct else "bellhop_user"),
+    status="Active",
+  )
+  user_info: dict[str, Any] = {
+    "username": acc.username,
+    "message": f"{lineup.provider} ({lineup.market}) [{lineup.lineup_id}]",
+    "auth": 1,
+    "status": acc.status,
+    "exp_date": acc.exp_date,
+    "is_trial": "1" if acc.is_trial else "0",
+    "active_cons": str(acc.active_connections),
+    "created_at": str(now_epoch),
+    "max_connections": str(acc.max_connections),
+    "allowed_output_formats": list(acc.allowed_output_formats),
+  }
+  exported_timezone = (
+    acc.timezone or os.environ.get("TZ") or "UTC"
+  ).strip() or "UTC"
+  server_info: dict[str, Any] = {
+    "url": parsed_url.hostname or "localhost",
+    "port": str(
+      parsed_url.port
+      or acc.server_port
+      or (443 if parsed_url.scheme == "https" else 80)
+    ),
+    "https_port": "443",
+    "server_protocol": parsed_url.scheme or acc.server_protocol or "http",
+    "timezone": exported_timezone,
+    "timestamp_now": now_epoch,
+    "time_now": now_iso,
+    "process": True,
+    "xmltv_url": upstream_xmltv_url,
+  }
+  lineup_info: dict[str, Any] = {
+    "lineup_id": lineup.lineup_id,
+    "provider": lineup.provider,
+    "market": lineup.market,
+    "postal_prefix": lineup.postal_prefix,
+    "all_category_id": ALL_CATEGORY_ID,
+    "distinct_channels": distinct_count,
+    "emitted_channels": stream_count,
+    "emitted_categories": category_count,
+  }
+  return user_info, server_info, lineup_info
 
 
 def build_xtream_export_bundle(
@@ -360,7 +442,9 @@ def build_xtream_export_bundle(
   xt = config.xtream
   pipe_acct = config.pipeline_account
   base_url = (
-    _normalize_base_url(xt.server_url) if xt.server_url else "http://localhost"
+    normalize_upstream_base_url(xt.server_url)
+    if xt.server_url
+    else "http://localhost"
   )
   parsed_url = urlparse(base_url)
   upstream_xmltv_url = ""
@@ -411,30 +495,18 @@ def build_xtream_export_bundle(
     canonical_epg_id = unique_epg_by_chno.get(
       canon_ch.chno, _resolve_canonical_epg_id(canon, chno=canon_ch.chno)
     )
-    if xt.server_url:
-      playback_url = stream.direct_source
-    else:
-      playback_url = resolve_playback_url(mapped, config, account=pipe_acct)
-
-    fallback_sources: list[str] = []
-    fallback_stream_ids: list[int] = []
-    for alt_cand in mapped.candidates:
-      alt_id = alt_cand.stream.stream_id
-      if (
-        alt_id
-        and alt_id != stream.stream_id
-        and alt_id not in fallback_stream_ids
-      ):
-        fallback_stream_ids.append(alt_id)
-      alt_url = (
-        alt_cand.stream.direct_source
-        if xt.server_url
-        else _resolve_stream_url(alt_cand.stream, config, account=pipe_acct)
-      )
-      if (
-        alt_url and alt_url != playback_url and alt_url not in fallback_sources
-      ):
-        fallback_sources.append(alt_url)
+    playback_url = (
+      stream.direct_source
+      if xt.server_url
+      else resolve_playback_url(mapped, config, account=pipe_acct)
+    )
+    fallback_sources, fallback_stream_ids = _collect_fallback_candidates(
+      mapped,
+      active_stream_id=stream.stream_id,
+      playback_url=playback_url,
+      config=config,
+      account=pipe_acct,
+    )
 
     guide_meta = ExportedStreamGuideMeta(
       lineup_id=lineup.lineup_id,
@@ -452,11 +524,12 @@ def build_xtream_export_bundle(
       language=canon_ch.language or ch.language,
       epg_channel_id=canonical_epg_id,
       official_tvg_id=canon_ch.tvg_id or ch.tvg_id,
-      upstream_epg_channel_id=stream.epg_channel_id or None,
+      upstream_epg_channel_id=(
+        (stream.epg_channel_id or None) if not cand.is_fallback else None
+      ),
       gracenote_station_id=(
         canon_ch.gracenote_station_id or ch.gracenote_station_id
       ),
-      has_native_epg=cand.has_native_epg,
       quality_tier=cand.quality_tier,
       channel_id=canon_ch.channel_id,
       official_logo_dark=official_logo,
@@ -502,7 +575,6 @@ def build_xtream_export_bundle(
         gracenote_station_id=(
           canon_ch.gracenote_station_id or ch.gracenote_station_id
         ),
-        has_native_epg=cand.has_native_epg,
       )
     else:
       existing_guide.register_dial_position(
@@ -511,50 +583,18 @@ def build_xtream_export_bundle(
         display_name=ch.name,
       )
 
-  acc = account or XtreamAccountInfo(
-    username=(pipe_acct.upstream_username if pipe_acct else "bellhop_user"),
-    status="Active",
+  user_info, server_info, lineup_info = _build_bundle_info_blocks(
+    lineup,
+    account=account,
+    pipe_acct=pipe_acct,
+    parsed_url=parsed_url,
+    now_epoch=now_epoch,
+    now_iso=now_iso,
+    upstream_xmltv_url=upstream_xmltv_url,
+    distinct_count=len(distinct_winners),
+    stream_count=len(streams),
+    category_count=len(categories),
   )
-  user_info: dict[str, Any] = {
-    "username": acc.username,
-    "message": f"{lineup.provider} ({lineup.market}) [{lineup.lineup_id}]",
-    "auth": 1,
-    "status": acc.status,
-    "exp_date": acc.exp_date,
-    "is_trial": "1" if acc.is_trial else "0",
-    "active_cons": str(acc.active_connections),
-    "created_at": str(now_epoch),
-    "max_connections": str(acc.max_connections),
-    "allowed_output_formats": list(acc.allowed_output_formats),
-  }
-  exported_timezone = (
-    acc.timezone or os.environ.get("TZ") or "UTC"
-  ).strip() or "UTC"
-  server_info: dict[str, Any] = {
-    "url": parsed_url.hostname or "localhost",
-    "port": str(
-      parsed_url.port
-      or acc.server_port
-      or (443 if parsed_url.scheme == "https" else 80)
-    ),
-    "https_port": "443",
-    "server_protocol": parsed_url.scheme or acc.server_protocol or "http",
-    "timezone": exported_timezone,
-    "timestamp_now": now_epoch,
-    "time_now": now_iso,
-    "process": True,
-    "xmltv_url": upstream_xmltv_url,
-  }
-  lineup_info: dict[str, Any] = {
-    "lineup_id": lineup.lineup_id,
-    "provider": lineup.provider,
-    "market": lineup.market,
-    "postal_prefix": lineup.postal_prefix,
-    "all_category_id": ALL_CATEGORY_ID,
-    "distinct_channels": len(distinct_winners),
-    "emitted_channels": len(streams),
-    "emitted_categories": len(categories),
-  }
 
   return XtreamExportBundle(
     user_info=user_info,

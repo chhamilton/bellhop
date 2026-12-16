@@ -60,6 +60,7 @@ from bellhop.pipeline.matching.two_sided import (
   is_backup_stream,
   join_two_sided_candidates,
   project_raw_sd_lineup,
+  score_probe_and_tech_modifiers,
 )
 
 __all__ = [
@@ -112,4 +113,5 @@ __all__ = [
   "run_side_b_cached",
   "save_side_a_cache",
   "save_side_b_cache",
+  "score_probe_and_tech_modifiers",
 ]

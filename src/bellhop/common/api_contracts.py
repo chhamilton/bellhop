@@ -60,7 +60,6 @@ class PublicChannelDict(TypedDict):
   language: str
   quality_tier: str
   epg_channel_id: str
-  has_native_epg: bool
   is_duplicate: bool
   stream_id: int
   stream_url: str

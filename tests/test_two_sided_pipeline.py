@@ -439,10 +439,11 @@ pipeline:
   assert [int(s["num"]) for s in streams] == [102, 1102, 1398, 1401]
   by_num = {int(s["num"]): s for s in streams}
 
-  # Same-dial 1401 collapses SD+HD onto HD 10401 (#401); 4K 1398 strictly
-  # requires 4K stream #402 and stays distinct.
+  # Same-dial 1401 collapses SD+HD onto HD 10401 (with 4K #402 outranking FHD
+  # #401 once native_epg bonus is removed); 4K 1398 strictly requires #402 and
+  # stays distinct.
   assert by_num[1401]["guide"]["gracenote_station_id"] == "10401"
-  assert by_num[1401]["guide"]["upstream_stream_id"] == 401
+  assert by_num[1401]["guide"]["upstream_stream_id"] == 402
   assert by_num[1398]["guide"]["upstream_stream_id"] == 402
   assert by_num[1398]["guide"]["is_duplicate"] is False
   assert by_num[1398]["guide"]["canonical_chno"] == 1398
