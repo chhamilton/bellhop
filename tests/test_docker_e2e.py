@@ -1027,10 +1027,19 @@ async def test_docker_image_build_and_container_e2e(tmp_path: Path) -> None:
       assert (await init_client.get("/api/config")).status_code == 404
 
       # Configure live provider & test credentials in mounted config files.
+      # Disable live ffprobe validation because FakeXtreamServer emits
+      # synthetic MPEG-TS packets rather than decodable H.264/AAC frames.
       seeded.write_text(
         seeded.read_text(encoding="utf-8")
         .replace('"http://provider.example:8080"', f'"{fake_xtream.base_url}"')
-        .replace("timeout_sec: 10.0", "timeout_sec: 1.5"),
+        .replace("timeout_sec: 10.0", "timeout_sec: 1.5")
+        .replace(
+          "  validation:\n"
+          "    # Live stream probing coordinates with active viewers via "
+          "`TunerUsageTracker`.\n"
+          "    enabled: true",
+          "  validation:\n    enabled: false",
+        ),
         encoding="utf-8",
       )
       seeded.chmod(0o600)
