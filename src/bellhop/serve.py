@@ -288,6 +288,7 @@ def _build_admin_status_provider(
       "pipeline_lock": pipe_snap.pipeline_lock,
       "schedule": pipe_snap.schedule,
       "last_run": pipe_snap.last_run,
+      "coverage": pipe_snap.coverage,
       "lineups": list(pipe_snap.lineups),
       "probing": pipe_snap.probing,
       "tuners": tuner_rows,

@@ -8,9 +8,12 @@ import { FakeDocument } from "./_dom_stub.mjs";
 import {
   ADMIN_ACTIVE_REFRESH_INTERVAL_MS,
   ADMIN_REFRESH_INTERVAL_MS,
+  coverageToneClass,
   formatByteSize,
   formatDuration,
+  formatPct,
   normalizeLogStream,
+  renderAdminSyncHealthCard,
 } from "../../src/bellhop/web/static/admin.js";
 import { createSettingsController } from "../../src/bellhop/web/static/settings.js";
 
@@ -196,6 +199,25 @@ const sampleAdminPayload = (overrides = {}) => ({
     validation_skipped_reason: null,
     error: null,
   },
+  coverage: {
+    total_slots: 200,
+    active_slots: 190,
+    failed_slots: 4,
+    unmatched_slots: 6,
+    slot_coverage_percent: 95.0,
+    total_stations: 185,
+    active_stations: 175,
+    failed_stations: 4,
+    unmatched_stations: 6,
+    station_coverage_percent: 94.6,
+    active_feeds: 160,
+    failed_feeds: 3,
+    raw_catalog_streams: 1500,
+    matched_streams: 210,
+    healthy_streams: 195,
+    failed_streams: 5,
+    unprobed_streams: 10,
+  },
   lineups: [
     {
       key: "default",
@@ -206,6 +228,16 @@ const sampleAdminPayload = (overrides = {}) => ({
       failed_validation: 4,
       unmatched: 6,
       coverage_percent: 95.0,
+      total_stations: 185,
+      active_stations: 175,
+      failed_stations: 4,
+      unmatched_stations: 6,
+      active_feeds: 160,
+      failed_feeds: 3,
+      matched_streams: 210,
+      healthy_streams: 195,
+      failed_streams: 5,
+      unprobed_streams: 10,
       generated_at: "2026-12-17T04:04:12Z",
     },
   ],
@@ -298,6 +330,76 @@ test("admin formatters handle byte sizes, duration rollovers, and stream IDs", (
   assert.equal(normalizeLogStream("audit"), "audit");
   assert.equal(normalizeLogStream("access"), "access");
   assert.equal(normalizeLogStream("anything"), "error");
+
+  assert.equal(formatPct(0, 0), "0.0%");
+  assert.equal(formatPct(95, 100), "95.0%");
+  assert.equal(coverageToneClass(0, 0), "");
+  assert.equal(coverageToneClass(95, 100), "is-ok");
+  assert.equal(coverageToneClass(75, 100), "is-warn");
+  assert.equal(coverageToneClass(40, 100), "is-bad");
+});
+
+test("renderAdminSyncHealthCard renders 4-tile sync strip and Coverage Matrix scopes", () => {
+  // Single lineup omits redundant All Lineups row while rendering 4 tiles + unprobed count.
+  const singlePayload = sampleAdminPayload();
+  const singleHtml = renderAdminSyncHealthCard(singlePayload, false);
+  assert.ok(singleHtml.includes("Last Sync &amp; Validation Queue"));
+  assert.ok(singleHtml.includes("1,500 catalog streams"));
+  assert.ok(singleHtml.includes("+4 · ~2"));
+  assert.ok(singleHtml.includes("=180 · -1"));
+  assert.ok(singleHtml.includes("12 probed"));
+  assert.ok(singleHtml.includes("10 ok"));
+  assert.ok(singleHtml.includes("2 failed"));
+  assert.ok(singleHtml.includes("Coverage Matrix (Slots &rarr; Stations &rarr; Feeds &rarr; Streams)"));
+  assert.ok(singleHtml.includes(">Scope<"));
+  assert.ok(singleHtml.includes(">Slots<"));
+  assert.ok(singleHtml.includes(">Stations<"));
+  assert.ok(singleHtml.includes(">Feeds<"));
+  assert.ok(singleHtml.includes(">Streams<"));
+  assert.equal(singleHtml.includes("All Lineups"), false);
+  assert.ok(singleHtml.includes("190/200"));
+  assert.ok(singleHtml.includes("175/185"));
+  assert.ok(singleHtml.includes("160"));
+  assert.ok(singleHtml.includes("195/210"));
+  assert.ok(singleHtml.includes("10 unp"));
+
+  // Multi-lineup prepends global `All Lineups` row and removes `unp` suffix when 0 unprobed.
+  const multiPayload = sampleAdminPayload({
+    coverage: {
+      ...sampleAdminPayload().coverage,
+      raw_catalog_streams: 17163,
+      total_slots: 2147,
+      active_slots: 925,
+      total_stations: 1656,
+      active_stations: 699,
+      active_feeds: 514,
+      failed_feeds: 26,
+      matched_streams: 1308,
+      healthy_streams: 1180,
+      failed_streams: 128,
+      unprobed_streams: 0,
+    },
+    lineups: [
+      { ...sampleAdminPayload().lineups[0], unprobed_streams: 0 },
+      {
+        ...sampleAdminPayload().lineups[0],
+        key: "vid",
+        label: "Vidéotron",
+        lineup_id: "CAN-VID-X",
+        unprobed_streams: 0,
+      },
+    ],
+  });
+  const multiHtml = renderAdminSyncHealthCard(multiPayload, false);
+  assert.ok(multiHtml.includes("17,163 catalog streams"));
+  assert.ok(multiHtml.includes('<tr class="admin-matrix-global">'));
+  assert.ok(multiHtml.includes("All Lineups"));
+  assert.ok(multiHtml.includes("2 lineups"));
+  assert.ok(multiHtml.includes("925/2,147"));
+  assert.ok(multiHtml.includes("699/1,656"));
+  assert.ok(multiHtml.includes("514"));
+  assert.ok(multiHtml.includes("1,180/1,308"));
+  assert.equal(/\d+ unp\b/.test(multiHtml), false);
 });
 
 test("Admin tab handles initial load error recovery, rich state variants, and cold-open tab race", async () => {
@@ -432,6 +534,16 @@ test("Admin tab handles initial load error recovery, rich state variants, and co
           failed_validation: 10,
           unmatched: 15,
           coverage_percent: 75.0,
+          total_stations: 95,
+          active_stations: 72,
+          failed_stations: 9,
+          unmatched_stations: 14,
+          active_feeds: 68,
+          failed_feeds: 9,
+          matched_streams: 85,
+          healthy_streams: 75,
+          failed_streams: 10,
+          unprobed_streams: 0,
           generated_at: null,
         },
         {
@@ -443,6 +555,16 @@ test("Admin tab handles initial load error recovery, rich state variants, and co
           failed_validation: 20,
           unmatched: 30,
           coverage_percent: 50.0,
+          total_stations: 90,
+          active_stations: 45,
+          failed_stations: 18,
+          unmatched_stations: 27,
+          active_feeds: 40,
+          failed_feeds: 18,
+          matched_streams: 70,
+          healthy_streams: 48,
+          failed_streams: 22,
+          unprobed_streams: 0,
           generated_at: null,
         },
       ],
@@ -584,6 +706,21 @@ test("Admin Force Sync handles 401 without timer leak, 409, network errors, focu
           validation_skipped_reason: "Upstream check unavailable",
         },
         tuners: [],
+        coverage: {
+          ...sampleAdminPayload().coverage,
+          total_slots: 0,
+          active_slots: 0,
+          failed_slots: 0,
+          unmatched_slots: 0,
+          slot_coverage_percent: 0.0,
+          total_stations: 0,
+          active_stations: 0,
+          failed_stations: 0,
+          unmatched_stations: 0,
+          station_coverage_percent: 0.0,
+          active_feeds: 0,
+          failed_feeds: 0,
+        },
         lineups: [],
       });
       return {

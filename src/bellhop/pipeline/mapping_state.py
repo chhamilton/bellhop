@@ -1782,6 +1782,53 @@ def _sync_single_slot_from_probes(
       slot.change_detail = "All candidate streams failed live validation"
 
 
+_PHASE3_CHANGED_STATUSES: frozenset[str] = frozenset(
+  {
+    "new",
+    "upgraded",
+    "upgraded_pending_validation",
+    "replaced_missing",
+    "replaced_invalid",
+    "candidates_updated",
+  }
+)
+_PHASE3_PRESERVABLE_ACTIVE_STATUSES: frozenset[str] = frozenset(
+  {"new", "upgraded", "replaced_missing", "replaced_invalid"}
+)
+
+
+def _reconcile_summary_after_validation(
+  doc: MappingDocument,
+  pre_val_pref: Mapping[str, int | None],
+  pre_val_status: Mapping[str, str],
+) -> None:
+  """Reconcile per-slot change statuses and `last_summary` after Phase (4)."""
+  broken_in_phase4 = 0
+  for cid, slot in doc.channels.items():
+    old_pref = pre_val_pref.get(cid)
+    old_st = pre_val_status.get(cid, slot.change_status)
+    if slot.preferred_stream_id is not None:
+      if old_pref != slot.preferred_stream_id:
+        if old_st == "upgraded_pending_validation":
+          slot.change_status = "upgraded"
+        elif old_st in _PHASE3_PRESERVABLE_ACTIVE_STATUSES:
+          slot.change_status = old_st
+        else:
+          slot.change_status = "replaced_invalid"
+      elif old_st in _PHASE3_CHANGED_STATUSES:
+        slot.change_status = old_st
+    elif old_pref is not None and old_st not in _PHASE3_CHANGED_STATUSES:
+      broken_in_phase4 += 1
+
+  summary = doc.last_summary
+  summary.new_slots = 0
+  summary.upgraded_slots = 0
+  summary.replaced_missing_slots = 0
+  summary.replaced_invalid_slots = 0
+  _tally_summary_slots(summary, doc.channels.values(), include_lifecycle=True)
+  summary.replaced_invalid_slots += broken_in_phase4
+
+
 def sync_mapping_from_probes(
   doc: MappingDocument,
   lineup: CableLineup | Sequence[CableLineup],
@@ -1882,6 +1929,10 @@ async def validate_mapping_candidates(
   check_audio = getattr(
     active_validator, "_check_audio_language", DEFAULT_CHECK_AUDIO_LANGUAGE
   )
+  pre_val_pref = {
+    cid: sl.preferred_stream_id for cid, sl in doc.channels.items()
+  }
+  pre_val_status = {cid: sl.change_status for cid, sl in doc.channels.items()}
 
   if not plan.tasks:
     sync_mapping_from_probes(
@@ -1890,6 +1941,7 @@ async def validate_mapping_candidates(
       prior_probes,
       check_audio_language=check_audio,
     )
+    _reconcile_summary_after_validation(doc, pre_val_pref, pre_val_status)
     doc.updated_at = datetime.now(timezone.utc).isoformat()
     if checkpoint_path is not None:
       save_mapping_document(doc, checkpoint_path, redact_secret=redact_secret)
@@ -2117,6 +2169,7 @@ async def validate_mapping_candidates(
     newly_probed_sids=newly_probed,
     check_audio_language=check_audio,
   )
+  _reconcile_summary_after_validation(doc, pre_val_pref, pre_val_status)
   if shared_probes is not None:
     for sid in newly_probed:
       shared_probes[sid] = merged_probes[sid]

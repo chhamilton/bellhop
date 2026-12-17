@@ -10,6 +10,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from bellhop.common.dial import feed_res_stem as feed_res_stem
 from bellhop.logos.models import filter_iptv_org_logos
 from bellhop.pipeline.iptv_org import (
   IptvOrgManifest,
@@ -99,29 +100,6 @@ _B3_SPA_ECHO_RE = re.compile(
   r"(?i)(?:\s*\((?:(?:En\s+)?Espa[nñ]ol|Latino|Latin)\)"
   r"|\s+(?:(?:En\s+)?Espa[nñ]ol|Latino|Latin))\s*$"
 )
-
-_RES_FEED_IDS: frozenset[str] = frozenset({"HD", "SD", "FHD", "4K", "UHD"})
-_RES_FEED_SUFFIX_RE = re.compile(r"(?:FHD|UHD|HD|SD|4K)$")
-_RES_FEED_PREFIX_RE = re.compile(r"^(?:FHD|UHD|HD|SD|4K)(.+)$")
-_RES_PREFIX_STEMS: frozenset[str] = frozenset(
-  {
-    "EAST",
-    "WEST",
-    "CENTRAL",
-    "MOUNTAIN",
-    "PACIFIC",
-    "ATLANTIC",
-    "NORTH",
-    "SOUTH",
-    "NATIONAL",
-    "US",
-    "USA",
-    "CANADA",
-    "FRENCH",
-    "ENGLISH",
-    "SPANISH",
-  }
-)
 _NON_DEFAULT_TZ_STEMS: frozenset[str] = frozenset(
   {"WEST", "PACIFIC", "MOUNTAIN", "ATLANTIC"}
 )
@@ -146,20 +124,6 @@ def _wanted_resolution(tech_tags: Sequence[str]) -> tuple[bool, bool]:
   is_hd = bool(tech_upper & {"4K", "UHD", "FHD", "HD"})
   is_sd = not is_hd and ("SD" in tech_upper)
   return is_hd, is_sd
-
-
-def feed_res_stem(fid: str) -> str:
-  """Normalize bare, trailing, or leading resolution markers from `fid`."""
-  upper = fid.upper()
-  if upper in _RES_FEED_IDS:
-    return ""
-  m = _RES_FEED_SUFFIX_RE.search(upper)
-  if m and len(upper[: m.start()]) >= 3:
-    upper = upper[: m.start()]
-  m_pre = _RES_FEED_PREFIX_RE.match(upper)
-  if m_pre and m_pre.group(1) in _RES_PREFIX_STEMS:
-    upper = m_pre.group(1)
-  return upper
 
 
 class ThreeBandMatcher:

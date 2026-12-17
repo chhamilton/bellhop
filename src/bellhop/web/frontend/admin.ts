@@ -139,28 +139,196 @@ export const renderLogButtonsMarkup = (
   `;
 };
 
-export const renderAdminLineupRow = (lu: AdminLineupHealth): string => {
-  const covKind =
-    lu.coverage_percent >= 90
-      ? "ok"
-      : lu.coverage_percent >= 65
-        ? "warn"
-        : "expired";
+const fmtCount = (n: number): string => n.toLocaleString("en-US");
+
+/** Format a coverage percentage string (`0.0%`–`100.0%`). */
+export const formatPct = (active: number, total: number): string =>
+  total > 0 ? `${((active * 100) / total).toFixed(1)}%` : "0.0%";
+
+/** Map coverage percentage and denominator to a badge/text tone class. */
+export const coverageToneClass = (pct: number, total: number): string => {
+  if (total <= 0) return "";
+  if (pct >= 90) return "is-ok";
+  if (pct >= 65) return "is-warn";
+  return "is-bad";
+};
+
+interface CoverageMatrixRowInput {
+  isGlobal: boolean;
+  label: string;
+  badge: string;
+  scopeTitle?: string;
+  activeSlots: number;
+  totalSlots: number;
+  failedSlots: number;
+  unmatchedSlots: number;
+  slotPctOverride?: number;
+  activeStations: number;
+  totalStations: number;
+  failedStations: number;
+  unmatchedStations: number;
+  stationPctOverride?: number;
+  activeFeeds: number;
+  failedFeeds: number;
+  healthyStreams: number;
+  matchedStreams: number;
+  failedStreams: number;
+  unprobedStreams: number;
+}
+
+const renderMatrixMetricCell = (opts: {
+  label: string;
+  active: number;
+  total: number;
+  failed: number;
+  unprobed?: number;
+  pctOverride?: number;
+  fractionMode?: boolean;
+  title: string;
+}): string => {
+  const {
+    label,
+    active,
+    total,
+    failed,
+    unprobed = 0,
+    pctOverride,
+    fractionMode = true,
+    title,
+  } = opts;
+  const mainText = fractionMode
+    ? `${fmtCount(active)}/${fmtCount(total)}`
+    : fmtCount(active);
+  let subHtml = "—";
+  if (total > 0) {
+    const pct =
+      pctOverride !== undefined ? pctOverride : (active * 100) / total;
+    const tone = coverageToneClass(pct, total);
+    const parts: string[] = [
+      `<span class="admin-matrix-pct ${tone}">${pct.toFixed(1)}%</span>`,
+    ];
+    if (failed > 0) {
+      parts.push(`${fmtCount(failed)} fail`);
+    }
+    if (unprobed > 0) {
+      parts.push(`${fmtCount(unprobed)} unp`);
+    }
+    subHtml = parts.join(" · ");
+  }
   return `
-    <div class="admin-lineup-row">
-      <div class="admin-row-top">
-        <div class="admin-row-title">
-          <span>${escapeHtml(lu.label)}</span>
-          <span class="meta-pill">${escapeHtml(lu.lineup_id)}</span>
+    <td data-label="${escapeHtml(label)}" title="${escapeHtml(title)}">
+      <div class="admin-matrix-main">${mainText}</div>
+      <div class="admin-matrix-sub">${subHtml}</div>
+    </td>
+  `;
+};
+
+const coverageRowFromLineup = (lu: AdminLineupHealth): CoverageMatrixRowInput => {
+  const updated = formatIsoTimestamp(lu.generated_at);
+  return {
+    isGlobal: false,
+    label: lu.label,
+    badge: lu.lineup_id,
+    scopeTitle: updated ? `Generated ${updated}` : undefined,
+    activeSlots: lu.active_channels,
+    totalSlots: lu.total_channels,
+    failedSlots: lu.failed_validation,
+    unmatchedSlots: lu.unmatched,
+    slotPctOverride: lu.coverage_percent,
+    activeStations: lu.active_stations,
+    totalStations: lu.total_stations,
+    failedStations: lu.failed_stations,
+    unmatchedStations: lu.unmatched_stations,
+    activeFeeds: lu.active_feeds,
+    failedFeeds: lu.failed_feeds,
+    healthyStreams: lu.healthy_streams,
+    matchedStreams: lu.matched_streams,
+    failedStreams: lu.failed_streams,
+    unprobedStreams: lu.unprobed_streams,
+  };
+};
+
+const coverageRowFromGlobal = (
+  cov: AdminGlobalCoverage,
+  lineupCount: number,
+): CoverageMatrixRowInput => ({
+  isGlobal: true,
+  label: "All Lineups",
+  badge:
+    lineupCount > 0
+      ? `${fmtCount(lineupCount)} lineup${lineupCount === 1 ? "" : "s"}`
+      : "global",
+  scopeTitle:
+    "Union across all configured lineups (Stations, Feeds & Streams are deduplicated globally; Slots are summed per lineup).",
+  activeSlots: cov.active_slots,
+  totalSlots: cov.total_slots,
+  failedSlots: cov.failed_slots,
+  unmatchedSlots: cov.unmatched_slots,
+  slotPctOverride: cov.slot_coverage_percent,
+  activeStations: cov.active_stations,
+  totalStations: cov.total_stations,
+  failedStations: cov.failed_stations,
+  unmatchedStations: cov.unmatched_stations,
+  stationPctOverride: cov.station_coverage_percent,
+  activeFeeds: cov.active_feeds,
+  failedFeeds: cov.failed_feeds,
+  healthyStreams: cov.healthy_streams,
+  matchedStreams: cov.matched_streams,
+  failedStreams: cov.failed_streams,
+  unprobedStreams: cov.unprobed_streams,
+});
+
+/** Render a single scope row inside the 4-entity Coverage Matrix table. */
+export const renderAdminMatrixRow = (row: CoverageMatrixRowInput): string => {
+  const rowCls = row.isGlobal ? "admin-matrix-global" : "admin-matrix-lineup";
+  const scopeTitleAttr = row.scopeTitle
+    ? ` title="${escapeHtml(row.scopeTitle)}"`
+    : "";
+  const slotsCell = renderMatrixMetricCell({
+    label: "Slots",
+    active: row.activeSlots,
+    total: row.totalSlots,
+    failed: row.failedSlots,
+    pctOverride: row.slotPctOverride,
+    title: `Slots: ${fmtCount(row.activeSlots)} active / ${fmtCount(row.totalSlots)} total (${fmtCount(row.failedSlots)} failed validation, ${fmtCount(row.unmatchedSlots)} unmatched)`,
+  });
+  const stationsCell = renderMatrixMetricCell({
+    label: "Stations",
+    active: row.activeStations,
+    total: row.totalStations,
+    failed: row.failedStations,
+    pctOverride: row.stationPctOverride,
+    title: `Stations: ${fmtCount(row.activeStations)} active / ${fmtCount(row.totalStations)} total (${fmtCount(row.failedStations)} failed validation, ${fmtCount(row.unmatchedStations)} unmatched)`,
+  });
+  const feedsCell = renderMatrixMetricCell({
+    label: "Feeds",
+    active: row.activeFeeds,
+    total: row.activeFeeds + row.failedFeeds,
+    failed: row.failedFeeds,
+    fractionMode: false,
+    title: `Feeds: ${fmtCount(row.activeFeeds)} active distinct programming feeds${row.failedFeeds > 0 ? `, ${fmtCount(row.failedFeeds)} failed validation` : ""} (collapsed across SD/HD simulcasts and repeaters)`,
+  });
+  const streamsCell = renderMatrixMetricCell({
+    label: "Streams",
+    active: row.healthyStreams,
+    total: row.matchedStreams,
+    failed: row.failedStreams,
+    unprobed: row.unprobedStreams,
+    title: `Streams: ${fmtCount(row.healthyStreams)} healthy / ${fmtCount(row.matchedStreams)} matched candidates (${fmtCount(row.failedStreams)} failed, ${fmtCount(row.unprobedStreams)} unprobed)`,
+  });
+  return `
+    <tr class="${rowCls}">
+      <th scope="row"${scopeTitleAttr}>
+        <div class="admin-matrix-scope">
+          <span class="admin-matrix-scope-name">${escapeHtml(row.label)}</span>
+          <span class="meta-pill">${escapeHtml(row.badge)}</span>
         </div>
-        <span class="sub-badge is-${covKind}">${lu.coverage_percent.toFixed(1)}% coverage</span>
-      </div>
-      <div class="admin-row-metrics">
-        <span>Active: ${String(lu.active_channels)} / ${String(lu.total_channels)}</span>
-        <span>Failed validation: ${String(lu.failed_validation)}</span>
-        <span>Unmatched: ${String(lu.unmatched)}</span>
-      </div>
-    </div>
+      </th>
+      ${slotsCell}
+      ${stationsCell}
+      ${feedsCell}
+      ${streamsCell}
+    </tr>
   `;
 };
 
@@ -200,7 +368,13 @@ export const renderAdminSyncHealthCard = (
   status: AdminStatusResponse,
   adminSyncInFlight: boolean,
 ): string => {
-  const { pipeline_lock: lock, schedule, last_run: lastRun, probing } = status;
+  const {
+    pipeline_lock: lock,
+    schedule,
+    last_run: lastRun,
+    coverage,
+    probing,
+  } = status;
   const isSyncBusy = Boolean(
     lock.locked || schedule.sync_in_progress || adminSyncInFlight,
   );
@@ -275,10 +449,44 @@ export const renderAdminSyncHealthCard = (
     alertNotes.push(`${valLabel}: ${lastRun.validation_skipped_reason}`);
   }
 
-  const lineupsHtml =
-    status.lineups.length > 0
-      ? status.lineups.map(renderAdminLineupRow).join("")
+  const showGlobalRow =
+    status.lineups.length > 1 ||
+    (status.lineups.length === 0 && coverage.total_stations > 0);
+  const matrixRows: string[] = [];
+  if (showGlobalRow) {
+    matrixRows.push(
+      renderAdminMatrixRow(
+        coverageRowFromGlobal(coverage, status.lineups.length),
+      ),
+    );
+  }
+  for (const lu of status.lineups) {
+    matrixRows.push(renderAdminMatrixRow(coverageRowFromLineup(lu)));
+  }
+  const matrixHtml =
+    matrixRows.length > 0
+      ? `
+        <div class="admin-matrix-wrap">
+          <table class="admin-matrix" aria-label="Coverage Matrix">
+            <thead>
+              <tr>
+                <th scope="col">Scope</th>
+                <th scope="col" title="Lineup channel dial numbers">Slots</th>
+                <th scope="col" title="Unique Gracenote station IDs">Stations</th>
+                <th scope="col" title="Distinct linear feeds (collapses SD/HD &amp; repeaters)">Feeds</th>
+                <th scope="col" title="Matched upstream Xtream stream candidates">Streams</th>
+              </tr>
+            </thead>
+            <tbody>${matrixRows.join("")}</tbody>
+          </table>
+        </div>
+      `
       : `<p class="field-hint">No lineup bundles exported yet.</p>`;
+
+  const syncDeltasTitle = `Stations: ${fmtCount(lastRun.new_channels)} new, ${fmtCount(lastRun.changed_channels)} changed, ${fmtCount(lastRun.unchanged_channels)} unchanged, ${fmtCount(lastRun.removed_channels)} removed`;
+  const probeSummaryHtml = probeCountsKnown
+    ? `<span class="${lastRun.probed_ok > 0 ? "is-ok" : ""}">${fmtCount(lastRun.probed_ok)} ok</span> · <span class="${lastRun.probed_failed > 0 ? "is-bad" : ""}">${fmtCount(lastRun.probed_failed)} failed</span>`
+    : "Pending next run";
 
   return `
     <div class="settings-group" id="admin-sync-health-card">
@@ -312,22 +520,37 @@ export const renderAdminSyncHealthCard = (
           <span class="admin-meta-value">${escapeHtml(dueDesc)}</span>
         </div>
       </div>
-      <div class="admin-subheading">Last Sync &amp; Stream Validation</div>
-      <div class="admin-kpi-grid">
-        <div class="admin-kpi"><span class="admin-kpi-label">New</span><span class="admin-kpi-value">${String(lastRun.new_channels)}</span></div>
-        <div class="admin-kpi"><span class="admin-kpi-label">Changed</span><span class="admin-kpi-value">${String(lastRun.changed_channels)}</span></div>
-        <div class="admin-kpi"><span class="admin-kpi-label">Unchanged</span><span class="admin-kpi-value">${String(lastRun.unchanged_channels)}</span></div>
-        <div class="admin-kpi"><span class="admin-kpi-label">Removed</span><span class="admin-kpi-value">${String(lastRun.removed_channels)}</span></div>
-        <div class="admin-kpi"${probeTooltipAttr}><span class="admin-kpi-label">Probed</span><span class="admin-kpi-value">${probeCountsKnown ? String(lastRun.probed_streams) : "—"}</span></div>
-        <div class="admin-kpi${probeCountsKnown && lastRun.probed_ok > 0 ? " is-ok" : ""}"${probeTooltipAttr}><span class="admin-kpi-label">Probe OK</span><span class="admin-kpi-value">${probeCountsKnown ? String(lastRun.probed_ok) : "—"}</span></div>
-        <div class="admin-kpi${probeCountsKnown && lastRun.probed_failed > 0 ? " is-bad" : ""}"${probeTooltipAttr}><span class="admin-kpi-label">Probe Failed</span><span class="admin-kpi-value">${probeCountsKnown ? String(lastRun.probed_failed) : "—"}</span></div>
-        <div class="admin-kpi${probing.validated_ok > 0 ? " is-ok" : ""}"><span class="admin-kpi-label">Healthy Streams</span><span class="admin-kpi-value">${String(probing.validated_ok)}</span></div>
-        <div class="admin-kpi${probing.validated_failed > 0 ? " is-bad" : ""}"><span class="admin-kpi-label">Failed Streams</span><span class="admin-kpi-value">${String(probing.validated_failed)}</span></div>
-        <div class="admin-kpi"><span class="admin-kpi-label">Unprobed</span><span class="admin-kpi-value">${String(probing.unprobed)}</span></div>
-        <div class="admin-kpi${probing.due_now > 0 ? " is-warn" : ""}"><span class="admin-kpi-label">Due Now</span><span class="admin-kpi-value">${probing.validation_enabled ? String(probing.due_now) : "Off"}</span></div>
+      <div class="admin-subheading-row">
+        <span class="admin-subheading">Last Sync &amp; Validation Queue</span>
+        ${coverage.raw_catalog_streams > 0 ? `<span class="field-hint">${fmtCount(coverage.raw_catalog_streams)} catalog streams</span>` : ""}
       </div>
-      <div class="admin-subheading">Lineups (${String(status.lineups.length)}) · ${String(probing.total_candidate_streams)} Candidate Streams</div>
-      <div class="admin-lineup-list">${lineupsHtml}</div>
+      <div class="admin-sync-strip">
+        <div class="admin-sync-card" title="${escapeHtml(syncDeltasTitle)}">
+          <span class="admin-sync-label">Station Deltas</span>
+          <span class="admin-sync-value">+${fmtCount(lastRun.new_channels)} · ~${fmtCount(lastRun.changed_channels)}</span>
+          <span class="admin-sync-sub">=${fmtCount(lastRun.unchanged_channels)} · -${fmtCount(lastRun.removed_channels)}</span>
+        </div>
+        <div class="admin-sync-card"${probeTooltipAttr}>
+          <span class="admin-sync-label">Last Run Probes</span>
+          <span class="admin-sync-value">${probeCountsKnown ? `${fmtCount(lastRun.probed_streams)} probed` : "—"}</span>
+          <span class="admin-sync-sub">${probeSummaryHtml}</span>
+        </div>
+        <div class="admin-sync-card">
+          <span class="admin-sync-label">Unprobed</span>
+          <span class="admin-sync-value">${fmtCount(probing.unprobed)}</span>
+          <span class="admin-sync-sub">${probing.unprobed === 1 ? "stream" : "streams"}</span>
+        </div>
+        <div class="admin-sync-card${probing.due_now > 0 ? " is-warn" : ""}">
+          <span class="admin-sync-label">Due Now</span>
+          <span class="admin-sync-value">${probing.validation_enabled ? fmtCount(probing.due_now) : "Off"}</span>
+          <span class="admin-sync-sub">${probing.validation_enabled ? (probing.due_now === 1 ? "stream" : "streams") : "validation disabled"}</span>
+        </div>
+      </div>
+      <div class="admin-subheading-row">
+        <span class="admin-subheading">Coverage Matrix (Slots &rarr; Stations &rarr; Feeds &rarr; Streams)</span>
+        <span class="field-hint">${fmtCount(status.lineups.length)} lineup${status.lineups.length === 1 ? "" : "s"}</span>
+      </div>
+      ${matrixHtml}
     </div>
   `;
 };

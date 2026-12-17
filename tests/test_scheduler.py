@@ -1921,3 +1921,421 @@ def test_probing_health_embedded_fallback_and_lineup_health_excludes_excluded(
   assert rows[0]["active_channels"] == 1
   assert rows[0]["unmatched"] == 1
   assert rows[0]["failed_validation"] == 1
+
+
+def test_multi_lineup_coverage_matrix_entities(tmp_path: Path) -> None:
+  """Verify Slots, Stations, Feeds, and Streams math across all 3 read paths."""
+  creds_path = tmp_path / "credentials.yaml"
+  _write_creds(creds_path)
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_path}"
+paths:
+  cache_dir: "{tmp_path / "cache"}"
+  state_dir: "{tmp_path / "state"}"
+  log_dir: "{tmp_path / "logs"}"
+  mapping_path: "{tmp_path / "state" / "channel_mapping.json"}"
+  report_path: "{tmp_path / "output" / "lineup_report.json"}"
+  xtream_output_dir: "{tmp_path / "output" / "xtream"}"
+upstream_xtream:
+  server_url: "http://provider.example:8080"
+pipeline:
+  default_lineup: "alpha"
+  lineups:
+    alpha:
+      label: "Alpha Lineup"
+      lineup_id: "CAN-ALPHA-X"
+    beta:
+      label: "Beta Lineup"
+      lineup_id: "CAN-BETA-X"
+    gamma:
+      label: "Gamma Fallback"
+      lineup_id: "USA-GAMMA-X"
+  validation:
+    enabled: true
+""",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path)
+  now_iso = datetime.now(timezone.utc).isoformat()
+  fp = compute_stream_fingerprint("", "", "")
+
+  # 20 raw catalog streams
+  write_private_json(
+    cfg.catalog_snapshot_path(),
+    {
+      "saved_timestamp": time.time(),
+      "stream_count": 20,
+      "streams": [{"stream_id": i, "name": f"Raw {i}"} for i in range(1, 21)],
+    },
+  )
+
+  # Phase (1) lineup snapshots for feed metadata (`iptv_feed_id`, `is_4k`)
+  write_private_json(
+    cfg.lineup_snapshot_path("CAN-ALPHA-X"),
+    {
+      "lineup": {
+        "lineup_id": "CAN-ALPHA-X",
+        "channels": [
+          {
+            "channel_id": "100",
+            "tvg_id": "CBFT.ca",
+            "iptv_feed_id": "SD",
+            "is_4k": False,
+          },
+          {
+            "channel_id": "101",
+            "tvg_id": "CBFT.ca",
+            "iptv_feed_id": "HD",
+            "is_4k": False,
+          },
+          {
+            "channel_id": "200",
+            "tvg_id": "TVA.ca",
+            "iptv_feed_id": "East",
+            "is_4k": False,
+          },
+          {
+            "channel_id": "300",
+            "tvg_id": "UNM.ca",
+            "iptv_feed_id": None,
+            "is_4k": False,
+          },
+        ],
+      }
+    },
+  )
+  write_private_json(
+    cfg.lineup_snapshot_path("CAN-BETA-X"),
+    {
+      "lineup": {
+        "lineup_id": "CAN-BETA-X",
+        "channels": [
+          {
+            "channel_id": "101",
+            "tvg_id": "CBFT.ca",
+            "iptv_feed_id": "HD",
+            "is_4k": False,
+          },
+          {
+            "channel_id": "102",
+            "tvg_id": "CBFT.ca",
+            "iptv_feed_id": "HD",
+            "is_4k": True,
+          },
+        ],
+      }
+    },
+  )
+
+  # Global station mapping & standalone probes
+  write_private_json(
+    cfg.mapping_path_for(),
+    {
+      "last_summary": {"raw_catalog_streams": 20},
+      "channels": {
+        "100": {
+          "gracenote_station_id": "100",
+          "tvg_id": "CBFT.ca",
+          "preferred_stream_id": 1,
+          "candidates": [{"stream_id": 1}, {"stream_id": 2}],
+        },
+        "101": {
+          "gracenote_station_id": "101",
+          "tvg_id": "CBFT.ca",
+          "preferred_stream_id": 3,
+          "candidates": [{"stream_id": 2}, {"stream_id": 3}, {"stream_id": 6}],
+        },
+        "102": {
+          "gracenote_station_id": "102",
+          "tvg_id": "CBFT.ca",
+          "preferred_stream_id": 4,
+          "candidates": [{"stream_id": 4}],
+        },
+        "200": {
+          "gracenote_station_id": "200",
+          "tvg_id": "TVA.ca",
+          "preferred_stream_id": None,
+          "candidates": [{"stream_id": 5}],
+        },
+        "300": {
+          "gracenote_station_id": "300",
+          "tvg_id": "UNM.ca",
+          "preferred_stream_id": None,
+          "candidates": [],
+        },
+        "400": {
+          "gracenote_station_id": "400",
+          "tvg_id": "GAMMA.us",
+          "preferred_stream_id": 7,
+          "candidates": [{"stream_id": 7}],
+        },
+      },
+    },
+  )
+  write_private_json(
+    cfg.stream_probes_path(),
+    {
+      "probes": {
+        str(sid): {
+          "ok": ok,
+          "stream_fingerprint": fp,
+          "checked_at": now_iso,
+        }
+        for sid, ok in (
+          (1, True),
+          (2, True),
+          (3, True),
+          (4, True),
+          (5, False),
+          (7, True),
+        )
+      }
+    },
+  )
+
+  # Alpha: detailed report + bundle (repeated slot 100 + HD simulcast 101)
+  write_private_json(
+    cfg.resolve_path(cfg.report_path_for("alpha")),
+    {
+      "lineup_id": "CAN-ALPHA-X",
+      "generated_at": "2026-12-17T04:01:00Z",
+      "summary": {
+        "total_lineup_channels": 5,
+        "active_channels_emitted": 3,
+        "failed_validation": 1,
+        "unmatched": 1,
+        "coverage_percent": 60.0,
+      },
+      "channels": [
+        {
+          "chno": 2,
+          "gracenote_station_id": "100",
+          "status": "active",
+          "tvg_id": "CBFT.ca",
+        },
+        {
+          "chno": 202,
+          "gracenote_station_id": "100",
+          "status": "active",
+          "tvg_id": "CBFT.ca",
+        },
+        {
+          "chno": 1002,
+          "gracenote_station_id": "101",
+          "status": "active",
+          "tvg_id": "CBFT.ca",
+        },
+        {
+          "chno": 10,
+          "gracenote_station_id": "200",
+          "status": "failed_validation",
+          "tvg_id": "TVA.ca",
+        },
+        {
+          "chno": 99,
+          "gracenote_station_id": "300",
+          "status": "unmatched",
+          "tvg_id": "UNM.ca",
+        },
+      ],
+    },
+  )
+  write_private_json(
+    cfg.resolve_path(cfg.xtream_dir_for("alpha"))
+    / "bellhop_xtream_playlist.json",
+    {
+      "lineup_info": {"lineup_id": "CAN-ALPHA-X", "provider": "Alpha"},
+      "live_categories": [{"category_id": "1", "category_name": "All"}],
+      "live_streams": [
+        {
+          "num": 2,
+          "channel_id": "100",
+          "name": "CBFT SD",
+          "stream_id": 2,
+          "epg_channel_id": "sd.100",
+          "category_id": "1",
+          "guide": {
+            "channel_id": "100",
+            "gracenote_station_id": "100",
+            "official_tvg_id": "CBFT.ca",
+            "quality_tier": "sd",
+            "is_duplicate": False,
+          },
+        },
+        {
+          "num": 1002,
+          "channel_id": "101",
+          "name": "CBFT HD",
+          "stream_id": 1002,
+          "epg_channel_id": "sd.101",
+          "category_id": "1",
+          "guide": {
+            "channel_id": "101",
+            "gracenote_station_id": "101",
+            "official_tvg_id": "CBFT.ca",
+            "quality_tier": "hd",
+            "is_duplicate": True,
+          },
+        },
+      ],
+    },
+  )
+
+  # Beta: summary-only report + bundle (tests summary-only fallback path)
+  write_private_json(
+    cfg.resolve_path(cfg.report_path_for("beta")),
+    {
+      "lineup_id": "CAN-BETA-X",
+      "generated_at": "2026-12-17T04:02:00Z",
+      "summary": {
+        "total_lineup_channels": 2,
+        "active_channels_emitted": 2,
+        "failed_validation": 0,
+        "unmatched": 0,
+        "coverage_percent": 100.0,
+      },
+    },
+  )
+  write_private_json(
+    cfg.resolve_path(cfg.xtream_dir_for("beta"))
+    / "bellhop_xtream_playlist.json",
+    {
+      "lineup_info": {"lineup_id": "CAN-BETA-X", "provider": "Beta"},
+      "live_categories": [{"category_id": "1", "category_name": "All"}],
+      "live_streams": [
+        {
+          "num": 101,
+          "channel_id": "101",
+          "name": "CBFT HD",
+          "stream_id": 101,
+          "epg_channel_id": "sd.101",
+          "category_id": "1",
+          "guide": {
+            "channel_id": "101",
+            "gracenote_station_id": "101",
+            "official_tvg_id": "CBFT.ca",
+            "quality_tier": "hd",
+            "is_duplicate": False,
+          },
+        },
+        {
+          "num": 102,
+          "channel_id": "102",
+          "name": "CBFT 4K",
+          "stream_id": 102,
+          "epg_channel_id": "sd.102",
+          "category_id": "1",
+          "guide": {
+            "channel_id": "102",
+            "gracenote_station_id": "102",
+            "official_tvg_id": "CBFT.ca",
+            "quality_tier": "4k",
+            "is_duplicate": False,
+          },
+        },
+      ],
+    },
+  )
+
+  # Gamma: no report, ExportBundleReader fallback only
+  write_private_json(
+    cfg.resolve_path(cfg.xtream_dir_for("gamma"))
+    / "bellhop_xtream_playlist.json",
+    {
+      "lineup_info": {"lineup_id": "USA-GAMMA-X", "provider": "Gamma"},
+      "live_categories": [{"category_id": "1", "category_name": "All"}],
+      "live_streams": [
+        {
+          "num": 500,
+          "channel_id": "400",
+          "name": "Gamma HD",
+          "stream_id": 500,
+          "epg_channel_id": "sd.400",
+          "category_id": "1",
+          "guide": {
+            "channel_id": "400",
+            "gracenote_station_id": "400",
+            "official_tvg_id": "GAMMA.us",
+            "quality_tier": "hd",
+            "is_duplicate": False,
+          },
+        }
+      ],
+      "missing_channels": [
+        {"chno": 501, "name": "Gamma Dead", "status": "failed_validation"},
+        {"chno": 502, "name": "Gamma Unm", "status": "unmatched"},
+      ],
+    },
+  )
+
+  snap = inspect_admin_pipeline_status(cfg)
+  by_key = {row["key"]: row for row in snap.lineups}
+
+  # Alpha (detailed report): 5 slots, 4 stations, 1 active / 1 failed feed,
+  # 5 streams ({1, 2, 3, 5, 6}: 3 ok, 1 fail, 1 unprobed).
+  alpha = by_key["alpha"]
+  assert alpha["total_channels"] == 5
+  assert alpha["active_channels"] == 3
+  assert alpha["total_stations"] == 4
+  assert alpha["active_stations"] == 2
+  assert alpha["failed_stations"] == 1
+  assert alpha["unmatched_stations"] == 1
+  assert alpha["active_feeds"] == 1
+  assert alpha["failed_feeds"] == 1
+  assert alpha["matched_streams"] == 5
+  assert alpha["healthy_streams"] == 3
+  assert alpha["failed_streams"] == 1
+  assert alpha["unprobed_streams"] == 1
+
+  # Beta (summary-only report fallback)
+  beta = by_key["beta"]
+  assert beta["total_channels"] == 2
+  assert beta["active_channels"] == 2
+  assert beta["active_feeds"] == 2
+
+  # Gamma (bundle fallback)
+  gamma = by_key["gamma"]
+  assert gamma["total_channels"] == 3
+  assert gamma["active_channels"] == 1
+  assert gamma["active_stations"] == 1
+  assert gamma["failed_stations"] == 1
+  assert gamma["unmatched_stations"] == 1
+  assert gamma["active_feeds"] == 1
+  assert gamma["failed_feeds"] == 1
+  assert gamma["matched_streams"] == 1
+  assert gamma["healthy_streams"] == 1
+
+  # Global coverage union:
+  # Slots: 5 + 2 + 3 = 10 total, 3 + 2 + 1 = 6 active
+  # Stations: 6 total, 4 active (100,101,102,400), 1 failed (200), 1 unmatched
+  # Feeds: CBFT SD+HD -> 1, CBFT 4K -> 1, GAMMA -> 1 (3 active); TVA -> 1 fail
+  # Streams: {1..7} -> 7 matched (5 ok, 1 fail, 1 unprobed); raw = 20
+  cov = snap.coverage
+  assert cov["total_slots"] == 10
+  assert cov["active_slots"] == 6
+  assert cov["total_stations"] == 6
+  assert cov["active_stations"] == 4
+  assert cov["failed_stations"] == 1
+  assert cov["unmatched_stations"] == 1
+  assert cov["active_feeds"] == 3
+  assert cov["failed_feeds"] == 1
+  assert cov["raw_catalog_streams"] == 20
+  assert cov["matched_streams"] == 7
+  assert cov["healthy_streams"] == 5
+  assert cov["failed_streams"] == 1
+  assert cov["unprobed_streams"] == 1
+
+  # Verify East vs West feeds stay distinct while SD/HD simulcasts collapse.
+  from bellhop.common.dial import dedup_feed_key
+
+  assert dedup_feed_key(tvg_id="CBFT.ca", iptv_feed_id="SD") == dedup_feed_key(
+    tvg_id="CBFT.ca", iptv_feed_id="HD"
+  )
+  assert dedup_feed_key(tvg_id="TVA.ca", iptv_feed_id="East") != dedup_feed_key(
+    tvg_id="TVA.ca", iptv_feed_id="West"
+  )
+  assert dedup_feed_key(
+    tvg_id="CBFT.ca", iptv_feed_id="HD", is_4k=True
+  ) != dedup_feed_key(tvg_id="CBFT.ca", iptv_feed_id="HD", is_4k=False)

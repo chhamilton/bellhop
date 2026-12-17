@@ -6,7 +6,7 @@ and M3U8 exports.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiohttp
@@ -1813,3 +1813,249 @@ def test_fast_path_reconcile_preserves_pending_and_unmatched_slots(
   assert pending_out.candidates
   assert plan.due_sids == {c.stream_id for c in pending_out.candidates}
   assert plan.affected_channel_ids == {ch_pending.channel_id}
+
+
+@pytest.mark.asyncio
+async def test_phase4_validation_reconciles_last_summary_deltas(
+  tmp_path: Path,
+) -> None:
+  """Verify Phase (4) reconciles recovery, breakage, & Phase (3) flags."""
+  now_dt = datetime.now(timezone.utc)
+  old_iso = (now_dt - timedelta(hours=60)).isoformat()
+  fresh_iso = (now_dt - timedelta(minutes=10)).isoformat()
+
+  ch_recover = LineupChannel(
+    chno=1, name="Recover", group="General", language="en", channel_id="1001"
+  )
+  ch_break = LineupChannel(
+    chno=2, name="Break", group="General", language="en", channel_id="1002"
+  )
+  ch_new = LineupChannel(
+    chno=3, name="NewCh", group="General", language="en", channel_id="1003"
+  )
+  ch_upgraded = LineupChannel(
+    chno=4, name="UpgradedCh", group="General", language="en", channel_id="1004"
+  )
+  ch_stable = LineupChannel(
+    chno=5, name="Stable", group="General", language="en", channel_id="1005"
+  )
+  lineup = CableLineup(
+    lineup_id="CAN-0000001-X",
+    provider="Test",
+    market="MTL",
+    postal_prefix="H3B",
+    channels=[ch_recover, ch_break, ch_new, ch_upgraded, ch_stable],
+  )
+
+  cand_rec = CandidateRecord(
+    stream_id=10,
+    name="Recover Stream",
+    direct_source="http://s/10.ts",
+    score=120.0,
+    validation_status="invalid",
+  )
+  cand_rec.probe = ProbeResult(
+    stream_id=10,
+    url=cand_rec.direct_source,
+    ok=False,
+    checked_at=old_iso,
+    stream_fingerprint=cand_rec.stream_fingerprint(),
+  )
+
+  cand_brk = CandidateRecord(
+    stream_id=20,
+    name="Break Stream",
+    direct_source="http://s/20.ts",
+    score=120.0,
+    validation_status="valid",
+  )
+  cand_brk.probe = ProbeResult(
+    stream_id=20,
+    url=cand_brk.direct_source,
+    ok=True,
+    checked_at=old_iso,
+    stream_fingerprint=cand_brk.stream_fingerprint(),
+  )
+
+  cand_new = CandidateRecord(
+    stream_id=30,
+    name="New Stream",
+    direct_source="http://s/30.ts",
+    score=120.0,
+  )
+
+  cand_upg_old = CandidateRecord(
+    stream_id=40,
+    name="Upgraded Old",
+    direct_source="http://s/40.ts",
+    score=110.0,
+    validation_status="valid",
+  )
+  cand_upg_old.probe = ProbeResult(
+    stream_id=40,
+    url=cand_upg_old.direct_source,
+    ok=True,
+    checked_at=fresh_iso,
+    stream_fingerprint=cand_upg_old.stream_fingerprint(),
+  )
+  cand_upg_new = CandidateRecord(
+    stream_id=41,
+    name="Upgraded New",
+    direct_source="http://s/41.ts",
+    score=130.0,
+  )
+
+  cand_stable = CandidateRecord(
+    stream_id=50,
+    name="Stable Stream",
+    direct_source="http://s/50.ts",
+    score=120.0,
+    validation_status="valid",
+  )
+  cand_stable.probe = ProbeResult(
+    stream_id=50,
+    url=cand_stable.direct_source,
+    ok=True,
+    checked_at=fresh_iso,
+    stream_fingerprint=cand_stable.stream_fingerprint(),
+  )
+
+  fp_by_sid = {
+    c.stream_id: c.stream_fingerprint()
+    for c in (
+      cand_rec,
+      cand_brk,
+      cand_new,
+      cand_upg_old,
+      cand_upg_new,
+      cand_stable,
+    )
+  }
+
+  doc = MappingDocument(
+    lineup_id="CAN-0000001-X",
+    channels={
+      ch_recover.channel_id: ChannelMappingSlot(
+        chno=1,
+        channel_id=ch_recover.channel_id,
+        name=ch_recover.name,
+        preferred_stream_id=None,
+        preferred_source="none",
+        change_status="validation_failed",
+        candidates=[cand_rec],
+      ),
+      ch_break.channel_id: ChannelMappingSlot(
+        chno=2,
+        channel_id=ch_break.channel_id,
+        name=ch_break.name,
+        preferred_stream_id=20,
+        preferred_source="validated",
+        change_status="unchanged",
+        candidates=[cand_brk],
+      ),
+      ch_new.channel_id: ChannelMappingSlot(
+        chno=3,
+        channel_id=ch_new.channel_id,
+        name=ch_new.name,
+        preferred_stream_id=30,
+        preferred_source="matched",
+        change_status="new",
+        candidates=[cand_new],
+      ),
+      ch_upgraded.channel_id: ChannelMappingSlot(
+        chno=4,
+        channel_id=ch_upgraded.channel_id,
+        name=ch_upgraded.name,
+        preferred_stream_id=40,
+        preferred_source="validated",
+        change_status="upgraded_pending_validation",
+        candidates=[cand_upg_new, cand_upg_old],
+      ),
+      ch_stable.channel_id: ChannelMappingSlot(
+        chno=5,
+        channel_id=ch_stable.channel_id,
+        name=ch_stable.name,
+        preferred_stream_id=50,
+        preferred_source="validated",
+        change_status="unchanged",
+        candidates=[cand_stable],
+      ),
+    },
+    last_summary=MappingUpdateSummary(
+      total_lineup_slots=5,
+      matched_slots=4,
+      unmatched_slots=1,
+      new_slots=1,
+      unchanged_slots=2,
+      upgraded_slots=1,
+    ),
+  )
+
+  class _Phase4StubValidator(StreamValidator):
+    async def probe_stream(
+      self,
+      stream: XtreamStream,
+      client: aiohttp.ClientSession,
+      *,
+      allow_audio_only: bool = False,
+    ) -> ProbeResult:
+      _ = client, allow_audio_only
+      sid = stream.stream_id
+      pr = ProbeResult(
+        stream_id=sid,
+        url=stream.direct_source,
+        ok=(sid != 20),
+        checked_at=now_dt.isoformat(),
+        stream_fingerprint=fp_by_sid[sid],
+        audio_languages=["en"] if sid != 20 else [],
+      )
+      self._probe_cache[sid] = pr
+      return pr
+
+  cfg = AppConfig(
+    project_root=tmp_path,
+    accounts=(make_test_account(upstream_username="u", upstream_password="p"),),
+    lineups={"default": LineupConfig(lineup_id="CAN-0000001-X")},
+    state=StateConfig(
+      state_dir=tmp_path / "state",
+      mapping_path=tmp_path / "state" / "channel_mapping.json",
+    ),
+    xtream=XtreamConfig(server_url=""),
+    validation=ValidationConfig(enabled=True),
+  )
+  stub = _Phase4StubValidator(
+    cfg,
+    XtreamAccountInfo(username="u", max_connections=1),
+    inter_probe_delay_sec=0.0,
+  )
+
+  probed_count = await validate_mapping_candidates(
+    doc,
+    lineup,
+    cfg,
+    validator=stub,
+  )
+  assert probed_count == 4
+
+  # Recovery & breakage outcomes
+  assert doc.channels["1001"].preferred_stream_id == 10
+  assert doc.channels["1001"].change_status == "replaced_invalid"
+  assert doc.channels["1002"].preferred_stream_id is None
+  assert doc.channels["1002"].change_status == "unmatched"
+  assert "failed" in doc.channels["1002"].change_detail.lower()
+
+  # Preserve Phase (3) new / upgraded flags rather than overwriting to unchanged
+  assert doc.channels["1003"].preferred_stream_id == 30
+  assert doc.channels["1003"].change_status == "new"
+  assert doc.channels["1004"].preferred_stream_id == 41
+  assert doc.channels["1004"].change_status == "upgraded"
+  assert doc.channels["1005"].change_status == "unchanged"
+
+  summary = doc.last_summary
+  assert summary.matched_slots == 4
+  assert summary.unmatched_slots == 1
+  assert summary.new_slots == 1
+  assert summary.upgraded_slots == 1
+  assert summary.unchanged_slots == 1
+  # 1 recovery (`1001`) + 1 breakage (`1002`)
+  assert summary.replaced_invalid_slots == 2

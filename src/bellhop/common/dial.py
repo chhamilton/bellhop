@@ -9,6 +9,22 @@ from typing import Any
 
 from bellhop.common.text_utils import opt_int
 
+__all__ = [
+  "SUBCHANNEL_CHNO_BASE",
+  "SUBCHANNEL_MINOR_STRIDE",
+  "DialNumber",
+  "decode_subchannel_chno",
+  "dedup_feed_key",
+  "default_channel_number",
+  "dial_sort_key",
+  "encode_subchannel_chno",
+  "feed_res_stem",
+  "m3u_tvg_chno",
+  "parse_dial_spec",
+  "parse_sd_map_channel",
+  "resolve_channel_id",
+]
+
 SUBCHANNEL_CHNO_BASE = 1_000_000
 SUBCHANNEL_MINOR_STRIDE = 100
 
@@ -278,3 +294,56 @@ def parse_sd_map_channel(
   return DialNumber(
     chno=fallback_seq, major=fallback_seq, minor=0, display=str(fallback_seq)
   )
+
+
+_RES_FEED_IDS: frozenset[str] = frozenset({"HD", "SD", "FHD", "4K", "UHD"})
+_RES_FEED_SUFFIX_RE = re.compile(r"(?:FHD|UHD|HD|SD|4K)$")
+_RES_FEED_PREFIX_RE = re.compile(r"^(?:FHD|UHD|HD|SD|4K)(.+)$")
+_RES_PREFIX_STEMS: frozenset[str] = frozenset(
+  {
+    "EAST",
+    "WEST",
+    "CENTRAL",
+    "MOUNTAIN",
+    "PACIFIC",
+    "ATLANTIC",
+    "NORTH",
+    "SOUTH",
+    "NATIONAL",
+    "US",
+    "USA",
+    "CANADA",
+    "FRENCH",
+    "ENGLISH",
+    "SPANISH",
+  }
+)
+
+
+def feed_res_stem(fid: str) -> str:
+  """Normalize bare, trailing, or leading resolution markers from `fid`."""
+  upper = fid.upper()
+  if upper in _RES_FEED_IDS:
+    return ""
+  m = _RES_FEED_SUFFIX_RE.search(upper)
+  if m and len(upper[: m.start()]) >= 3:
+    upper = upper[: m.start()]
+  m_pre = _RES_FEED_PREFIX_RE.match(upper)
+  if m_pre and m_pre.group(1) in _RES_PREFIX_STEMS:
+    upper = m_pre.group(1)
+  return upper
+
+
+def dedup_feed_key(
+  *,
+  tvg_id: str | None,
+  iptv_feed_id: str | None = None,
+  is_4k: bool = False,
+  fallback_id: str = "",
+) -> tuple[str, str, bool]:
+  """Build canonical linear-feed dedup key `(id_key, feed_stem, is_4k)`."""
+  cleaned_tvg = (tvg_id or "").strip()
+  if cleaned_tvg:
+    stem = feed_res_stem(iptv_feed_id.strip()) if iptv_feed_id else ""
+    return (cleaned_tvg, stem, bool(is_4k))
+  return (f"sid:{fallback_id.strip()}", "", bool(is_4k))

@@ -81,7 +81,10 @@ from bellhop.common.http_utils import (
   redirect_response,
   resolve_request_client_ip,
 )
-from bellhop.common.ipc import empty_admin_last_run
+from bellhop.common.ipc import (
+  empty_admin_global_coverage,
+  empty_admin_last_run,
+)
 from bellhop.common.logging_utils import (
   DEFAULT_LOG_TAIL_BYTES,
   LOG_STREAM_NAMES,
@@ -1648,6 +1651,7 @@ class WebGuideApp:
         "sync_in_progress": False,
       },
       "last_run": empty_admin_last_run(),
+      "coverage": empty_admin_global_coverage(),
       "lineups": [],
       "probing": {
         "validation_enabled": False,

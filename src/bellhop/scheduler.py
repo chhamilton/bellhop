@@ -13,20 +13,24 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from bellhop.common.api_contracts import (
+  AdminGlobalCoverageDict,
   AdminLastRunDict,
   AdminLineupHealthDict,
   AdminPipelineLockDict,
   AdminProbingHealthDict,
   AdminScheduleDict,
 )
+from bellhop.common.dial import dedup_feed_key, resolve_channel_id
 from bellhop.common.export_bundle import ExportBundleReader
 from bellhop.common.file_utils import read_json_mapping, write_private_json
 from bellhop.common.http_utils import redact_url_secrets
 from bellhop.common.ipc import (
   BELLHOP_RUN_TRIGGER_ENV,
   build_last_run_record,
+  empty_admin_global_coverage,
   empty_admin_last_run,
   inspect_pipeline_lock,
 )
@@ -247,35 +251,69 @@ class ProbingHealthSummary:
 
 @dataclass(frozen=True, slots=True)
 class AdminPipelineSnapshot:
-  """Consolidated scheduler, lock, last-run, lineup, and probing status."""
+  """Consolidated scheduler, lock, last-run, coverage, & probing status."""
 
   pipeline_lock: AdminPipelineLockDict
   schedule: AdminScheduleDict
   last_run: AdminLastRunDict
+  coverage: AdminGlobalCoverageDict
   lineups: tuple[AdminLineupHealthDict, ...]
   probing: AdminProbingHealthDict
 
 
-def inspect_probing_health(
+_ProbeState = Literal["ok", "failed", "unprobed"]
+_FeedMeta = tuple[str | None, str | None, bool]
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexedMappingState:
+  probing: AdminProbingHealthDict
+  probing_summary: ProbingHealthSummary
+  probe_status_by_sid: dict[int, _ProbeState]
+  channels_raw: Mapping[str, object]
+  raw_catalog_streams: int
+
+
+def _empty_probing_summary(enabled: bool) -> ProbingHealthSummary:
+  return ProbingHealthSummary(
+    validation_enabled=enabled,
+    total_candidate_streams=0,
+    validated_ok=0,
+    validated_failed=0,
+    unprobed=0,
+    due_now=0,
+  )
+
+
+def _load_mapping_and_probes(
   config: AppConfig,
   *,
   now: float | None = None,
   schedule_window: ScheduleWindow | None = None,
-) -> ProbingHealthSummary:
-  """Inspect probe freshness & due backlog across `channel_mapping.json`."""
+) -> _IndexedMappingState:
   enabled = bool(config.validation.enabled)
   mapping_raw = read_json_mapping(config.mapping_path_for())
   channels_raw = (
     mapping_raw.get("channels") if isinstance(mapping_raw, Mapping) else None
   )
+  last_summary_raw = (
+    mapping_raw.get("last_summary")
+    if isinstance(mapping_raw, Mapping)
+    else None
+  )
+  raw_catalog_streams = (
+    max(0, safe_int(last_summary_raw.get("raw_catalog_streams"), 0))
+    if isinstance(last_summary_raw, Mapping)
+    else 0
+  )
   if not isinstance(channels_raw, Mapping) or not channels_raw:
-    return ProbingHealthSummary(
-      validation_enabled=enabled,
-      total_candidate_streams=0,
-      validated_ok=0,
-      validated_failed=0,
-      unprobed=0,
-      due_now=0,
+    empty_sum = _empty_probing_summary(enabled)
+    return _IndexedMappingState(
+      probing=empty_sum.to_dict(),
+      probing_summary=empty_sum,
+      probe_status_by_sid={},
+      channels_raw={},
+      raw_catalog_streams=raw_catalog_streams,
     )
 
   cand_fps: dict[int, str] = {}
@@ -310,13 +348,13 @@ def inspect_probing_health(
           fallback_probes[sid] = cand_probe
 
   if not cand_fps:
-    return ProbingHealthSummary(
-      validation_enabled=enabled,
-      total_candidate_streams=0,
-      validated_ok=0,
-      validated_failed=0,
-      unprobed=0,
-      due_now=0,
+    empty_sum = _empty_probing_summary(enabled)
+    return _IndexedMappingState(
+      probing=empty_sum.to_dict(),
+      probing_summary=empty_sum,
+      probe_status_by_sid={},
+      channels_raw=channels_raw,
+      raw_catalog_streams=raw_catalog_streams,
     )
 
   ref_now = time.time() if now is None else float(now)
@@ -326,6 +364,7 @@ def inspect_probing_health(
   )
   unchanged_ts: dict[int, float] = {}
   failed_ts: dict[int, float] = {}
+  probe_status_by_sid: dict[int, _ProbeState] = {}
   unprobed = 0
 
   for sid, expected_fp in cand_fps.items():
@@ -334,18 +373,23 @@ def inspect_probing_health(
     )
     pr = pr_raw if isinstance(pr_raw, Mapping) else fallback_probes.get(sid)
     if not isinstance(pr, Mapping):
+      probe_status_by_sid[sid] = "unprobed"
       unprobed += 1
       continue
     if str(pr.get("stream_fingerprint") or "") != expected_fp:
+      probe_status_by_sid[sid] = "unprobed"
       unprobed += 1
       continue
     checked_ts = parse_iso_timestamp(pr.get("checked_at"))
     if checked_ts is None:
+      probe_status_by_sid[sid] = "unprobed"
       unprobed += 1
       continue
     if bool(pr.get("ok", False)):
+      probe_status_by_sid[sid] = "ok"
       unchanged_ts[sid] = checked_ts
     else:
+      probe_status_by_sid[sid] = "failed"
       failed_ts[sid] = checked_ts
 
   u_overdue, u_paced = select_due_revalidation_ids(
@@ -365,7 +409,7 @@ def inspect_probing_health(
   due_total = (
     unprobed + len(u_overdue) + len(u_paced) + len(f_overdue) + len(f_paced)
   )
-  return ProbingHealthSummary(
+  probing_sum = ProbingHealthSummary(
     validation_enabled=enabled,
     total_candidate_streams=len(cand_fps),
     validated_ok=len(unchanged_ts),
@@ -373,6 +417,25 @@ def inspect_probing_health(
     unprobed=unprobed,
     due_now=due_total if enabled else 0,
   )
+  return _IndexedMappingState(
+    probing=probing_sum.to_dict(),
+    probing_summary=probing_sum,
+    probe_status_by_sid=probe_status_by_sid,
+    channels_raw=channels_raw,
+    raw_catalog_streams=raw_catalog_streams,
+  )
+
+
+def inspect_probing_health(
+  config: AppConfig,
+  *,
+  now: float | None = None,
+  schedule_window: ScheduleWindow | None = None,
+) -> ProbingHealthSummary:
+  """Inspect probe freshness & due backlog across `channel_mapping.json`."""
+  return _load_mapping_and_probes(
+    config, now=now, schedule_window=schedule_window
+  ).probing_summary
 
 
 def _validation_is_due(
@@ -629,33 +692,203 @@ def _log_sync_completion_summary(
     logger.info("%s completed (%s).", label, detail)
 
 
-def _read_admin_lineup_health(config: AppConfig) -> list[AdminLineupHealthDict]:
+def _read_lineup_feed_meta(
+  config: AppConfig, lineup_id: str
+) -> dict[str, _FeedMeta]:
+  cleaned_lid = lineup_id.strip().upper()
+  if not cleaned_lid:
+    return {}
+  snap_raw = read_json_mapping(config.lineup_snapshot_path(cleaned_lid))
+  lu_obj = snap_raw.get("lineup") if isinstance(snap_raw, Mapping) else None
+  ch_list = lu_obj.get("channels") if isinstance(lu_obj, Mapping) else None
+  if not isinstance(ch_list, Sequence) or isinstance(ch_list, (str, bytes)):
+    return {}
+  out: dict[str, _FeedMeta] = {}
+  for raw_ch in ch_list:
+    if not isinstance(raw_ch, Mapping):
+      continue
+    cid = str(raw_ch.get("channel_id") or "").strip()
+    if not cid:
+      continue
+    tvg = str(raw_ch.get("tvg_id") or "").strip() or None
+    fid = str(raw_ch.get("iptv_feed_id") or "").strip() or None
+    out[cid] = (tvg, fid, bool(raw_ch.get("is_4k", False)))
+  return out
+
+
+def _slot_candidate_info(
+  slot_raw: object,
+) -> tuple[bool, bool, list[int]]:
+  if not isinstance(slot_raw, Mapping):
+    return False, False, []
+  cands_raw = slot_raw.get("candidates")
+  sids: list[int] = []
+  if isinstance(cands_raw, Sequence) and not isinstance(
+    cands_raw, (str, bytes)
+  ):
+    for c_raw in cands_raw:
+      if not isinstance(c_raw, Mapping):
+        continue
+      raw_sid = c_raw.get("stream_id")
+      if isinstance(raw_sid, bool) or not isinstance(raw_sid, (int, str)):
+        continue
+      try:
+        sids.append(int(raw_sid))
+      except ValueError:
+        continue
+  has_cand = len(sids) > 0
+  has_pref = slot_raw.get("preferred_stream_id") is not None
+  return has_pref, has_cand, sids
+
+
+def _count_stream_states(
+  sids: set[int], probe_status_by_sid: Mapping[int, _ProbeState]
+) -> tuple[int, int, int, int]:
+  healthy = 0
+  failed = 0
+  unprobed = 0
+  for sid in sids:
+    st = probe_status_by_sid.get(sid, "unprobed")
+    if st == "ok":
+      healthy += 1
+    elif st == "failed":
+      failed += 1
+    else:
+      unprobed += 1
+  return len(sids), healthy, failed, unprobed
+
+
+def _pct(active: int, total: int) -> float:
+  return round((active / total) * 100.0, 1) if total > 0 else 0.0
+
+
+def _build_admin_coverage_and_lineups(
+  config: AppConfig,
+  indexed: _IndexedMappingState,
+) -> tuple[AdminGlobalCoverageDict, list[AdminLineupHealthDict]]:
   rows: list[AdminLineupHealthDict] = []
+  all_feed_meta: dict[str, _FeedMeta] = {}
+  global_active_feeds: set[tuple[str, str, bool]] = set()
+  global_matched_feeds: set[tuple[str, str, bool]] = set()
+
+  channels_raw = indexed.channels_raw
+  probe_status_by_sid = indexed.probe_status_by_sid
+
   for key, lu in config.lineups.items():
     label = lu.label or key
+    feed_meta = _read_lineup_feed_meta(config, lu.lineup_id)
+    for cid_k, meta_v in feed_meta.items():
+      all_feed_meta.setdefault(cid_k, meta_v)
+
     rep_raw = read_json_mapping(config.report_path_for(key))
     summary = rep_raw.get("summary") if isinstance(rep_raw, Mapping) else None
     if isinstance(rep_raw, Mapping) and isinstance(summary, Mapping):
+      tot_slots = max(0, safe_int(summary.get("total_lineup_channels"), 0))
+      act_slots = max(0, safe_int(summary.get("active_channels_emitted"), 0))
+      fail_slots = max(0, safe_int(summary.get("failed_validation"), 0))
+      unm_slots = max(0, safe_int(summary.get("unmatched"), 0))
+      cov_pct = round(
+        max(0.0, safe_float(summary.get("coverage_percent"), 0.0)), 1
+      )
+      gen_at = str(rep_raw.get("generated_at") or "").strip() or None
+
+      rep_channels = rep_raw.get("channels")
+      if (
+        isinstance(rep_channels, Sequence)
+        and not isinstance(rep_channels, (str, bytes))
+        and len(rep_channels) > 0
+      ):
+        lu_station_state: dict[str, tuple[bool, bool]] = {}
+        lu_active_feeds: set[tuple[str, str, bool]] = set()
+        lu_matched_feeds: set[tuple[str, str, bool]] = set()
+        lu_sids: set[int] = set()
+        for r_ch in rep_channels:
+          if not isinstance(r_ch, Mapping):
+            continue
+          chno = safe_int(r_ch.get("chno"), 0)
+          gsid = str(r_ch.get("gracenote_station_id") or "").strip() or None
+          rtvg = str(r_ch.get("tvg_id") or "").strip() or None
+          cid = resolve_channel_id(
+            chno=chno, gracenote_station_id=gsid, tvg_id=rtvg
+          )
+          slot_raw = channels_raw.get(cid)
+          if slot_raw is not None:
+            has_pref, has_cand, slot_sids = _slot_candidate_info(slot_raw)
+            lu_sids.update(slot_sids)
+          else:
+            r_status = str(r_ch.get("status") or "").strip().lower()
+            has_pref = (
+              r_status in {"active", "ok"}
+              or r_ch.get("selected_stream") is not None
+            )
+            has_cand = (
+              has_pref
+              or r_status == "failed_validation"
+              or bool(r_ch.get("top_candidates"))
+            )
+          lu_station_state[cid] = (has_pref, has_cand)
+
+          meta = feed_meta.get(cid)
+          if meta is not None:
+            tvg_id, iptv_fid, is_4k = meta
+          else:
+            slot_tvg = (
+              str(slot_raw.get("tvg_id") or "").strip() or None
+              if isinstance(slot_raw, Mapping)
+              else None
+            )
+            tvg_id = rtvg or slot_tvg
+            iptv_fid = None
+            is_4k = False
+          fk = dedup_feed_key(
+            tvg_id=tvg_id, iptv_feed_id=iptv_fid, is_4k=is_4k, fallback_id=cid
+          )
+          if has_cand:
+            lu_matched_feeds.add(fk)
+            global_matched_feeds.add(fk)
+          if has_pref:
+            lu_active_feeds.add(fk)
+            global_active_feeds.add(fk)
+
+        tot_st = len(lu_station_state)
+        act_st = sum(1 for p, _ in lu_station_state.values() if p)
+        fail_st = sum(1 for p, c in lu_station_state.values() if not p and c)
+        unm_st = max(0, tot_st - act_st - fail_st)
+        act_fd = len(lu_active_feeds)
+        fail_fd = len(lu_matched_feeds - lu_active_feeds)
+        m_str, h_str, f_str, u_str = _count_stream_states(
+          lu_sids, probe_status_by_sid
+        )
+      else:
+        tot_st = tot_slots
+        act_st = act_slots
+        fail_st = fail_slots
+        unm_st = unm_slots
+        act_fd = act_slots
+        fail_fd = fail_slots
+        m_str = h_str = f_str = u_str = 0
+
       rows.append(
         {
           "key": key,
           "label": label,
           "lineup_id": str(rep_raw.get("lineup_id") or lu.lineup_id),
-          "total_channels": max(
-            0, safe_int(summary.get("total_lineup_channels"), 0)
-          ),
-          "active_channels": max(
-            0, safe_int(summary.get("active_channels_emitted"), 0)
-          ),
-          "failed_validation": max(
-            0, safe_int(summary.get("failed_validation"), 0)
-          ),
-          "unmatched": max(0, safe_int(summary.get("unmatched"), 0)),
-          "coverage_percent": round(
-            max(0.0, safe_float(summary.get("coverage_percent"), 0.0)), 1
-          ),
-          "generated_at": str(rep_raw.get("generated_at") or "").strip()
-          or None,
+          "total_channels": tot_slots,
+          "active_channels": act_slots,
+          "failed_validation": fail_slots,
+          "unmatched": unm_slots,
+          "coverage_percent": cov_pct,
+          "total_stations": tot_st,
+          "active_stations": act_st,
+          "failed_stations": fail_st,
+          "unmatched_stations": unm_st,
+          "active_feeds": act_fd,
+          "failed_feeds": fail_fd,
+          "matched_streams": m_str,
+          "healthy_streams": h_str,
+          "failed_streams": f_str,
+          "unprobed_streams": u_str,
+          "generated_at": gen_at,
         }
       )
       continue
@@ -672,11 +905,24 @@ def _read_admin_lineup_health(config: AppConfig) -> list[AdminLineupHealthDict]:
         if m.status not in {"failed_validation", "excluded"}
       )
       total_cnt = active_cnt + miss_fail + miss_unm
-      cov = round((active_cnt / total_cnt) * 100.0, 1) if total_cnt > 0 else 0.0
+      cov = _pct(active_cnt, total_cnt)
       bundle_lineup = (
         bundle.lineup_id
         if bundle.lineup_id and bundle.lineup_id != "UNINITIALIZED"
         else ""
+      )
+      active_station_ids = {
+        s.channel_id for s in bundle.streams if s.channel_id
+      }
+      act_st = len(active_station_ids) if active_station_ids else active_cnt
+      tot_st = act_st + miss_fail + miss_unm
+      act_fd = sum(1 for s in bundle.streams if not s.is_duplicate)
+      lu_sids_fb: set[int] = set()
+      for cid in active_station_ids:
+        _, _, slot_sids = _slot_candidate_info(channels_raw.get(cid))
+        lu_sids_fb.update(slot_sids)
+      m_str, h_str, f_str, u_str = _count_stream_states(
+        lu_sids_fb, probe_status_by_sid
       )
       rows.append(
         {
@@ -688,6 +934,16 @@ def _read_admin_lineup_health(config: AppConfig) -> list[AdminLineupHealthDict]:
           "failed_validation": miss_fail,
           "unmatched": miss_unm,
           "coverage_percent": cov,
+          "total_stations": tot_st,
+          "active_stations": act_st,
+          "failed_stations": miss_fail,
+          "unmatched_stations": miss_unm,
+          "active_feeds": act_fd,
+          "failed_feeds": miss_fail,
+          "matched_streams": m_str,
+          "healthy_streams": h_str,
+          "failed_streams": f_str,
+          "unprobed_streams": u_str,
           "generated_at": None,
         }
       )
@@ -702,9 +958,99 @@ def _read_admin_lineup_health(config: AppConfig) -> list[AdminLineupHealthDict]:
           "failed_validation": 0,
           "unmatched": 0,
           "coverage_percent": 0.0,
+          "total_stations": 0,
+          "active_stations": 0,
+          "failed_stations": 0,
+          "unmatched_stations": 0,
+          "active_feeds": 0,
+          "failed_feeds": 0,
+          "matched_streams": 0,
+          "healthy_streams": 0,
+          "failed_streams": 0,
+          "unprobed_streams": 0,
           "generated_at": None,
         }
       )
+
+  tot_slots_all = sum(r["total_channels"] for r in rows)
+  act_slots_all = sum(r["active_channels"] for r in rows)
+  fail_slots_all = sum(r["failed_validation"] for r in rows)
+  unm_slots_all = sum(r["unmatched"] for r in rows)
+
+  if channels_raw:
+    act_st_all = 0
+    fail_st_all = 0
+    tot_st_all = 0
+    for cid, slot_raw in channels_raw.items():
+      if not isinstance(slot_raw, Mapping):
+        continue
+      tot_st_all += 1
+      has_pref, has_cand, _ = _slot_candidate_info(slot_raw)
+      if has_pref:
+        act_st_all += 1
+      elif has_cand:
+        fail_st_all += 1
+      meta = all_feed_meta.get(cid)
+      if meta is not None:
+        tvg_id, iptv_fid, is_4k = meta
+      else:
+        tvg_id = str(slot_raw.get("tvg_id") or "").strip() or None
+        iptv_fid = None
+        is_4k = False
+      fk = dedup_feed_key(
+        tvg_id=tvg_id, iptv_feed_id=iptv_fid, is_4k=is_4k, fallback_id=cid
+      )
+      if has_cand:
+        global_matched_feeds.add(fk)
+      if has_pref:
+        global_active_feeds.add(fk)
+    unm_st_all = max(0, tot_st_all - act_st_all - fail_st_all)
+    act_fd_all = len(global_active_feeds)
+    fail_fd_all = len(global_matched_feeds - global_active_feeds)
+  else:
+    tot_st_all = sum(r["total_stations"] for r in rows)
+    act_st_all = sum(r["active_stations"] for r in rows)
+    fail_st_all = sum(r["failed_stations"] for r in rows)
+    unm_st_all = sum(r["unmatched_stations"] for r in rows)
+    act_fd_all = (
+      len(global_active_feeds)
+      if global_active_feeds
+      else sum(r["active_feeds"] for r in rows)
+    )
+    fail_fd_all = (
+      len(global_matched_feeds - global_active_feeds)
+      if global_matched_feeds
+      else sum(r["failed_feeds"] for r in rows)
+    )
+
+  cov_dict = empty_admin_global_coverage()
+  cov_dict.update(
+    {
+      "total_slots": tot_slots_all,
+      "active_slots": act_slots_all,
+      "failed_slots": fail_slots_all,
+      "unmatched_slots": unm_slots_all,
+      "slot_coverage_percent": _pct(act_slots_all, tot_slots_all),
+      "total_stations": tot_st_all,
+      "active_stations": act_st_all,
+      "failed_stations": fail_st_all,
+      "unmatched_stations": unm_st_all,
+      "station_coverage_percent": _pct(act_st_all, tot_st_all),
+      "active_feeds": act_fd_all,
+      "failed_feeds": fail_fd_all,
+      "raw_catalog_streams": indexed.raw_catalog_streams,
+      "matched_streams": indexed.probing["total_candidate_streams"],
+      "healthy_streams": indexed.probing["validated_ok"],
+      "failed_streams": indexed.probing["validated_failed"],
+      "unprobed_streams": indexed.probing["unprobed"],
+    }
+  )
+  return cov_dict, rows
+
+
+def _read_admin_lineup_health(config: AppConfig) -> list[AdminLineupHealthDict]:
+  indexed = _load_mapping_and_probes(config)
+  _coverage, rows = _build_admin_coverage_and_lineups(config, indexed)
   return rows
 
 
@@ -714,7 +1060,7 @@ def inspect_admin_pipeline_status(
   scheduler: PipelineScheduler | None = None,
   now: float | None = None,
 ) -> AdminPipelineSnapshot:
-  """Gather non-destructive lock, schedule, last-run, lineup & probe info."""
+  """Gather non-destructive lock, schedule, last-run, coverage & probe info."""
   ref_now = time.time() if now is None else float(now)
   lock_st = inspect_pipeline_lock(config.pipeline_lock_path())
   lock_dict: AdminPipelineLockDict = {
@@ -727,15 +1073,16 @@ def inspect_admin_pipeline_status(
     lock_st.locked or (scheduler is not None and scheduler.is_sync_in_progress)
   )
   sched_win = config.schedule_window(now=ref_now)
-  probing = inspect_probing_health(
+  indexed = _load_mapping_and_probes(
     config, now=ref_now, schedule_window=sched_win
   )
   due_reasons = find_due_pipeline_reasons(
     config,
     now=ref_now,
     schedule_window=sched_win,
-    probing_health=probing,
+    probing_health=indexed.probing_summary,
   )
+  coverage, lineups = _build_admin_coverage_and_lineups(config, indexed)
   schedule_dict: AdminScheduleDict = {
     "enabled": bool(config.schedule.enabled),
     "time": config.schedule.time,
@@ -750,8 +1097,9 @@ def inspect_admin_pipeline_status(
     pipeline_lock=lock_dict,
     schedule=schedule_dict,
     last_run=_read_admin_last_run(config),
-    lineups=tuple(_read_admin_lineup_health(config)),
-    probing=probing.to_dict(),
+    coverage=coverage,
+    lineups=tuple(lineups),
+    probing=indexed.probing,
   )
 
 

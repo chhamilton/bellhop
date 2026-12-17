@@ -24,7 +24,10 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any
 
-from bellhop.common.api_contracts import AdminLastRunDict
+from bellhop.common.api_contracts import (
+  AdminGlobalCoverageDict,
+  AdminLastRunDict,
+)
 from bellhop.common.file_utils import PRIVATE_FILE_MODE, ensure_private_dir
 from bellhop.common.text_utils import safe_float, safe_int
 
@@ -41,6 +44,7 @@ __all__ = [
   "PipelineLockStatus",
   "ServeIpcServer",
   "build_last_run_record",
+  "empty_admin_global_coverage",
   "empty_admin_last_run",
   "inspect_pipeline_lock",
   "notify_serve_reload",
@@ -81,6 +85,29 @@ def empty_admin_last_run() -> AdminLastRunDict:
     "validation_due": 0,
     "validation_skipped_reason": None,
     "error": None,
+  }
+
+
+def empty_admin_global_coverage() -> AdminGlobalCoverageDict:
+  """Return zero-initialized `AdminGlobalCoverageDict` summary."""
+  return {
+    "total_slots": 0,
+    "active_slots": 0,
+    "failed_slots": 0,
+    "unmatched_slots": 0,
+    "slot_coverage_percent": 0.0,
+    "total_stations": 0,
+    "active_stations": 0,
+    "failed_stations": 0,
+    "unmatched_stations": 0,
+    "station_coverage_percent": 0.0,
+    "active_feeds": 0,
+    "failed_feeds": 0,
+    "raw_catalog_streams": 0,
+    "matched_streams": 0,
+    "healthy_streams": 0,
+    "failed_streams": 0,
+    "unprobed_streams": 0,
   }
 
 

@@ -20,10 +20,14 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
-from bellhop.common.dial import SUBCHANNEL_CHNO_BASE, dial_sort_key
+from bellhop.common.dial import (
+  SUBCHANNEL_CHNO_BASE,
+  dedup_feed_key,
+  dial_sort_key,
+)
 from bellhop.common.text_utils import ISO1_TO_ISO3, ISO3_TO_ISO1
 from bellhop.pipeline.iptv_org import normalize_country_iso2
-from bellhop.pipeline.matching.engine import ThreeBandMatcher, feed_res_stem
+from bellhop.pipeline.matching.engine import ThreeBandMatcher
 from bellhop.pipeline.matching.side_caches import SideACacheEntry
 from bellhop.pipeline.models import (
   LineupChannel,
@@ -556,13 +560,11 @@ def dedup_cluster_key(ch: LineupChannel) -> tuple[str, str, bool]:
   (`feed_res_stem(iptv_feed_id)`) as independent channels while merging SD,
   HD, and dial-mirror simulcasts onto a single cluster key.
   """
-  if ch.tvg_id:
-    stem = feed_res_stem(ch.iptv_feed_id) if ch.iptv_feed_id else ""
-    return (ch.tvg_id, stem, bool(ch.is_4k))
-  return (
-    f"sid:{ch.gracenote_station_id or ch.channel_id}",
-    "",
-    bool(ch.is_4k),
+  return dedup_feed_key(
+    tvg_id=ch.tvg_id,
+    iptv_feed_id=ch.iptv_feed_id,
+    is_4k=ch.is_4k,
+    fallback_id=ch.gracenote_station_id or ch.channel_id,
   )
 
 

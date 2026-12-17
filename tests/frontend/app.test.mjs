@@ -2386,6 +2386,12 @@ test("app.js opens admin Server Logs modal, traps focus on Tab, and closes overl
               skipped_phases: [], new_channels: 1, changed_channels: 0, unchanged_channels: 10, removed_channels: 0,
               probed_streams: 1, probed_ok: 1, probed_failed: 0, validation_due: 0, validation_skipped_reason: null, error: null,
             },
+            coverage: {
+              total_slots: 10, active_slots: 10, failed_slots: 0, unmatched_slots: 0, slot_coverage_percent: 100,
+              total_stations: 10, active_stations: 10, failed_stations: 0, unmatched_stations: 0, station_coverage_percent: 100,
+              active_feeds: 10, failed_feeds: 0, raw_catalog_streams: 10,
+              matched_streams: 10, healthy_streams: 10, failed_streams: 0, unprobed_streams: 0,
+            },
             lineups: [],
             probing: { validation_enabled: true, total_candidate_streams: 10, validated_ok: 10, validated_failed: 0, unprobed: 0, due_now: 0 },
             tuners: [],

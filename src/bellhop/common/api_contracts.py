@@ -300,7 +300,7 @@ class AdminLastRunDict(TypedDict):
 
 
 class AdminLineupHealthDict(TypedDict):
-  """Per-lineup channel mapping coverage & validation counters."""
+  """Per-lineup slots, stations, feeds, & streams coverage counters."""
 
   key: str
   label: str
@@ -310,7 +310,39 @@ class AdminLineupHealthDict(TypedDict):
   failed_validation: int
   unmatched: int
   coverage_percent: float
+  total_stations: int
+  active_stations: int
+  failed_stations: int
+  unmatched_stations: int
+  active_feeds: int
+  failed_feeds: int
+  matched_streams: int
+  healthy_streams: int
+  failed_streams: int
+  unprobed_streams: int
   generated_at: str | None
+
+
+class AdminGlobalCoverageDict(TypedDict):
+  """Global coverage rollup across slots, stations, feeds, & streams."""
+
+  total_slots: int
+  active_slots: int
+  failed_slots: int
+  unmatched_slots: int
+  slot_coverage_percent: float
+  total_stations: int
+  active_stations: int
+  failed_stations: int
+  unmatched_stations: int
+  station_coverage_percent: float
+  active_feeds: int
+  failed_feeds: int
+  raw_catalog_streams: int
+  matched_streams: int
+  healthy_streams: int
+  failed_streams: int
+  unprobed_streams: int
 
 
 class AdminProbingHealthDict(TypedDict):
@@ -353,6 +385,7 @@ class AdminStatusResponseDict(TypedDict):
   pipeline_lock: AdminPipelineLockDict
   schedule: AdminScheduleDict
   last_run: AdminLastRunDict
+  coverage: AdminGlobalCoverageDict
   lineups: list[AdminLineupHealthDict]
   probing: AdminProbingHealthDict
   tuners: list[AdminTunerAccountDict]
@@ -415,6 +448,7 @@ API_CONTRACT_TYPES: tuple[tuple[type[Any], str], ...] = (
   (AdminScheduleDict, "AdminSchedule"),
   (AdminLastRunDict, "AdminLastRun"),
   (AdminLineupHealthDict, "AdminLineupHealth"),
+  (AdminGlobalCoverageDict, "AdminGlobalCoverage"),
   (AdminProbingHealthDict, "AdminProbingHealth"),
   (AdminTunerAccountDict, "AdminTunerAccount"),
   (AdminStatusResponseDict, "AdminStatusResponse"),

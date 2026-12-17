@@ -254,7 +254,37 @@ interface AdminLineupHealth {
   failed_validation: number;
   unmatched: number;
   coverage_percent: number;
+  total_stations: number;
+  active_stations: number;
+  failed_stations: number;
+  unmatched_stations: number;
+  active_feeds: number;
+  failed_feeds: number;
+  matched_streams: number;
+  healthy_streams: number;
+  failed_streams: number;
+  unprobed_streams: number;
   generated_at: string | null;
+}
+
+interface AdminGlobalCoverage {
+  total_slots: number;
+  active_slots: number;
+  failed_slots: number;
+  unmatched_slots: number;
+  slot_coverage_percent: number;
+  total_stations: number;
+  active_stations: number;
+  failed_stations: number;
+  unmatched_stations: number;
+  station_coverage_percent: number;
+  active_feeds: number;
+  failed_feeds: number;
+  raw_catalog_streams: number;
+  matched_streams: number;
+  healthy_streams: number;
+  failed_streams: number;
+  unprobed_streams: number;
 }
 
 interface AdminProbingHealth {
@@ -291,6 +321,7 @@ interface AdminStatusResponse {
   pipeline_lock: AdminPipelineLock;
   schedule: AdminSchedule;
   last_run: AdminLastRun;
+  coverage: AdminGlobalCoverage;
   lineups: AdminLineupHealth[];
   probing: AdminProbingHealth;
   tuners: AdminTunerAccount[];

@@ -2391,6 +2391,7 @@ async def test_admin_logs_multi_stream_status_and_sync_endpoints(
 ) -> None:
   """Cover multi-stream admin logs, status cooldown, sync triggers, and CSRF."""
   from bellhop.common.api_contracts import AdminStatusResponseDict
+  from bellhop.common.ipc import empty_admin_global_coverage
   from bellhop.common.logging_utils import LogStreamName, StreamDestination
   from bellhop.web.server import MANUAL_REFRESH_COOLDOWN_SEC
 
@@ -2479,6 +2480,7 @@ async def test_admin_logs_multi_stream_status_and_sync_endpoints(
         "validation_skipped_reason": None,
         "error": None,
       },
+      "coverage": empty_admin_global_coverage(),
       "lineups": [],
       "probing": {
         "validation_enabled": True,
@@ -2585,7 +2587,9 @@ async def test_admin_logs_multi_stream_status_and_sync_endpoints(
       # Admin status + ?refresh=1 cooldown enforcement.
       async with admin_client.get(f"{base_url}/api/admin/status") as r_st1:
         assert r_st1.status == 200
-        assert (await r_st1.json())["sync_supported"] is True
+        d_st1 = await r_st1.json()
+        assert d_st1["sync_supported"] is True
+        assert d_st1["coverage"]["total_slots"] == 0
       async with admin_client.get(
         f"{base_url}/api/admin/status?refresh=1"
       ) as r_st2:
