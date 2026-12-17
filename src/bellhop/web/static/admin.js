@@ -1,0 +1,1011 @@
+/**
+ * Admin operations dashboard and multi-stream Server Log Viewer controller
+ * (`/api/admin/status`, `/api/admin/sync`, `/api/admin/logs/{stream}`).
+ */
+import { createAdaptivePoller, escapeHtml, } from "./guide_logic.js";
+import { createClipboardCopyHelper, replaceHtmlPreservingFocus, restoreFocus, } from "./render.js";
+export const ADMIN_REFRESH_INTERVAL_MS = 30_000;
+export const ADMIN_ACTIVE_REFRESH_INTERVAL_MS = 5_000;
+export const LOG_STREAM_ORDER = [
+    "error",
+    "audit",
+    "access",
+];
+export const LOG_STREAM_TITLES = {
+    error: "Error Log",
+    audit: "Audit Log",
+    access: "Access Log",
+};
+export const normalizeLogStream = (raw) => {
+    if (raw === "audit")
+        return "audit";
+    if (raw === "access")
+        return "access";
+    return "error";
+};
+const errorMessage = (err) => err instanceof Error ? err.message : String(err);
+/** Format a non-negative byte count as B, KiB, or MiB. */
+export const formatByteSize = (bytes) => {
+    if (!Number.isFinite(bytes) || bytes <= 0)
+        return "0 B";
+    if (bytes < 1024)
+        return `${Math.round(bytes)} B`;
+    if (bytes < 1024 * 1024)
+        return `${(bytes / 1024).toFixed(1)} KiB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+};
+/** Format a Unix epoch second timestamp into localized date/time with TZ. */
+export const formatLogTimestamp = (epochSec) => {
+    if (epochSec === null || !Number.isFinite(epochSec) || epochSec <= 0) {
+        return "";
+    }
+    try {
+        return new Intl.DateTimeFormat(undefined, {
+            year: "numeric",
+            month: "short",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+            timeZoneName: "short",
+        }).format(new Date(epochSec * 1000));
+    }
+    catch {
+        return "";
+    }
+};
+/** Format an ISO-8601 timestamp string using local formatting. */
+export const formatIsoTimestamp = (isoStr) => {
+    if (!isoStr || !isoStr.trim())
+        return "";
+    const ms = Date.parse(isoStr);
+    if (!Number.isFinite(ms) || ms <= 0)
+        return "";
+    return formatLogTimestamp(ms / 1000);
+};
+/** Format a non-negative duration in seconds cleanly across sec/min/hr bounds. */
+export const formatDuration = (durationSec) => {
+    if (durationSec === null || !Number.isFinite(durationSec) || durationSec < 0) {
+        return "";
+    }
+    if (durationSec < 59.95) {
+        return `${durationSec.toFixed(1)}s`;
+    }
+    const totalSec = Math.round(durationSec);
+    if (totalSec < 3600) {
+        const mins = Math.floor(totalSec / 60);
+        const remSec = totalSec % 60;
+        return `${String(mins)}m ${String(remSec)}s`;
+    }
+    const hrs = Math.floor(totalSec / 3600);
+    const remMins = Math.floor((totalSec % 3600) / 60);
+    return `${String(hrs)}h ${String(remMins)}m`;
+};
+const defaultUnloadedLogStreams = () => LOG_STREAM_ORDER.map((stream) => ({
+    stream,
+    available: false,
+    source: "none",
+    label: "not loaded",
+    message: "Admin status has not loaded yet.",
+}));
+export const renderLogButtonsMarkup = (logs) => {
+    const byStream = new Map(logs.map((entry) => [entry.stream, entry]));
+    return `
+    <div class="admin-log-pills">
+      ${LOG_STREAM_ORDER.map((streamId) => {
+        const info = byStream.get(streamId) ?? {
+            stream: streamId,
+            available: false,
+            source: "none",
+            label: "disabled",
+            message: "",
+        };
+        const title = LOG_STREAM_TITLES[streamId];
+        const subLabel = info.label || (info.available ? info.source : "disabled");
+        const disAttr = info.available ? "" : ' disabled aria-disabled="true"';
+        const cls = info.available
+            ? "log-stream-pill"
+            : "log-stream-pill is-disabled";
+        const titleAttr = info.message
+            ? ` title="${escapeHtml(info.message)}"`
+            : "";
+        return `
+          <button id="open-log-stream-${streamId}" class="${cls}" type="button" data-open-log-stream="${streamId}"${disAttr}${titleAttr}>
+            <span class="log-stream-pill-title">${escapeHtml(title)}</span>
+            <span class="log-stream-pill-sub">${escapeHtml(subLabel)}</span>
+          </button>
+        `;
+    }).join("")}
+    </div>
+  `;
+};
+export const renderAdminLineupRow = (lu) => {
+    const covKind = lu.coverage_percent >= 90
+        ? "ok"
+        : lu.coverage_percent >= 65
+            ? "warn"
+            : "expired";
+    return `
+    <div class="admin-lineup-row">
+      <div class="admin-row-top">
+        <div class="admin-row-title">
+          <span>${escapeHtml(lu.label)}</span>
+          <span class="meta-pill">${escapeHtml(lu.lineup_id)}</span>
+        </div>
+        <span class="sub-badge is-${covKind}">${lu.coverage_percent.toFixed(1)}% coverage</span>
+      </div>
+      <div class="admin-row-metrics">
+        <span>Active: ${String(lu.active_channels)} / ${String(lu.total_channels)}</span>
+        <span>Failed validation: ${String(lu.failed_validation)}</span>
+        <span>Unmatched: ${String(lu.unmatched)}</span>
+      </div>
+    </div>
+  `;
+};
+export const renderAdminTunerCard = (t) => {
+    const stLow = (t.status || "Unknown").toLowerCase();
+    const stKind = stLow === "active" ? "ok" : stLow === "unknown" ? "neutral" : "expired";
+    const playingLabel = t.web_channel
+        ? `${t.web_channel}${t.web_mode ? ` (${t.web_mode})` : ""}`
+        : "";
+    return `
+    <div class="admin-tuner-card">
+      <div class="admin-row-top">
+        <div class="admin-row-title">
+          <span>${escapeHtml(t.email)}</span>
+          <span class="meta-pill">${escapeHtml(t.account_id)}</span>
+          ${t.is_pipeline ? '<span class="sub-badge is-ok">Pipeline</span>' : ""}
+        </div>
+        <div class="admin-header-controls">
+          <span class="sub-badge is-${stKind}">${escapeHtml(t.status)}</span>
+          <span class="admin-meta-value">${String(t.active_connections)} / ${String(t.max_connections)} active · ${String(t.free_slots)} free${t.releasing ? " (releasing…)" : ""}</span>
+        </div>
+      </div>
+      <div class="admin-tuner-breakdown">
+        <span>Web: ${String(t.bellhop_web_active)}</span>
+        <span>Validator: ${String(t.validator_active)}</span>
+        <span>Redirect pending: ${String(t.xtream_redirect_pending)}</span>
+        <span>External: ${String(t.external_active)}</span>
+        ${playingLabel ? `<span>Playing: ${escapeHtml(playingLabel)}</span>` : ""}
+        ${t.upstream_error ? '<span class="sub-badge is-warn">Upstream query failed</span>' : ""}
+      </div>
+    </div>
+  `;
+};
+export const renderAdminSyncHealthCard = (status, adminSyncInFlight) => {
+    const { pipeline_lock: lock, schedule, last_run: lastRun, probing } = status;
+    const isSyncBusy = Boolean(lock.locked || schedule.sync_in_progress || adminSyncInFlight);
+    const lockParts = [];
+    let lockTitle = "";
+    if (lock.locked) {
+        lockParts.push("Pipeline locked");
+        if (lock.pid !== null)
+            lockParts.push(`PID ${String(lock.pid)}`);
+        if (lock.phases.length > 0)
+            lockParts.push(lock.phases.join(", "));
+        lockTitle = "A pipeline process currently holds state/pipeline.lock.";
+    }
+    else if (schedule.sync_in_progress) {
+        lockParts.push("Sync starting");
+        lockTitle = "A pipeline sync is starting.";
+    }
+    else {
+        lockParts.push("Pipeline idle");
+        lockTitle = "No pipeline job currently holds state/pipeline.lock.";
+    }
+    const lockClass = lock.locked || schedule.sync_in_progress ? "is-locked" : "is-idle";
+    const schedDesc = schedule.enabled
+        ? `Daily at ${schedule.time}${schedule.timezone ? ` (${schedule.timezone})` : ""}`
+        : "Disabled";
+    const nextRunDesc = schedule.next_run_at
+        ? formatLogTimestamp(schedule.next_run_at) || "Scheduled"
+        : "Not scheduled";
+    const dueDesc = schedule.due_reasons.length > 0
+        ? schedule.due_reasons.join(", ")
+        : "All caches fresh";
+    const lastWhen = formatIsoTimestamp(lastRun.finished_at || lastRun.started_at) || "";
+    const lastDur = formatDuration(lastRun.duration_sec);
+    // Pre-upgrade state inferred solely from `channel_mapping.json` lacks per-run
+    // validation counters; `state/last_run.json` populates them from the next sync.
+    const probeCountsKnown = lastRun.has_run && lastRun.trigger !== "existing";
+    const unknownProbeTitle = !lastRun.has_run
+        ? "No pipeline sync has been recorded yet."
+        : "Per-run probe counts are recorded starting with the next sync.";
+    const probeTooltipAttr = probeCountsKnown
+        ? ""
+        : ` title="${escapeHtml(unknownProbeTitle)}"`;
+    const triggerLabel = lastRun.trigger === "existing" ? "pre-upgrade state" : lastRun.trigger;
+    const lastSummary = !lastRun.has_run
+        ? "No runs recorded"
+        : [`${lastRun.status} (${triggerLabel})`, lastWhen, lastDur]
+            .filter(Boolean)
+            .join(" · ");
+    const runBadgeKind = lastRun.status === "ok"
+        ? "ok"
+        : lastRun.status === "error"
+            ? "expired"
+            : "neutral";
+    const alertNotes = [];
+    if (!status.sync_supported) {
+        alertNotes.push("Background scheduler is disabled in this server configuration.");
+    }
+    if (lastRun.error) {
+        alertNotes.push(`Last sync error: ${lastRun.error}`);
+    }
+    if (lastRun.validation_skipped_reason) {
+        const valLabel = lastRun.probed_streams > 0
+            ? "Validation stopped early"
+            : "Validation skipped";
+        alertNotes.push(`${valLabel}: ${lastRun.validation_skipped_reason}`);
+    }
+    const lineupsHtml = status.lineups.length > 0
+        ? status.lineups.map(renderAdminLineupRow).join("")
+        : `<p class="field-hint">No lineup bundles exported yet.</p>`;
+    return `
+    <div class="settings-group" id="admin-sync-health-card">
+      <div class="admin-section-header">
+        <h3>Sync, Lineup &amp; Probing Health</h3>
+        <div class="admin-header-controls">
+          <span id="admin-lock-pill" class="admin-lock-pill ${lockClass}" title="${escapeHtml(lockTitle)}">${escapeHtml(lockParts.join(" · "))}</span>
+          <button
+            id="admin-force-sync-btn"
+            class="modal-btn primary-btn"
+            type="button"${!status.sync_supported || isSyncBusy ? " disabled" : ""}
+          >${isSyncBusy ? "Syncing…" : "Force Sync Now"}</button>
+        </div>
+      </div>
+      ${alertNotes.map((msg) => `<div class="settings-alert-note">${escapeHtml(msg)}</div>`).join("")}
+      <div class="admin-meta-grid">
+        <div class="admin-meta-item">
+          <span class="admin-meta-label">Schedule</span>
+          <span class="admin-meta-value">${escapeHtml(schedDesc)}</span>
+        </div>
+        <div class="admin-meta-item">
+          <span class="admin-meta-label">Next Scheduled Sync</span>
+          <span class="admin-meta-value" id="admin-next-sync">${escapeHtml(nextRunDesc)}</span>
+        </div>
+        <div class="admin-meta-item">
+          <span class="admin-meta-label">Last Sync Outcome</span>
+          <span class="admin-meta-value"><span class="sub-badge is-${runBadgeKind}">${escapeHtml(lastSummary)}</span></span>
+        </div>
+        <div class="admin-meta-item">
+          <span class="admin-meta-label">Due Caches</span>
+          <span class="admin-meta-value">${escapeHtml(dueDesc)}</span>
+        </div>
+      </div>
+      <div class="admin-subheading">Last Sync &amp; Stream Validation</div>
+      <div class="admin-kpi-grid">
+        <div class="admin-kpi"><span class="admin-kpi-label">New</span><span class="admin-kpi-value">${String(lastRun.new_channels)}</span></div>
+        <div class="admin-kpi"><span class="admin-kpi-label">Changed</span><span class="admin-kpi-value">${String(lastRun.changed_channels)}</span></div>
+        <div class="admin-kpi"><span class="admin-kpi-label">Unchanged</span><span class="admin-kpi-value">${String(lastRun.unchanged_channels)}</span></div>
+        <div class="admin-kpi"><span class="admin-kpi-label">Removed</span><span class="admin-kpi-value">${String(lastRun.removed_channels)}</span></div>
+        <div class="admin-kpi"${probeTooltipAttr}><span class="admin-kpi-label">Probed</span><span class="admin-kpi-value">${probeCountsKnown ? String(lastRun.probed_streams) : "—"}</span></div>
+        <div class="admin-kpi${probeCountsKnown && lastRun.probed_ok > 0 ? " is-ok" : ""}"${probeTooltipAttr}><span class="admin-kpi-label">Probe OK</span><span class="admin-kpi-value">${probeCountsKnown ? String(lastRun.probed_ok) : "—"}</span></div>
+        <div class="admin-kpi${probeCountsKnown && lastRun.probed_failed > 0 ? " is-bad" : ""}"${probeTooltipAttr}><span class="admin-kpi-label">Probe Failed</span><span class="admin-kpi-value">${probeCountsKnown ? String(lastRun.probed_failed) : "—"}</span></div>
+        <div class="admin-kpi${probing.validated_ok > 0 ? " is-ok" : ""}"><span class="admin-kpi-label">Healthy Streams</span><span class="admin-kpi-value">${String(probing.validated_ok)}</span></div>
+        <div class="admin-kpi${probing.validated_failed > 0 ? " is-bad" : ""}"><span class="admin-kpi-label">Failed Streams</span><span class="admin-kpi-value">${String(probing.validated_failed)}</span></div>
+        <div class="admin-kpi"><span class="admin-kpi-label">Unprobed</span><span class="admin-kpi-value">${String(probing.unprobed)}</span></div>
+        <div class="admin-kpi${probing.due_now > 0 ? " is-warn" : ""}"><span class="admin-kpi-label">Due Now</span><span class="admin-kpi-value">${probing.validation_enabled ? String(probing.due_now) : "Off"}</span></div>
+      </div>
+      <div class="admin-subheading">Lineups (${String(status.lineups.length)}) · ${String(probing.total_candidate_streams)} Candidate Streams</div>
+      <div class="admin-lineup-list">${lineupsHtml}</div>
+    </div>
+  `;
+};
+export const renderAdminDashboardMarkup = (status, opts = {}) => {
+    if (!status) {
+        const fallbackLogs = opts.fallbackStreams && opts.fallbackStreams.length > 0
+            ? opts.fallbackStreams
+            : defaultUnloadedLogStreams();
+        const hasErr = Boolean(opts.loadError);
+        return `
+      <div class="settings-group" id="admin-sync-health-card">
+        <div class="admin-section-header">
+          <h3>Sync, Lineup &amp; Probing Health</h3>
+          <span id="admin-lock-pill" class="admin-lock-pill">${hasErr ? "Unavailable" : "Loading…"}</span>
+        </div>
+        ${hasErr
+            ? `<div class="settings-alert-note">${escapeHtml(opts.loadError)}</div>`
+            : `<p class="field-hint">Loading pipeline schedule, lineup health, and tuner status…</p>`}
+      </div>
+      <div class="settings-group" id="admin-logs-card">
+        <h3>Server Logs</h3>
+        ${renderLogButtonsMarkup(fallbackLogs)}
+      </div>
+    `;
+    }
+    const tunersHtml = status.tuners.length > 0
+        ? status.tuners.map(renderAdminTunerCard).join("")
+        : `<p class="field-hint">No upstream accounts configured.</p>`;
+    return `
+    ${renderAdminSyncHealthCard(status, Boolean(opts.adminSyncInFlight))}
+
+    <div class="settings-group" id="admin-tuners-card">
+      <div class="admin-section-header">
+        <h3>Tuner Allocation</h3>
+        <span class="field-hint">${String(status.tuners.length)} account${status.tuners.length === 1 ? "" : "s"}</span>
+      </div>
+      <div class="admin-tuner-list">${tunersHtml}</div>
+    </div>
+
+    <div class="settings-group" id="admin-logs-card">
+      <div class="admin-section-header">
+        <h3>Server Logs</h3>
+        <span class="field-hint">Switch across Error, Audit, and Access streams inside the log console.</span>
+      </div>
+      ${renderLogButtonsMarkup(status.logs)}
+    </div>
+  `;
+};
+export const createLogViewerController = (deps) => {
+    const { elLogViewerOverlay = null, elLogViewerBackdrop = null, elLogViewerCloseBtn = null, elLogViewerStreamTabs = null, elLogViewerSourceBadge = null, elLogViewerMeta = null, elLogViewerBanner = null, elLogViewerScroll = null, elLogViewerContent = null, elLogViewerStatus = null, elLogViewerStats = null, elLogViewerWrapBtn = null, elLogViewerBottomBtn = null, elLogViewerCopyBtn = null, elLogViewerRefreshBtn = null, clipboard, isAdmin, handleUnauthorized, onAdminDemoted, onOpenStateChange, getFallbackFocusEl, } = deps;
+    let lastFocusedBeforeLogViewer = null;
+    let logRequestSeq = 0;
+    let activeLogStream = "error";
+    let lastLogStreams = [];
+    let logWrapLines = false;
+    let lastLogContent = "";
+    const isLogViewerOpen = () => Boolean(elLogViewerOverlay && !elLogViewerOverlay.hidden);
+    const setLogViewerStatus = (msg, kind = "") => {
+        if (!elLogViewerStatus)
+            return;
+        elLogViewerStatus.textContent = msg;
+        elLogViewerStatus.className = `log-viewer-status${kind ? ` is-${kind}` : ""}`;
+    };
+    const syncLogStreamTabs = (streams = []) => {
+        if (!elLogViewerStreamTabs)
+            return;
+        const byStream = new Map(streams.map((entry) => [entry.stream, entry]));
+        elLogViewerStreamTabs
+            .querySelectorAll("[data-log-stream]")
+            .forEach((btn) => {
+            const streamId = normalizeLogStream(btn.dataset["logStream"]);
+            const info = byStream.get(streamId);
+            const isActive = streamId === activeLogStream;
+            const available = info ? Boolean(info.available) : true;
+            if (!btn.id) {
+                btn.id = `log-stream-tab-${streamId}`;
+            }
+            btn.setAttribute("aria-controls", "log-viewer-scroll");
+            btn.classList.toggle("active", isActive);
+            btn.classList.toggle("is-unavailable", !available);
+            btn.disabled = !available;
+            btn.setAttribute("aria-selected", isActive ? "true" : "false");
+            btn.setAttribute("aria-disabled", available ? "false" : "true");
+            btn.setAttribute("tabindex", isActive && available ? "0" : "-1");
+            if (info?.message) {
+                btn.title = info.message;
+            }
+            else if (info?.label) {
+                btn.title = info.label;
+            }
+            else {
+                btn.removeAttribute("title");
+            }
+        });
+        if (elLogViewerScroll) {
+            elLogViewerScroll.setAttribute("aria-labelledby", `log-stream-tab-${activeLogStream}`);
+        }
+    };
+    const syncLogWrapDom = () => {
+        if (elLogViewerContent) {
+            elLogViewerContent.classList.toggle("is-wrapped", logWrapLines);
+        }
+        if (elLogViewerWrapBtn) {
+            elLogViewerWrapBtn.classList.toggle("active", logWrapLines);
+            elLogViewerWrapBtn.setAttribute("aria-pressed", logWrapLines ? "true" : "false");
+        }
+    };
+    const scrollLogToBottom = () => {
+        if (!elLogViewerScroll)
+            return;
+        elLogViewerScroll.scrollTop = Number(elLogViewerScroll.scrollHeight || 0);
+    };
+    const resetLogViewerDisplay = (stream) => {
+        const title = LOG_STREAM_TITLES[stream];
+        const loadingText = `Loading ${title.toLowerCase()}…`;
+        lastLogContent = "";
+        if (elLogViewerSourceBadge) {
+            elLogViewerSourceBadge.textContent = title;
+        }
+        if (elLogViewerMeta) {
+            elLogViewerMeta.textContent = loadingText;
+        }
+        if (elLogViewerBanner) {
+            elLogViewerBanner.textContent = "";
+            elLogViewerBanner.hidden = true;
+            elLogViewerBanner.className = "log-viewer-banner";
+        }
+        if (elLogViewerContent) {
+            elLogViewerContent.textContent = loadingText;
+        }
+        if (elLogViewerStats) {
+            elLogViewerStats.textContent = "";
+        }
+        if (elLogViewerCopyBtn)
+            elLogViewerCopyBtn.disabled = true;
+        if (elLogViewerBottomBtn)
+            elLogViewerBottomBtn.disabled = true;
+    };
+    const renderLogViewerResponse = (data) => {
+        const streamId = normalizeLogStream(data.stream);
+        activeLogStream = streamId;
+        if (Array.isArray(data.streams) && data.streams.length > 0) {
+            lastLogStreams = data.streams;
+            syncLogStreamTabs(data.streams);
+        }
+        else if (elLogViewerScroll) {
+            elLogViewerScroll.setAttribute("aria-labelledby", `log-stream-tab-${streamId}`);
+        }
+        lastLogContent = data.content || "";
+        if (elLogViewerSourceBadge) {
+            elLogViewerSourceBadge.textContent =
+                data.label ||
+                    (data.source === "file" ? `${streamId}.log` : data.source);
+        }
+        if (elLogViewerMeta) {
+            const srcDesc = data.source === "file"
+                ? "File log"
+                : data.source === "memory"
+                    ? "Process memory ring buffer"
+                    : `${LOG_STREAM_TITLES[streamId]} unavailable`;
+            const modStr = formatLogTimestamp(data.modified_at);
+            elLogViewerMeta.textContent = modStr
+                ? `${srcDesc} · Last entry ${modStr}`
+                : srcDesc;
+        }
+        if (elLogViewerBanner) {
+            const notes = [];
+            if (data.message)
+                notes.push(data.message);
+            if (data.truncated) {
+                notes.push(`Showing trailing ${formatByteSize(data.returned_bytes)} of ${formatByteSize(data.total_bytes)}.`);
+            }
+            if (notes.length > 0) {
+                elLogViewerBanner.textContent = notes.join(" ");
+                elLogViewerBanner.hidden = false;
+                elLogViewerBanner.className = `log-viewer-banner${!data.available ? " is-warn" : ""}`;
+            }
+            else {
+                elLogViewerBanner.textContent = "";
+                elLogViewerBanner.hidden = true;
+                elLogViewerBanner.className = "log-viewer-banner";
+            }
+        }
+        if (elLogViewerContent) {
+            elLogViewerContent.textContent =
+                lastLogContent ||
+                    data.message ||
+                    `No ${streamId} log entries recorded yet.`;
+        }
+        if (elLogViewerCopyBtn) {
+            elLogViewerCopyBtn.disabled = !lastLogContent;
+        }
+        if (elLogViewerBottomBtn) {
+            elLogViewerBottomBtn.disabled = !lastLogContent;
+        }
+        if (elLogViewerStats) {
+            const linesLabel = data.line_count === 1 ? "line" : "lines";
+            const sizeStr = data.truncated
+                ? `${formatByteSize(data.returned_bytes)} / ${formatByteSize(data.total_bytes)}`
+                : formatByteSize(data.returned_bytes);
+            elLogViewerStats.textContent = `${String(data.line_count)} ${linesLabel} · ${sizeStr}`;
+        }
+        scrollLogToBottom();
+    };
+    const applyLogLoadError = (msg) => {
+        setLogViewerStatus(msg, "error");
+        if (!lastLogContent && elLogViewerContent) {
+            elLogViewerContent.textContent = msg;
+        }
+        if (elLogViewerMeta && !lastLogContent) {
+            elLogViewerMeta.textContent = "Unable to load log";
+        }
+        if (elLogViewerCopyBtn)
+            elLogViewerCopyBtn.disabled = !lastLogContent;
+        if (elLogViewerBottomBtn)
+            elLogViewerBottomBtn.disabled = !lastLogContent;
+    };
+    const loadLogStream = async (stream) => {
+        if (!elLogViewerOverlay || elLogViewerOverlay.hidden || !isAdmin())
+            return;
+        const reqSeq = ++logRequestSeq;
+        activeLogStream = stream;
+        const title = LOG_STREAM_TITLES[stream];
+        if (elLogViewerRefreshBtn) {
+            elLogViewerRefreshBtn.disabled = true;
+        }
+        setLogViewerStatus(`Loading ${title.toLowerCase()}…`);
+        try {
+            const resp = await fetch(`/api/admin/logs/${encodeURIComponent(stream)}`);
+            if (handleUnauthorized(resp)) {
+                closeLogViewerModal(false);
+                return;
+            }
+            const payload = (await resp.json().catch(() => ({})));
+            if (reqSeq !== logRequestSeq ||
+                !elLogViewerOverlay ||
+                elLogViewerOverlay.hidden) {
+                return;
+            }
+            if (!resp.ok) {
+                const msg = payload.error ||
+                    `Unable to load ${title.toLowerCase()} (HTTP ${resp.status})`;
+                applyLogLoadError(msg);
+                if (resp.status === 403 && !isAdmin()) {
+                    onAdminDemoted();
+                }
+                return;
+            }
+            renderLogViewerResponse(payload);
+            setLogViewerStatus("");
+        }
+        catch (err) {
+            if (reqSeq !== logRequestSeq ||
+                !elLogViewerOverlay ||
+                elLogViewerOverlay.hidden) {
+                return;
+            }
+            applyLogLoadError(`Unable to load ${title.toLowerCase()}: ${errorMessage(err)}`);
+        }
+        finally {
+            if (reqSeq === logRequestSeq && elLogViewerRefreshBtn) {
+                elLogViewerRefreshBtn.disabled = false;
+            }
+        }
+    };
+    const resolveCloseFallbackFocus = () => {
+        if (typeof document !== "undefined") {
+            const preferred = document.getElementById(`open-log-stream-${activeLogStream}`);
+            if (preferred && !preferred.disabled) {
+                return preferred;
+            }
+            for (const streamId of LOG_STREAM_ORDER) {
+                const cand = document.getElementById(`open-log-stream-${streamId}`);
+                if (cand && !cand.disabled) {
+                    return cand;
+                }
+            }
+        }
+        return getFallbackFocusEl();
+    };
+    const closeLogViewerModal = (restore = true) => {
+        logRequestSeq += 1;
+        lastLogContent = "";
+        clipboard.clearTimers();
+        if (!elLogViewerOverlay || elLogViewerOverlay.hidden) {
+            lastFocusedBeforeLogViewer = null;
+            return;
+        }
+        elLogViewerOverlay.hidden = true;
+        onOpenStateChange(false);
+        if (restore) {
+            restoreFocus(lastFocusedBeforeLogViewer, resolveCloseFallbackFocus());
+        }
+        lastFocusedBeforeLogViewer = null;
+    };
+    const openLogViewerModal = async (stream) => {
+        if (!elLogViewerOverlay || !isAdmin())
+            return;
+        if (elLogViewerOverlay.hidden) {
+            lastFocusedBeforeLogViewer =
+                typeof document !== "undefined"
+                    ? document.activeElement
+                    : null;
+        }
+        let initialStream = "error";
+        if (stream !== undefined) {
+            initialStream = normalizeLogStream(stream);
+        }
+        else if (lastLogStreams.length > 0) {
+            const firstAvail = lastLogStreams.find((s) => s.available);
+            initialStream = normalizeLogStream(firstAvail?.stream);
+        }
+        activeLogStream = initialStream;
+        resetLogViewerDisplay(initialStream);
+        syncLogStreamTabs(lastLogStreams);
+        syncLogWrapDom();
+        elLogViewerOverlay.hidden = false;
+        onOpenStateChange(true);
+        elLogViewerCloseBtn?.focus();
+        await loadLogStream(initialStream);
+    };
+    const handleCopyLogContent = async () => {
+        if (!lastLogContent)
+            return;
+        try {
+            await clipboard.copyText(lastLogContent);
+            clipboard.flashButtonLabel(elLogViewerCopyBtn);
+            setLogViewerStatus("Copied log to clipboard.", "ok");
+        }
+        catch (err) {
+            setLogViewerStatus(`Copy failed: ${errorMessage(err)}`, "error");
+        }
+    };
+    const selectLogStreamTab = (nextStream, opts = {}) => {
+        if (nextStream === activeLogStream && lastLogContent) {
+            if (opts.focusTab && elLogViewerStreamTabs) {
+                const curBtn = elLogViewerStreamTabs.querySelector(`[data-log-stream="${nextStream}"]`);
+                curBtn?.focus();
+            }
+            return;
+        }
+        if (nextStream !== activeLogStream) {
+            resetLogViewerDisplay(nextStream);
+        }
+        activeLogStream = nextStream;
+        syncLogStreamTabs(lastLogStreams);
+        if (opts.focusTab && elLogViewerStreamTabs) {
+            const targetBtn = elLogViewerStreamTabs.querySelector(`[data-log-stream="${nextStream}"]`);
+            targetBtn?.focus();
+        }
+        void loadLogStream(nextStream);
+    };
+    if (elLogViewerBackdrop) {
+        elLogViewerBackdrop.addEventListener("click", () => {
+            closeLogViewerModal();
+        });
+    }
+    if (elLogViewerCloseBtn) {
+        elLogViewerCloseBtn.addEventListener("click", () => {
+            closeLogViewerModal();
+        });
+    }
+    if (elLogViewerStreamTabs) {
+        elLogViewerStreamTabs.addEventListener("click", (e) => {
+            const target = e.target;
+            const btn = target
+                ? target.closest("[data-log-stream]")
+                : null;
+            if (!btn ||
+                btn.disabled ||
+                btn.classList.contains("is-unavailable") ||
+                btn.getAttribute("aria-disabled") === "true") {
+                return;
+            }
+            selectLogStreamTab(normalizeLogStream(btn.dataset["logStream"]));
+        });
+        elLogViewerStreamTabs.addEventListener("keydown", (e) => {
+            if (e.key !== "ArrowRight" &&
+                e.key !== "ArrowLeft" &&
+                e.key !== "Home" &&
+                e.key !== "End") {
+                return;
+            }
+            const enabledBtns = Array.from(elLogViewerStreamTabs.querySelectorAll("[data-log-stream]")).filter((b) => !b.disabled &&
+                !b.classList.contains("is-unavailable") &&
+                b.getAttribute("aria-disabled") !== "true");
+            if (enabledBtns.length === 0)
+                return;
+            e.preventDefault();
+            let targetBtn;
+            if (e.key === "Home") {
+                targetBtn = enabledBtns[0];
+            }
+            else if (e.key === "End") {
+                targetBtn = enabledBtns[enabledBtns.length - 1];
+            }
+            else {
+                const curIdx = enabledBtns.findIndex((b) => normalizeLogStream(b.dataset["logStream"]) === activeLogStream);
+                const delta = e.key === "ArrowRight" ? 1 : -1;
+                const nextIdx = ((curIdx >= 0 ? curIdx : 0) + delta + enabledBtns.length) %
+                    enabledBtns.length;
+                targetBtn = enabledBtns[nextIdx];
+            }
+            if (targetBtn) {
+                selectLogStreamTab(normalizeLogStream(targetBtn.dataset["logStream"]), {
+                    focusTab: true,
+                });
+            }
+        });
+    }
+    if (elLogViewerWrapBtn) {
+        elLogViewerWrapBtn.addEventListener("click", () => {
+            logWrapLines = !logWrapLines;
+            syncLogWrapDom();
+        });
+    }
+    if (elLogViewerBottomBtn) {
+        elLogViewerBottomBtn.addEventListener("click", () => {
+            scrollLogToBottom();
+        });
+    }
+    if (elLogViewerCopyBtn) {
+        elLogViewerCopyBtn.addEventListener("click", () => {
+            void handleCopyLogContent();
+        });
+    }
+    if (elLogViewerRefreshBtn) {
+        elLogViewerRefreshBtn.addEventListener("click", () => {
+            void loadLogStream(activeLogStream);
+        });
+    }
+    return {
+        openLogViewerModal,
+        closeLogViewerModal,
+        isLogViewerOpen,
+        setLastStreams: (streams) => {
+            lastLogStreams = [...streams];
+        },
+        getLastStreams: () => lastLogStreams,
+        reset: () => {
+            lastLogStreams = [];
+            closeLogViewerModal(false);
+        },
+    };
+};
+export const createAdminPanelController = (deps) => {
+    const { elSettingsOverlay, elSettingsBody, elSettingsReloadBtn, logViewer = {}, clipboard = createClipboardCopyHelper(), isAdmin, getActiveTab, isDrawerOpen, isDrawerOpenAndVisible, setSettingsStatus, handleUnauthorized, onAdminDemoted, onRenderFallbackRequired, onSyncVisibilityListener, getFallbackFocusEl, adminPollIntervalMs = ADMIN_REFRESH_INTERVAL_MS, adminActivePollIntervalMs = ADMIN_ACTIVE_REFRESH_INTERVAL_MS, } = deps;
+    let lastAdminStatus = null;
+    let adminLoadError = "";
+    let adminBackgroundRefreshInFlight = false;
+    let adminForegroundRequests = 0;
+    let adminSyncInFlight = false;
+    let adminRequestSeq = 0;
+    let activeAdminReloadSeq = 0;
+    let lastStatusFetchErrored = false;
+    const setAdminStatusText = (msg, kind = "") => {
+        if (getActiveTab() !== "admin")
+            return;
+        setSettingsStatus(msg, kind);
+    };
+    const logViewerCtrl = createLogViewerController({
+        ...logViewer,
+        clipboard,
+        isAdmin,
+        handleUnauthorized,
+        onAdminDemoted,
+        onOpenStateChange: () => {
+            syncAdminPolling();
+        },
+        getFallbackFocusEl,
+    });
+    const patchAdminDashboardDom = (status, loadError = "") => {
+        if (status) {
+            lastAdminStatus = status;
+            adminLoadError = "";
+            if (Array.isArray(status.logs)) {
+                logViewerCtrl.setLastStreams(status.logs);
+            }
+        }
+        else if (loadError) {
+            adminLoadError = loadError;
+        }
+        if (!elSettingsBody)
+            return;
+        const slotEl = elSettingsBody.querySelector("#admin-dashboard-slot");
+        if (!slotEl) {
+            if (status) {
+                onRenderFallbackRequired();
+            }
+            return;
+        }
+        replaceHtmlPreservingFocus(slotEl, renderAdminDashboardMarkup(status, {
+            adminSyncInFlight,
+            loadError: adminLoadError,
+            fallbackStreams: logViewerCtrl.getLastStreams(),
+        }));
+    };
+    const desiredAdminPollIntervalMs = () => {
+        if (adminPollIntervalMs <= 0)
+            return 0;
+        const isBusy = Boolean(lastAdminStatus &&
+            (lastAdminStatus.pipeline_lock.locked ||
+                lastAdminStatus.schedule.sync_in_progress ||
+                lastAdminStatus.tuners.some((t) => t.releasing)));
+        if (isBusy) {
+            return Math.min(adminPollIntervalMs, Math.max(500, adminActivePollIntervalMs));
+        }
+        return adminPollIntervalMs;
+    };
+    const refreshAdminStatusInPlace = async () => {
+        if (adminBackgroundRefreshInFlight ||
+            !isAdmin() ||
+            getActiveTab() !== "admin" ||
+            logViewerCtrl.isLogViewerOpen() ||
+            !isDrawerOpenAndVisible()) {
+            return;
+        }
+        const seqAtStart = adminRequestSeq;
+        adminBackgroundRefreshInFlight = true;
+        try {
+            const resp = await fetch("/api/admin/status");
+            if (handleUnauthorized(resp))
+                return;
+            if (resp.status === 403) {
+                stopAdminPolling();
+                onAdminDemoted();
+                return;
+            }
+            if (!resp.ok)
+                return;
+            if (seqAtStart !== adminRequestSeq ||
+                !isAdmin() ||
+                getActiveTab() !== "admin" ||
+                !elSettingsOverlay ||
+                elSettingsOverlay.hidden) {
+                return;
+            }
+            const data = (await resp.json());
+            if (seqAtStart !== adminRequestSeq ||
+                !isAdmin() ||
+                getActiveTab() !== "admin" ||
+                !elSettingsOverlay ||
+                elSettingsOverlay.hidden) {
+                return;
+            }
+            patchAdminDashboardDom(data);
+            if (lastStatusFetchErrored) {
+                lastStatusFetchErrored = false;
+                setAdminStatusText("");
+            }
+            syncAdminPolling();
+        }
+        catch {
+            // Transient background polling errors are ignored cleanly.
+        }
+        finally {
+            adminBackgroundRefreshInFlight = false;
+        }
+    };
+    const adminPoller = createAdaptivePoller({
+        shouldPoll: () => isDrawerOpen() &&
+            isAdmin() &&
+            getActiveTab() === "admin" &&
+            !logViewerCtrl.isLogViewerOpen(),
+        getIntervalMs: desiredAdminPollIntervalMs,
+        onTick: refreshAdminStatusInPlace,
+    });
+    const stopAdminPolling = () => {
+        adminPoller.stop();
+        onSyncVisibilityListener();
+    };
+    const syncAdminPolling = () => {
+        adminPoller.sync();
+        onSyncVisibilityListener();
+    };
+    const loadAdminStatus = async (forceRefresh = false, preserveStatus = false) => {
+        if (!isAdmin())
+            return false;
+        const reqSeq = ++adminRequestSeq;
+        const reloadSeq = forceRefresh ? ++activeAdminReloadSeq : 0;
+        adminForegroundRequests += 1;
+        if (forceRefresh && elSettingsReloadBtn) {
+            elSettingsReloadBtn.disabled = true;
+        }
+        if (!preserveStatus) {
+            setAdminStatusText("Loading admin status…");
+        }
+        try {
+            const url = forceRefresh
+                ? "/api/admin/status?refresh=1"
+                : "/api/admin/status";
+            const resp = await fetch(url);
+            if (handleUnauthorized(resp))
+                return false;
+            if (resp.status === 403) {
+                stopAdminPolling();
+                onAdminDemoted();
+                return false;
+            }
+            if (!resp.ok) {
+                throw new Error(`HTTP ${resp.status}`);
+            }
+            const data = (await resp.json());
+            if (reqSeq !== adminRequestSeq ||
+                !isDrawerOpen() ||
+                !isAdmin()) {
+                return false;
+            }
+            patchAdminDashboardDom(data);
+            lastStatusFetchErrored = false;
+            if (!preserveStatus) {
+                setAdminStatusText("");
+            }
+            syncAdminPolling();
+            return true;
+        }
+        catch (err) {
+            if (reqSeq !== adminRequestSeq ||
+                !isDrawerOpen() ||
+                !isAdmin()) {
+                return false;
+            }
+            const errMsg = `Unable to load admin status: ${errorMessage(err)}`;
+            if (!lastAdminStatus) {
+                patchAdminDashboardDom(null, errMsg);
+            }
+            if (!preserveStatus) {
+                lastStatusFetchErrored = true;
+                setAdminStatusText(errMsg, "error");
+            }
+            return false;
+        }
+        finally {
+            adminForegroundRequests = Math.max(0, adminForegroundRequests - 1);
+            if (forceRefresh &&
+                reloadSeq === activeAdminReloadSeq &&
+                elSettingsReloadBtn) {
+                elSettingsReloadBtn.disabled = false;
+            }
+        }
+    };
+    const handleForceSyncNow = async (btn) => {
+        if (!isAdmin() || adminSyncInFlight)
+            return;
+        adminSyncInFlight = true;
+        btn.disabled = true;
+        btn.textContent = "Syncing…";
+        setAdminStatusText("Triggering pipeline sync…");
+        let unauthorized = false;
+        let reloaded = false;
+        try {
+            const resp = await fetch("/api/admin/sync", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: "{}",
+            });
+            if (handleUnauthorized(resp)) {
+                unauthorized = true;
+                return;
+            }
+            if (resp.status === 403) {
+                stopAdminPolling();
+                onAdminDemoted();
+                return;
+            }
+            const data = (await resp.json().catch(() => ({})));
+            if (!isDrawerOpen() || !isAdmin())
+                return;
+            if (!resp.ok || !data.started) {
+                setAdminStatusText(data.message || data.error || `Sync failed (HTTP ${resp.status})`, "error");
+                adminSyncInFlight = false;
+                reloaded = await loadAdminStatus(false, true);
+                return;
+            }
+            setAdminStatusText(data.message || "Pipeline sync started in background.", "ok");
+            adminSyncInFlight = false;
+            reloaded = await loadAdminStatus(false, true);
+        }
+        catch (err) {
+            if (isDrawerOpen() && isAdmin()) {
+                setAdminStatusText(`Network error starting sync: ${errorMessage(err)}`, "error");
+            }
+        }
+        finally {
+            adminSyncInFlight = false;
+            if (!unauthorized) {
+                if (!reloaded && lastAdminStatus && isDrawerOpen() && getActiveTab() === "admin") {
+                    patchAdminDashboardDom(lastAdminStatus);
+                }
+                syncAdminPolling();
+            }
+        }
+    };
+    return {
+        renderDashboardSlot: () => renderAdminDashboardMarkup(lastAdminStatus, {
+            adminSyncInFlight,
+            loadError: adminLoadError,
+            fallbackStreams: logViewerCtrl.getLastStreams(),
+        }),
+        loadAdminStatus,
+        refreshAdminStatusInPlace,
+        handleForceSyncNow,
+        syncAdminPolling,
+        stopAdminPolling,
+        isPollingActive: () => adminPoller.isActive(),
+        isLoading: () => adminForegroundRequests > 0,
+        openLogViewerModal: logViewerCtrl.openLogViewerModal,
+        closeLogViewerModal: logViewerCtrl.closeLogViewerModal,
+        isLogViewerOpen: logViewerCtrl.isLogViewerOpen,
+        reset: () => {
+            adminRequestSeq += 1;
+            lastAdminStatus = null;
+            adminLoadError = "";
+            adminSyncInFlight = false;
+            lastStatusFetchErrored = false;
+            stopAdminPolling();
+            logViewerCtrl.reset();
+        },
+    };
+};

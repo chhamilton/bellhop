@@ -40,6 +40,7 @@ __all__ = [
   "format_xtream_channel_name",
   "generate_stream_credential",
   "hash_web_password",
+  "is_pipeline_account",
   "is_valid_password_hash",
   "normalize_email",
   "normalize_exp_date",
@@ -574,3 +575,18 @@ def select_pipeline_accounts(
   if marked:
     return marked
   return (accounts[0],) if accounts else ()
+
+
+def is_pipeline_account(
+  account: UserAccount,
+  accounts: Sequence[UserAccount],
+) -> bool:
+  """Return `True` when `account` is selected by `select_pipeline_accounts`.
+
+  This identifies explicit `pipeline: true` accounts, or falls back to the
+  first configured account when no account marks `pipeline: true`.
+  """
+  return any(
+    acct.account_id == account.account_id
+    for acct in select_pipeline_accounts(accounts)
+  )

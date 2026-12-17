@@ -24,17 +24,25 @@ from urllib.parse import parse_qs, quote, urlsplit
 import aiohttp
 from aiohttp import web
 
+from bellhop import __version__
 from bellhop.common.accounts import (
   UserAccount,
   build_upstream_stream_url,
   effective_logo_theme,
   effective_prefix_channel_numbers,
+  is_pipeline_account,
+  select_pipeline_accounts,
   validate_logo_theme,
   validate_new_web_password,
   validate_prefix_channel_numbers,
 )
 from bellhop.common.api_contracts import (
   AccountInfoResponseDict,
+  AdminLogResponseDict,
+  AdminLogStreamInfoDict,
+  AdminStatusResponseDict,
+  AdminSyncTriggerResponseDict,
+  AdminTunerAccountDict,
   AuthStatusResponseDict,
   ChannelEpgResponseDict,
   EpgStatusDict,
@@ -73,7 +81,17 @@ from bellhop.common.http_utils import (
   redirect_response,
   resolve_request_client_ip,
 )
-from bellhop.common.logging_utils import emit_audit_event
+from bellhop.common.ipc import empty_admin_last_run
+from bellhop.common.logging_utils import (
+  DEFAULT_LOG_TAIL_BYTES,
+  LOG_STREAM_NAMES,
+  LogSnapshot,
+  LogStreamName,
+  StreamDestination,
+  emit_audit_event,
+  inspect_log_streams,
+  read_log_snapshot,
+)
 from bellhop.common.mailer import EmailSenderProtocol
 from bellhop.common.text_utils import is_offline_placeholder_url
 from bellhop.common.tuner_usage import (
@@ -206,6 +224,13 @@ class WebGuideApp:
     server_protocol: str = "http",
     password_reset_ttl_sec: int = PASSWORD_RESET_TTL_SEC,
     reset_request_limiter: LoginRateLimiter | None = None,
+    log_sources_provider: (
+      Callable[[], Mapping[LogStreamName, StreamDestination]] | None
+    ) = None,
+    admin_status_provider: (
+      Callable[[bool], Awaitable[AdminStatusResponseDict]] | None
+    ) = None,
+    admin_sync_trigger: Callable[[], Awaitable[tuple[bool, str]]] | None = None,
     clock: Callable[[], float] = time.time,
     write_timeout_sec: float = DEFAULT_WRITE_TIMEOUT_SEC,
   ) -> None:
@@ -264,6 +289,10 @@ class WebGuideApp:
       "https" if str(server_protocol).strip().lower() == "https" else "http"
     )
     self._password_reset_ttl_sec = max(1, int(password_reset_ttl_sec))
+    self._log_sources_provider = log_sources_provider
+    self._admin_status_provider = admin_status_provider
+    self._admin_sync_trigger = admin_sync_trigger
+    self._last_admin_refresh_at: dict[str, float] = {}
     self._account_reset_sends: dict[str, list[float]] = {}
     self._inflight_reset_jtis: set[str] = set()
     self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -401,6 +430,9 @@ class WebGuideApp:
       "/api/account/channel-prefix",
       protect(self._handle_account_channel_prefix),
     )
+    r.add_get("/api/admin/status", protect(self._handle_admin_status))
+    r.add_post("/api/admin/sync", protect(self._handle_admin_sync))
+    r.add_get(r"/api/admin/logs/{stream}", protect(self._handle_admin_log))
     r.add_get("/api/health", protect(self._handle_health))
     r.add_post("/api/epg/refresh", protect(self._handle_epg_refresh))
     r.add_post("/api/tuner/release", protect(self._handle_tuner_release))
@@ -1253,6 +1285,9 @@ class WebGuideApp:
     requested = request.query.get("lineup", "").strip()
     return self.store.resolve_lineup_key(requested or None)
 
+  def _is_admin_account(self, account: UserAccount) -> bool:
+    return is_pipeline_account(account, self.auth.accounts())
+
   async def _account_info_payload(
     self,
     request: web.Request,
@@ -1270,6 +1305,7 @@ class WebGuideApp:
     return {
       "account_id": account.account_id,
       "email": account.email,
+      "is_admin": self._is_admin_account(account),
       "xtream_username": account.xtream_username,
       "xtream_password": account.xtream_password,
       "xtream_lineup": account.lineup_id,
@@ -1287,27 +1323,42 @@ class WebGuideApp:
       "upstream_subscription": upstream_sub,
     }
 
+  def _consume_refresh_cooldown(
+    self,
+    request: web.Request,
+    *,
+    cache: dict[str, float],
+    key: str,
+  ) -> bool:
+    """Return `True` when `?refresh=1` is honored and update cooldown cache."""
+    raw_refresh = request.query.get("refresh", "").strip().lower()
+    if raw_refresh not in {"1", "true", "yes"}:
+      return False
+    now = self._clock()
+    last_manual = cache.get(key)
+    if (
+      last_manual is not None
+      and (now - last_manual) < MANUAL_REFRESH_COOLDOWN_SEC
+    ):
+      return False
+    cache[key] = now
+    return True
+
   async def _handle_account_get(
     self, request: web.Request
   ) -> web.StreamResponse:
     _session, account = self._require_request_context(request)
     include_raw = request.query.get("include_subscription", "").strip().lower()
     include_subscription = include_raw not in {"0", "false", "no"}
-    force_refresh = request.query.get("refresh", "").strip().lower() in {
-      "1",
-      "true",
-      "yes",
-    }
-    if force_refresh and include_subscription:
-      now = self._clock()
-      last_manual = self._last_manual_refresh_at.get(account.account_id)
-      if (
-        last_manual is not None
-        and (now - last_manual) < MANUAL_REFRESH_COOLDOWN_SEC
-      ):
-        force_refresh = False
-      else:
-        self._last_manual_refresh_at[account.account_id] = now
+    force_refresh = (
+      self._consume_refresh_cooldown(
+        request,
+        cache=self._last_manual_refresh_at,
+        key=account.account_id,
+      )
+      if include_subscription
+      else False
+    )
     return json_response(
       await self._account_info_payload(
         request,
@@ -1505,6 +1556,247 @@ class WebGuideApp:
     except (ValueError, KeyError) as exc:
       return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
     return json_response(await self._account_info_payload(request, updated))
+
+  @staticmethod
+  def format_active_web_channel(
+    active_web: TunerActiveInfoDict | None,
+  ) -> tuple[str | None, str | None]:
+    """Return display `(channel_label, mode)` for an active Web relay."""
+    if active_web is None:
+      return None, None
+    dial_label = default_channel_number(active_web["chno"])
+    return f"{dial_label} - {active_web['channel_name']}", active_web["mode"]
+
+  def _require_admin_request(
+    self, request: web.Request
+  ) -> tuple[SessionInfo, UserAccount, web.Response | None]:
+    """Enforce authenticated `pipeline` account ownership (`403` + audit)."""
+    session, account = self._require_request_context(request)
+    if self._is_admin_account(account):
+      return session, account, None
+    emit_audit_event(
+      outcome="fail",
+      event="admin_forbidden",
+      surface="web_admin",
+      ip=self.resolve_client_ip(request),
+      account_id=session.account_id,
+    )
+    return (
+      session,
+      account,
+      json_response(
+        {"error": "Administrator privileges required."},
+        status=HTTPStatus.FORBIDDEN,
+      ),
+    )
+
+  def _resolve_log_sources(self) -> dict[LogStreamName, StreamDestination]:
+    sources: dict[LogStreamName, StreamDestination] = {
+      name: "none" for name in LOG_STREAM_NAMES
+    }
+    if self._log_sources_provider is not None:
+      for name, dest in self._log_sources_provider().items():
+        if name in LOG_STREAM_NAMES:
+          sources[name] = dest
+    return sources
+
+  def _build_fallback_admin_status(
+    self, *, logs: list[AdminLogStreamInfoDict]
+  ) -> AdminStatusResponseDict:
+    accounts = self.auth.accounts()
+    pipeline_ids = {a.account_id for a in select_pipeline_accounts(accounts)}
+    tuners: list[AdminTunerAccountDict] = []
+    for acct in accounts:
+      active_web = self.active_tuner_for(acct.account_id)
+      is_active = active_web is not None
+      web_channel, web_mode = self.format_active_web_channel(active_web)
+      tuners.append(
+        {
+          "account_id": acct.account_id,
+          "email": acct.email,
+          "is_pipeline": acct.account_id in pipeline_ids,
+          "status": "Unknown",
+          "active_connections": 1 if is_active else 0,
+          "max_connections": 1,
+          "free_slots": 0 if is_active else 1,
+          "bellhop_web_active": 1 if is_active else 0,
+          "validator_active": 0,
+          "xtream_redirect_pending": 0,
+          "external_active": 0,
+          "releasing": False,
+          "web_channel": web_channel,
+          "web_mode": web_mode,
+          "upstream_fetched_at": None,
+          "upstream_error": False,
+        }
+      )
+    return {
+      "server_timestamp": int(self._clock()),
+      "version": __version__,
+      "pipeline_lock": {
+        "locked": False,
+        "pid": None,
+        "started_at": None,
+        "phases": [],
+      },
+      "schedule": {
+        "enabled": False,
+        "time": "",
+        "timezone": None,
+        "next_run_at": None,
+        "due_reasons": [],
+        "sync_in_progress": False,
+      },
+      "last_run": empty_admin_last_run(),
+      "lineups": [],
+      "probing": {
+        "validation_enabled": False,
+        "total_candidate_streams": 0,
+        "validated_ok": 0,
+        "validated_failed": 0,
+        "unprobed": 0,
+        "due_now": 0,
+      },
+      "tuners": tuners,
+      "logs": logs,
+      "sync_supported": self._admin_sync_trigger is not None,
+    }
+
+  async def _handle_admin_status(
+    self, request: web.Request
+  ) -> web.StreamResponse:
+    """Return pipeline health, tuner allocations, and log stream metadata."""
+    session, _account, denied = self._require_admin_request(request)
+    if denied is not None:
+      return denied
+
+    force_refresh = self._consume_refresh_cooldown(
+      request,
+      cache=self._last_admin_refresh_at,
+      key=session.account_id,
+    )
+
+    if self._admin_status_provider is not None:
+      payload = await self._admin_status_provider(force_refresh)
+      return json_response(payload)
+
+    logs = await asyncio.to_thread(
+      lambda: inspect_log_streams(self._resolve_log_sources())
+    )
+    return json_response(self._build_fallback_admin_status(logs=logs))
+
+  async def _handle_admin_sync(
+    self, request: web.Request
+  ) -> web.StreamResponse:
+    """Trigger immediate background sync (`application/json` CSRF-guarded)."""
+    session, _account, denied = self._require_admin_request(request)
+    if denied is not None:
+      return denied
+    ctype = (
+      (request.headers.get("Content-Type") or "")
+      .split(";", 1)[0]
+      .strip()
+      .lower()
+    )
+    if ctype != "application/json":
+      return json_response(
+        {"error": "Expected application/json"},
+        status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+      )
+    if self._admin_sync_trigger is None:
+      unsupported: AdminSyncTriggerResponseDict = {
+        "ok": False,
+        "started": False,
+        "message": "Background scheduler is not enabled in this server configuration.",
+      }
+      return json_response(unsupported, status=HTTPStatus.NOT_IMPLEMENTED)
+
+    started, message = await self._admin_sync_trigger()
+    if started:
+      emit_audit_event(
+        outcome="ok",
+        event="admin_sync_triggered",
+        surface="web_admin",
+        ip=self.resolve_client_ip(request),
+        account_id=session.account_id,
+      )
+      accepted: AdminSyncTriggerResponseDict = {
+        "ok": True,
+        "started": True,
+        "message": message,
+      }
+      return json_response(accepted, status=HTTPStatus.ACCEPTED)
+
+    busy: AdminSyncTriggerResponseDict = {
+      "ok": False,
+      "started": False,
+      "message": message,
+    }
+    return json_response(busy, status=HTTPStatus.CONFLICT)
+
+  async def _handle_admin_log(self, request: web.Request) -> web.StreamResponse:
+    """Serve bounded log tail snapshots for `error`, `audit`, or `access`."""
+    _session, _account, denied = self._require_admin_request(request)
+    if denied is not None:
+      return denied
+
+    raw_stream = request.match_info.get("stream", "").strip().lower()
+    stream_name: LogStreamName | None = next(
+      (name for name in LOG_STREAM_NAMES if name == raw_stream), None
+    )
+    if stream_name is None:
+      return json_response(
+        {"error": "Unsupported log stream."},
+        status=HTTPStatus.BAD_REQUEST,
+      )
+
+    raw_max = request.query.get("max_bytes", "").strip()
+    if raw_max:
+      try:
+        max_bytes = int(raw_max)
+      except ValueError:
+        max_bytes = 0
+      if max_bytes <= 0:
+        return json_response(
+          {"error": "`max_bytes` must be a positive integer."},
+          status=HTTPStatus.BAD_REQUEST,
+        )
+    else:
+      max_bytes = DEFAULT_LOG_TAIL_BYTES
+
+    def _read_snapshot_and_streams() -> tuple[
+      LogSnapshot, list[AdminLogStreamInfoDict]
+    ]:
+      sources = self._resolve_log_sources()
+      dest = sources.get(stream_name, "none")
+      snap = read_log_snapshot(stream_name, dest, max_bytes=max_bytes)
+      streams = inspect_log_streams(sources)
+      return snap, streams
+
+    try:
+      snap, streams = await asyncio.to_thread(_read_snapshot_and_streams)
+    except OSError as exc:
+      logger.warning("Failed reading %s log: %s", stream_name, exc)
+      return json_response(
+        {"error": f"Unable to read {stream_name} log."},
+        status=HTTPStatus.INTERNAL_SERVER_ERROR,
+      )
+
+    payload: AdminLogResponseDict = {
+      "stream": stream_name,
+      "streams": streams,
+      "available": snap.available,
+      "source": snap.source,
+      "label": snap.label,
+      "content": snap.content,
+      "truncated": snap.truncated,
+      "total_bytes": snap.total_bytes,
+      "returned_bytes": snap.returned_bytes,
+      "line_count": snap.line_count,
+      "modified_at": snap.modified_at,
+      "message": snap.message,
+    }
+    return json_response(payload)
 
   def epg_status(self, *, now_ts: int | None = None) -> EpgStatusDict:
     """Return current runtime EPG refresh and coverage status."""

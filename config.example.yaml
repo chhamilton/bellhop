@@ -147,10 +147,11 @@ logging:
   level: "info"
   # HTTP access log verbosity: "errors" (4xx/5xx), "normal" (skip /health), or "verbose"
   access_verbosity: "normal"
-  # Security audit verbosity: "failures" (auth fails & password/cred changes) or "all"
+  # Security audit verbosity: "failures" (auth fails, admin forbidden/sync, & cred changes) or "all"
   audit_verbosity: "failures"
   # Stream destinations: "stderr", "stdout", "none", "file" (<log_dir>/<stream>.log),
-  # or an explicit path. File destinations support `WatchedFileHandler` + `SIGHUP` logrotate.
+  # or an explicit path. `stderr`/`stdout` keep a 256 KiB in-memory ring for Web Admin logs;
+  # file destinations support `WatchedFileHandler` + `SIGHUP` logrotate.
   error: "stderr"
   access: "none"
   audit: "stderr"

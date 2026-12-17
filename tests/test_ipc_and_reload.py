@@ -27,7 +27,9 @@ from bellhop.common.ipc import (
   PipelineLockBusyError,
   ServeIpcServer,
   _format_lock_holder,
+  _parse_lock_status_payload,
   _unix_socket_path,
+  inspect_pipeline_lock,
   notify_serve_reload,
   send_ipc_request,
 )
@@ -1077,3 +1079,97 @@ async def test_ipc_error_branches_and_sync_store_helpers(
   assert static.get_snapshot().xmltv_url == "http://panel.example/xmltv.php"
   empty_static = StaticGuideStore({})
   assert empty_static.get_snapshot().channels == []
+
+
+def test_inspect_pipeline_lock_states(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  """Verify `inspect_pipeline_lock` detects missing, idle, held, & symlink."""
+  import errno
+  import fcntl
+
+  lock_path = tmp_path / "state" / "pipeline.lock"
+  assert inspect_pipeline_lock(lock_path).locked is False
+
+  # Unlocked file reports unlocked.
+  lock_path.parent.mkdir(parents=True, exist_ok=True)
+  lock_path.write_text("{}", encoding="utf-8")
+  assert inspect_pipeline_lock(lock_path).locked is False
+
+  # Symlink is refused cleanly and treated as unlocked.
+  target = tmp_path / "real.txt"
+  target.write_text("x", encoding="utf-8")
+  sym_lock = tmp_path / "sym.lock"
+  sym_lock.symlink_to(target)
+  assert inspect_pipeline_lock(sym_lock).locked is False
+
+  # Held exclusive lock in a subprocess reports PID, started_at, & phases.
+  holder_code = (
+    "import sys, time\n"
+    "from pathlib import Path\n"
+    "from bellhop.common.ipc import PipelineLock\n"
+    "with PipelineLock(Path(sys.argv[1]), metadata={'phases': ['lineup', 'export']}):\n"
+    "  print('LOCKED', flush=True)\n"
+    "  time.sleep(20)\n"
+  )
+  holder = subprocess.Popen(
+    [sys.executable, "-c", holder_code, str(lock_path)],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+  )
+  try:
+    assert holder.stdout is not None
+    assert holder.stdout.readline().strip() == "LOCKED"
+    held = inspect_pipeline_lock(lock_path)
+    assert held.locked is True
+    assert held.pid == holder.pid
+    assert held.started_at is not None and len(held.started_at) > 0
+    assert held.phases == ("lineup", "export")
+  finally:
+    holder.terminate()
+    holder.wait(timeout=5)
+
+  released = inspect_pipeline_lock(lock_path)
+  assert released.locked is False
+
+  # Non-regular FIFO lock path is refused cleanly without blocking.
+  fifo_lock = tmp_path / "fifo.lock"
+  os.mkfifo(fifo_lock)
+  assert inspect_pipeline_lock(fifo_lock).locked is False
+
+  # Edge cases in `_parse_lock_status_payload` (empty, invalid, list, bool pid).
+  assert _parse_lock_status_payload(b"").locked is True
+  assert _parse_lock_status_payload(b"not-json").pid is None
+  assert _parse_lock_status_payload(b"[1, 2]").phases == ()
+  bool_pid_st = _parse_lock_status_payload(
+    b'{"pid": true, "started_at": "  ", "phases": ["validate", ""]}'
+  )
+  assert bool_pid_st.locked is True
+  assert bool_pid_st.pid is None
+  assert bool_pid_st.started_at is None
+  assert bool_pid_st.phases == ("validate",)
+
+  # Non-contention `flock` OSError -> unlocked; `pread` OSError -> locked
+  # fallback.
+  orig_flock = fcntl.flock
+
+  def _bad_flock(_fd: int, _op: int) -> None:
+    raise OSError(errno.EINVAL, "einval")
+
+  monkeypatch.setattr(fcntl, "flock", _bad_flock)
+  assert inspect_pipeline_lock(lock_path).locked is False
+
+  def _busy_flock(_fd: int, op: int) -> None:
+    if op & fcntl.LOCK_SH:
+      raise OSError(errno.EAGAIN, "busy")
+
+  def _bad_pread(_fd: int, _n: int, _off: int) -> bytes:
+    raise OSError(errno.EIO, "read err")
+
+  monkeypatch.setattr(fcntl, "flock", _busy_flock)
+  monkeypatch.setattr(os, "pread", _bad_pread)
+  busy_fallback = inspect_pipeline_lock(lock_path)
+  assert busy_fallback.locked is True
+  assert busy_fallback.pid is None
+  monkeypatch.setattr(fcntl, "flock", orig_flock)

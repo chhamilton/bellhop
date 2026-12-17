@@ -152,6 +152,7 @@ def test_typescript_strict_and_compiled_assets_in_sync(tmp_path: Path) -> None:
     "guide_logic.js",
     "render.js",
     "player.js",
+    "admin.js",
     "settings.js",
     "app.js",
   )

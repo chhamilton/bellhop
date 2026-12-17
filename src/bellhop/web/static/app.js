@@ -498,6 +498,7 @@ export const initGuideApp = () => {
         withLineupQuery,
     });
     const elSettingsEmailBadge = document.getElementById("settings-email-badge");
+    const elLogViewerOverlay = document.getElementById("log-viewer-overlay");
     const settings = createSettingsController({
         elPlayerOverlay: elOverlay,
         elSettingsBtn,
@@ -509,6 +510,23 @@ export const initGuideApp = () => {
         elSettingsBody: document.getElementById("settings-body"),
         elSettingsStatus: document.getElementById("settings-status"),
         elSettingsReloadBtn: document.getElementById("settings-reload-btn"),
+        logViewer: {
+            elLogViewerOverlay,
+            elLogViewerBackdrop: document.getElementById("log-viewer-backdrop"),
+            elLogViewerCloseBtn: document.getElementById("close-log-viewer-btn"),
+            elLogViewerStreamTabs: document.getElementById("log-viewer-stream-tabs"),
+            elLogViewerSourceBadge: document.getElementById("log-viewer-source-badge"),
+            elLogViewerMeta: document.getElementById("log-viewer-meta"),
+            elLogViewerBanner: document.getElementById("log-viewer-banner"),
+            elLogViewerScroll: document.getElementById("log-viewer-scroll"),
+            elLogViewerContent: document.getElementById("log-viewer-content"),
+            elLogViewerStatus: document.getElementById("log-viewer-status"),
+            elLogViewerStats: document.getElementById("log-viewer-stats"),
+            elLogViewerWrapBtn: document.getElementById("log-viewer-wrap-btn"),
+            elLogViewerBottomBtn: document.getElementById("log-viewer-bottom-btn"),
+            elLogViewerCopyBtn: document.getElementById("log-viewer-copy-btn"),
+            elLogViewerRefreshBtn: document.getElementById("log-viewer-refresh-btn"),
+        },
         redirectToLogin,
     });
     const syncLineupSwitcher = () => {
@@ -1008,6 +1026,16 @@ export const initGuideApp = () => {
         const target = e.target;
         const tag = target?.tagName || "";
         const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+        if (elLogViewerOverlay && settings.isLogViewerOpen()) {
+            if (e.key === "Escape") {
+                e.preventDefault();
+                settings.closeLogViewerModal();
+            }
+            else if (e.key === "Tab") {
+                trapFocusInContainer(elLogViewerOverlay, e);
+            }
+            return;
+        }
         if (elSettingsOverlay && !elSettingsOverlay.hidden) {
             if (e.key === "Escape") {
                 e.preventDefault();

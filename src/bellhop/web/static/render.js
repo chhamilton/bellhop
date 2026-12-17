@@ -37,13 +37,154 @@ export const trapFocusInContainer = (container, e) => {
         first.focus();
     }
 };
+const isFocusableControl = (el) => Boolean(el &&
+    el.isConnected &&
+    !el.hidden &&
+    !el.closest("[hidden]") &&
+    !el.disabled &&
+    el.getAttribute("aria-disabled") !== "true");
 export const restoreFocus = (saved, fallback) => {
-    const candidate = saved && saved.isConnected && !saved.closest("[hidden]")
+    const candidate = isFocusableControl(saved)
         ? saved
-        : fallback && fallback.isConnected && !fallback.closest("[hidden]")
+        : isFocusableControl(fallback ?? null)
             ? fallback
             : null;
     candidate?.focus();
+};
+/**
+ * Replace `container.innerHTML` while keeping keyboard focus inside `container`
+ * by matching the previously focused element's `id` or `data-open-log-stream`.
+ */
+export const replaceHtmlPreservingFocus = (container, html) => {
+    const active = typeof document !== "undefined"
+        ? document.activeElement
+        : null;
+    const inContainer = Boolean(active && container.contains(active));
+    const focusedId = inContainer && active?.id ? active.id : "";
+    const focusedLogStream = inContainer && active ? active.dataset?.["openLogStream"] || "" : "";
+    container.innerHTML = html;
+    if (!inContainer || typeof document === "undefined")
+        return;
+    let nextFocus = focusedId
+        ? document.getElementById(focusedId)
+        : null;
+    if (!nextFocus && focusedLogStream) {
+        nextFocus = container.querySelector(`[data-open-log-stream="${focusedLogStream}"]`);
+    }
+    if (nextFocus && container.contains(nextFocus) && isFocusableControl(nextFocus)) {
+        nextFocus.focus();
+    }
+};
+const copyViaTextareaExecCommand = (text) => {
+    if (typeof document === "undefined" || !document.body)
+        return false;
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    if (ta.style) {
+        ta.style.position = "fixed";
+        ta.style.top = "-9999px";
+        ta.style.left = "-9999px";
+        ta.style.opacity = "0";
+    }
+    const prevActive = document.activeElement;
+    document.body.appendChild(ta);
+    try {
+        if (typeof ta.focus === "function")
+            ta.focus();
+        if (typeof ta.select === "function")
+            ta.select();
+        const docCompat = document;
+        return typeof docCompat.execCommand === "function"
+            ? Boolean(docCompat.execCommand("copy"))
+            : false;
+    }
+    finally {
+        const parent = ta.parentNode;
+        if (typeof ta.remove === "function") {
+            ta.remove();
+        }
+        else if (parent && typeof parent.removeChild === "function") {
+            parent.removeChild(ta);
+        }
+        if (prevActive && prevActive.isConnected && typeof prevActive.focus === "function") {
+            prevActive.focus();
+        }
+    }
+};
+/**
+ * Clipboard copy + double-click-safe temporary button-label helper.
+ * Uses `navigator.clipboard.writeText` when available and falls back to an
+ * offscreen `<textarea>` + `execCommand("copy")` on plain HTTP origins.
+ */
+export const createClipboardCopyHelper = () => {
+    const activeTimers = new Map();
+    const setTimerFn = (cb, ms) => typeof window !== "undefined" && typeof window.setTimeout === "function"
+        ? window.setTimeout(cb, ms)
+        : globalThis.setTimeout(cb, ms);
+    const clearTimerFn = (id) => {
+        if (typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+            window.clearTimeout(id);
+        }
+        else {
+            globalThis.clearTimeout(id);
+        }
+    };
+    return {
+        async copyText(text, fallbackInput) {
+            if (typeof navigator !== "undefined" &&
+                navigator.clipboard &&
+                typeof navigator.clipboard.writeText === "function") {
+                await navigator.clipboard.writeText(text);
+                return;
+            }
+            if (fallbackInput) {
+                const prevType = fallbackInput.type;
+                if (prevType === "password")
+                    fallbackInput.type = "text";
+                fallbackInput.select();
+                if (typeof document !== "undefined") {
+                    const docCompat = document;
+                    if (typeof docCompat.execCommand === "function") {
+                        docCompat.execCommand("copy");
+                    }
+                }
+                if (prevType === "password")
+                    fallbackInput.type = prevType;
+                return;
+            }
+            if (!copyViaTextareaExecCommand(text)) {
+                throw new Error("Clipboard access unavailable; copy manually over HTTPS or grant permission.");
+            }
+        },
+        flashButtonLabel(btn, tempLabel = "Copied", durationMs = 1500) {
+            if (!btn)
+                return;
+            const existing = activeTimers.get(btn);
+            const defaultLabel = existing
+                ? existing.defaultLabel
+                : btn.textContent || "Copy";
+            if (existing) {
+                clearTimerFn(existing.timerId);
+                activeTimers.delete(btn);
+            }
+            btn.textContent = tempLabel;
+            const timerId = setTimerFn(() => {
+                activeTimers.delete(btn);
+                btn.textContent = defaultLabel;
+            }, durationMs);
+            // Guard synchronous test stubs (where `setTimeout` invokes cb before returning).
+            if (btn.textContent === tempLabel) {
+                activeTimers.set(btn, { defaultLabel, timerId });
+            }
+        },
+        clearTimers() {
+            for (const entry of activeTimers.values()) {
+                clearTimerFn(entry.timerId);
+            }
+            activeTimers.clear();
+        },
+    };
 };
 export const readTimelineStickyColWidthPx = () => {
     try {

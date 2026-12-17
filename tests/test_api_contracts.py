@@ -11,6 +11,9 @@ import pytest
 from bellhop.common.api_contracts import (
   API_CONTRACT_TYPES,
   AccountInfoResponseDict,
+  AdminLogResponseDict,
+  AdminStatusResponseDict,
+  AdminSyncTriggerResponseDict,
   AuthStatusResponseDict,
   ChannelEpgResponseDict,
   ForgotPasswordResponseDict,
@@ -23,6 +26,7 @@ from bellhop.common.api_contracts import (
   build_api_json_schemas,
   validate_typed_dict_payload,
 )
+from bellhop.common.ipc import PipelineLock
 from bellhop.config import load_config
 from bellhop.serve import UnifiedServeServer
 from bellhop.web.store import ProgramItem
@@ -137,6 +141,147 @@ def test_json_schema_generation_and_validator_negative_cases() -> None:
       },
       AuthStatusResponseDict,
     )
+
+  stream_meta = [
+    {
+      "stream": "error",
+      "available": True,
+      "source": "file",
+      "label": "error.log",
+      "message": "",
+    },
+    {
+      "stream": "audit",
+      "available": False,
+      "source": "none",
+      "label": "disabled",
+      "message": "Disabled",
+    },
+  ]
+  validate_typed_dict_payload(
+    {
+      "stream": "error",
+      "streams": stream_meta,
+      "available": True,
+      "source": "file",
+      "label": "error.log",
+      "content": "2026-12-17T00:00:00Z INFO bellhop: started\n",
+      "truncated": False,
+      "total_bytes": 42,
+      "returned_bytes": 42,
+      "line_count": 1,
+      "modified_at": 1700000000.0,
+      "message": "",
+    },
+    AdminLogResponseDict,
+  )
+  with pytest.raises(AssertionError, match="total_bytes"):
+    validate_typed_dict_payload(
+      {
+        "stream": "error",
+        "streams": stream_meta,
+        "available": False,
+        "source": "none",
+        "label": "disabled",
+        "content": "",
+        "truncated": False,
+        "total_bytes": "42",
+        "returned_bytes": 0,
+        "line_count": 0,
+        "modified_at": None,
+        "message": "Disabled",
+      },
+      AdminLogResponseDict,
+    )
+
+  validate_typed_dict_payload(
+    {
+      "server_timestamp": 1700000000,
+      "version": "0.3.1",
+      "pipeline_lock": {
+        "locked": False,
+        "pid": None,
+        "started_at": None,
+        "phases": [],
+      },
+      "schedule": {
+        "enabled": True,
+        "time": "04:00",
+        "timezone": "UTC",
+        "next_run_at": 1700050000.0,
+        "due_reasons": [],
+        "sync_in_progress": False,
+      },
+      "last_run": {
+        "has_run": True,
+        "status": "ok",
+        "trigger": "scheduled",
+        "started_at": "2026-12-17T04:00:00Z",
+        "finished_at": "2026-12-17T04:01:00Z",
+        "duration_sec": 60.0,
+        "executed_phases": ["lineup", "export"],
+        "skipped_phases": ["validate"],
+        "new_channels": 2,
+        "changed_channels": 1,
+        "unchanged_channels": 100,
+        "removed_channels": 0,
+        "probed_streams": 5,
+        "probed_ok": 4,
+        "probed_failed": 1,
+        "validation_due": 0,
+        "validation_skipped_reason": None,
+        "error": None,
+      },
+      "lineups": [
+        {
+          "key": "default",
+          "label": "Default",
+          "lineup_id": "CAN-0000001-X",
+          "total_channels": 100,
+          "active_channels": 98,
+          "failed_validation": 1,
+          "unmatched": 1,
+          "coverage_percent": 98.0,
+          "generated_at": "2026-12-17T04:01:00Z",
+        }
+      ],
+      "probing": {
+        "validation_enabled": True,
+        "total_candidate_streams": 105,
+        "validated_ok": 100,
+        "validated_failed": 3,
+        "unprobed": 2,
+        "due_now": 2,
+      },
+      "tuners": [
+        {
+          "account_id": "ops",
+          "email": "ops@example.com",
+          "is_pipeline": True,
+          "status": "Active",
+          "active_connections": 0,
+          "max_connections": 1,
+          "free_slots": 1,
+          "bellhop_web_active": 0,
+          "validator_active": 0,
+          "xtream_redirect_pending": 0,
+          "external_active": 0,
+          "releasing": False,
+          "web_channel": None,
+          "web_mode": None,
+          "upstream_fetched_at": 1700000000.0,
+          "upstream_error": False,
+        }
+      ],
+      "logs": stream_meta,
+      "sync_supported": True,
+    },
+    AdminStatusResponseDict,
+  )
+  validate_typed_dict_payload(
+    {"ok": True, "started": True, "message": "Pipeline sync started."},
+    AdminSyncTriggerResponseDict,
+  )
 
 
 @pytest.mark.asyncio
@@ -313,6 +458,28 @@ xtream_server:
       acct_r = await client.get("/api/account")
       assert acct_r.status_code == 200
       validate_typed_dict_payload(acct_r.json(), AccountInfoResponseDict)
+      assert acct_r.json()["is_admin"] is True
+
+      err_log_r = await client.get("/api/admin/logs/error")
+      assert err_log_r.status_code == 200
+      validate_typed_dict_payload(err_log_r.json(), AdminLogResponseDict)
+
+      aud_log_r = await client.get("/api/admin/logs/audit")
+      assert aud_log_r.status_code == 200
+      validate_typed_dict_payload(aud_log_r.json(), AdminLogResponseDict)
+
+      admin_st_r = await client.get("/api/admin/status")
+      assert admin_st_r.status_code == 200
+      validate_typed_dict_payload(admin_st_r.json(), AdminStatusResponseDict)
+
+      with PipelineLock(
+        cfg.pipeline_lock_path(), metadata={"phases": ["export"]}
+      ):
+        admin_sync_r = await client.post("/api/admin/sync", json={})
+      assert admin_sync_r.status_code == 409
+      validate_typed_dict_payload(
+        admin_sync_r.json(), AdminSyncTriggerResponseDict
+      )
 
       logo_theme_r = await client.post(
         "/api/account/logo-theme", json={"logo_theme": "light"}

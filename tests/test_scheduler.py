@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sys
 import time
@@ -15,11 +16,12 @@ import pytest
 from aiohttp import web
 
 from bellhop.cli_ui import render_serve_banner
-from bellhop.common.file_utils import write_private_json
+from bellhop.common.file_utils import read_json_mapping, write_private_json
 from bellhop.common.ipc import PipelineLock
 from bellhop.common.logging_utils import LoggingConfig, setup_logging
 from bellhop.common.schedule import (
   DEFAULT_SCHEDULE_TIME,
+  ScheduleWindow,
   compute_schedule_window,
   compute_stream_fingerprint,
   compute_url_fingerprint,
@@ -47,6 +49,8 @@ from bellhop.scheduler import (
   PipelineScheduler,
   build_pipeline_subprocess_cmd,
   find_due_pipeline_reasons,
+  inspect_admin_pipeline_status,
+  inspect_probing_health,
 )
 from bellhop.serve import UnifiedServeServer
 from tests.conftest import (
@@ -660,7 +664,7 @@ schedule:
     },
   )
 
-  # Subprocess command builder includes -c <config_file> and --quiet
+  # Subprocess command builder includes -c <config_file>, --quiet, & --log-level
   cmd = build_pipeline_subprocess_cmd(cfg)
   assert cmd == [
     sys.executable,
@@ -668,6 +672,8 @@ schedule:
     "bellhop",
     "run",
     "--quiet",
+    "--log-level",
+    cfg.logging.level,
     "-c",
     str(cfg_path.resolve()),
   ]
@@ -1183,3 +1189,735 @@ schedule:
     find_due_pipeline_reasons(cfg_null, now=day20_ts, schedule_window=win20)
     == []
   )
+
+
+def test_inspect_probing_health_and_admin_pipeline_status(
+  tmp_path: Path,
+) -> None:
+  """Verify probing health, report vs bundle fallback, & last_run summaries."""
+  import json
+
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  ops:
+    email: "ops@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u_ops"
+    upstream_password: "secret_pw_ops"
+    pipeline: true
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  mapping_path = tmp_path / "state" / "channel_mapping.json"
+  probes_path = tmp_path / "state" / "stream_probes.json"
+  report_path = tmp_path / "output" / "lineup_report.json"
+  xt_dir = tmp_path / "output" / "xtream"
+  cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_path}"
+paths:
+  cache_dir: "{tmp_path / "cache"}"
+  state_dir: "{tmp_path / "state"}"
+  log_dir: "{tmp_path / "logs"}"
+  mapping_path: "{mapping_path}"
+  report_path: "{report_path}"
+  xtream_output_dir: "{xt_dir}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+    refresh_days: 7.0
+  validation:
+    enabled: true
+    unchanged:
+      min_age_hours: 18.0
+      max_age_hours: 42.0
+    failed:
+      min_age_hours: 1.0
+      max_age_hours: 6.0
+schedule:
+  enabled: true
+  time: "04:00"
+  timezone: "UTC"
+""",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path)
+  now_dt = datetime(2026, 6, 10, 5, 0, tzinfo=timezone.utc)
+  now_ts = now_dt.timestamp()
+  win = compute_schedule_window("04:00", tz_name="UTC", now=now_ts)
+
+  # 1. Probing health counts OK, Failed, Unprobed, and due_now accurately.
+  fp_ok = compute_stream_fingerprint("CA News", "News 1", "fp_1")
+  fp_fail = compute_stream_fingerprint("CA News", "News 2", "fp_2")
+  fp_unp = compute_stream_fingerprint("CA News", "News 3", "fp_3")
+  assert fp_unp
+  write_private_json(
+    mapping_path,
+    {
+      "updated_at": now_dt.isoformat(),
+      "last_summary": {
+        "new_slots": 3,
+        "upgraded_slots": 1,
+        "replaced_missing_slots": 0,
+        "replaced_invalid_slots": 1,
+        "candidates_updated_slots": 0,
+        "unchanged_slots": 10,
+        "removed_channel_ids": ["c999"],
+      },
+      "channels": {
+        "c1": {
+          "candidates": [
+            {
+              "stream_id": 101,
+              "category_name": "CA News",
+              "name": "News 1",
+              "url_fingerprint": "fp_1",
+            },
+            {
+              "stream_id": 102,
+              "category_name": "CA News",
+              "name": "News 2",
+              "url_fingerprint": "fp_2",
+            },
+            {
+              "stream_id": 103,
+              "category_name": "CA News",
+              "name": "News 3",
+              "url_fingerprint": "fp_3",
+            },
+          ]
+        }
+      },
+    },
+  )
+  write_private_json(
+    probes_path,
+    {
+      "version": 1,
+      "probes": {
+        "101": {
+          "stream_id": 101,
+          "ok": True,
+          "checked_at": (now_dt.replace(hour=4, minute=30)).isoformat(),
+          "stream_fingerprint": fp_ok,
+        },
+        "102": {
+          "stream_id": 102,
+          "ok": False,
+          "checked_at": "2026-06-09T04:00:00+00:00",
+          "stream_fingerprint": fp_fail,
+        },
+      },
+    },
+  )
+  ph = inspect_probing_health(cfg, now=now_ts, schedule_window=win)
+  assert ph.validation_enabled is True
+  assert ph.total_candidate_streams == 3
+  assert ph.validated_ok == 1
+  assert ph.validated_failed == 1
+  assert ph.unprobed == 1
+  assert ph.due_now >= 2  # unprobed 103 + stale failed 102
+
+  # 2. Bundle fallback uses ExportMissingChannelRecord attrs.
+  write_minimal_xtream_export(xt_dir)
+  bundle_file = xt_dir / "bellhop_xtream_playlist.json"
+  bundle_doc = json.loads(bundle_file.read_text(encoding="utf-8"))
+  bundle_doc["lineup_info"] = {"lineup_id": "CAN-BUNDLE-99"}
+  bundle_doc["missing_channels"] = [
+    {
+      "chno": 900,
+      "channel_number": "900",
+      "name": "Dead Ch",
+      "status": "failed_validation",
+      "reason": "HTTP 404",
+    },
+    {
+      "chno": 901,
+      "channel_number": "901",
+      "name": "NoMatch Ch",
+      "status": "unmatched",
+      "reason": "No match",
+    },
+  ]
+  bundle_file.write_text(json.dumps(bundle_doc), encoding="utf-8")
+
+  snap_bundle = inspect_admin_pipeline_status(cfg, now=now_ts)
+  assert snap_bundle.last_run["has_run"] is True
+  assert snap_bundle.last_run["trigger"] == "existing"
+  assert snap_bundle.last_run["new_channels"] == 3
+  assert snap_bundle.last_run["changed_channels"] == 2
+  assert snap_bundle.last_run["unchanged_channels"] == 10
+  assert snap_bundle.last_run["removed_channels"] == 1
+  assert len(snap_bundle.lineups) == 1
+  lu_row = snap_bundle.lineups[0]
+  assert lu_row["lineup_id"] == "CAN-BUNDLE-99"
+  assert lu_row["failed_validation"] == 1
+  assert lu_row["unmatched"] == 1
+  assert lu_row["total_channels"] == lu_row["active_channels"] + 2
+
+  # 3. Report + explicit last_run.json override fallbacks cleanly.
+  write_private_json(
+    report_path,
+    {
+      "lineup_id": "CAN-REPORT-1",
+      "generated_at": "2026-06-10T04:05:00Z",
+      "summary": {
+        "total_lineup_channels": 50,
+        "active_channels_emitted": 48,
+        "failed_validation": 1,
+        "unmatched": 1,
+        "coverage_percent": 96.0,
+      },
+    },
+  )
+  write_private_json(
+    cfg.last_run_path(),
+    {
+      "schema_version": 1,
+      "status": "ok",
+      "trigger": "manual",
+      "started_at": "2026-06-10T04:00:00Z",
+      "finished_at": "2026-06-10T04:05:00Z",
+      "duration_sec": 300.0,
+      "executed_phases": ["lineup", "catalog", "match", "validate", "export"],
+      "skipped_phases": [],
+      "new_channels": 5,
+      "changed_channels": 2,
+      "unchanged_channels": 41,
+      "removed_channels": 1,
+      "probed_streams": 8,
+      "probed_ok": 7,
+      "probed_failed": 1,
+      "validation_due": 2,
+      "validation_skipped_reason": None,
+      "error": None,
+    },
+  )
+  snap_rep = inspect_admin_pipeline_status(cfg, now=now_ts)
+  assert snap_rep.last_run["trigger"] == "manual"
+  assert snap_rep.last_run["probed_ok"] == 7
+  assert snap_rep.last_run["probed_failed"] == 1
+  assert snap_rep.lineups[0]["lineup_id"] == "CAN-REPORT-1"
+  assert snap_rep.lineups[0]["coverage_percent"] == 96.0
+
+
+@pytest.mark.asyncio
+async def test_scheduler_manual_sync_trigger_conflicts_and_error_redaction(
+  tmp_path: Path,
+) -> None:
+  """Cover trigger_manual_run, busy guards, and secret-redacted failure logs."""
+  creds_path = tmp_path / "credentials.yaml"
+  secret_pw = "ultra_secret_xtream_pw"
+  creds_path.write_text(
+    f"""\
+accounts:
+  ops:
+    email: "ops@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u_ops"
+    upstream_password: "{secret_pw}"
+    pipeline: true
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_path}"
+paths:
+  cache_dir: "{tmp_path / "cache"}"
+  state_dir: "{tmp_path / "state"}"
+  log_dir: "{tmp_path / "logs"}"
+  mapping_path: "{tmp_path / "state" / "channel_mapping.json"}"
+  report_path: "{tmp_path / "output" / "lineup_report.json"}"
+  xtream_output_dir: "{tmp_path / "output" / "xtream"}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+    refresh_days: 7.0
+schedule:
+  enabled: true
+  time: "04:00"
+  timezone: "UTC"
+""",
+    encoding="utf-8",
+  )
+  mgr = ConfigManager(cfg_path)
+  cfg = mgr.get()
+  assert "--force-refresh" in build_pipeline_subprocess_cmd(
+    cfg, force_refresh=("lineup", "catalog", "epg")
+  )
+
+  gate = asyncio.Event()
+  calls: list[list[str]] = []
+  next_rc = 0
+  next_err = ""
+
+  async def _fake_runner(cmd: Sequence[str], _cwd: Path) -> tuple[int, str]:
+    calls.append(list(cmd))
+    await gate.wait()
+    return next_rc, next_err
+
+  sched = PipelineScheduler(mgr, command_runner=_fake_runner)
+  try:
+    started, msg = await sched.trigger_manual_run()
+    assert started is True and "started" in msg.lower()
+    assert sched.is_sync_in_progress is True
+
+    # Second concurrent trigger & scheduled cycle while active both refuse/skip.
+    started2, msg2 = await sched.trigger_manual_run()
+    assert started2 is False and "already" in msg2.lower()
+
+    now_ts = datetime(2026, 6, 10, 4, 1, tzinfo=timezone.utc).timestamp()
+    cyc = await sched.run_cycle_if_due(now=now_ts, slot_ts=now_ts - 60.0)
+    assert cyc.triggered is False
+    assert cyc.exit_code == EXIT_PIPELINE_LOCK_BUSY
+
+    gate.set()
+    assert sched._manual_task is not None
+    await sched._manual_task
+    assert len(calls) == 1
+    assert "--force-refresh" in calls[0]
+    assert "lineup,catalog,epg" in calls[0]
+
+    # Failure subprocess error tail is redacted in last_run.json.
+    gate.clear()
+    next_rc = 2
+    next_err = f"Failed GET http://panel.example:8080/u_ops/{secret_pw}/stream"
+    started3, _ = await sched.trigger_manual_run()
+    assert started3 is True
+    gate.set()
+    assert sched._manual_task is not None
+    await sched._manual_task
+
+    snap_err = inspect_admin_pipeline_status(cfg)
+    assert snap_err.last_run["status"] == "error"
+    assert snap_err.last_run["trigger"] == "manual"
+    assert secret_pw not in str(snap_err.last_run["error"])
+
+    # External pipeline.lock also blocks manual trigger.
+    with PipelineLock(
+      cfg.pipeline_lock_path(), metadata={"phases": ["export"]}
+    ):
+      snap_locked = inspect_admin_pipeline_status(cfg)
+      assert snap_locked.pipeline_lock["locked"] is True
+      assert snap_locked.schedule["sync_in_progress"] is True
+      started4, msg4 = await sched.trigger_manual_run()
+      assert started4 is False
+      assert "lock" in msg4.lower()
+  finally:
+    await sched.stop()
+
+
+def test_forward_child_stderr_and_sync_completion_summary_logging(
+  tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+  """Verify child stderr forwarding, secret redaction, and sync summaries."""
+  from bellhop.scheduler import (
+    _forward_child_stderr_logs,
+    _log_sync_completion_summary,
+  )
+
+  secret = "child_secret_pw"
+  lines = [
+    f"2026-12-17T01:00:{i:02d}Z INFO bellhop.x: old-{i}" for i in range(65)
+  ]
+  lines.extend(
+    [
+      "2026-12-17T01:01:05Z WARNING bellhop.pipeline: Warn http://host/u/child_secret_pw/1.ts",
+      f"2026-12-17T01:01:06Z ERROR bellhop.pipeline: Boom http://host/u/{secret}/2.ts",
+    ]
+  )
+  with caplog.at_level(logging.INFO, logger="bellhop.scheduler"):
+    _forward_child_stderr_logs(
+      "\n".join(lines), trigger="manual", secret=secret
+    )
+
+  # Cap at trailing 60 lines, preserve severities, & redact secrets.
+  assert not any("old-0" in r.message for r in caplog.records)
+  assert len(caplog.records) == 60
+  warn_recs = [r for r in caplog.records if r.levelno == logging.WARNING]
+  err_recs = [r for r in caplog.records if r.levelno == logging.ERROR]
+  assert len(warn_recs) == 1
+  assert len(err_recs) == 1
+  assert secret not in warn_recs[0].message
+  assert secret not in err_recs[0].message
+  assert "[pipeline/manual] WARNING bellhop.pipeline:" in warn_recs[0].message
+  assert "[pipeline/manual] ERROR bellhop.pipeline:" in err_recs[0].message
+
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  ops:
+    email: "ops@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u_ops"
+    upstream_password: "{secret}"
+    pipeline: true
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_path}"
+paths:
+  cache_dir: "{tmp_path / "cache"}"
+  state_dir: "{tmp_path / "state"}"
+  log_dir: "{tmp_path / "logs"}"
+  mapping_path: "{tmp_path / "state" / "channel_mapping.json"}"
+  report_path: "{tmp_path / "output" / "lineup_report.json"}"
+  xtream_output_dir: "{tmp_path / "output" / "xtream"}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+    refresh_days: 7.0
+""",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path)
+
+  # Clean run logs INFO summary.
+  write_private_json(
+    cfg.last_run_path(),
+    {
+      "schema_version": 1,
+      "status": "ok",
+      "trigger": "manual",
+      "started_at": "2026-12-17T04:00:00Z",
+      "finished_at": "2026-12-17T04:02:00Z",
+      "duration_sec": 120.0,
+      "executed_phases": ["lineup", "validate", "export"],
+      "skipped_phases": [],
+      "new_channels": 1,
+      "changed_channels": 2,
+      "unchanged_channels": 50,
+      "removed_channels": 0,
+      "probed_streams": 10,
+      "probed_ok": 9,
+      "probed_failed": 1,
+      "validation_due": 10,
+      "validation_skipped_reason": None,
+      "error": None,
+    },
+  )
+  caplog.clear()
+  with caplog.at_level(logging.INFO, logger="bellhop.scheduler"):
+    _log_sync_completion_summary(
+      cfg, label="Manual pipeline sync", reasons=("validation",)
+    )
+  assert len(caplog.records) == 1
+  assert caplog.records[0].levelno == logging.INFO
+  assert "probed=10/10 (ok=9, failed=1)" in caplog.records[0].message
+
+  # Deferred validation logs WARNING with reason.
+  write_private_json(
+    cfg.last_run_path(),
+    {
+      "schema_version": 1,
+      "status": "ok",
+      "trigger": "manual",
+      "started_at": "2026-12-17T04:00:00Z",
+      "finished_at": "2026-12-17T04:02:00Z",
+      "duration_sec": 120.0,
+      "executed_phases": ["lineup", "validate", "export"],
+      "skipped_phases": [],
+      "new_channels": 0,
+      "changed_channels": 0,
+      "unchanged_channels": 50,
+      "removed_channels": 0,
+      "probed_streams": 37,
+      "probed_ok": 20,
+      "probed_failed": 17,
+      "validation_due": 181,
+      "validation_skipped_reason": "Upstream tuner busy",
+      "error": None,
+    },
+  )
+  caplog.clear()
+  with caplog.at_level(logging.INFO, logger="bellhop.scheduler"):
+    _forward_child_stderr_logs(
+      "",
+      trigger="manual",
+    )
+    assert len(caplog.records) == 0
+    _forward_child_stderr_logs(
+      "INFO [bellhop.pipeline] Connection ERROR recovered\n"
+      "ERROR [bellhop.pipeline] Actual fatal boom",
+      trigger="manual",
+    )
+    assert [r.levelno for r in caplog.records] == [logging.INFO, logging.ERROR]
+    assert "Connection ERROR recovered" in caplog.records[0].message
+    assert "Actual fatal boom" in caplog.records[1].message
+
+  caplog.clear()
+  with caplog.at_level(logging.INFO, logger="bellhop.scheduler"):
+    _log_sync_completion_summary(cfg, label="Manual pipeline sync")
+  assert len(caplog.records) == 1
+  assert caplog.records[0].levelno == logging.WARNING
+  assert "Upstream tuner busy" in caplog.records[0].message
+
+
+@pytest.mark.asyncio
+async def test_scheduler_manual_run_errors_secrets_lock_busy_and_subproc_helpers(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  """Verify secret redaction, lock-busy exit, invalid config & tail cap."""
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  admin:
+    email: "admin@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    xtream_username: "xtuser01"
+    xtream_password: "xtpass01"
+    upstream_username: "up_user"
+    upstream_password: "up_secret_val"
+    pipeline: true
+schedules_direct:
+  username: "sd_user"
+  password: "sd_secret_val"
+  auto_add_lineup: false
+""",
+    encoding="utf-8",
+  )
+  cfg_path = _write_cfg(tmp_path, creds_path=creds_path)
+  cfg = load_config(cfg_path)
+  mgr = ConfigManager(cfg_path, initial_config=cfg)
+
+  # 1. Manual run unhandled exception scrubs secrets and truncates [-300:].
+  async def _raising_runner(*_a: object, **_k: object) -> tuple[int, str]:
+    raise RuntimeError(
+      "prefix_" + ("x" * 450) + " tail_up_secret_val_and_sd_secret_val_end"
+    )
+
+  sched_err = PipelineScheduler(mgr, command_runner=_raising_runner)
+  ok_err, _msg_err = await sched_err.trigger_manual_run()
+  assert ok_err is True
+  task_err = sched_err._manual_task
+  assert task_err is not None
+  await task_err
+  assert sched_err._manual_task is None
+  last_err = read_json_mapping(cfg.last_run_path())
+  assert last_err is not None
+  assert last_err["status"] == "error"
+  assert last_err["trigger"] == "manual"
+  err_str = str(last_err.get("error") or "")
+  assert len(err_str) <= 300
+  assert "up_secret_val" not in err_str
+  assert "sd_secret_val" not in err_str
+  assert "tail_" in err_str
+  assert "prefix_" not in err_str
+
+  # 2. _record_subprocess_error_if_missing ignores rc {0, LOCK_BUSY}.
+  cfg.last_run_path().unlink()
+  PipelineScheduler._record_subprocess_error_if_missing(
+    cfg,
+    trigger="manual",
+    started_ts=100.0,
+    finished_ts=101.0,
+    duration_sec=1.0,
+    rc=0,
+    err_tail="ignored",
+  )
+  PipelineScheduler._record_subprocess_error_if_missing(
+    cfg,
+    trigger="manual",
+    started_ts=100.0,
+    finished_ts=101.0,
+    duration_sec=1.0,
+    rc=EXIT_PIPELINE_LOCK_BUSY,
+    err_tail="ignored",
+  )
+  assert not cfg.last_run_path().exists()
+
+  # 3. Child EXIT_PIPELINE_LOCK_BUSY cleans _manual_task without error file.
+  async def _busy_runner(*_a: object, **_k: object) -> tuple[int, str]:
+    return (EXIT_PIPELINE_LOCK_BUSY, "locked")
+
+  sched_busy = PipelineScheduler(mgr, command_runner=_busy_runner)
+  ok_busy, _msg_busy = await sched_busy.trigger_manual_run()
+  assert ok_busy is True
+  task_busy = sched_busy._manual_task
+  assert task_busy is not None
+  busy_res = await task_busy
+  assert busy_res.exit_code == EXIT_PIPELINE_LOCK_BUSY
+  assert sched_busy._manual_task is None
+  assert not cfg.last_run_path().exists()
+
+  # 4. Invalid config error during trigger_manual_run returns (False, msg).
+  def _bad_cfg(*, force_reload: bool = False) -> AppConfig:
+    raise ValueError("broken config yaml")
+
+  monkeypatch.setattr(mgr, "get", _bad_cfg)
+  ok_bad, msg_bad = await sched_busy.trigger_manual_run()
+  assert ok_bad is False
+  assert "broken config yaml" in msg_bad
+  assert sched_busy._manual_task is None
+
+
+@pytest.mark.asyncio
+async def test_scheduler_subprocess_tail_and_terminate_escalation(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  """Verify >400-char stderr tail cap & stop() SIGTERM->SIGKILL."""
+  creds_path = tmp_path / "credentials.yaml"
+  _write_creds(creds_path)
+  cfg_path = _write_cfg(tmp_path, creds_path=creds_path)
+  cfg = load_config(cfg_path)
+  mgr = ConfigManager(cfg_path, initial_config=cfg)
+  sched = PipelineScheduler(mgr)
+
+  # 1. _run_default_subprocess truncates >400-char stderr from the tail.
+  class _TailProc:
+    returncode: int | None = 1
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+      return (
+        b"",
+        ("PREFIX_TRUNCATED_" + "z" * 450 + "END_MARKER_TAIL").encode("utf-8"),
+      )
+
+  async def _spawn_tail(*_a: object, **_k: object) -> _TailProc:
+    return _TailProc()
+
+  monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_tail)
+  rc_tail, msg_tail = await sched._run_default_subprocess(
+    [sys.executable, "-c", "pass"], Path(tmp_path), trigger="manual"
+  )
+  assert rc_tail == 1
+  assert len(msg_tail) <= 400
+  assert "END_MARKER_TAIL" in msg_tail
+  assert "PREFIX_TRUNCATED_" not in msg_tail
+
+  # 2. stop() cancels _manual_task -> triggers SIGTERM then SIGKILL on timeout.
+  started = asyncio.Event()
+  gate = asyncio.Event()
+  events: list[str] = []
+
+  class _HungProc:
+    returncode: int | None = None
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+      started.set()
+      await gate.wait()
+      return (b"", b"")
+
+    def terminate(self) -> None:
+      events.append("terminate")
+
+    def kill(self) -> None:
+      events.append("kill")
+      self.returncode = -9
+
+    async def wait(self) -> int:
+      events.append("wait")
+      if "kill" not in events:
+        raise TimeoutError("wait timed out")
+      return -9
+
+  async def _spawn_hung(*_a: object, **_k: object) -> _HungProc:
+    return _HungProc()
+
+  monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_hung)
+  ok_start, _ = await sched.trigger_manual_run()
+  assert ok_start is True
+  await asyncio.wait_for(started.wait(), timeout=2.0)
+  await sched.stop()
+  assert events == ["terminate", "wait", "kill", "wait"]
+  assert sched._manual_task is None
+
+
+def test_probing_health_embedded_fallback_and_lineup_health_excludes_excluded(
+  tmp_path: Path,
+) -> None:
+  """Verify embedded probe fallback, malformed skips, & excluded filter."""
+  from bellhop.scheduler import _read_admin_lineup_health
+
+  creds_path = tmp_path / "credentials.yaml"
+  _write_creds(creds_path)
+  cfg_path = _write_cfg(
+    tmp_path, creds_path=creds_path, validation_enabled=True
+  )
+  cfg = load_config(cfg_path)
+  now_ts = time.time()
+  win = ScheduleWindow(
+    prev_run_ts=now_ts - 86400.0,
+    next_run_ts=now_ts + 86400.0,
+    next_run_local=datetime.fromtimestamp(now_ts + 86400.0, tz=timezone.utc),
+  )
+
+  fp = compute_stream_fingerprint("", "", "")
+  write_private_json(
+    cfg.mapping_path_for(),
+    {
+      "channels": {
+        "bad_slot": "not_a_mapping",
+        "100": {"candidates": "not_a_list"},
+        "101": {
+          "candidates": [
+            "not_a_mapping",
+            {"stream_id": "not_an_int"},
+            {
+              "stream_id": 201,
+              "probe": {
+                "ok": True,
+                "stream_fingerprint": fp,
+                "checked_at": datetime.fromtimestamp(
+                  now_ts - 180000.0, tz=timezone.utc
+                ).isoformat(),
+              },
+            },
+            {
+              "stream_id": 202,
+              "probe": {
+                "ok": False,
+                "stream_fingerprint": fp,
+                "checked_at": datetime.fromtimestamp(
+                  now_ts - 36000.0, tz=timezone.utc
+                ).isoformat(),
+              },
+            },
+          ]
+        },
+      }
+    },
+  )
+  ph = inspect_probing_health(cfg, now=now_ts, schedule_window=win)
+  assert ph.total_candidate_streams == 2
+  assert ph.validated_ok == 1
+  assert ph.validated_failed == 1
+  assert ph.unprobed == 0
+  assert ph.due_now == 2
+
+  lineup_key = cfg.default_lineup
+  write_private_json(
+    cfg.xtream_dir_for(lineup_key) / "bellhop_xtream_playlist.json",
+    {
+      "lineup_info": {"lineup_id": "CAN-0000001-X", "provider": "Bellhop"},
+      "live_categories": [{"category_id": "1", "category_name": "All"}],
+      "live_streams": [
+        {
+          "num": 101,
+          "name": "One",
+          "stream_id": 201,
+          "category_id": "1",
+        }
+      ],
+      "missing_channels": [
+        {"chno": 102, "name": "Missing", "status": "unmatched"},
+        {"chno": 103, "name": "Blocked", "status": "excluded"},
+        {"chno": 104, "name": "Dead", "status": "failed_validation"},
+      ],
+    },
+  )
+  rows = _read_admin_lineup_health(cfg)
+  assert len(rows) == 1
+  assert rows[0]["active_channels"] == 1
+  assert rows[0]["unmatched"] == 1
+  assert rows[0]["failed_validation"] == 1

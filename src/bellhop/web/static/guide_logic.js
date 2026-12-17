@@ -645,3 +645,63 @@ export const createLineupUpdatePoller = (opts) => {
         },
     };
 };
+/**
+ * Dual-cadence interval coordinator for subscription & admin polling.
+ * Keeps the active interval running while `shouldPoll()` is true and seamlessly
+ * reschedules if `getIntervalMs()` changes (e.g. releasing/busy -> idle).
+ */
+export const createAdaptivePoller = (opts) => {
+    const setTimer = opts.setIntervalFn ??
+        ((cb, ms) => typeof window !== "undefined" && typeof window.setInterval === "function"
+            ? window.setInterval(cb, ms)
+            : null);
+    const clearTimer = opts.clearIntervalFn ??
+        ((id) => {
+            if (typeof window !== "undefined" &&
+                typeof window.clearInterval === "function") {
+                window.clearInterval(id);
+            }
+        });
+    let timerId = null;
+    let activeIntervalMs = null;
+    const stop = () => {
+        if (timerId !== null) {
+            clearTimer(timerId);
+        }
+        timerId = null;
+        activeIntervalMs = null;
+    };
+    const sync = () => {
+        if (!opts.shouldPoll()) {
+            stop();
+            return;
+        }
+        const desired = opts.getIntervalMs();
+        if (!Number.isFinite(desired) || desired <= 0) {
+            stop();
+            return;
+        }
+        if (timerId !== null && activeIntervalMs === desired) {
+            return;
+        }
+        if (timerId !== null) {
+            clearTimer(timerId);
+            timerId = null;
+        }
+        const nextId = setTimer(() => {
+            void opts.onTick();
+        }, desired);
+        if (nextId !== null) {
+            timerId = nextId;
+            activeIntervalMs = desired;
+        }
+        else {
+            activeIntervalMs = null;
+        }
+    };
+    return {
+        sync,
+        stop,
+        isActive: () => timerId !== null,
+    };
+};

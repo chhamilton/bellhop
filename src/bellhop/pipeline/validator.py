@@ -77,6 +77,20 @@ DEFAULT_BLACK_SAMPLE_SEC: float = 1.5
 DEFAULT_USE_FFPROBE: bool = True
 DEFAULT_DETECT_BLACK_SCREEN: bool = True
 DEFAULT_CHECK_AUDIO_LANGUAGE: bool = True
+PREEMPTION_API_RETRY_DELAYS_SEC: tuple[float, ...] = (2.0, 4.0)
+_OFFLINE_PLACEHOLDER_ERR_TOKEN = "offline placeholder"
+_BLOCKED_UPSTREAM_ERR_TOKEN = "blocked upstream"
+
+
+def _is_deterministic_stream_failure(probe: ProbeResult) -> bool:
+  """Return True when failure comes from stream content vs tuner loss."""
+  if probe.black_screen:
+    return True
+  err = (probe.error or "").lower()
+  return (
+    _OFFLINE_PLACEHOLDER_ERR_TOKEN in err or _BLOCKED_UPSTREAM_ERR_TOKEN in err
+  )
+
 
 _ItemT = TypeVar("_ItemT")
 _ResT = TypeVar("_ResT")
@@ -296,6 +310,9 @@ class StreamValidator:
     baseline_external: int = 0,
     initial_redirect_keys: Collection[tuple[str, float]] = (),
     preemption_settle_sec: float = DEFAULT_TEARDOWN_SETTLE_SEC,
+    preemption_retry_delays_sec: Sequence[float] = (
+      PREEMPTION_API_RETRY_DELAYS_SEC
+    ),
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     inter_probe_delay_sec: float | None = None,
     http_timeout_sec: float | None = None,
@@ -350,6 +367,9 @@ class StreamValidator:
       initial_redirect_keys
     )
     self._preemption_settle_sec = max(0.0, float(preemption_settle_sec))
+    self._preemption_retry_delays_sec = tuple(
+      max(0.0, float(d)) for d in preemption_retry_delays_sec
+    )
     self._sleep_fn = sleep_fn
     self._inter_probe_delay_sec = max(
       0.0,
@@ -530,13 +550,48 @@ class StreamValidator:
       self._active_probes = max(0, self._active_probes - 1)
       self._slot_cond.notify_all()
 
+  async def _abort_preemption(
+    self,
+    to_rollback: set[int],
+    *,
+    trigger: str,
+    trigger_sid: int,
+    reason: str,
+  ) -> None:
+    self._evict_failed_probes(to_rollback)
+    logger.warning(
+      "Preemption check aborted remaining validation "
+      "(trigger=%s, stream=#%d, rolled_back=%d): %s",
+      trigger,
+      trigger_sid,
+      len(to_rollback),
+      reason,
+    )
+    async with self._slot_cond:
+      self._abort_tuner_busy_locked(reason)
+
   async def _check_remote_preemption(
-    self, failed_sids: set[int], *, probe_budget: int
+    self,
+    failed_sids: set[int],
+    *,
+    probe_budget: int,
+    trigger_reason: str = "",
+    trigger_sid: int = 0,
   ) -> Literal["aborted", "scaled_down", "false_alarm"]:
+    """Coordinate single-flight tuner preemption check and rollback.
+
+    Uses `_preemption_epoch` so concurrent workers arriving while a check runs
+    coalesce onto the completed check's decision instead of firing duplicate
+    `player_api.php` calls. Drains `_active_probes` while holding
+    `_preemption_checking = True` before releasing the validator claim, then
+    retries transient lookup errors across `PREEMPTION_API_RETRY_DELAYS_SEC`
+    before failing closed.
+    """
     if not self._enforce_tuner_gate:
       return "false_alarm"
     assert self._tuner_usage is not None
     assert self.pipeline_account is not None
+    eff_trigger = trigger_reason or "unknown"
 
     captured_epoch = self._preemption_epoch
     async with self._preemption_lock:
@@ -548,14 +603,21 @@ class StreamValidator:
           self._evict_failed_probes(failed_sids)
         return self._last_preemption_outcome
 
-      async with self._slot_cond:
-        self._preemption_checking = True
-        while self._active_probes > 0 and not self.aborted_by_tuner_busy:
-          await self._slot_cond.wait()
-
-      to_rollback = failed_sids | set(self._recent_stage1_fail_sids)
       outcome: Literal["aborted", "scaled_down", "false_alarm"] = "aborted"
       try:
+        async with self._slot_cond:
+          self._preemption_checking = True
+          while self._active_probes > 0 and not self.aborted_by_tuner_busy:
+            await self._slot_cond.wait()
+
+        to_rollback = failed_sids | set(self._recent_stage1_fail_sids)
+        logger.info(
+          "Triggering preemption check (trigger=%s, stream=#%d, rollback_candidates=%d, budget=%d).",
+          eff_trigger,
+          trigger_sid,
+          len(to_rollback),
+          probe_budget,
+        )
         local_snap = self._tuner_usage.get_local_usage(
           self._tuner_server_url, self.pipeline_account
         )
@@ -568,13 +630,17 @@ class StreamValidator:
           exclude_claim_id=self._validator_claim_id,
         )
         if local_free <= 0:
-          self._evict_failed_probes(to_rollback)
-          async with self._slot_cond:
-            self._abort_tuner_busy_locked(
-              f"Upstream tuner claimed by viewer "
-              f"({local_snap.effective_active}/{local_snap.max_connections} active); "
-              "deferring remaining validation"
-            )
+          local_reason = (
+            f"Upstream tuner claimed by viewer "
+            f"({local_snap.effective_active}/{local_snap.max_connections} active); "
+            "deferring remaining validation"
+          )
+          await self._abort_preemption(
+            to_rollback,
+            trigger=eff_trigger,
+            trigger_sid=trigger_sid,
+            reason=local_reason,
+          )
           outcome = "aborted"
         else:
           with contextlib.suppress(OSError):
@@ -583,12 +649,34 @@ class StreamValidator:
             )
           if self._preemption_settle_sec > 0.0:
             await self._sleep_fn(self._preemption_settle_sec)
-          snap = await self._tuner_usage.get_usage(
-            self._tuner_server_url,
-            self.pipeline_account,
-            purpose="preemption_check",
-            force_refresh=True,
-          )
+
+          total_attempts = 1 + len(self._preemption_retry_delays_sec)
+          snap = None
+          for attempt_idx in range(total_attempts):
+            snap = await self._tuner_usage.get_usage(
+              self._tuner_server_url,
+              self.pipeline_account,
+              purpose="preemption_check",
+              force_refresh=True,
+            )
+            if snap.upstream is not None and not snap.upstream_error:
+              break
+            if attempt_idx < len(self._preemption_retry_delays_sec):
+              delay = self._preemption_retry_delays_sec[attempt_idx]
+              logger.warning(
+                "Preemption status check attempt %d/%d failed for account %s "
+                "(trigger=%s, stream=#%d); retrying in %.1fs.",
+                attempt_idx + 1,
+                total_attempts,
+                self.pipeline_account.account_id,
+                eff_trigger,
+                trigger_sid,
+                delay,
+              )
+              if delay > 0.0:
+                await self._sleep_fn(delay)
+
+          assert snap is not None
           if snap.upstream is None or snap.upstream_error:
             free = 0
             reason = (
@@ -608,18 +696,40 @@ class StreamValidator:
             )
 
           if free <= 0:
-            self._evict_failed_probes(to_rollback)
-            async with self._slot_cond:
-              self._abort_tuner_busy_locked(reason)
+            await self._abort_preemption(
+              to_rollback,
+              trigger=eff_trigger,
+              trigger_sid=trigger_sid,
+              reason=reason,
+            )
             outcome = "aborted"
           else:
             self._consecutive_stage1_failures = 0
+            self._consecutive_initial_stage1_failures = 0
             self._recent_stage1_fail_sids.clear()
             if free < probe_budget:
               self._evict_failed_probes(to_rollback)
               self._max_active_probes = min(self._max_active_probes, free)
+              logger.warning(
+                "Preemption check scaled validation concurrency %d -> %d "
+                "(upstream active=%d/%d, rolled_back=%d).",
+                probe_budget,
+                self._max_active_probes,
+                snap.effective_active,
+                snap.max_connections,
+                len(to_rollback),
+              )
               outcome = "scaled_down"
             else:
+              logger.info(
+                "Preemption check cleared (trigger=%s, stream=#%d, "
+                "upstream active=%d/%d, free=%d); resuming validation.",
+                eff_trigger,
+                trigger_sid,
+                snap.effective_active,
+                snap.max_connections,
+                free,
+              )
               outcome = "false_alarm"
             self._sync_validator_claim(self._max_active_probes)
       except BaseException:
@@ -631,8 +741,8 @@ class StreamValidator:
       finally:
         self._preemption_epoch += 1
         self._last_preemption_outcome = outcome
-        self._preemption_checking = False
         async with self._slot_cond:
+          self._preemption_checking = False
           self._slot_cond.notify_all()
 
       return outcome
@@ -939,10 +1049,10 @@ class StreamValidator:
 
         if not self._enforce_tuner_gate:
           break
+        if _is_deterministic_stream_failure(result):
+          break
 
-        stage1_then_later_fail = bool(
-          result.ffprobe_checked and not result.black_screen
-        )
+        stage1_then_later_fail = bool(result.ffprobe_checked)
         preemption_http = result.http_status in {403, 458}
         if not stage1_then_later_fail:
           if self._had_any_ok_probe:
@@ -959,17 +1069,24 @@ class StreamValidator:
           and not self._checked_initial_preemption
           and self._consecutive_initial_stage1_failures >= 3
         )
-        if (
-          stage1_then_later_fail
-          or preemption_http
-          or self._consecutive_stage1_failures >= 3
-          or should_check_initial
-        ):
+        trigger_reason = ""
+        if preemption_http:
+          trigger_reason = "http_403_458"
+        elif stage1_then_later_fail:
+          trigger_reason = "stage2_ffprobe_failure"
+        elif should_check_initial:
+          trigger_reason = "initial_3_stage1_failures"
+        elif self._consecutive_stage1_failures >= 3:
+          trigger_reason = "3_consecutive_stage1_failures"
+
+        if trigger_reason:
           if should_check_initial:
             self._checked_initial_preemption = True
           outcome = await self._check_remote_preemption(
             {sid, *self._recent_stage1_fail_sids},
             probe_budget=probe_budget,
+            trigger_reason=trigger_reason,
+            trigger_sid=sid,
           )
           if outcome == "aborted":
             raise TunerPreemptedError(

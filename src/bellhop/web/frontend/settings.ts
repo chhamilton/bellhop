@@ -1,9 +1,19 @@
 /**
- * Account & Player Setup drawer controller (`/api/account*`).
+ * Account & Player Setup drawer controller (`/api/account*`), composing the
+ * Admin Operations & Server Logs controller (`admin.ts`).
  */
 
-import { escapeHtml } from "./guide_logic.js";
-import { restoreFocus } from "./render.js";
+import {
+  type LogViewerDomDeps,
+  createAdminPanelController,
+  normalizeLogStream,
+} from "./admin.js";
+import { createAdaptivePoller, escapeHtml } from "./guide_logic.js";
+import {
+  createClipboardCopyHelper,
+  replaceHtmlPreservingFocus,
+  restoreFocus,
+} from "./render.js";
 
 export const SETTINGS_REFRESH_INTERVAL_MS = 30_000;
 export const SETTINGS_RELEASING_REFRESH_INTERVAL_MS = 4_000;
@@ -18,11 +28,14 @@ export interface SettingsControllerDeps {
   elSettingsTabs?: HTMLElement | null;
   elSettingsBody: HTMLElement | null;
   elSettingsStatus: HTMLElement | null;
-  elSettingsReloadBtn: HTMLElement | null;
+  elSettingsReloadBtn: HTMLButtonElement | null;
+  logViewer?: LogViewerDomDeps;
   redirectToLogin: () => void;
   confirmRegenerate?: () => boolean;
   pollIntervalMs?: number;
   releasingPollIntervalMs?: number;
+  adminPollIntervalMs?: number;
+  adminActivePollIntervalMs?: number;
 }
 
 export interface SettingsController {
@@ -30,6 +43,9 @@ export interface SettingsController {
   closeSettingsDrawer(): void;
   checkSettingsAvailability(): Promise<void>;
   setActiveTab(tab: SettingsTabId): void;
+  openLogViewerModal(stream?: LogStreamId): Promise<void>;
+  closeLogViewerModal(): void;
+  isLogViewerOpen(): boolean;
   destroy(): void;
 }
 
@@ -47,6 +63,7 @@ export interface FormattedSubscriptionExpiry {
   severity: SubscriptionSeverity;
 }
 
+/** Format upstream provider expiry timestamp into relative status + severity. */
 export const formatSubscriptionExpiry = (
   expDate: string | null,
   nowMs: number = Date.now(),
@@ -113,23 +130,51 @@ export const createSettingsController = (
     elSettingsBody,
     elSettingsStatus,
     elSettingsReloadBtn,
+    logViewer = {},
     redirectToLogin,
     confirmRegenerate = defaultConfirmRegenerate,
     pollIntervalMs = SETTINGS_REFRESH_INTERVAL_MS,
     releasingPollIntervalMs = SETTINGS_RELEASING_REFRESH_INTERVAL_MS,
+    adminPollIntervalMs,
+    adminActivePollIntervalMs,
   } = deps;
 
   let lastFocusedBeforeSettings: HTMLElement | null = null;
   let revealPassword = false;
   let activeTab: SettingsTabId = "stream";
+  let tabSwitchSeq = 0;
+  let isAdmin = false;
   let lastAccountInfo: AccountInfoResponse | null = null;
-  let refreshTimerId: number | null = null;
-  let activePollIntervalMs: number | null = null;
   let visibilityListenerAttached = false;
   let backgroundRefreshInFlight = false;
   let accountRequestSeq = 0;
   let activeReloadSeq = 0;
   let mutationInFlight = false;
+
+  const clipboard = createClipboardCopyHelper();
+
+  const visibleTabs = (): SettingsTabId[] =>
+    isAdmin ? ["stream", "password", "admin"] : ["stream", "password"];
+
+  const normalizeTab = (tab: SettingsTabId): SettingsTabId => {
+    if (tab === "admin" && isAdmin) return "admin";
+    if (tab === "password") return "password";
+    return "stream";
+  };
+
+  const isDrawerOpen = (): boolean =>
+    Boolean(elSettingsOverlay && !elSettingsOverlay.hidden);
+
+  const isDrawerOpenAndVisible = (): boolean => {
+    if (!isDrawerOpen()) return false;
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState === "hidden"
+    ) {
+      return false;
+    }
+    return true;
+  };
 
   const setSettingsStatus = (
     msg: string,
@@ -141,11 +186,17 @@ export const createSettingsController = (
   };
 
   const syncTabDom = (): void => {
+    activeTab = normalizeTab(activeTab);
     if (elSettingsTabs) {
       elSettingsTabs
         .querySelectorAll<HTMLButtonElement>("[data-settings-tab]")
         .forEach((btn) => {
-          const isMatch = btn.dataset["settingsTab"] === activeTab;
+          const btnTab = btn.dataset["settingsTab"];
+          if (btnTab === "admin") {
+            btn.hidden = !isAdmin;
+          }
+          const isMatch =
+            btnTab === activeTab && (btnTab !== "admin" || isAdmin);
           btn.classList.toggle("active", isMatch);
           btn.setAttribute("aria-selected", isMatch ? "true" : "false");
           btn.setAttribute("tabindex", isMatch ? "0" : "-1");
@@ -158,11 +209,114 @@ export const createSettingsController = (
       const pwdPane = elSettingsBody.querySelector<HTMLElement>(
         "#settings-pane-password",
       );
+      const adminPane = elSettingsBody.querySelector<HTMLElement>(
+        "#settings-pane-admin",
+      );
       if (streamPane) streamPane.hidden = activeTab !== "stream";
       if (pwdPane) pwdPane.hidden = activeTab !== "password";
+      if (adminPane) adminPane.hidden = !isAdmin || activeTab !== "admin";
     }
     if (elSettingsReloadBtn) {
-      elSettingsReloadBtn.hidden = activeTab === "password";
+      elSettingsReloadBtn.hidden =
+        activeTab !== "stream" && activeTab !== "admin";
+    }
+  };
+
+  const desiredPollIntervalMs = (): number => {
+    if (pollIntervalMs <= 0) return 0;
+    if (lastAccountInfo?.upstream_subscription?.releasing) {
+      return Math.min(pollIntervalMs, Math.max(500, releasingPollIntervalMs));
+    }
+    return pollIntervalMs;
+  };
+
+  const syncVisibilityListener = (): void => {
+    const anyActive =
+      subscriptionPoller.isActive() || admin.isPollingActive();
+    if (
+      anyActive &&
+      !visibilityListenerAttached &&
+      typeof document !== "undefined" &&
+      typeof document.addEventListener === "function"
+    ) {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      visibilityListenerAttached = true;
+    } else if (
+      !anyActive &&
+      visibilityListenerAttached &&
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      visibilityListenerAttached = false;
+    }
+  };
+
+  const subscriptionPoller = createAdaptivePoller({
+    shouldPoll: (): boolean => isDrawerOpen() && activeTab === "stream",
+    getIntervalMs: desiredPollIntervalMs,
+    onTick: () => refreshSubscriptionInPlace(),
+  });
+
+  const syncSubscriptionPolling = (): void => {
+    subscriptionPoller.sync();
+    syncVisibilityListener();
+  };
+
+  const stopSubscriptionPolling = (): void => {
+    subscriptionPoller.stop();
+    syncVisibilityListener();
+  };
+
+  const stopAllPolling = (): void => {
+    stopSubscriptionPolling();
+    admin.stopAdminPolling();
+  };
+
+  const handleUnauthorizedResponse = (resp: Response): boolean => {
+    if (resp.status !== 401) return false;
+    stopAllPolling();
+    redirectToLogin();
+    return true;
+  };
+
+  const admin = createAdminPanelController({
+    elSettingsOverlay,
+    elSettingsBody,
+    elSettingsReloadBtn,
+    logViewer,
+    clipboard,
+    isAdmin: (): boolean => isAdmin,
+    getActiveTab: (): SettingsTabId => activeTab,
+    isDrawerOpen,
+    isDrawerOpenAndVisible,
+    setSettingsStatus,
+    handleUnauthorized: handleUnauthorizedResponse,
+    onAdminDemoted: (): void => {
+      if (!isAdmin) return;
+      isAdmin = false;
+      admin.reset();
+      syncTabDom();
+      syncSubscriptionPolling();
+      setSettingsStatus("Administrator privileges required.", "error");
+    },
+    onRenderFallbackRequired: (): void => {
+      if (lastAccountInfo) {
+        renderAccountView(lastAccountInfo);
+      }
+    },
+    onSyncVisibilityListener: syncVisibilityListener,
+    getFallbackFocusEl: (): HTMLElement | null => elSettingsCloseBtn,
+    adminPollIntervalMs,
+    adminActivePollIntervalMs,
+  });
+
+  const onVisibilityChange = (): void => {
+    if (!isDrawerOpenAndVisible()) return;
+    if (activeTab === "stream") {
+      void refreshSubscriptionInPlace();
+    } else if (activeTab === "admin" && isAdmin && !admin.isLogViewerOpen()) {
+      void admin.refreshAdminStatusInPlace();
     }
   };
 
@@ -171,7 +325,8 @@ export const createSettingsController = (
     opts: { focusTab?: boolean; clearStatus?: boolean } = {},
   ): void => {
     const prevTab = activeTab;
-    activeTab = nextTab === "password" ? "password" : "stream";
+    tabSwitchSeq += 1;
+    activeTab = normalizeTab(nextTab);
     syncTabDom();
     if (opts.focusTab && elSettingsTabs) {
       const targetBtn = elSettingsTabs.querySelector<HTMLButtonElement>(
@@ -182,6 +337,13 @@ export const createSettingsController = (
     if (opts.clearStatus !== false) {
       setSettingsStatus("");
     }
+    if (activeTab === "admin" && isAdmin) {
+      if (prevTab !== "admin" && isDrawerOpen() && !admin.isLoading()) {
+        void admin.loadAdminStatus(false);
+      }
+    } else if (prevTab === "admin") {
+      admin.stopAdminPolling();
+    }
     if (
       activeTab === "stream" &&
       prevTab !== "stream" &&
@@ -189,6 +351,8 @@ export const createSettingsController = (
     ) {
       void refreshSubscriptionInPlace();
     }
+    syncSubscriptionPolling();
+    admin.syncAdminPolling();
   };
 
   const renderCopyField = (
@@ -310,21 +474,24 @@ export const createSettingsController = (
     connsEl.textContent = view.connsLabel;
   };
 
-  const renderAccountView = (info: AccountInfoResponse): void => {
+  const applyAccountMeta = (info: AccountInfoResponse): void => {
     lastAccountInfo = info;
-    syncSubscriptionPolling();
-    if (!elSettingsBody) return;
-    const activeEl =
-      typeof document !== "undefined" ? document.activeElement : null;
-    const focusedId =
-      activeEl &&
-      typeof (activeEl as HTMLElement).id === "string" &&
-      (activeEl as HTMLElement).id &&
-      elSettingsBody.contains(activeEl as Node)
-        ? (activeEl as HTMLElement).id
-        : "";
+    isAdmin = Boolean(info.is_admin);
+    activeTab = normalizeTab(activeTab);
+    if (!isAdmin) {
+      admin.reset();
+    }
     if (elSettingsEmailBadge) {
       elSettingsEmailBadge.textContent = info.email;
+    }
+    syncSubscriptionPolling();
+  };
+
+  const renderAccountView = (info: AccountInfoResponse): void => {
+    applyAccountMeta(info);
+    if (!elSettingsBody) {
+      syncTabDom();
+      return;
     }
     const lineups = Array.isArray(info.available_lineups)
       ? info.available_lineups
@@ -394,7 +561,15 @@ export const createSettingsController = (
 
     const subscriptionSlot = `<div id="acct-upstream-subscription-slot">${renderSubscriptionMarkup(info.upstream_subscription)}</div>`;
 
-    elSettingsBody.innerHTML = `
+    const adminPaneHtml = isAdmin
+      ? `
+      <section id="settings-pane-admin" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-admin"${activeTab === "admin" ? "" : " hidden"}>
+        <div id="admin-dashboard-slot">${admin.renderDashboardSlot()}</div>
+      </section>
+    `
+      : "";
+
+    const bodyHtml = `
       <section id="settings-pane-stream" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-stream"${activeTab === "stream" ? "" : " hidden"}>
         ${subscriptionSlot}
         <div class="settings-group">
@@ -455,8 +630,12 @@ export const createSettingsController = (
           </div>
         </form>
       </section>
+      ${adminPaneHtml}
     `;
+
+    replaceHtmlPreservingFocus(elSettingsBody, bodyHtml);
     syncTabDom();
+
     const lineupSelect = elSettingsBody.querySelector<HTMLSelectElement>(
       "#acct-xtream-lineup-select",
     );
@@ -481,18 +660,6 @@ export const createSettingsController = (
             ? "true"
             : "false";
     }
-    if (focusedId && typeof document !== "undefined") {
-      const nextFocus = document.getElementById(focusedId) as
-        | (HTMLElement & { disabled?: boolean })
-        | null;
-      if (
-        nextFocus &&
-        elSettingsBody.contains(nextFocus) &&
-        !nextFocus.disabled
-      ) {
-        nextFocus.focus();
-      }
-    }
   };
 
   const loadAccountIntoDrawer = async (
@@ -500,75 +667,64 @@ export const createSettingsController = (
   ): Promise<void> => {
     const reqSeq = ++accountRequestSeq;
     const reloadSeq = forceRefresh ? ++activeReloadSeq : 0;
-    if (
-      forceRefresh &&
-      elSettingsReloadBtn &&
-      "disabled" in elSettingsReloadBtn
-    ) {
-      (elSettingsReloadBtn as HTMLButtonElement).disabled = true;
+    if (forceRefresh && elSettingsReloadBtn) {
+      elSettingsReloadBtn.disabled = true;
     }
-    setSettingsStatus("Loading account details…");
+    if (activeTab === "stream" || !lastAccountInfo) {
+      setSettingsStatus("Loading account details…");
+    }
     try {
       const url = forceRefresh ? "/api/account?refresh=1" : "/api/account";
       const resp = await fetch(url);
-      if (resp.status === 401) {
-        stopSubscriptionPolling();
-        redirectToLogin();
-        return;
-      }
+      if (handleUnauthorizedResponse(resp)) return;
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as AccountInfoResponse;
-      if (
-        reqSeq !== accountRequestSeq ||
-        !elSettingsOverlay ||
-        elSettingsOverlay.hidden
-      ) {
+      if (reqSeq !== accountRequestSeq || !isDrawerOpen()) {
         return;
       }
-      renderAccountView(data);
-      setSettingsStatus("");
+      // Preserve in-progress Password form inputs if the user switched tabs
+      // while a background/reload `/api/account` fetch was in flight.
+      const preservePwdDraft =
+        activeTab === "password" &&
+        Boolean(elSettingsBody?.querySelector("#password-change-form"));
+      if (preservePwdDraft) {
+        applyAccountMeta(data);
+        patchSubscriptionDom(data.upstream_subscription);
+        syncTabDom();
+      } else {
+        renderAccountView(data);
+      }
+      if (activeTab === "stream") {
+        setSettingsStatus("");
+      }
     } catch (err: unknown) {
-      if (
-        reqSeq !== accountRequestSeq ||
-        !elSettingsOverlay ||
-        elSettingsOverlay.hidden
-      ) {
+      if (reqSeq !== accountRequestSeq || !isDrawerOpen()) {
         return;
       }
-      setSettingsStatus(
-        `Unable to load account details: ${errorMessage(err)}`,
-        "error",
-      );
+      if (activeTab === "stream" || !lastAccountInfo) {
+        setSettingsStatus(
+          `Unable to load account details: ${errorMessage(err)}`,
+          "error",
+        );
+      }
     } finally {
       if (
         forceRefresh &&
         reloadSeq === activeReloadSeq &&
-        elSettingsReloadBtn &&
-        "disabled" in elSettingsReloadBtn
+        elSettingsReloadBtn
       ) {
-        (elSettingsReloadBtn as HTMLButtonElement).disabled = false;
+        elSettingsReloadBtn.disabled = false;
       }
     }
-  };
-
-  const isDrawerOpenAndVisible = (): boolean => {
-    if (!elSettingsOverlay || elSettingsOverlay.hidden) return false;
-    if (
-      typeof document !== "undefined" &&
-      document.visibilityState === "hidden"
-    ) {
-      return false;
-    }
-    return true;
   };
 
   const refreshSubscriptionInPlace = async (): Promise<void> => {
     if (
       backgroundRefreshInFlight ||
       mutationInFlight ||
-      activeTab === "password" ||
+      activeTab !== "stream" ||
       !isDrawerOpenAndVisible()
     ) {
       return;
@@ -577,17 +733,13 @@ export const createSettingsController = (
     backgroundRefreshInFlight = true;
     try {
       const resp = await fetch("/api/account");
-      if (resp.status === 401) {
-        stopSubscriptionPolling();
-        redirectToLogin();
-        return;
-      }
+      if (handleUnauthorizedResponse(resp)) return;
       if (!resp.ok) return;
       if (
         seqAtStart !== accountRequestSeq ||
         mutationInFlight ||
-        !elSettingsOverlay ||
-        elSettingsOverlay.hidden
+        activeTab !== "stream" ||
+        !isDrawerOpen()
       ) {
         return;
       }
@@ -595,14 +747,16 @@ export const createSettingsController = (
       if (
         seqAtStart !== accountRequestSeq ||
         mutationInFlight ||
-        !elSettingsOverlay ||
-        elSettingsOverlay.hidden
+        activeTab !== "stream" ||
+        !isDrawerOpen()
       ) {
         return;
       }
+      const nextAdmin = Boolean(data.is_admin);
       if (
         !elSettingsBody ||
-        !elSettingsBody.querySelector("#acct-upstream-subscription-slot")
+        !elSettingsBody.querySelector("#acct-upstream-subscription-slot") ||
+        nextAdmin !== isAdmin
       ) {
         renderAccountView(data);
         setSettingsStatus("");
@@ -623,80 +777,6 @@ export const createSettingsController = (
     }
   };
 
-  const onVisibilityChange = (): void => {
-    if (isDrawerOpenAndVisible()) {
-      void refreshSubscriptionInPlace();
-    }
-  };
-
-  const stopSubscriptionPolling = (): void => {
-    if (
-      refreshTimerId !== null &&
-      typeof window !== "undefined" &&
-      typeof window.clearInterval === "function"
-    ) {
-      window.clearInterval(refreshTimerId);
-    }
-    refreshTimerId = null;
-    activePollIntervalMs = null;
-    if (
-      visibilityListenerAttached &&
-      typeof document !== "undefined" &&
-      typeof document.removeEventListener === "function"
-    ) {
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    }
-    visibilityListenerAttached = false;
-  };
-
-  const desiredPollIntervalMs = (): number => {
-    if (pollIntervalMs <= 0) return 0;
-    if (lastAccountInfo?.upstream_subscription?.releasing) {
-      return Math.min(pollIntervalMs, Math.max(500, releasingPollIntervalMs));
-    }
-    return pollIntervalMs;
-  };
-
-  const syncSubscriptionPolling = (): void => {
-    if (!elSettingsOverlay || elSettingsOverlay.hidden) {
-      stopSubscriptionPolling();
-      return;
-    }
-    const desired = desiredPollIntervalMs();
-    if (desired <= 0) {
-      stopSubscriptionPolling();
-      return;
-    }
-    if (refreshTimerId !== null && activePollIntervalMs === desired) {
-      return;
-    }
-    if (
-      refreshTimerId !== null &&
-      typeof window !== "undefined" &&
-      typeof window.clearInterval === "function"
-    ) {
-      window.clearInterval(refreshTimerId);
-      refreshTimerId = null;
-    }
-    if (
-      typeof window !== "undefined" &&
-      typeof window.setInterval === "function"
-    ) {
-      refreshTimerId = window.setInterval(() => {
-        void refreshSubscriptionInPlace();
-      }, desired);
-      activePollIntervalMs = desired;
-    }
-    if (
-      !visibilityListenerAttached &&
-      typeof document !== "undefined" &&
-      typeof document.addEventListener === "function"
-    ) {
-      document.addEventListener("visibilitychange", onVisibilityChange);
-      visibilityListenerAttached = true;
-    }
-  };
-
   const openSettingsDrawer = async (
     initialTab: SettingsTabId = "stream",
   ): Promise<void> => {
@@ -704,17 +784,37 @@ export const createSettingsController = (
     if (elSettingsOverlay.hidden) {
       lastFocusedBeforeSettings = document.activeElement as HTMLElement | null;
     }
-    activeTab = initialTab === "password" ? "password" : "stream";
+    const requestedTab = initialTab;
+    const seqAtOpen = tabSwitchSeq;
+    activeTab = normalizeTab(initialTab);
     syncTabDom();
     elSettingsOverlay.hidden = false;
     elSettingsCloseBtn?.focus();
     await loadAccountIntoDrawer();
+    if (!isDrawerOpen()) return;
+    // Only apply deferred cold-open `admin` routing if the user didn't pick
+    // another tab while `/api/account` was in flight.
+    if (
+      tabSwitchSeq === seqAtOpen &&
+      requestedTab === "admin" &&
+      isAdmin &&
+      activeTab !== "admin"
+    ) {
+      activeTab = "admin";
+      syncTabDom();
+    }
+    if (activeTab === "admin" && isAdmin && !admin.isLoading()) {
+      await admin.loadAdminStatus(false);
+    }
     syncSubscriptionPolling();
+    admin.syncAdminPolling();
   };
 
   const closeSettingsDrawer = (): void => {
+    admin.closeLogViewerModal(false);
     if (!elSettingsOverlay) return;
-    stopSubscriptionPolling();
+    stopAllPolling();
+    clipboard.clearTimers();
     elSettingsOverlay.hidden = true;
     restoreFocus(
       lastFocusedBeforeSettings,
@@ -729,6 +829,8 @@ export const createSettingsController = (
       const resp = await fetch("/api/account?include_subscription=0");
       if (!resp.ok) return;
       const data = (await resp.json()) as AccountInfoResponse;
+      isAdmin = Boolean(data.is_admin);
+      syncTabDom();
       if (elSettingsEmailBadge && data.email) {
         elSettingsEmailBadge.textContent = data.email;
       }
@@ -745,20 +847,9 @@ export const createSettingsController = (
     const input = document.getElementById(targetId) as HTMLInputElement | null;
     if (!input || !input.value) return;
     try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(input.value);
-      } else {
-        const prevType = input.type;
-        if (prevType === "password") input.type = "text";
-        input.select();
-        if (prevType === "password") input.type = prevType;
-      }
-      const prevLabel = btn.textContent || "Copy";
-      btn.textContent = "Copied";
+      await clipboard.copyText(input.value, input);
+      clipboard.flashButtonLabel(btn);
       setSettingsStatus("Copied to clipboard.", "ok");
-      window.setTimeout(() => {
-        btn.textContent = prevLabel;
-      }, 1500);
     } catch (err: unknown) {
       setSettingsStatus(`Copy failed: ${errorMessage(err)}`, "error");
     }
@@ -776,11 +867,7 @@ export const createSettingsController = (
       const resp = await fetch("/api/account/stream-credentials/regenerate", {
         method: "POST",
       });
-      if (resp.status === 401) {
-        stopSubscriptionPolling();
-        redirectToLogin();
-        return;
-      }
+      if (handleUnauthorizedResponse(resp)) return;
       const data = (await resp.json().catch(() => ({}))) as Partial<
         AccountInfoResponse
       > & { error?: string };
@@ -841,11 +928,7 @@ export const createSettingsController = (
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ [payloadKey]: wireVal }),
       });
-      if (resp.status === 401) {
-        stopSubscriptionPolling();
-        redirectToLogin();
-        return;
-      }
+      if (handleUnauthorizedResponse(resp)) return;
       const data = (await resp.json().catch(() => ({}))) as Partial<
         AccountInfoResponse
       > & { error?: string };
@@ -995,11 +1078,7 @@ export const createSettingsController = (
           new_password: newPassword,
         }),
       });
-      if (resp.status === 401) {
-        stopSubscriptionPolling();
-        redirectToLogin();
-        return;
-      }
+      if (handleUnauthorizedResponse(resp)) return;
       const data = (await resp.json().catch(() => ({}))) as Partial<
         PasswordChangeResponse
       > & { error?: string };
@@ -1037,6 +1116,10 @@ export const createSettingsController = (
   }
   if (elSettingsReloadBtn) {
     elSettingsReloadBtn.addEventListener("click", () => {
+      if (activeTab === "admin" && isAdmin) {
+        void admin.loadAdminStatus(true);
+        return;
+      }
       void loadAccountIntoDrawer(true);
     });
   }
@@ -1047,7 +1130,11 @@ export const createSettingsController = (
         ? target.closest<HTMLButtonElement>("[data-settings-tab]")
         : null;
       const tab = btn?.dataset["settingsTab"];
-      if (tab === "stream" || tab === "password") {
+      if (
+        tab === "stream" ||
+        tab === "password" ||
+        (tab === "admin" && isAdmin)
+      ) {
         setActiveTab(tab);
       }
     });
@@ -1060,23 +1147,48 @@ export const createSettingsController = (
       ) {
         return;
       }
+      const tabs = visibleTabs();
+      if (tabs.length === 0) return;
       e.preventDefault();
       if (e.key === "Home") {
-        setActiveTab("stream", { focusTab: true });
+        setActiveTab(tabs[0]!, { focusTab: true });
       } else if (e.key === "End") {
-        setActiveTab("password", { focusTab: true });
+        setActiveTab(tabs[tabs.length - 1]!, { focusTab: true });
       } else {
-        setActiveTab(activeTab === "stream" ? "password" : "stream", {
-          focusTab: true,
-        });
+        const curIdx = tabs.indexOf(activeTab);
+        const delta = e.key === "ArrowRight" ? 1 : -1;
+        const nextIdx =
+          ((curIdx >= 0 ? curIdx : 0) + delta + tabs.length) % tabs.length;
+        const targetTab = tabs[nextIdx];
+        if (targetTab) {
+          setActiveTab(targetTab, { focusTab: true });
+        }
       }
     });
   }
+
   if (elSettingsBody) {
     elSettingsBody.addEventListener("click", (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       const btn = target ? target.closest<HTMLButtonElement>("button") : null;
       if (!btn) return;
+      if (btn.id === "admin-force-sync-btn") {
+        if (!btn.disabled) {
+          void admin.handleForceSyncNow(btn);
+        }
+        return;
+      }
+      const openLogStream = btn.dataset["openLogStream"];
+      if (openLogStream) {
+        if (
+          !btn.disabled &&
+          !btn.classList.contains("is-disabled") &&
+          btn.getAttribute("aria-disabled") !== "true"
+        ) {
+          void admin.openLogViewerModal(normalizeLogStream(openLogStream));
+        }
+        return;
+      }
       if (btn.id === "toggle-xt-pass-btn") {
         revealPassword = !revealPassword;
         const passEl = document.getElementById(
@@ -1117,11 +1229,20 @@ export const createSettingsController = (
     });
   }
 
+  const destroy = (): void => {
+    stopAllPolling();
+    clipboard.clearTimers();
+    admin.closeLogViewerModal(false);
+  };
+
   return {
     openSettingsDrawer,
     closeSettingsDrawer,
     checkSettingsAvailability,
     setActiveTab,
-    destroy: stopSubscriptionPolling,
+    openLogViewerModal: admin.openLogViewerModal,
+    closeLogViewerModal: (): void => admin.closeLogViewerModal(true),
+    isLogViewerOpen: admin.isLogViewerOpen,
+    destroy,
   };
 };

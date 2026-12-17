@@ -144,6 +144,21 @@ export class FakeElement {
     return child;
   }
 
+  removeChild(child) {
+    const idx = this.children.indexOf(child);
+    if (idx !== -1) {
+      this.children.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  remove() {
+    if (this.parentNode) {
+      this.parentNode.removeChild(this);
+    }
+  }
+
   replaceWith(replacement) {
     if (!this.parentNode) return;
     const siblings = this.parentNode.children;

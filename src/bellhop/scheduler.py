@@ -5,15 +5,31 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+import re
 import sys
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
+from bellhop.common.api_contracts import (
+  AdminLastRunDict,
+  AdminLineupHealthDict,
+  AdminPipelineLockDict,
+  AdminProbingHealthDict,
+  AdminScheduleDict,
+)
 from bellhop.common.export_bundle import ExportBundleReader
-from bellhop.common.file_utils import read_json_mapping
+from bellhop.common.file_utils import read_json_mapping, write_private_json
+from bellhop.common.http_utils import redact_url_secrets
+from bellhop.common.ipc import (
+  BELLHOP_RUN_TRIGGER_ENV,
+  build_last_run_record,
+  empty_admin_last_run,
+  inspect_pipeline_lock,
+)
 from bellhop.common.schedule import (
   ScheduleWindow,
   compute_schedule_window,
@@ -22,16 +38,21 @@ from bellhop.common.schedule import (
   parse_iso_timestamp,
   select_due_revalidation_ids,
 )
+from bellhop.common.text_utils import safe_float, safe_int
 from bellhop.config import AppConfig, ConfigManager
 
 __all__ = [
   "EXIT_PIPELINE_LOCK_BUSY",
+  "AdminPipelineSnapshot",
   "PipelineScheduler",
+  "ProbingHealthSummary",
   "ScheduleCycleResult",
   "SubprocessRunner",
   "build_pipeline_subprocess_cmd",
   "check_startup_data_freshness",
   "find_due_pipeline_reasons",
+  "inspect_admin_pipeline_status",
+  "inspect_probing_health",
 ]
 
 logger = logging.getLogger("bellhop.scheduler")
@@ -202,20 +223,60 @@ def check_startup_data_freshness(
   return warnings
 
 
-def _validation_is_due(
+@dataclass(frozen=True, slots=True)
+class ProbingHealthSummary:
+  """Overall stream probe freshness & revalidation backlog counts."""
+
+  validation_enabled: bool
+  total_candidate_streams: int
+  validated_ok: int
+  validated_failed: int
+  unprobed: int
+  due_now: int
+
+  def to_dict(self) -> AdminProbingHealthDict:
+    return {
+      "validation_enabled": self.validation_enabled,
+      "total_candidate_streams": self.total_candidate_streams,
+      "validated_ok": self.validated_ok,
+      "validated_failed": self.validated_failed,
+      "unprobed": self.unprobed,
+      "due_now": self.due_now,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class AdminPipelineSnapshot:
+  """Consolidated scheduler, lock, last-run, lineup, and probing status."""
+
+  pipeline_lock: AdminPipelineLockDict
+  schedule: AdminScheduleDict
+  last_run: AdminLastRunDict
+  lineups: tuple[AdminLineupHealthDict, ...]
+  probing: AdminProbingHealthDict
+
+
+def inspect_probing_health(
   config: AppConfig,
   *,
-  now: float,
-  schedule_window: ScheduleWindow | None,
-) -> bool:
-  if not config.validation.enabled:
-    return False
+  now: float | None = None,
+  schedule_window: ScheduleWindow | None = None,
+) -> ProbingHealthSummary:
+  """Inspect probe freshness & due backlog across `channel_mapping.json`."""
+  enabled = bool(config.validation.enabled)
   mapping_raw = read_json_mapping(config.mapping_path_for())
   channels_raw = (
     mapping_raw.get("channels") if isinstance(mapping_raw, Mapping) else None
   )
   if not isinstance(channels_raw, Mapping) or not channels_raw:
-    return False
+    return ProbingHealthSummary(
+      validation_enabled=enabled,
+      total_candidate_streams=0,
+      validated_ok=0,
+      validated_failed=0,
+      unprobed=0,
+      due_now=0,
+    )
 
   cand_fps: dict[int, str] = {}
   fallback_probes: dict[int, Mapping[str, object]] = {}
@@ -249,14 +310,23 @@ def _validation_is_due(
           fallback_probes[sid] = cand_probe
 
   if not cand_fps:
-    return False
+    return ProbingHealthSummary(
+      validation_enabled=enabled,
+      total_candidate_streams=0,
+      validated_ok=0,
+      validated_failed=0,
+      unprobed=0,
+      due_now=0,
+    )
 
+  ref_now = time.time() if now is None else float(now)
   probes_raw = read_json_mapping(config.stream_probes_path())
   probes_map = (
     probes_raw.get("probes") if isinstance(probes_raw, Mapping) else None
   )
   unchanged_ts: dict[int, float] = {}
   failed_ts: dict[int, float] = {}
+  unprobed = 0
 
   for sid, expected_fp in cand_fps.items():
     pr_raw = (
@@ -264,12 +334,15 @@ def _validation_is_due(
     )
     pr = pr_raw if isinstance(pr_raw, Mapping) else fallback_probes.get(sid)
     if not isinstance(pr, Mapping):
-      return True
+      unprobed += 1
+      continue
     if str(pr.get("stream_fingerprint") or "") != expected_fp:
-      return True
+      unprobed += 1
+      continue
     checked_ts = parse_iso_timestamp(pr.get("checked_at"))
     if checked_ts is None:
-      return True
+      unprobed += 1
+      continue
     if bool(pr.get("ok", False)):
       unchanged_ts[sid] = checked_ts
     else:
@@ -279,20 +352,46 @@ def _validation_is_due(
     unchanged_ts,
     min_age_hours=config.validation.unchanged.min_age_hours,
     max_age_hours=config.validation.unchanged.max_age_hours,
-    now=now,
+    now=ref_now,
     schedule_window=schedule_window,
   )
-  if u_overdue or u_paced:
-    return True
-
   f_overdue, f_paced = select_due_revalidation_ids(
     failed_ts,
     min_age_hours=config.validation.failed.min_age_hours,
     max_age_hours=config.validation.failed.max_age_hours,
-    now=now,
+    now=ref_now,
     schedule_window=schedule_window,
   )
-  return bool(f_overdue or f_paced)
+  due_total = (
+    unprobed + len(u_overdue) + len(u_paced) + len(f_overdue) + len(f_paced)
+  )
+  return ProbingHealthSummary(
+    validation_enabled=enabled,
+    total_candidate_streams=len(cand_fps),
+    validated_ok=len(unchanged_ts),
+    validated_failed=len(failed_ts),
+    unprobed=unprobed,
+    due_now=due_total if enabled else 0,
+  )
+
+
+def _validation_is_due(
+  config: AppConfig,
+  *,
+  now: float,
+  schedule_window: ScheduleWindow | None,
+  probing_health: ProbingHealthSummary | None = None,
+) -> bool:
+  if not config.validation.enabled:
+    return False
+  summary = (
+    probing_health
+    if probing_health is not None
+    else inspect_probing_health(
+      config, now=now, schedule_window=schedule_window
+    )
+  )
+  return summary.due_now > 0
 
 
 def find_due_pipeline_reasons(
@@ -300,6 +399,7 @@ def find_due_pipeline_reasons(
   *,
   now: float | None = None,
   schedule_window: ScheduleWindow | None = None,
+  probing_health: ProbingHealthSummary | None = None,
 ) -> list[str]:
   """Return due pipeline update reasons using next-run-aware cache horizon."""
   ref_now = time.time() if now is None else float(now)
@@ -348,7 +448,12 @@ def find_due_pipeline_reasons(
     ):
       reasons.append("logos")
 
-  if _validation_is_due(config, now=ref_now, schedule_window=eff_window):
+  if _validation_is_due(
+    config,
+    now=ref_now,
+    schedule_window=eff_window,
+    probing_health=probing_health,
+  ):
     reasons.append("validation")
 
   return reasons
@@ -364,12 +469,290 @@ class ScheduleCycleResult:
   next_run_local: datetime | None
 
 
-def build_pipeline_subprocess_cmd(config: AppConfig) -> list[str]:
+def build_pipeline_subprocess_cmd(
+  config: AppConfig,
+  *,
+  force_refresh: Sequence[str] = (),
+) -> list[str]:
   """Build argv for invoking `bellhop run --quiet` as an isolated child."""
-  cmd = [sys.executable, "-m", "bellhop", "run", "--quiet"]
+  cmd = [
+    sys.executable,
+    "-m",
+    "bellhop",
+    "run",
+    "--quiet",
+    "--log-level",
+    config.logging.level,
+  ]
   if config.config_file is not None:
     cmd.extend(["-c", str(config.config_file)])
+  clean_targets = [str(t).strip() for t in force_refresh if str(t).strip()]
+  if clean_targets:
+    cmd.extend(["--force-refresh", ",".join(clean_targets)])
   return cmd
+
+
+def _str_list(raw: object) -> list[str]:
+  if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+    return [str(x).strip() for x in raw if str(x).strip()]
+  return []
+
+
+def _read_admin_last_run(config: AppConfig) -> AdminLastRunDict:
+  raw = read_json_mapping(config.last_run_path())
+  if raw is not None:
+    dur_raw = raw.get("duration_sec")
+    dur = (
+      round(safe_float(dur_raw, 0.0), 2)
+      if isinstance(dur_raw, (int, float)) and not isinstance(dur_raw, bool)
+      else None
+    )
+    val_reason = raw.get("validation_skipped_reason")
+    err_raw = raw.get("error")
+    return {
+      "has_run": True,
+      "status": str(raw.get("status") or "ok").strip() or "ok",
+      "trigger": str(raw.get("trigger") or "cli").strip() or "cli",
+      "started_at": str(raw.get("started_at") or "").strip() or None,
+      "finished_at": str(raw.get("finished_at") or "").strip() or None,
+      "duration_sec": dur,
+      "executed_phases": _str_list(raw.get("executed_phases")),
+      "skipped_phases": _str_list(raw.get("skipped_phases")),
+      "new_channels": max(0, safe_int(raw.get("new_channels"), 0)),
+      "changed_channels": max(0, safe_int(raw.get("changed_channels"), 0)),
+      "unchanged_channels": max(0, safe_int(raw.get("unchanged_channels"), 0)),
+      "removed_channels": max(0, safe_int(raw.get("removed_channels"), 0)),
+      "probed_streams": max(0, safe_int(raw.get("probed_streams"), 0)),
+      "probed_ok": max(0, safe_int(raw.get("probed_ok"), 0)),
+      "probed_failed": max(0, safe_int(raw.get("probed_failed"), 0)),
+      "validation_due": max(0, safe_int(raw.get("validation_due"), 0)),
+      "validation_skipped_reason": (
+        str(val_reason).strip() if isinstance(val_reason, str) else None
+      )
+      or None,
+      "error": (str(err_raw).strip() if isinstance(err_raw, str) else None)
+      or None,
+    }
+
+  map_raw = read_json_mapping(config.mapping_path_for())
+  if map_raw is not None:
+    ls_raw = map_raw.get("last_summary")
+    ls = ls_raw if isinstance(ls_raw, Mapping) else {}
+    updated_at = str(map_raw.get("updated_at") or "").strip() or None
+    new_ch = max(0, safe_int(ls.get("new_slots"), 0))
+    changed_ch = (
+      max(0, safe_int(ls.get("upgraded_slots"), 0))
+      + max(0, safe_int(ls.get("replaced_missing_slots"), 0))
+      + max(0, safe_int(ls.get("replaced_invalid_slots"), 0))
+      + max(0, safe_int(ls.get("candidates_updated_slots"), 0))
+    )
+    unchanged_ch = max(0, safe_int(ls.get("unchanged_slots"), 0))
+    rem_ch = len(_str_list(ls.get("removed_channel_ids")))
+    has_run = bool(updated_at or ls)
+    summary = empty_admin_last_run()
+    summary["has_run"] = has_run
+    summary["status"] = "ok" if has_run else "never"
+    summary["trigger"] = "existing" if has_run else "none"
+    summary["started_at"] = updated_at
+    summary["finished_at"] = updated_at
+    summary["new_channels"] = new_ch
+    summary["changed_channels"] = changed_ch
+    summary["unchanged_channels"] = unchanged_ch
+    summary["removed_channels"] = rem_ch
+    return summary
+
+  return empty_admin_last_run()
+
+
+_CHILD_LOG_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\S+\s+")
+_CHILD_LOG_LEVEL_RE = re.compile(r"^(CRITICAL|ERROR|WARNING|INFO|DEBUG)\b")
+_CHILD_STDERR_MAX_LINES = 60
+
+
+def _forward_child_stderr_logs(
+  stderr_text: str,
+  *,
+  trigger: str,
+  secret: str = "",
+  secrets: Sequence[str] = (),
+) -> None:
+  """Relay redacted trailing child stderr log lines into `bellhop.scheduler`."""
+  lines = [ln.strip() for ln in stderr_text.splitlines() if ln.strip()]
+  if not lines:
+    return
+  for raw in lines[-_CHILD_STDERR_MAX_LINES:]:
+    safe = redact_url_secrets(raw, secret=secret, secrets=secrets)
+    body = _CHILD_LOG_TS_RE.sub("", safe)
+    level_match = _CHILD_LOG_LEVEL_RE.match(body)
+    level = level_match.group(1) if level_match is not None else ""
+    if level in {"ERROR", "CRITICAL"}:
+      logger.error("[pipeline/%s] %s", trigger, body)
+    elif level == "WARNING":
+      logger.warning("[pipeline/%s] %s", trigger, body)
+    else:
+      logger.info("[pipeline/%s] %s", trigger, body)
+
+
+def _log_sync_completion_summary(
+  cfg: AppConfig, *, label: str, reasons: Sequence[str] = ()
+) -> None:
+  """Log structured post-sync summary (including deferred validation alerts)."""
+  last = _read_admin_last_run(cfg)
+  if not last["has_run"]:
+    logger.info("%s completed.", label)
+    return
+  phases = ",".join(last["executed_phases"]) or "none"
+  channels = (
+    f"+{last['new_channels']}/~{last['changed_channels']}/"
+    f"={last['unchanged_channels']}/-{last['removed_channels']}"
+  )
+  probed = (
+    f"{last['probed_streams']}/{last['validation_due']} "
+    f"(ok={last['probed_ok']}, failed={last['probed_failed']})"
+  )
+  dur = (
+    f"{last['duration_sec']:.1f}s, " if last["duration_sec"] is not None else ""
+  )
+  reasons_part = f", reasons={','.join(reasons)}" if reasons else ""
+  detail = (
+    f"{dur}phases={phases}, channels={channels}, probed={probed}{reasons_part}"
+  )
+  deferred = last["validation_skipped_reason"]
+  if deferred:
+    logger.warning(
+      "%s completed with deferred validation (%s): %s",
+      label,
+      detail,
+      deferred,
+    )
+  else:
+    logger.info("%s completed (%s).", label, detail)
+
+
+def _read_admin_lineup_health(config: AppConfig) -> list[AdminLineupHealthDict]:
+  rows: list[AdminLineupHealthDict] = []
+  for key, lu in config.lineups.items():
+    label = lu.label or key
+    rep_raw = read_json_mapping(config.report_path_for(key))
+    summary = rep_raw.get("summary") if isinstance(rep_raw, Mapping) else None
+    if isinstance(rep_raw, Mapping) and isinstance(summary, Mapping):
+      rows.append(
+        {
+          "key": key,
+          "label": label,
+          "lineup_id": str(rep_raw.get("lineup_id") or lu.lineup_id),
+          "total_channels": max(
+            0, safe_int(summary.get("total_lineup_channels"), 0)
+          ),
+          "active_channels": max(
+            0, safe_int(summary.get("active_channels_emitted"), 0)
+          ),
+          "failed_validation": max(
+            0, safe_int(summary.get("failed_validation"), 0)
+          ),
+          "unmatched": max(0, safe_int(summary.get("unmatched"), 0)),
+          "coverage_percent": round(
+            max(0.0, safe_float(summary.get("coverage_percent"), 0.0)), 1
+          ),
+          "generated_at": str(rep_raw.get("generated_at") or "").strip()
+          or None,
+        }
+      )
+      continue
+
+    bundle = ExportBundleReader(config.xtream_dir_for(key)).read()
+    if bundle.initialized:
+      active_cnt = len(bundle.streams)
+      miss_fail = sum(
+        1 for m in bundle.missing_channels if m.status == "failed_validation"
+      )
+      miss_unm = sum(
+        1
+        for m in bundle.missing_channels
+        if m.status not in {"failed_validation", "excluded"}
+      )
+      total_cnt = active_cnt + miss_fail + miss_unm
+      cov = round((active_cnt / total_cnt) * 100.0, 1) if total_cnt > 0 else 0.0
+      bundle_lineup = (
+        bundle.lineup_id
+        if bundle.lineup_id and bundle.lineup_id != "UNINITIALIZED"
+        else ""
+      )
+      rows.append(
+        {
+          "key": key,
+          "label": label,
+          "lineup_id": str(bundle_lineup or lu.lineup_id or ""),
+          "total_channels": total_cnt,
+          "active_channels": active_cnt,
+          "failed_validation": miss_fail,
+          "unmatched": miss_unm,
+          "coverage_percent": cov,
+          "generated_at": None,
+        }
+      )
+    else:
+      rows.append(
+        {
+          "key": key,
+          "label": label,
+          "lineup_id": lu.lineup_id,
+          "total_channels": 0,
+          "active_channels": 0,
+          "failed_validation": 0,
+          "unmatched": 0,
+          "coverage_percent": 0.0,
+          "generated_at": None,
+        }
+      )
+  return rows
+
+
+def inspect_admin_pipeline_status(
+  config: AppConfig,
+  *,
+  scheduler: PipelineScheduler | None = None,
+  now: float | None = None,
+) -> AdminPipelineSnapshot:
+  """Gather non-destructive lock, schedule, last-run, lineup & probe info."""
+  ref_now = time.time() if now is None else float(now)
+  lock_st = inspect_pipeline_lock(config.pipeline_lock_path())
+  lock_dict: AdminPipelineLockDict = {
+    "locked": lock_st.locked,
+    "pid": lock_st.pid,
+    "started_at": lock_st.started_at,
+    "phases": list(lock_st.phases),
+  }
+  sync_active = bool(
+    lock_st.locked or (scheduler is not None and scheduler.is_sync_in_progress)
+  )
+  sched_win = config.schedule_window(now=ref_now)
+  probing = inspect_probing_health(
+    config, now=ref_now, schedule_window=sched_win
+  )
+  due_reasons = find_due_pipeline_reasons(
+    config,
+    now=ref_now,
+    schedule_window=sched_win,
+    probing_health=probing,
+  )
+  schedule_dict: AdminScheduleDict = {
+    "enabled": bool(config.schedule.enabled),
+    "time": config.schedule.time,
+    "timezone": config.schedule.timezone or None,
+    "next_run_at": (
+      float(sched_win.next_run_ts) if sched_win is not None else None
+    ),
+    "due_reasons": list(due_reasons),
+    "sync_in_progress": sync_active,
+  }
+  return AdminPipelineSnapshot(
+    pipeline_lock=lock_dict,
+    schedule=schedule_dict,
+    last_run=_read_admin_last_run(config),
+    lineups=tuple(_read_admin_lineup_health(config)),
+    probing=probing.to_dict(),
+  )
 
 
 class PipelineScheduler:
@@ -389,19 +772,43 @@ class PipelineScheduler:
     self._poll_cap_sec = max(0.05, float(poll_cap_sec))
     self._stop_event = asyncio.Event()
     self._task: asyncio.Task[None] | None = None
+    self._manual_task: asyncio.Task[ScheduleCycleResult] | None = None
     self._active_proc: asyncio.subprocess.Process | None = None
+    self._cycle_running: bool = False
+    self._manual_starting: bool = False
 
   @property
   def is_running(self) -> bool:
     """Return `True` when the background scheduler loop task is active."""
     return self._task is not None and not self._task.done()
 
+  @property
+  def is_sync_in_progress(self) -> bool:
+    """Return `True` while a scheduled or manual pipeline child is active."""
+    return bool(
+      self._manual_starting
+      or self._cycle_running
+      or (
+        self._active_proc is not None and self._active_proc.returncode is None
+      )
+      or (self._manual_task is not None and not self._manual_task.done())
+    )
+
   async def _run_default_subprocess(
-    self, cmd: Sequence[str], cwd: Path
+    self,
+    cmd: Sequence[str],
+    cwd: Path,
+    *,
+    trigger: str = "scheduled",
+    redact_secret: str = "",
+    redact_secrets: Sequence[str] = (),
   ) -> tuple[int, str]:
+    env = os.environ.copy()
+    env[BELLHOP_RUN_TRIGGER_ENV] = trigger
     proc = await asyncio.create_subprocess_exec(
       *cmd,
       cwd=str(cwd),
+      env=env,
       stdout=asyncio.subprocess.PIPE,
       stderr=asyncio.subprocess.PIPE,
     )
@@ -409,7 +816,17 @@ class PipelineScheduler:
     try:
       _stdout_bytes, stderr_bytes = await proc.communicate()
       rc = 0 if proc.returncode is None else int(proc.returncode)
-      err_tail = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+      raw_err = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+      if raw_err:
+        _forward_child_stderr_logs(
+          raw_err,
+          trigger=trigger,
+          secret=redact_secret,
+          secrets=redact_secrets,
+        )
+      err_tail = redact_url_secrets(
+        raw_err, secret=redact_secret, secrets=redact_secrets
+      )
       if len(err_tail) > 400:
         err_tail = err_tail[-400:]
       return rc, err_tail
@@ -419,6 +836,161 @@ class PipelineScheduler:
     finally:
       if self._active_proc is proc:
         self._active_proc = None
+
+  @staticmethod
+  def _record_subprocess_error_if_missing(
+    cfg: AppConfig,
+    *,
+    trigger: str,
+    started_ts: float,
+    finished_ts: float,
+    duration_sec: float,
+    rc: int,
+    err_tail: str,
+  ) -> None:
+    """Write a fallback `last_run.json` error if the child did not update it.
+
+    `bellhop run` persists `state/last_run.json` once `PipelineRunner.run`
+    enters execution; this parent fallback fills the gap when a subprocess
+    crashes earlier (e.g., CLI/config import error or fatal signal).
+    """
+    if rc in {0, EXIT_PIPELINE_LOCK_BUSY}:
+      return
+    last_path = cfg.last_run_path()
+    prev = read_json_mapping(last_path)
+    prev_fin = (
+      parse_iso_timestamp(prev.get("finished_at"))
+      if isinstance(prev, Mapping)
+      else None
+    )
+    if prev_fin is not None and prev_fin >= started_ts:
+      return
+    secrets = cfg.pipeline_secrets()
+    safe_err = (
+      redact_url_secrets(err_tail, secrets=secrets)[-300:]
+      if err_tail
+      else f"bellhop run exited with code {rc}"
+    )
+    started_iso = datetime.fromtimestamp(
+      started_ts, tz=timezone.utc
+    ).isoformat()
+    finished_iso = datetime.fromtimestamp(
+      finished_ts, tz=timezone.utc
+    ).isoformat()
+    with contextlib.suppress(OSError):
+      write_private_json(
+        last_path,
+        build_last_run_record(
+          status="error",
+          trigger=trigger,
+          started_at=started_iso,
+          finished_at=finished_iso,
+          duration_sec=duration_sec,
+          error=safe_err,
+        ),
+      )
+
+  async def _invoke_runner(
+    self,
+    cmd: Sequence[str],
+    cwd: Path,
+    *,
+    trigger: str,
+    redact_secret: str = "",
+    redact_secrets: Sequence[str] = (),
+  ) -> tuple[int, str]:
+    if self._command_runner is not None:
+      return await self._command_runner(cmd, cwd)
+    return await self._run_default_subprocess(
+      cmd,
+      cwd,
+      trigger=trigger,
+      redact_secret=redact_secret,
+      redact_secrets=redact_secrets,
+    )
+
+  async def _execute_pipeline_subprocess(
+    self,
+    cfg: AppConfig,
+    cmd: Sequence[str],
+    *,
+    trigger: str,
+    label: str,
+    reasons: Sequence[str],
+    summary_reasons: Sequence[str] = (),
+    next_run_local: datetime | None,
+  ) -> ScheduleCycleResult:
+    secrets = cfg.pipeline_secrets()
+    started_ts = self._clock()
+    t0 = time.perf_counter()
+    try:
+      rc, err_tail = await self._invoke_runner(
+        cmd,
+        cfg.project_root,
+        trigger=trigger,
+        redact_secrets=secrets,
+      )
+    except asyncio.CancelledError:
+      raise
+    except Exception as exc:
+      safe_exc = redact_url_secrets(str(exc), secrets=secrets)
+      logger.warning("%s execution error: %s", label, safe_exc)
+      await asyncio.to_thread(
+        self._record_subprocess_error_if_missing,
+        cfg,
+        trigger=trigger,
+        started_ts=started_ts,
+        finished_ts=self._clock(),
+        duration_sec=time.perf_counter() - t0,
+        rc=1,
+        err_tail=safe_exc,
+      )
+      return ScheduleCycleResult(
+        triggered=True,
+        reasons=tuple(reasons),
+        exit_code=1,
+        next_run_local=next_run_local,
+      )
+
+    if rc == 0:
+      await asyncio.to_thread(
+        _log_sync_completion_summary,
+        cfg,
+        label=label,
+        reasons=summary_reasons,
+      )
+    elif rc == EXIT_PIPELINE_LOCK_BUSY:
+      logger.info(
+        "%s skipped because another `bellhop run` holds pipeline.lock.",
+        label,
+      )
+    else:
+      safe_tail = (
+        redact_url_secrets(err_tail, secrets=secrets) if err_tail else ""
+      )
+      logger.warning(
+        "%s exited with code %d%s.",
+        label,
+        rc,
+        f": {safe_tail}" if safe_tail else "",
+      )
+      await asyncio.to_thread(
+        self._record_subprocess_error_if_missing,
+        cfg,
+        trigger=trigger,
+        started_ts=started_ts,
+        finished_ts=self._clock(),
+        duration_sec=time.perf_counter() - t0,
+        rc=rc,
+        err_tail=safe_tail,
+      )
+
+    return ScheduleCycleResult(
+      triggered=True,
+      reasons=tuple(reasons),
+      exit_code=rc,
+      next_run_local=next_run_local,
+    )
 
   @staticmethod
   async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
@@ -480,45 +1052,79 @@ class PipelineScheduler:
         next_run_local=window.next_run_local,
       )
 
+    if self.is_sync_in_progress:
+      logger.info(
+        "Scheduled pipeline check skipped because another sync is active."
+      )
+      return ScheduleCycleResult(
+        triggered=False,
+        reasons=tuple(reasons),
+        exit_code=EXIT_PIPELINE_LOCK_BUSY,
+        next_run_local=window.next_run_local,
+      )
+
     cmd = build_pipeline_subprocess_cmd(cfg)
     logger.info(
       "Triggering scheduled pipeline run (reasons=%s).", ", ".join(reasons)
     )
-    runner = self._command_runner or self._run_default_subprocess
+    self._cycle_running = True
     try:
-      rc, err_tail = await runner(cmd, cfg.project_root)
-    except asyncio.CancelledError:
-      raise
-    except Exception as exc:
-      logger.warning("Scheduled pipeline execution error: %s", exc)
-      return ScheduleCycleResult(
-        triggered=True,
-        reasons=tuple(reasons),
-        exit_code=1,
+      return await self._execute_pipeline_subprocess(
+        cfg,
+        cmd,
+        trigger="scheduled",
+        label="Scheduled pipeline run",
+        reasons=reasons,
+        summary_reasons=reasons,
         next_run_local=window.next_run_local,
       )
+    finally:
+      self._cycle_running = False
 
-    if rc == 0:
-      logger.info(
-        "Scheduled pipeline run completed (reasons=%s).", ", ".join(reasons)
-      )
-    elif rc == EXIT_PIPELINE_LOCK_BUSY:
-      logger.info(
-        "Scheduled pipeline run skipped because another `bellhop run` holds pipeline.lock."
-      )
-    else:
-      logger.warning(
-        "Scheduled pipeline run exited with code %d%s.",
-        rc,
-        f": {err_tail}" if err_tail else "",
-      )
+  async def trigger_manual_run(
+    self,
+    *,
+    force_refresh: Sequence[str] = ("lineup", "catalog", "epg"),
+  ) -> tuple[bool, str]:
+    """Start an immediate background pipeline sync if no run holds lock."""
+    if self.is_sync_in_progress:
+      return False, "A pipeline sync is already in progress."
 
-    return ScheduleCycleResult(
-      triggered=True,
-      reasons=tuple(reasons),
-      exit_code=rc,
-      next_run_local=window.next_run_local,
-    )
+    self._manual_starting = True
+    try:
+      try:
+        cfg = await asyncio.to_thread(self._config_manager.get)
+      except (OSError, ValueError) as exc:
+        logger.warning("Manual sync rejected due to invalid config: %s", exc)
+        return False, f"Unable to load configuration: {exc}"
+      lock_st = await asyncio.to_thread(
+        inspect_pipeline_lock, cfg.pipeline_lock_path()
+      )
+      if lock_st.locked:
+        return False, "Pipeline lock is currently held by another process."
+
+      cmd = build_pipeline_subprocess_cmd(cfg, force_refresh=force_refresh)
+      logger.info("Triggering manual pipeline sync from Admin UI.")
+
+      async def _execute_manual() -> ScheduleCycleResult:
+        try:
+          return await self._execute_pipeline_subprocess(
+            cfg,
+            cmd,
+            trigger="manual",
+            label="Manual pipeline sync",
+            reasons=("manual",),
+            next_run_local=None,
+          )
+        finally:
+          if self._manual_task is asyncio.current_task():
+            self._manual_task = None
+
+      task = asyncio.create_task(_execute_manual(), name="bellhop-manual-sync")
+      self._manual_task = task
+      return True, "Pipeline sync started."
+    finally:
+      self._manual_starting = False
 
   async def _run_loop(self) -> None:
     target_slot_ts: float | None = None
@@ -595,8 +1201,10 @@ class PipelineScheduler:
     proc = self._active_proc
     if proc is not None and proc.returncode is None:
       await self._terminate_proc(proc)
-    if self._task is not None and not self._task.done():
-      self._task.cancel()
-      with contextlib.suppress(asyncio.CancelledError):
-        await self._task
+    for task in (self._task, self._manual_task):
+      if task is not None and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+          await task
     self._task = None
+    self._manual_task = None

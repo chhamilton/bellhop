@@ -1,8 +1,9 @@
-"""Cross-process writer lock (`flock`) & Unix-socket IPC reload helpers.
+"""Cross-process writer lock (`flock`), `last_run.json`, & IPC reload helpers.
 
-Kept in `bellhop.common` with stdlib-only dependencies so CLI `bellhop run`,
-future scheduler subprocesses, and `UnifiedServeServer` coordinate without
-introducing cross-domain imports.
+Kept in `bellhop.common` so CLI `bellhop run`, scheduler child processes, and
+`UnifiedServeServer` coordinate lock inspection (`inspect_pipeline_lock`),
+run-summary persistence (`build_last_run_record`, `empty_admin_last_run`), and
+hot-reload IPC without introducing cross-domain imports.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import json
 import logging
 import os
 import socket
+import stat
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,24 +24,33 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any
 
+from bellhop.common.api_contracts import AdminLastRunDict
 from bellhop.common.file_utils import PRIVATE_FILE_MODE, ensure_private_dir
 from bellhop.common.text_utils import safe_float, safe_int
 
 __all__ = [
+  "BELLHOP_RUN_TRIGGER_ENV",
   "DEFAULT_IPC_TIMEOUT_SEC",
+  "LAST_RUN_FILENAME",
   "MAX_IPC_LINE_BYTES",
   "PIPELINE_LOCK_FILENAME",
   "SERVE_SOCKET_FILENAME",
   "IpcReloadAck",
   "PipelineLock",
   "PipelineLockBusyError",
+  "PipelineLockStatus",
   "ServeIpcServer",
+  "build_last_run_record",
+  "empty_admin_last_run",
+  "inspect_pipeline_lock",
   "notify_serve_reload",
   "send_ipc_request",
 ]
 
 logger = logging.getLogger(__name__)
 
+BELLHOP_RUN_TRIGGER_ENV = "BELLHOP_RUN_TRIGGER"
+LAST_RUN_FILENAME = "last_run.json"
 PIPELINE_LOCK_FILENAME = "pipeline.lock"
 SERVE_SOCKET_FILENAME = "serve.sock"
 MAX_IPC_LINE_BYTES = 64 * 1024
@@ -47,6 +58,73 @@ DEFAULT_IPC_TIMEOUT_SEC = 5.0
 _UNIX_PATH_MAX_SAFE = 100
 
 IpcHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+def empty_admin_last_run() -> AdminLastRunDict:
+  """Return the baseline empty `AdminLastRunDict` status record."""
+  return {
+    "has_run": False,
+    "status": "never",
+    "trigger": "none",
+    "started_at": None,
+    "finished_at": None,
+    "duration_sec": None,
+    "executed_phases": [],
+    "skipped_phases": [],
+    "new_channels": 0,
+    "changed_channels": 0,
+    "unchanged_channels": 0,
+    "removed_channels": 0,
+    "probed_streams": 0,
+    "probed_ok": 0,
+    "probed_failed": 0,
+    "validation_due": 0,
+    "validation_skipped_reason": None,
+    "error": None,
+  }
+
+
+def build_last_run_record(
+  *,
+  status: str,
+  trigger: str,
+  started_at: str,
+  finished_at: str,
+  duration_sec: float,
+  executed_phases: Sequence[str] = (),
+  skipped_phases: Sequence[str] = (),
+  new_channels: int = 0,
+  changed_channels: int = 0,
+  unchanged_channels: int = 0,
+  removed_channels: int = 0,
+  probed_streams: int = 0,
+  probed_ok: int = 0,
+  probed_failed: int = 0,
+  validation_due: int = 0,
+  validation_skipped_reason: str | None = None,
+  error: str | None = None,
+) -> dict[str, Any]:
+  """Build schema v1 `state/last_run.json` payload."""
+  return {
+    "schema_version": 1,
+    "status": status,
+    "trigger": trigger,
+    "started_at": started_at,
+    "finished_at": finished_at,
+    "duration_sec": round(duration_sec, 2),
+    "executed_phases": list(executed_phases),
+    "skipped_phases": list(skipped_phases),
+    "new_channels": new_channels,
+    "changed_channels": changed_channels,
+    "unchanged_channels": unchanged_channels,
+    "removed_channels": removed_channels,
+    "probed_streams": probed_streams,
+    "probed_ok": probed_ok,
+    "probed_failed": probed_failed,
+    "validation_due": validation_due,
+    "validation_skipped_reason": validation_skipped_reason,
+    "error": error,
+  }
 
 
 class PipelineLockBusyError(RuntimeError):
@@ -67,23 +145,50 @@ class PipelineLockBusyError(RuntimeError):
     )
 
 
-def _format_lock_holder(raw: bytes) -> str:
+def _decode_lock_payload(
+  raw: bytes,
+) -> tuple[int | None, str | None, tuple[str, ...], str]:
   text = raw.decode("utf-8", errors="ignore").strip()
   if not text:
-    return ""
+    return None, None, (), ""
   try:
     data = json.loads(text)
   except ValueError:
-    return text[:120]
+    return None, None, (), text[:120]
   if not isinstance(data, Mapping):
-    return ""
+    return None, None, (), ""
+  raw_pid = data.get("pid")
+  pid = (
+    raw_pid
+    if isinstance(raw_pid, int)
+    and not isinstance(raw_pid, bool)
+    and raw_pid > 0
+    else None
+  )
+  raw_started = data.get("started_at")
+  started_at = (
+    raw_started.strip()
+    if isinstance(raw_started, str) and raw_started.strip()
+    else None
+  )
+  raw_phases = data.get("phases")
+  phases = (
+    tuple(str(p).strip() for p in raw_phases if str(p).strip())
+    if isinstance(raw_phases, list)
+    else ()
+  )
+  return pid, started_at, phases, ""
+
+
+def _format_lock_holder(raw: bytes) -> str:
+  pid, started_at, _phases, raw_fallback = _decode_lock_payload(raw)
+  if raw_fallback:
+    return raw_fallback
   parts: list[str] = []
-  pid = data.get("pid")
-  if isinstance(pid, int) and pid > 0:
+  if pid is not None:
     parts.append(f"pid={pid}")
-  started = data.get("started_at")
-  if isinstance(started, str) and started.strip():
-    parts.append(f"started={started.strip()}")
+  if started_at is not None:
+    parts.append(f"started={started_at}")
   return ", ".join(parts)
 
 
@@ -167,6 +272,62 @@ class PipelineLock:
     exc_tb: TracebackType | None,
   ) -> None:
     self.release()
+
+
+@dataclass(slots=True, frozen=True)
+class PipelineLockStatus:
+  """Non-destructive snapshot of `state/pipeline.lock`."""
+
+  locked: bool
+  pid: int | None = None
+  started_at: str | None = None
+  phases: tuple[str, ...] = ()
+
+
+def _parse_lock_status_payload(raw: bytes) -> PipelineLockStatus:
+  pid, started_at, phases, _raw_fallback = _decode_lock_payload(raw)
+  return PipelineLockStatus(
+    locked=True, pid=pid, started_at=started_at, phases=phases
+  )
+
+
+def inspect_pipeline_lock(lock_path: Path) -> PipelineLockStatus:
+  """Probe `lock_path` non-blockingly with `LOCK_SH` to detect active runs."""
+  if lock_path.is_symlink():
+    return PipelineLockStatus(locked=False)
+  flags = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+  )
+  try:
+    fd = os.open(str(lock_path), flags)
+  except OSError:
+    return PipelineLockStatus(locked=False)
+  try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+      return PipelineLockStatus(locked=False)
+    # A fresh open file description has its own `flock` association, so
+    # `LOCK_SH | LOCK_NB` safely detects exclusive locks held either
+    # cross-process or elsewhere in-process without creating or truncating.
+    try:
+      fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as exc:
+      if exc.errno not in {errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK}:
+        return PipelineLockStatus(locked=False)
+      try:
+        raw = os.pread(fd, 2048, 0)
+      except OSError:
+        return PipelineLockStatus(locked=True)
+      return _parse_lock_status_payload(raw)
+    with contextlib.suppress(OSError):
+      fcntl.flock(fd, fcntl.LOCK_UN)
+    return PipelineLockStatus(locked=False)
+  finally:
+    with contextlib.suppress(OSError):
+      os.close(fd)
 
 
 @contextlib.contextmanager

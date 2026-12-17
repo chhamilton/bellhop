@@ -3,9 +3,9 @@
 #
 # Mount points inside the container:
 #   /config       -> config.yaml and credentials.yaml
-#   /data/state   -> lineup & catalog snapshots, side caches, channel_mapping.json, & pipeline.lock
-#   /data/cache   -> SQLite EPG store (epg.sqlite3), logos/, serve.sock, sd_token.json, & session_secret.key
-#   /data/output  -> lineup_report.json and xtream/*.json
+#   /data/state   -> lineup & catalog snapshots, side caches, channel_mapping.json, stream_probes.json, last_run.json, & pipeline.lock
+#   /data/cache   -> SQLite EPG store (epg.sqlite3), logos/, tuner_usage.json, serve.sock, sd_token.json, session_secret.key, & session_revoked.json
+#   /data/output  -> lineup_report.json (or reports/<key>.json) and xtream/*.json
 #   /data/logs    -> optional error.log, access.log, and audit.log (for fail2ban/logrotate)
 
 credentials_file: "/config/credentials.yaml"

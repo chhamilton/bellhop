@@ -28,10 +28,20 @@ from bellhop.common.http_utils import (
 from bellhop.common.logging_utils import (
   ACCESS_LOGGER_NAME,
   AUDIT_LOGGER_NAME,
+  DEFAULT_LOG_TAIL_BYTES,
+  LOG_STREAM_NAMES,
+  MIN_LOG_TAIL_BYTES,
   LoggingConfig,
+  LogSnapshot,
+  MemoryLogRingHandler,
   ReopenableFileHandler,
   canonicalize_log_ip,
   emit_audit_event,
+  get_active_log_ring,
+  inspect_log_stream,
+  inspect_log_streams,
+  read_log_file_tail,
+  read_log_snapshot,
   setup_logging,
 )
 from bellhop.config import AppConfig, load_config
@@ -1182,3 +1192,244 @@ def test_cli_verbosity_resolution_and_none_audit(tmp_path: Path) -> None:
       surface="???",
       ip="127.0.0.1",
     )
+
+
+def test_read_log_file_tail_and_memory_ring_snapshot(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  """Verify bounded tail reading, symlink guards, and memory ring."""
+  missing_path = tmp_path / "missing_error.log"
+  missing_snap = read_log_file_tail(missing_path)
+  assert isinstance(missing_snap, LogSnapshot)
+  assert missing_snap.available is True
+  assert missing_snap.source == "file"
+  assert missing_snap.label == "missing_error.log"
+  assert missing_snap.content == ""
+  assert missing_snap.truncated is False
+  assert "not been created" in missing_snap.message
+
+  empty_path = tmp_path / "empty_error.log"
+  empty_path.write_text("", encoding="utf-8")
+  empty_snap = read_log_file_tail(empty_path)
+  assert empty_snap.available is True
+  assert empty_snap.total_bytes == 0
+  assert empty_snap.line_count == 0
+  assert "empty" in empty_snap.message.lower()
+
+  # Files > MIN_LOG_TAIL_BYTES trim the clipped first line cleanly.
+  lines = [
+    f"2026-12-17T00:00:{i % 60:02d}Z INFO bellhop: row {i:04d} " + ("x" * 60)
+    for i in range(150)
+  ]
+  big_path = tmp_path / "error.log"
+  big_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+  tail_snap = read_log_file_tail(big_path, max_bytes=MIN_LOG_TAIL_BYTES)
+  assert tail_snap.available is True
+  assert tail_snap.source == "file"
+  assert tail_snap.label == "error.log"
+  assert tail_snap.truncated is True
+  assert tail_snap.total_bytes == big_path.stat().st_size
+  assert 0 < tail_snap.returned_bytes <= MIN_LOG_TAIL_BYTES
+  assert tail_snap.content.splitlines()[0].startswith("2026-12-17T")
+  assert "row 0149" in tail_snap.content
+  assert "row 0000" not in tail_snap.content
+  assert tail_snap.modified_at is not None
+
+  # Reject symlinks and non-regular files (FIFOs).
+  sym_path = tmp_path / "sym_error.log"
+  sym_path.symlink_to(big_path)
+  with pytest.raises(OSError, match="symlink"):
+    read_log_file_tail(sym_path)
+
+  fifo_path = tmp_path / "fifo_error.log"
+  os.mkfifo(fifo_path)
+  rfd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+  try:
+    with pytest.raises(OSError, match="non-regular"):
+      read_log_file_tail(fifo_path)
+  finally:
+    os.close(rfd)
+
+  # Disabled destination without file or stderr returns unavailable snapshot.
+  none_snap = read_log_snapshot("error", "none")
+  assert none_snap.available is False
+  assert none_snap.source == "none"
+  assert "disabled" in none_snap.message.lower()
+
+  # stderr/stdout with no active manager/ring explains persistent file option.
+  no_ring_snap = read_log_snapshot("error", "stderr")
+  assert no_ring_snap.available is False
+  assert "logging.error" in no_ring_snap.message
+
+  # Active stderr logging attaches MemoryLogRingHandler automatically.
+  with setup_logging(
+    LoggingConfig(level="info", error="stderr", access="none", audit="none"),
+    log_dir=tmp_path,
+    project_root=tmp_path,
+  ):
+    ring, label = get_active_log_ring("error")
+    assert ring is not None
+    assert label == "stderr"
+    logging.getLogger("bellhop.test_ring").warning("ring buffer test warning")
+    mem_snap = read_log_snapshot(
+      "error", "stderr", max_bytes=DEFAULT_LOG_TAIL_BYTES
+    )
+    assert mem_snap.available is True
+    assert mem_snap.source == "memory"
+    assert mem_snap.label == "stderr (in-memory)"
+    assert "ring buffer test warning" in mem_snap.content
+    assert 'logging.error: "file"' in mem_snap.message
+
+  assert get_active_log_ring("error") == (None, "")
+
+  # Empty ring snapshot & oversized single-line ring/tail edge cases.
+  empty_ring = MemoryLogRingHandler(max_bytes=MIN_LOG_TAIL_BYTES)
+  assert empty_ring.snapshot() == ("", False, 0, None)
+
+  class _BrokenFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+      raise RuntimeError("format boom")
+
+  handled_errors: list[logging.LogRecord] = []
+
+  broken_ring = MemoryLogRingHandler(max_bytes=MIN_LOG_TAIL_BYTES)
+  monkeypatch.setattr(broken_ring, "handleError", handled_errors.append)
+  broken_ring.setFormatter(_BrokenFormatter())
+  rec_bad = logging.LogRecord(
+    "bellhop.test", logging.ERROR, "", 0, "x", (), None
+  )
+  broken_ring.emit(rec_bad)
+  assert len(handled_errors) == 1
+
+  huge_ring = MemoryLogRingHandler(max_bytes=MIN_LOG_TAIL_BYTES * 2)
+  huge_ring.setFormatter(logging.Formatter("%(message)s"))
+  huge_ring.emit(
+    logging.LogRecord(
+      "bellhop.test",
+      logging.ERROR,
+      "",
+      0,
+      "H" * (MIN_LOG_TAIL_BYTES * 2 + 120),
+      (),
+      None,
+    )
+  )
+  h_txt, h_trunc, h_tot, _ = huge_ring.snapshot(max_bytes=MIN_LOG_TAIL_BYTES)
+  assert h_trunc is True
+  assert h_tot > MIN_LOG_TAIL_BYTES * 2
+  assert len(h_txt.encode("utf-8")) <= MIN_LOG_TAIL_BYTES
+  assert "H" * 100 in h_txt
+
+  # Single-long-line log file ending in LF or containing no LF preserves tail.
+  single_lf = tmp_path / "single_long_lf.log"
+  single_lf.write_text(
+    ("Z" * (MIN_LOG_TAIL_BYTES + 200)) + "\n", encoding="utf-8"
+  )
+  lf_snap = read_log_file_tail(single_lf, max_bytes=MIN_LOG_TAIL_BYTES)
+  assert lf_snap.truncated is True
+  assert lf_snap.line_count == 1
+  assert len(lf_snap.content.strip()) == MIN_LOG_TAIL_BYTES - 1
+
+  single_no_nl = tmp_path / "single_no_nl.log"
+  single_no_nl.write_text("Q" * (MIN_LOG_TAIL_BYTES + 200), encoding="utf-8")
+  no_nl_snap = read_log_file_tail(single_no_nl, max_bytes=MIN_LOG_TAIL_BYTES)
+  assert no_nl_snap.truncated is True
+  assert no_nl_snap.line_count == 1
+  assert len(no_nl_snap.content) == MIN_LOG_TAIL_BYTES
+
+  # Ring buffer evicts oldest records when exceeding capacity.
+  small_ring = MemoryLogRingHandler(max_bytes=MIN_LOG_TAIL_BYTES)
+  small_ring.setFormatter(logging.Formatter("%(message)s"))
+  for idx in range(90):
+    small_ring.emit(
+      logging.LogRecord(
+        "bellhop.test",
+        logging.ERROR,
+        "",
+        0,
+        f"evt-{idx:03d} " + ("a" * 80),
+        (),
+        None,
+      )
+    )
+  text, truncated, total_b, last_ts = small_ring.snapshot(
+    max_bytes=MIN_LOG_TAIL_BYTES
+  )
+  assert truncated is True
+  assert total_b > MIN_LOG_TAIL_BYTES
+  assert len(text.encode("utf-8")) <= MIN_LOG_TAIL_BYTES
+  assert "evt-089" in text
+  assert "evt-000" not in text
+  assert last_ts is not None
+
+
+def test_multi_stream_log_ring_and_snapshot_inspection(tmp_path: Path) -> None:
+  """Verify ring capture, stream availability inspection, and snapshots."""
+  assert LOG_STREAM_NAMES == ("error", "audit", "access")
+  cfg = LoggingConfig(
+    level="info",
+    error="stderr",
+    audit="stdout",
+    access="none",
+    audit_verbosity="failures",
+  )
+  with setup_logging(
+    cfg, log_dir=tmp_path / "logs", project_root=tmp_path
+  ) as mgr:
+    assert mgr is not None
+    err_ring, err_label = get_active_log_ring("error")
+    aud_ring, aud_label = get_active_log_ring("audit")
+    acc_ring, _acc_label = get_active_log_ring("access")
+    assert err_ring is not None and err_label == "stderr"
+    assert aud_ring is not None and aud_label == "stdout"
+    assert acc_ring is None
+
+    logging.getLogger("bellhop.test").warning("stderr_warn_marker")
+    emit_audit_event(
+      outcome="ok",
+      event="admin_sync_triggered",
+      surface="web_admin",
+      ip="127.0.0.1",
+      account_id="ops",
+    )
+    logging.getLogger(ACCESS_LOGGER_NAME).info("should_not_emit_when_none")
+
+    avail_aud = inspect_log_stream("audit", "stdout")
+    assert avail_aud.available is True
+    assert avail_aud.source == "memory"
+
+    snap_err = read_log_snapshot("error", "stderr")
+    assert snap_err.available is True
+    assert "stderr_warn_marker" in snap_err.content
+
+    snap_aud = read_log_snapshot("audit", "stdout")
+    assert snap_aud.available is True
+    assert "event=admin_sync_triggered" in snap_aud.content
+
+    snap_acc = read_log_snapshot("access", "none")
+    assert snap_acc.available is False
+    assert snap_acc.source == "none"
+
+    stream_rows = inspect_log_streams(
+      {"error": "stderr", "audit": "stdout", "access": "none"}
+    )
+    assert [r["stream"] for r in stream_rows] == ["error", "audit", "access"]
+    assert stream_rows[0]["available"] is True
+    assert stream_rows[2]["available"] is False
+
+  # Outside active setup, stderr/stdout without a process ring is unavailable.
+  unattached = inspect_log_stream("audit", "stdout")
+  assert unattached.available is False
+  assert unattached.source == "none"
+
+  # Persistent log file inspection & read_log_snapshot work per-stream.
+  audit_file = tmp_path / "logs" / "audit.log"
+  audit_file.parent.mkdir(parents=True, exist_ok=True)
+  audit_file.write_text("line1\nline2\n", encoding="utf-8")
+  avail_file = inspect_log_stream("audit", audit_file)
+  assert avail_file.available is True
+  assert avail_file.source == "file"
+  assert avail_file.label == "audit.log"
+  snap_file = read_log_snapshot("audit", audit_file)
+  assert snap_file.line_count == 2
+  assert "line1" in snap_file.content

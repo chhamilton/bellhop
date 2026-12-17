@@ -171,6 +171,7 @@ interface UpstreamSubscription {
 interface AccountInfoResponse {
   account_id: string;
   email: string;
+  is_admin: boolean;
   xtream_username: string;
   xtream_password: string;
   xtream_lineup: string | null;
@@ -182,6 +183,125 @@ interface AccountInfoResponse {
   available_lineups: LineupOption[];
   player_urls: PlayerUrls;
   upstream_subscription: UpstreamSubscription | null;
+}
+
+interface AdminLogStreamInfo {
+  stream: string;
+  available: boolean;
+  source: string;
+  label: string;
+  message: string;
+}
+
+interface AdminLogResponse {
+  stream: string;
+  streams: AdminLogStreamInfo[];
+  available: boolean;
+  source: string;
+  label: string;
+  content: string;
+  truncated: boolean;
+  total_bytes: number;
+  returned_bytes: number;
+  line_count: number;
+  modified_at: number | null;
+  message: string;
+}
+
+interface AdminPipelineLock {
+  locked: boolean;
+  pid: number | null;
+  started_at: string | null;
+  phases: string[];
+}
+
+interface AdminSchedule {
+  enabled: boolean;
+  time: string;
+  timezone: string | null;
+  next_run_at: number | null;
+  due_reasons: string[];
+  sync_in_progress: boolean;
+}
+
+interface AdminLastRun {
+  has_run: boolean;
+  status: string;
+  trigger: string;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_sec: number | null;
+  executed_phases: string[];
+  skipped_phases: string[];
+  new_channels: number;
+  changed_channels: number;
+  unchanged_channels: number;
+  removed_channels: number;
+  probed_streams: number;
+  probed_ok: number;
+  probed_failed: number;
+  validation_due: number;
+  validation_skipped_reason: string | null;
+  error: string | null;
+}
+
+interface AdminLineupHealth {
+  key: string;
+  label: string;
+  lineup_id: string;
+  total_channels: number;
+  active_channels: number;
+  failed_validation: number;
+  unmatched: number;
+  coverage_percent: number;
+  generated_at: string | null;
+}
+
+interface AdminProbingHealth {
+  validation_enabled: boolean;
+  total_candidate_streams: number;
+  validated_ok: number;
+  validated_failed: number;
+  unprobed: number;
+  due_now: number;
+}
+
+interface AdminTunerAccount {
+  account_id: string;
+  email: string;
+  is_pipeline: boolean;
+  status: string;
+  active_connections: number;
+  max_connections: number;
+  free_slots: number;
+  bellhop_web_active: number;
+  validator_active: number;
+  xtream_redirect_pending: number;
+  external_active: number;
+  releasing: boolean;
+  web_channel: string | null;
+  web_mode: string | null;
+  upstream_fetched_at: number | null;
+  upstream_error: boolean;
+}
+
+interface AdminStatusResponse {
+  server_timestamp: number;
+  version: string;
+  pipeline_lock: AdminPipelineLock;
+  schedule: AdminSchedule;
+  last_run: AdminLastRun;
+  lineups: AdminLineupHealth[];
+  probing: AdminProbingHealth;
+  tuners: AdminTunerAccount[];
+  logs: AdminLogStreamInfo[];
+  sync_supported: boolean;
+}
+
+interface AdminSyncTriggerResponse {
+  ok: boolean;
+  started: boolean;
+  message: string;
 }
 
 interface PasswordChangeResponse {

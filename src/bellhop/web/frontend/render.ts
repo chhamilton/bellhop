@@ -68,17 +68,194 @@ export const trapFocusInContainer = (
   }
 };
 
+const isFocusableControl = (el: HTMLElement | null): el is HTMLElement =>
+  Boolean(
+    el &&
+      el.isConnected &&
+      !el.hidden &&
+      !el.closest("[hidden]") &&
+      !(el as { disabled?: boolean }).disabled &&
+      el.getAttribute("aria-disabled") !== "true",
+  );
+
 export const restoreFocus = (
   saved: HTMLElement | null,
   fallback?: HTMLElement | null,
 ): void => {
-  const candidate =
-    saved && saved.isConnected && !saved.closest("[hidden]")
-      ? saved
-      : fallback && fallback.isConnected && !fallback.closest("[hidden]")
-        ? fallback
-        : null;
+  const candidate = isFocusableControl(saved)
+    ? saved
+    : isFocusableControl(fallback ?? null)
+      ? fallback!
+      : null;
   candidate?.focus();
+};
+
+/**
+ * Replace `container.innerHTML` while keeping keyboard focus inside `container`
+ * by matching the previously focused element's `id` or `data-open-log-stream`.
+ */
+export const replaceHtmlPreservingFocus = (
+  container: HTMLElement,
+  html: string,
+): void => {
+  const active =
+    typeof document !== "undefined"
+      ? (document.activeElement as HTMLElement | null)
+      : null;
+  const inContainer = Boolean(active && container.contains(active));
+  const focusedId = inContainer && active?.id ? active.id : "";
+  const focusedLogStream =
+    inContainer && active ? active.dataset?.["openLogStream"] || "" : "";
+
+  container.innerHTML = html;
+
+  if (!inContainer || typeof document === "undefined") return;
+  let nextFocus: HTMLElement | null = focusedId
+    ? document.getElementById(focusedId)
+    : null;
+  if (!nextFocus && focusedLogStream) {
+    nextFocus = container.querySelector<HTMLElement>(
+      `[data-open-log-stream="${focusedLogStream}"]`,
+    );
+  }
+  if (nextFocus && container.contains(nextFocus) && isFocusableControl(nextFocus)) {
+    nextFocus.focus();
+  }
+};
+
+export interface ClipboardCopyHelper {
+  copyText(text: string, fallbackInput?: HTMLInputElement | null): Promise<void>;
+  flashButtonLabel(
+    btn: HTMLButtonElement | null | undefined,
+    tempLabel?: string,
+    durationMs?: number,
+  ): void;
+  clearTimers(): void;
+}
+
+const copyViaTextareaExecCommand = (text: string): boolean => {
+  if (typeof document === "undefined" || !document.body) return false;
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  if (ta.style) {
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+  }
+  const prevActive = document.activeElement as HTMLElement | null;
+  document.body.appendChild(ta);
+  try {
+    if (typeof ta.focus === "function") ta.focus();
+    if (typeof ta.select === "function") ta.select();
+    const docCompat = document as Document & {
+      execCommand?: (commandId: string) => boolean;
+    };
+    return typeof docCompat.execCommand === "function"
+      ? Boolean(docCompat.execCommand("copy"))
+      : false;
+  } finally {
+    const parent = ta.parentNode as { removeChild?: (node: Node) => void } | null;
+    if (typeof (ta as { remove?: () => void }).remove === "function") {
+      ta.remove();
+    } else if (parent && typeof parent.removeChild === "function") {
+      parent.removeChild(ta);
+    }
+    if (prevActive && prevActive.isConnected && typeof prevActive.focus === "function") {
+      prevActive.focus();
+    }
+  }
+};
+
+/**
+ * Clipboard copy + double-click-safe temporary button-label helper.
+ * Uses `navigator.clipboard.writeText` when available and falls back to an
+ * offscreen `<textarea>` + `execCommand("copy")` on plain HTTP origins.
+ */
+export const createClipboardCopyHelper = (): ClipboardCopyHelper => {
+  const activeTimers = new Map<
+    HTMLButtonElement,
+    { defaultLabel: string; timerId: number }
+  >();
+
+  const setTimerFn = (cb: () => void, ms: number): number =>
+    typeof window !== "undefined" && typeof window.setTimeout === "function"
+      ? window.setTimeout(cb, ms)
+      : (globalThis.setTimeout(cb, ms) as unknown as number);
+  const clearTimerFn = (id: number): void => {
+    if (typeof window !== "undefined" && typeof window.clearTimeout === "function") {
+      window.clearTimeout(id);
+    } else {
+      globalThis.clearTimeout(id);
+    }
+  };
+
+  return {
+    async copyText(
+      text: string,
+      fallbackInput?: HTMLInputElement | null,
+    ): Promise<void> {
+      if (
+        typeof navigator !== "undefined" &&
+        navigator.clipboard &&
+        typeof navigator.clipboard.writeText === "function"
+      ) {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      if (fallbackInput) {
+        const prevType = fallbackInput.type;
+        if (prevType === "password") fallbackInput.type = "text";
+        fallbackInput.select();
+        if (typeof document !== "undefined") {
+          const docCompat = document as Document & {
+            execCommand?: (commandId: string) => boolean;
+          };
+          if (typeof docCompat.execCommand === "function") {
+            docCompat.execCommand("copy");
+          }
+        }
+        if (prevType === "password") fallbackInput.type = prevType;
+        return;
+      }
+      if (!copyViaTextareaExecCommand(text)) {
+        throw new Error(
+          "Clipboard access unavailable; copy manually over HTTPS or grant permission.",
+        );
+      }
+    },
+    flashButtonLabel(
+      btn: HTMLButtonElement | null | undefined,
+      tempLabel = "Copied",
+      durationMs = 1500,
+    ): void {
+      if (!btn) return;
+      const existing = activeTimers.get(btn);
+      const defaultLabel = existing
+        ? existing.defaultLabel
+        : btn.textContent || "Copy";
+      if (existing) {
+        clearTimerFn(existing.timerId);
+        activeTimers.delete(btn);
+      }
+      btn.textContent = tempLabel;
+      const timerId = setTimerFn(() => {
+        activeTimers.delete(btn);
+        btn.textContent = defaultLabel;
+      }, durationMs);
+      // Guard synchronous test stubs (where `setTimeout` invokes cb before returning).
+      if (btn.textContent === tempLabel) {
+        activeTimers.set(btn, { defaultLabel, timerId });
+      }
+    },
+    clearTimers(): void {
+      for (const entry of activeTimers.values()) {
+        clearTimerFn(entry.timerId);
+      }
+      activeTimers.clear();
+    },
+  };
 };
 
 export const readTimelineStickyColWidthPx = (): number => {

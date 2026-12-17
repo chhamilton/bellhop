@@ -1308,12 +1308,18 @@ _QUERY_SECRET_RE = re.compile(
 _AUTH_USERINFO_RE = re.compile(r"(://[^:/@\s'\"\\]+:)([^@\s'\"\\]+)(@)")
 
 
-def redact_url_secrets(text: str, *, secret: str = "") -> str:
+def redact_url_secrets(
+  text: str,
+  *,
+  secret: str = "",
+  secrets: Sequence[str] = (),
+) -> str:
   """Mask embedded stream/query/userinfo credentials in logged error strings.
 
   Args:
     text: Raw error or URL text that may embed upstream credentials.
     secret: Explicit literal password/secret to scrub if present anywhere.
+    secrets: Additional literal secrets to scrub if present anywhere.
 
   Returns:
     Sanitized string with passwords and tokens replaced by `***`.
@@ -1322,9 +1328,14 @@ def redact_url_secrets(text: str, *, secret: str = "") -> str:
   masked = _SHORTHAND_STREAM_SECRET_RE.sub(r"\1\2***\4", masked)
   masked = _AUTH_USERINFO_RE.sub(r"\1***\3", masked)
   masked = _QUERY_SECRET_RE.sub(r"\1\2***", masked)
-  if secret:
-    masked = masked.replace(secret, "***")
-    encoded_secret = quote(secret, safe="")
-    if encoded_secret and encoded_secret != secret:
+  unique_secrets = sorted(
+    {s for s in (secret, *secrets) if s},
+    key=len,
+    reverse=True,
+  )
+  for item in unique_secrets:
+    masked = masked.replace(item, "***")
+    encoded_secret = quote(item, safe="")
+    if encoded_secret and encoded_secret != item:
       masked = masked.replace(encoded_secret, "***")
   return masked

@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
+import unittest.mock
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
+from typing import Any
 
+import aiohttp
 import pytest
 from aiohttp import web
 from yarl import URL
@@ -14,10 +19,22 @@ from yarl import URL
 from bellhop.common.accounts import (
   UserAccount,
   hash_web_password,
+  is_pipeline_account,
   validate_logo_theme,
   validate_prefix_channel_numbers,
 )
-from bellhop.common.http_utils import DEFAULT_CLIENT_MAX_SIZE, start_site
+from bellhop.common.http_utils import (
+  DEFAULT_CLIENT_MAX_SIZE,
+  open_upstream_url,
+  start_site,
+)
+from bellhop.common.logging_utils import (
+  AUDIT_LOGGER_NAME,
+  MIN_LOG_TAIL_BYTES,
+  LoggingConfig,
+  setup_logging,
+)
+from bellhop.common.tuner_usage import TunerUsageTracker
 from bellhop.epg.db import EpgDatabase
 from bellhop.epg.refresh import (
   EpgRefreshConfig,
@@ -822,6 +839,7 @@ async def test_public_logo_and_favicon_served_before_auth(
         "guide_logic.js",
         "render.js",
         "player.js",
+        "admin.js",
         "settings.js",
       ):
         async with client.get(f"/static/{mod_name}") as mod_resp:
@@ -852,6 +870,7 @@ def test_wcag_aa_contrast_landmarks_and_keyboard_a11y_contracts() -> None:
       "guide_logic.js",
       "render.js",
       "player.js",
+      "admin.js",
       "settings.js",
     )
   )
@@ -903,6 +922,7 @@ def test_wcag_aa_contrast_landmarks_and_keyboard_a11y_contracts() -> None:
   assert "--tl-col-width" in compiled_js
   assert ".tl-ch-cell:focus-visible" in styles_css
   assert ".settings-tab:focus-visible" in styles_css
+  assert ".log-stream-pill:focus-visible" in styles_css
 
   # 3. WCAG 2.1 AA contrast >= 4.5:1 for muted/empty category text in both
   #    themes
@@ -938,6 +958,7 @@ def test_wcag_aa_contrast_landmarks_and_keyboard_a11y_contracts() -> None:
     "--cat-count-empty-text",
     "--cat-item-empty-text",
     "--cat-active-empty-text",
+    "--text-secondary",
   ):
     ratio = _contrast(_var(dark_block, tok), dark_bg)
     assert ratio >= 4.5, f"Dark {tok} contrast {ratio:.2f} < 4.5"
@@ -947,6 +968,7 @@ def test_wcag_aa_contrast_landmarks_and_keyboard_a11y_contracts() -> None:
     "--cat-count-empty-text",
     "--cat-item-empty-text",
     "--cat-active-empty-text",
+    "--text-secondary",
   ):
     ratio = _contrast(_var(light_block, tok), light_bg)
     assert ratio >= 4.5, f"Light {tok} contrast {ratio:.2f} < 4.5"
@@ -2158,3 +2180,827 @@ async def test_web_app_account_channel_prefix_and_distinct_filter(
   finally:
     await runner.cleanup()
     await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_admin_error_log_endpoint_permissions_and_tail_reading(
+  tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+  """Verify admin gating, audit logging, and bounded log tail responses."""
+  xt_dir = tmp_path / "xtream"
+  _write_sample_xtream_dir(xt_dir)
+  log_file = tmp_path / "logs" / "error.log"
+
+  pw_hash = hash_web_password("secret")
+  acct_viewer = make_test_account(
+    account_id="viewer",
+    email="viewer@example.com",
+    web_password_hash=pw_hash,
+    xtream_username="viewer_xt",
+    xtream_password="viewer_xt_pw",
+    upstream_username="up_viewer",
+    upstream_password="up_viewer_pw",
+    pipeline=False,
+  )
+  acct_admin = make_test_account(
+    account_id="ops_admin",
+    email="ops@example.com",
+    web_password_hash=pw_hash,
+    xtream_username="ops_xt",
+    xtream_password="ops_xt_pw",
+    upstream_username="up_ops",
+    upstream_password="up_ops_pw",
+    pipeline=True,
+  )
+  accts = (acct_viewer, acct_admin)
+  assert is_pipeline_account(acct_admin, accts) is True
+  assert is_pipeline_account(acct_viewer, accts) is False
+  assert is_pipeline_account(acct_viewer, (acct_viewer,)) is True
+
+  auth = WebAuthManager(
+    WebAuthConfig(
+      accounts=accts,
+      secret_file=tmp_path / "session_secret.key",
+    )
+  )
+  store = LineupGuideStore(xt_dir)
+  app = WebGuideApp(
+    store,
+    auth=auth,
+    log_sources_provider=lambda: {
+      "error": log_file,
+      "audit": "none",
+      "access": "none",
+    },
+  )
+  await app.startup()
+  runner, port = await start_site(app.build_app(), host="127.0.0.1", port=0)
+  base_url = f"http://127.0.0.1:{port}"
+  try:
+    # 1. Unauthenticated request is rejected with 401.
+    async with (
+      new_test_session() as anon_client,
+      anon_client.get(f"{base_url}/api/admin/logs/error") as r_anon,
+    ):
+      assert r_anon.status == 401
+
+    # 2. Non-pipeline viewer sees is_admin=False and gets 403 + audit event.
+    async with new_test_session() as viewer_client:
+      async with viewer_client.post(
+        f"{base_url}/api/auth/login",
+        json={"email": "viewer@example.com", "password": "secret"},
+      ) as r_login:
+        assert r_login.status == 200
+
+      async with viewer_client.get(
+        f"{base_url}/api/account?include_subscription=0"
+      ) as r_acct:
+        assert r_acct.status == 200
+        assert (await r_acct.json())["is_admin"] is False
+
+      with caplog.at_level("WARNING", logger=AUDIT_LOGGER_NAME):
+        async with viewer_client.get(
+          f"{base_url}/api/admin/logs/error"
+        ) as r_forb:
+          assert r_forb.status == 403
+          assert "Administrator" in (await r_forb.json())["error"]
+      assert any(
+        "event=admin_forbidden" in rec.message
+        and "account=viewer" in rec.message
+        for rec in caplog.records
+      )
+
+    # 3. Pipeline owner sees is_admin=True and reads bounded log tails.
+    async with new_test_session() as admin_client:
+      async with admin_client.post(
+        f"{base_url}/api/auth/login",
+        json={"email": "ops@example.com", "password": "secret"},
+      ) as r_login2:
+        assert r_login2.status == 200
+
+      async with admin_client.get(
+        f"{base_url}/api/account?include_subscription=0"
+      ) as r_acct2:
+        assert r_acct2.status == 200
+        assert (await r_acct2.json())["is_admin"] is True
+
+      # Missing log file yet -> available empty response with helpful message.
+      async with admin_client.get(f"{base_url}/api/admin/logs/error") as r_miss:
+        assert r_miss.status == 200
+        assert r_miss.headers.get("Cache-Control") == "no-store"
+        d_miss = await r_miss.json()
+        assert d_miss["stream"] == "error"
+        assert [s["stream"] for s in d_miss["streams"]] == [
+          "error",
+          "audit",
+          "access",
+        ]
+        assert d_miss["available"] is True
+        assert d_miss["source"] == "file"
+        assert d_miss["label"] == "error.log"
+        assert d_miss["content"] == ""
+        assert "not been created" in d_miss["message"]
+
+      # Invalid max_bytes returns 400.
+      for bad in ("abc", "0", "-100"):
+        async with admin_client.get(
+          f"{base_url}/api/admin/logs/error?max_bytes={bad}"
+        ) as r_bad:
+          assert r_bad.status == 400
+
+      # Populate log > MIN_LOG_TAIL_BYTES and verify tail truncation.
+      log_file.parent.mkdir(parents=True, exist_ok=True)
+      sample_lines = [
+        f"2026-12-17T01:02:{i % 60:02d}Z ERROR bellhop.test: line-{i:04d} "
+        + ("z" * 64)
+        for i in range(140)
+      ]
+      log_file.write_text("\n".join(sample_lines) + "\n", encoding="utf-8")
+      async with admin_client.get(
+        f"{base_url}/api/admin/logs/error?max_bytes={MIN_LOG_TAIL_BYTES}"
+      ) as r_tail:
+        assert r_tail.status == 200
+        d_tail = await r_tail.json()
+        assert d_tail["available"] is True
+        assert d_tail["source"] == "file"
+        assert d_tail["truncated"] is True
+        assert 0 < d_tail["returned_bytes"] <= MIN_LOG_TAIL_BYTES
+        assert d_tail["line_count"] >= 1
+        assert "line-0139" in d_tail["content"]
+        assert "line-0000" not in d_tail["content"]
+
+      # Symlink error log fails safely with 500 without leaking host paths.
+      real_target = tmp_path / "secret_target.log"
+      real_target.write_text("hidden", encoding="utf-8")
+      log_file.unlink()
+      log_file.symlink_to(real_target)
+      async with admin_client.get(f"{base_url}/api/admin/logs/error") as r_sym:
+        assert r_sym.status == 500
+        sym_err = await r_sym.json()
+        assert str(real_target) not in sym_err["error"]
+
+    # 4. stderr source uses active MemoryLogRingHandler when configured.
+    app_mem = WebGuideApp(
+      store,
+      auth=auth,
+      log_sources_provider=lambda: {
+        "error": "stderr",
+        "audit": "none",
+        "access": "none",
+      },
+    )
+    await app_mem.startup()
+    runner_mem, port_mem = await start_site(
+      app_mem.build_app(), host="127.0.0.1", port=0
+    )
+    base_mem = f"http://127.0.0.1:{port_mem}"
+    try:
+      with setup_logging(
+        LoggingConfig(
+          level="info", error="stderr", access="none", audit="none"
+        ),
+        log_dir=tmp_path / "mem_logs",
+        project_root=tmp_path,
+      ):
+        logging.getLogger("bellhop.web_test").error("live stderr ring sample")
+        async with new_test_session() as mem_client:
+          await mem_client.post(
+            f"{base_mem}/api/auth/login",
+            json={"email": "ops@example.com", "password": "secret"},
+          )
+          async with mem_client.get(
+            f"{base_mem}/api/admin/logs/error"
+          ) as r_mem:
+            assert r_mem.status == 200
+            d_mem = await r_mem.json()
+            assert d_mem["available"] is True
+            assert d_mem["source"] == "memory"
+            assert d_mem["label"] == "stderr (in-memory)"
+            assert "live stderr ring sample" in d_mem["content"]
+    finally:
+      await runner_mem.cleanup()
+      await app_mem.shutdown()
+  finally:
+    await runner.cleanup()
+    await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_admin_logs_multi_stream_status_and_sync_endpoints(
+  tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+  """Cover multi-stream admin logs, status cooldown, sync triggers, and CSRF."""
+  from bellhop.common.api_contracts import AdminStatusResponseDict
+  from bellhop.common.logging_utils import LogStreamName, StreamDestination
+  from bellhop.web.server import MANUAL_REFRESH_COOLDOWN_SEC
+
+  xt_dir = tmp_path / "xtream"
+  _write_sample_xtream_dir(xt_dir)
+  err_file = tmp_path / "logs" / "error.log"
+  aud_file = tmp_path / "logs" / "audit.log"
+  err_file.parent.mkdir(parents=True, exist_ok=True)
+  err_file.write_text("2026-12-17T00:00:00Z ERROR bellhop: err1\n")
+  aud_file.write_text(
+    "2026-12-17T00:00:01Z BELLHOP_AUDIT outcome=ok event=login\n"
+  )
+
+  pw_hash = hash_web_password("secret")
+  acct_viewer = make_test_account(
+    account_id="viewer",
+    email="viewer@example.com",
+    web_password_hash=pw_hash,
+    xtream_username="viewer_xt",
+    xtream_password="viewer_xt_pw",
+    upstream_username="up_viewer",
+    upstream_password="up_viewer_pw",
+    pipeline=False,
+  )
+  acct_admin = make_test_account(
+    account_id="ops_admin",
+    email="ops@example.com",
+    web_password_hash=pw_hash,
+    xtream_username="ops_xt",
+    xtream_password="ops_xt_pw",
+    upstream_username="up_ops",
+    upstream_password="up_ops_pw",
+    pipeline=True,
+  )
+  auth = WebAuthManager(
+    WebAuthConfig(
+      accounts=(acct_viewer, acct_admin),
+      secret_file=tmp_path / "cache" / "session.key",
+    )
+  )
+  store = LineupGuideStore(xt_dir)
+
+  now_val = [1_700_000_000.0]
+  refresh_calls: list[bool] = []
+  sync_next: tuple[bool, str] = (True, "Pipeline sync started.")
+
+  def _log_sources() -> dict[LogStreamName, StreamDestination]:
+    return {"error": err_file, "audit": aud_file, "access": "none"}
+
+  async def _admin_status(force_refresh: bool) -> AdminStatusResponseDict:
+    refresh_calls.append(force_refresh)
+    return {
+      "server_timestamp": int(now_val[0]),
+      "version": "0.3.1",
+      "pipeline_lock": {
+        "locked": False,
+        "pid": None,
+        "started_at": None,
+        "phases": [],
+      },
+      "schedule": {
+        "enabled": True,
+        "time": "04:00",
+        "timezone": "UTC",
+        "next_run_at": now_val[0] + 3600.0,
+        "due_reasons": ["catalog"],
+        "sync_in_progress": False,
+      },
+      "last_run": {
+        "has_run": True,
+        "status": "ok",
+        "trigger": "scheduled",
+        "started_at": "2026-12-17T04:00:00Z",
+        "finished_at": "2026-12-17T04:02:00Z",
+        "duration_sec": 120.0,
+        "executed_phases": ["lineup", "export"],
+        "skipped_phases": ["validate"],
+        "new_channels": 3,
+        "changed_channels": 1,
+        "unchanged_channels": 40,
+        "removed_channels": 0,
+        "probed_streams": 4,
+        "probed_ok": 4,
+        "probed_failed": 0,
+        "validation_due": 0,
+        "validation_skipped_reason": None,
+        "error": None,
+      },
+      "lineups": [],
+      "probing": {
+        "validation_enabled": True,
+        "total_candidate_streams": 50,
+        "validated_ok": 48,
+        "validated_failed": 1,
+        "unprobed": 1,
+        "due_now": 1,
+      },
+      "tuners": [],
+      "logs": [
+        {
+          "stream": "error",
+          "available": True,
+          "source": "file",
+          "label": "error.log",
+          "message": "",
+        },
+        {
+          "stream": "audit",
+          "available": True,
+          "source": "file",
+          "label": "audit.log",
+          "message": "",
+        },
+        {
+          "stream": "access",
+          "available": False,
+          "source": "none",
+          "label": "disabled",
+          "message": "Access logging disabled.",
+        },
+      ],
+      "sync_supported": True,
+    }
+
+  async def _admin_sync() -> tuple[bool, str]:
+    return sync_next
+
+  app = WebGuideApp(
+    store,
+    auth=auth,
+    log_sources_provider=_log_sources,
+    admin_status_provider=_admin_status,
+    admin_sync_trigger=_admin_sync,
+    clock=lambda: now_val[0],
+  )
+  await app.startup()
+  runner, port = await start_site(app.build_app(), host="127.0.0.1", port=0)
+  base_url = f"http://127.0.0.1:{port}"
+  try:
+    async with new_test_session() as anon_client:
+      async with anon_client.get(f"{base_url}/api/admin/status") as r_a1:
+        assert r_a1.status == 401
+      async with anon_client.post(
+        f"{base_url}/api/admin/sync", json={}
+      ) as r_a2:
+        assert r_a2.status == 401
+
+    async with new_test_session() as viewer_client:
+      await viewer_client.post(
+        f"{base_url}/api/auth/login",
+        json={"email": "viewer@example.com", "password": "secret"},
+      )
+      with caplog.at_level("WARNING", logger=AUDIT_LOGGER_NAME):
+        async with viewer_client.get(f"{base_url}/api/admin/status") as r_v1:
+          assert r_v1.status == 403
+        async with viewer_client.post(
+          f"{base_url}/api/admin/sync", json={}
+        ) as r_v2:
+          assert r_v2.status == 403
+      assert any(
+        "event=admin_forbidden" in rec.message for rec in caplog.records
+      )
+
+    async with new_test_session() as admin_client:
+      await admin_client.post(
+        f"{base_url}/api/auth/login",
+        json={"email": "ops@example.com", "password": "secret"},
+      )
+
+      # Multi-stream log routes: audit (file), access (none), invalid (400).
+      async with admin_client.get(f"{base_url}/api/admin/logs/audit") as r_aud:
+        assert r_aud.status == 200
+        d_aud = await r_aud.json()
+        assert d_aud["stream"] == "audit"
+        assert d_aud["available"] is True
+        assert "event=login" in d_aud["content"]
+        by_stream = {s["stream"]: s for s in d_aud["streams"]}
+        assert by_stream["error"]["available"] is True
+        assert by_stream["audit"]["available"] is True
+        assert by_stream["access"]["available"] is False
+
+      async with admin_client.get(f"{base_url}/api/admin/logs/access") as r_acc:
+        assert r_acc.status == 200
+        d_acc = await r_acc.json()
+        assert d_acc["stream"] == "access"
+        assert d_acc["available"] is False
+        assert d_acc["source"] == "none"
+
+      async with admin_client.get(f"{base_url}/api/admin/logs/bogus") as r_bog:
+        assert r_bog.status == 400
+
+      # Admin status + ?refresh=1 cooldown enforcement.
+      async with admin_client.get(f"{base_url}/api/admin/status") as r_st1:
+        assert r_st1.status == 200
+        assert (await r_st1.json())["sync_supported"] is True
+      async with admin_client.get(
+        f"{base_url}/api/admin/status?refresh=1"
+      ) as r_st2:
+        assert r_st2.status == 200
+      async with admin_client.get(
+        f"{base_url}/api/admin/status?refresh=1"
+      ) as r_st3:
+        assert r_st3.status == 200
+      now_val[0] += MANUAL_REFRESH_COOLDOWN_SEC + 0.5
+      async with admin_client.get(
+        f"{base_url}/api/admin/status?refresh=1"
+      ) as r_st4:
+        assert r_st4.status == 200
+      assert refresh_calls == [False, True, False, True]
+
+      # Sync endpoint: CSRF guard (415 on simple or missing Content-Type),
+      # accepted (202 + audit), busy (409).
+      async with admin_client.post(
+        f"{base_url}/api/admin/sync",
+        data="plain",
+        headers={"Content-Type": "text/plain"},
+      ) as r_csrf:
+        assert r_csrf.status == 415
+      async with admin_client.post(f"{base_url}/api/admin/sync") as r_no_ctype:
+        assert r_no_ctype.status == 415
+
+      caplog.clear()
+      with caplog.at_level("WARNING", logger=AUDIT_LOGGER_NAME):
+        async with admin_client.post(
+          f"{base_url}/api/admin/sync", json={}
+        ) as r_ok:
+          assert r_ok.status == 202
+          d_ok = await r_ok.json()
+          assert d_ok == {
+            "ok": True,
+            "started": True,
+            "message": "Pipeline sync started.",
+          }
+      assert any(
+        "outcome=ok event=admin_sync_triggered" in rec.message
+        for rec in caplog.records
+      )
+
+      sync_next = (False, "Sync already in progress.")
+      async with admin_client.post(
+        f"{base_url}/api/admin/sync", json={}
+      ) as r_busy:
+        assert r_busy.status == 409
+        d_busy = await r_busy.json()
+        assert d_busy["started"] is False
+  finally:
+    await runner.cleanup()
+    await app.shutdown()
+
+  # Fallback providers return 200, format OTA subchannels, and 501 on sync.
+  assert WebGuideApp.format_active_web_channel(
+    {
+      "session_id": 1,
+      "channel_id": "5-1-wptz",
+      "chno": 1_000_501,
+      "channel_name": "WPTZ DT",
+      "mode": "mpegts",
+      "uptime_sec": 12.0,
+    }
+  ) == ("5.1 - WPTZ DT", "mpegts")
+
+  app_fb = WebGuideApp(store, auth=auth)
+  await app_fb.startup()
+  runner_fb, port_fb = await start_site(
+    app_fb.build_app(), host="127.0.0.1", port=0
+  )
+  base_fb = f"http://127.0.0.1:{port_fb}"
+  try:
+    await app_fb.tuner_for("ops_admin").preempt_and_acquire(
+      1_000_501, "WPTZ DT", mode="mpegts", channel_id="5-1-wptz"
+    )
+    async with new_test_session() as admin_client:
+      await admin_client.post(
+        f"{base_fb}/api/auth/login",
+        json={"email": "ops@example.com", "password": "secret"},
+      )
+      async with admin_client.get(f"{base_fb}/api/admin/status") as r_st:
+        assert r_st.status == 200
+        d_st = await r_st.json()
+        assert d_st["sync_supported"] is False
+        assert len(d_st["tuners"]) == 2
+        ops_t = next(
+          t for t in d_st["tuners"] if t["account_id"] == "ops_admin"
+        )
+        assert ops_t["web_channel"] == "5.1 - WPTZ DT"
+        assert ops_t["web_mode"] == "mpegts"
+        assert "ops_xt_pw" not in json.dumps(d_st)
+      async with admin_client.post(
+        f"{base_fb}/api/admin/sync", json={}
+      ) as r_unw:
+        assert r_unw.status == 501
+      # Cover 415/501/400 error paths on account mutation handlers cleanly.
+      async with admin_client.post(
+        f"{base_fb}/api/account/stream-credentials/regenerate",
+        data="x",
+        headers={"Content-Type": "text/plain"},
+      ) as r_rc_csrf:
+        assert r_rc_csrf.status == 415
+      async with admin_client.post(
+        f"{base_fb}/api/account/stream-credentials/regenerate", json={}
+      ) as r_rc_501:
+        assert r_rc_501.status == 501
+      async with admin_client.post(
+        f"{base_fb}/api/account/lineup", json={"lineup": 123}
+      ) as r_lu_501:
+        assert r_lu_501.status == 501
+      async with admin_client.post(
+        f"{base_fb}/api/account/logo-theme", json={"logo_theme": "dark"}
+      ) as r_lt_501:
+        assert r_lt_501.status == 501
+      async with admin_client.post(
+        f"{base_fb}/api/account/channel-prefix",
+        json={"prefix_channel_numbers": True},
+      ) as r_px_501:
+        assert r_px_501.status == 501
+  finally:
+    await runner_fb.cleanup()
+    await app_fb.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unified_serve_admin_status_wiring_and_no_secret_leaks(
+  tmp_path: Path,
+) -> None:
+  """Verify UnifiedServeServer wires admin status without leaking secrets."""
+  from bellhop.config import load_config
+  from bellhop.serve import UnifiedServeServer
+  from tests.conftest import (
+    TEST_PASSWORD_HASH,
+    TEST_WEB_PASSWORD,
+    write_minimal_xtream_export,
+  )
+  from tests.fake_xtream_server import FakeXtreamServer
+
+  up_pw_ops = "super_secret_ops_pw"
+  up_pw_view = "super_secret_view_pw"
+  xt_pw_ops = "xt_ops_pw_secret"
+  xt_pw_view = "xt_view_pw_secret"
+
+  fake_xt = FakeXtreamServer(
+    username="up_ops",
+    password=up_pw_ops,
+    categories=[],
+    streams=[],
+  )
+  await fake_xt.start()
+  try:
+    xt_dir = tmp_path / "output" / "xtream"
+    write_minimal_xtream_export(xt_dir)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    err_log = log_dir / "error.log"
+    aud_log = log_dir / "audit.log"
+    err_log.write_text("2026-12-17T01:00:00Z ERROR bellhop: err\n")
+    aud_log.write_text(
+      "2026-12-17T01:00:01Z BELLHOP_AUDIT outcome=ok event=boot\n"
+    )
+
+    creds_path = tmp_path / "credentials.yaml"
+    creds_path.write_text(
+      f"""\
+accounts:
+  ops:
+    email: "ops@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    xtream_username: "xt_ops"
+    xtream_password: "{xt_pw_ops}"
+    upstream_username: "up_ops"
+    upstream_password: "{up_pw_ops}"
+    pipeline: true
+  viewer:
+    email: "viewer@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    xtream_username: "xt_viewer"
+    xtream_password: "{xt_pw_view}"
+    upstream_username: "up_viewer"
+    upstream_password: "{up_pw_view}"
+    pipeline: false
+""",
+      encoding="utf-8",
+    )
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+      f"""\
+credentials_file: "{creds_path}"
+paths:
+  cache_dir: "{tmp_path / "cache"}"
+  state_dir: "{tmp_path / "state"}"
+  log_dir: "{log_dir}"
+  mapping_path: "{tmp_path / "state" / "channel_mapping.json"}"
+  report_path: "{tmp_path / "output" / "lineup_report.json"}"
+  xtream_output_dir: "{xt_dir}"
+upstream_xtream:
+  server_url: "{fake_xt.base_url}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+    refresh_days: 7.0
+logging:
+  error: "file"
+  audit: "file"
+  access: "none"
+web_server:
+  enabled: true
+  host: "127.0.0.1"
+  port: 0
+xtream_server:
+  enabled: true
+""",
+      encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    server = UnifiedServeServer.from_config(cfg)
+    try:
+      await server.start()
+      base_url = f"http://127.0.0.1:{server.bound_port}"
+      async with new_test_session() as client:
+        r_login = await client.post(
+          f"{base_url}/api/auth/login",
+          json={"email": "ops@example.com", "password": TEST_WEB_PASSWORD},
+        )
+        assert r_login.status == 200
+
+        async with client.get(f"{base_url}/api/admin/status") as r_st:
+          assert r_st.status == 200
+          raw_text = await r_st.text()
+          data = json.loads(raw_text)
+          assert data["sync_supported"] is True
+          by_acct = {t["account_id"]: t for t in data["tuners"]}
+          assert set(by_acct) == {"ops", "viewer"}
+          assert by_acct["ops"]["is_pipeline"] is True
+          assert by_acct["ops"]["status"] == "Active"
+          assert by_acct["ops"]["max_connections"] >= 1
+          assert by_acct["viewer"]["is_pipeline"] is False
+          by_log = {lg["stream"]: lg for lg in data["logs"]}
+          assert by_log["error"]["available"] is True
+          assert by_log["audit"]["available"] is True
+          assert by_log["access"]["available"] is False
+          for forbidden in (
+            up_pw_ops,
+            up_pw_view,
+            xt_pw_ops,
+            xt_pw_view,
+            str(err_log),
+            str(aud_log),
+          ):
+            assert forbidden not in raw_text
+
+        async with client.get(f"{base_url}/api/admin/logs/audit") as r_aud:
+          assert r_aud.status == 200
+          d_aud = await r_aud.json()
+          assert d_aud["stream"] == "audit"
+          assert "event=boot" in d_aud["content"]
+
+        # Active OTA subchannel relay formats as `5.1 - WPTZ DT` in status.
+        assert server.web_app is not None
+        await server.web_app.tuner_for("ops").preempt_and_acquire(
+          1_000_501, "WPTZ DT", mode="mpegts", channel_id="5-1-wptz"
+        )
+        async with client.get(f"{base_url}/api/admin/status") as r_sub:
+          assert r_sub.status == 200
+          d_sub = await r_sub.json()
+          ops_row = next(t for t in d_sub["tuners"] if t["account_id"] == "ops")
+          assert ops_row["web_channel"] == "5.1 - WPTZ DT"
+          assert ops_row["web_mode"] == "mpegts"
+
+        # Invalid/unknown lineup value returns 400 on `/api/account/lineup`.
+        server.web_app._account_lineup_setter = lambda aid, val: cfg.accounts[0]
+        async with client.post(
+          f"{base_url}/api/account/lineup", json={"lineup": 42}
+        ) as r_bad_type:
+          assert r_bad_type.status == 400
+        async with client.post(
+          f"{base_url}/api/account/lineup", json={"lineup": "nonexistent"}
+        ) as r_bad_lu:
+          assert r_bad_lu.status == 400
+
+        # Cover `_renew_web_claim` re-record fallback & OSError resilience.
+        assert server._tuner_usage is not None
+        server.web_app._renew_web_claim(
+          cfg.accounts[0], session_token="tok-renew-1"
+        )
+        assert cfg.accounts[0].account_id in server.web_app._last_claim_renew_at
+    finally:
+      await server.stop()
+  finally:
+    await fake_xt.stop()
+
+
+@pytest.mark.asyncio
+async def test_web_app_hls_segment_errors_and_ssrf_block(
+  tmp_path: Path,
+) -> None:
+  """Cover HLS segment errors, timeouts, SSRF blocks, & OSError claims."""
+  import bellhop.web.server as web_server_mod
+
+  xt_dir = tmp_path / "xtream"
+  xt_dir.mkdir(parents=True)
+  (xt_dir / "bellhop_xtream_playlist.json").write_text(
+    json.dumps(
+      {
+        "lineup_info": {"lineup_id": "CAN-1", "provider": "Cable"},
+        "live_categories": [{"category_id": "1", "category_name": "General"}],
+        "live_streams": [
+          {
+            "num": 105,
+            "name": "CBFT",
+            "stream_type": "live",
+            "stream_id": 5001,
+            "epg_channel_id": "CBFT.ca",
+            "category_id": "1",
+          }
+        ],
+      }
+    ),
+    encoding="utf-8",
+  )
+
+  seg_mode = "ssrf"
+
+  async def upstream_handler(request: web.Request) -> web.StreamResponse:
+    if request.path.endswith("/5001.m3u8"):
+      return web.Response(
+        status=200,
+        headers={"Content-Type": "application/vnd.apple.mpegurl"},
+        text="#EXTM3U\n#EXTINF:2.0,\nseg_mode.ts\n",
+      )
+    if request.path.endswith("/seg_mode.ts") and seg_mode == "ssrf":
+      return web.Response(
+        status=302,
+        headers={"Location": "http://169.254.169.254/latest/meta-data"},
+      )
+    return web.Response(status=404)
+
+  def _open_upstream_wrapper(
+    client_sess: aiohttp.ClientSession,
+    raw_url: str,
+    **kwargs: Any,
+  ) -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
+    if raw_url.endswith("/seg_mode.ts"):
+      if seg_mode == "client_err":
+        raise aiohttp.ClientConnectionError("reset upstream http://h/u/pw/1.ts")
+      if seg_mode == "timeout":
+        raise asyncio.TimeoutError("segment timed out")
+    return open_upstream_url(client_sess, raw_url, **kwargs)
+
+  async with MockHttpServer(upstream_handler) as mock:
+    acct = make_test_account(
+      account_id="admin",
+      email="admin@example.com",
+      web_password_hash=hash_web_password("secret"),
+      upstream_username="up",
+      upstream_password="pw",
+    )
+    auth = WebAuthManager(
+      WebAuthConfig(accounts=(acct,), secret_file=tmp_path / "session.key")
+    )
+
+    tracker = TunerUsageTracker(tmp_path / "tuner.json")
+    app = WebGuideApp(
+      LineupGuideStore(xt_dir),
+      auth=auth,
+      upstream_server_url=mock.base_url,
+      settle_sec=0.0,
+      session_factory=mock.session_factory,
+      tuner_usage=tracker,
+    )
+    with (
+      unittest.mock.patch.object(
+        tracker, "renew_web_relay", side_effect=OSError("disk full")
+      ),
+      unittest.mock.patch.object(
+        tracker, "release_web_relay", side_effect=OSError("disk full")
+      ),
+    ):
+      app._renew_web_claim(acct, session_token="tok")
+      app._release_web_claim(acct, session_token="tok")
+    # Run the HTTP server with tuner_usage=None to test segment error routes.
+    app._tuner_usage = None
+    await app.startup()
+    runner, port = await start_site(app.build_app(), "127.0.0.1", 0)
+    try:
+      with unittest.mock.patch.object(
+        web_server_mod, "open_upstream_url", side_effect=_open_upstream_wrapper
+      ):
+        async with new_test_session(f"http://127.0.0.1:{port}") as client:
+          await client.post(
+            "/api/auth/login",
+            json={"email": "admin@example.com", "password": "secret"},
+          )
+          async with client.get("/api/hls/105/index.m3u8") as r_m3u:
+            assert r_m3u.status == 200
+            m3u_txt = await r_m3u.text()
+          asset_path = next(
+            ln for ln in m3u_txt.splitlines() if ln.startswith("/api/hls/")
+          )
+
+          seg_mode = "client_err"
+          async with client.get(asset_path) as r_ce:
+            assert r_ce.status == 502
+            assert (await r_ce.json())["error"] == "HLS segment fetch failed"
+
+          seg_mode = "timeout"
+          async with client.get(asset_path) as r_to:
+            assert r_to.status == 503
+
+          seg_mode = "ssrf"
+          async with client.get(asset_path) as r_ssrf:
+            assert r_ssrf.status == 502
+            assert "SSRF" in (await r_ssrf.json())["error"]
+    finally:
+      await runner.cleanup()
+      await app.shutdown()

@@ -215,6 +215,7 @@ class AccountInfoResponseDict(TypedDict):
 
   account_id: str
   email: str
+  is_admin: bool
   xtream_username: str
   xtream_password: str
   xtream_lineup: str | None
@@ -226,6 +227,145 @@ class AccountInfoResponseDict(TypedDict):
   available_lineups: list[LineupOptionDict]
   player_urls: PlayerUrlsDict
   upstream_subscription: UpstreamSubscriptionDict | None
+
+
+class AdminLogStreamInfoDict(TypedDict):
+  """Availability metadata for one Bellhop logging stream."""
+
+  stream: str
+  available: bool
+  source: str
+  label: str
+  message: str
+
+
+class AdminLogResponseDict(TypedDict):
+  """Admin-only log tail snapshot payload (`/api/admin/logs/{stream}`)."""
+
+  stream: str
+  streams: list[AdminLogStreamInfoDict]
+  available: bool
+  source: str
+  label: str
+  content: str
+  truncated: bool
+  total_bytes: int
+  returned_bytes: int
+  line_count: int
+  modified_at: float | None
+  message: str
+
+
+class AdminPipelineLockDict(TypedDict):
+  """Non-destructive status snapshot of `state/pipeline.lock`."""
+
+  locked: bool
+  pid: int | None
+  started_at: str | None
+  phases: list[str]
+
+
+class AdminScheduleDict(TypedDict):
+  """Scheduler configuration, next-run timestamp, and due cache reasons."""
+
+  enabled: bool
+  time: str
+  timezone: str | None
+  next_run_at: float | None
+  due_reasons: list[str]
+  sync_in_progress: bool
+
+
+class AdminLastRunDict(TypedDict):
+  """Summary of the latest pipeline sync execution (`state/last_run.json`)."""
+
+  has_run: bool
+  status: str
+  trigger: str
+  started_at: str | None
+  finished_at: str | None
+  duration_sec: float | None
+  executed_phases: list[str]
+  skipped_phases: list[str]
+  new_channels: int
+  changed_channels: int
+  unchanged_channels: int
+  removed_channels: int
+  probed_streams: int
+  probed_ok: int
+  probed_failed: int
+  validation_due: int
+  validation_skipped_reason: str | None
+  error: str | None
+
+
+class AdminLineupHealthDict(TypedDict):
+  """Per-lineup channel mapping coverage & validation counters."""
+
+  key: str
+  label: str
+  lineup_id: str
+  total_channels: int
+  active_channels: int
+  failed_validation: int
+  unmatched: int
+  coverage_percent: float
+  generated_at: str | None
+
+
+class AdminProbingHealthDict(TypedDict):
+  """Overall stream probe freshness & revalidation backlog."""
+
+  validation_enabled: bool
+  total_candidate_streams: int
+  validated_ok: int
+  validated_failed: int
+  unprobed: int
+  due_now: int
+
+
+class AdminTunerAccountDict(TypedDict):
+  """Secret-free per-account tuner occupancy and claim breakdown."""
+
+  account_id: str
+  email: str
+  is_pipeline: bool
+  status: str
+  active_connections: int
+  max_connections: int
+  free_slots: int
+  bellhop_web_active: int
+  validator_active: int
+  xtream_redirect_pending: int
+  external_active: int
+  releasing: bool
+  web_channel: str | None
+  web_mode: str | None
+  upstream_fetched_at: float | None
+  upstream_error: bool
+
+
+class AdminStatusResponseDict(TypedDict):
+  """Consolidated admin diagnostics & control payload (`/api/admin/status`)."""
+
+  server_timestamp: int
+  version: str
+  pipeline_lock: AdminPipelineLockDict
+  schedule: AdminScheduleDict
+  last_run: AdminLastRunDict
+  lineups: list[AdminLineupHealthDict]
+  probing: AdminProbingHealthDict
+  tuners: list[AdminTunerAccountDict]
+  logs: list[AdminLogStreamInfoDict]
+  sync_supported: bool
+
+
+class AdminSyncTriggerResponseDict(TypedDict):
+  """Response payload for `POST /api/admin/sync`."""
+
+  ok: bool
+  started: bool
+  message: str
 
 
 class PasswordChangeResponseDict(TypedDict):
@@ -269,6 +409,16 @@ API_CONTRACT_TYPES: tuple[tuple[type[Any], str], ...] = (
   (PlayerUrlsDict, "PlayerUrls"),
   (UpstreamSubscriptionDict, "UpstreamSubscription"),
   (AccountInfoResponseDict, "AccountInfoResponse"),
+  (AdminLogStreamInfoDict, "AdminLogStreamInfo"),
+  (AdminLogResponseDict, "AdminLogResponse"),
+  (AdminPipelineLockDict, "AdminPipelineLock"),
+  (AdminScheduleDict, "AdminSchedule"),
+  (AdminLastRunDict, "AdminLastRun"),
+  (AdminLineupHealthDict, "AdminLineupHealth"),
+  (AdminProbingHealthDict, "AdminProbingHealth"),
+  (AdminTunerAccountDict, "AdminTunerAccount"),
+  (AdminStatusResponseDict, "AdminStatusResponse"),
+  (AdminSyncTriggerResponseDict, "AdminSyncTriggerResponse"),
   (PasswordChangeResponseDict, "PasswordChangeResponse"),
   (ForgotPasswordResponseDict, "ForgotPasswordResponse"),
   (ResetPasswordResponseDict, "ResetPasswordResponse"),

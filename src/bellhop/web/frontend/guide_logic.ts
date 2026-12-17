@@ -35,6 +35,20 @@ export interface LineupUpdatePoller {
   stop(): void;
 }
 
+export interface AdaptivePollerOptions {
+  shouldPoll: () => boolean;
+  getIntervalMs: () => number;
+  onTick: () => Promise<void> | void;
+  setIntervalFn?: (cb: () => void, ms: number) => number;
+  clearIntervalFn?: (id: number) => void;
+}
+
+export interface AdaptivePoller {
+  sync(): void;
+  stop(): void;
+  isActive(): boolean;
+}
+
 export type GuideEntry = PublicChannel | MissingChannel;
 
 export const isMissingChannel = (entry: GuideEntry): entry is MissingChannel =>
@@ -893,5 +907,76 @@ export const createLineupUpdatePoller = (
         timerId = null;
       }
     },
+  };
+};
+
+/**
+ * Dual-cadence interval coordinator for subscription & admin polling.
+ * Keeps the active interval running while `shouldPoll()` is true and seamlessly
+ * reschedules if `getIntervalMs()` changes (e.g. releasing/busy -> idle).
+ */
+export const createAdaptivePoller = (
+  opts: AdaptivePollerOptions,
+): AdaptivePoller => {
+  const setTimer =
+    opts.setIntervalFn ??
+    ((cb, ms): number | null =>
+      typeof window !== "undefined" && typeof window.setInterval === "function"
+        ? window.setInterval(cb, ms)
+        : null);
+  const clearTimer =
+    opts.clearIntervalFn ??
+    ((id: number): void => {
+      if (
+        typeof window !== "undefined" &&
+        typeof window.clearInterval === "function"
+      ) {
+        window.clearInterval(id);
+      }
+    });
+
+  let timerId: number | null = null;
+  let activeIntervalMs: number | null = null;
+
+  const stop = (): void => {
+    if (timerId !== null) {
+      clearTimer(timerId);
+    }
+    timerId = null;
+    activeIntervalMs = null;
+  };
+
+  const sync = (): void => {
+    if (!opts.shouldPoll()) {
+      stop();
+      return;
+    }
+    const desired = opts.getIntervalMs();
+    if (!Number.isFinite(desired) || desired <= 0) {
+      stop();
+      return;
+    }
+    if (timerId !== null && activeIntervalMs === desired) {
+      return;
+    }
+    if (timerId !== null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+    const nextId = setTimer(() => {
+      void opts.onTick();
+    }, desired);
+    if (nextId !== null) {
+      timerId = nextId;
+      activeIntervalMs = desired;
+    } else {
+      activeIntervalMs = null;
+    }
+  };
+
+  return {
+    sync,
+    stop,
+    isActive: (): boolean => timerId !== null,
   };
 };

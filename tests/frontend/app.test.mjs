@@ -150,8 +150,69 @@ function buildAppHarness({
   // Settings DOM
   const settingsBtn = reg("button", "settings-btn", { hidden: true });
   const settingsOverlay = reg("div", "settings-overlay", { hidden: true });
+  const settingsBackdrop = reg("div", "settings-backdrop");
   const settingsCloseBtn = reg("button", "close-settings-btn");
-  settingsOverlay.appendChild(settingsCloseBtn);
+  const settingsEmailBadge = reg("span", "settings-email-badge");
+  const settingsTabs = reg("div", "settings-tabs");
+  settingsTabs.innerHTML = `
+    <button id="settings-tab-stream" class="settings-tab active" type="button" role="tab" aria-selected="true" data-settings-tab="stream">Stream</button>
+    <button id="settings-tab-password" class="settings-tab" type="button" role="tab" aria-selected="false" data-settings-tab="password">Password</button>
+    <button id="settings-tab-admin" class="settings-tab" type="button" role="tab" aria-selected="false" data-settings-tab="admin" hidden>Admin</button>
+  `;
+  const settingsBody = reg("div", "settings-body");
+  const settingsStatus = reg("div", "settings-status");
+  const settingsReloadBtn = reg("button", "settings-reload-btn");
+  for (const child of [
+    settingsBackdrop,
+    settingsCloseBtn,
+    settingsEmailBadge,
+    settingsTabs,
+    settingsBody,
+    settingsStatus,
+    settingsReloadBtn,
+  ]) {
+    settingsOverlay.appendChild(child);
+  }
+
+  // Admin Server Log Viewer DOM
+  const logViewerOverlay = reg("div", "log-viewer-overlay", { hidden: true });
+  const logViewerBackdrop = reg("div", "log-viewer-backdrop");
+  const logViewerCloseBtn = reg("button", "close-log-viewer-btn");
+  const logViewerStreamTabs = reg("div", "log-viewer-stream-tabs");
+  logViewerStreamTabs.innerHTML = `
+    <button id="log-stream-tab-error" class="seg-btn active" type="button" role="tab" aria-selected="true" aria-controls="log-viewer-scroll" tabindex="0" data-log-stream="error">Error</button>
+    <button id="log-stream-tab-audit" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="log-viewer-scroll" tabindex="-1" data-log-stream="audit">Audit</button>
+    <button id="log-stream-tab-access" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="log-viewer-scroll" tabindex="-1" data-log-stream="access">Access</button>
+  `;
+  const logViewerSourceBadge = reg("span", "log-viewer-source-badge");
+  const logViewerMeta = reg("div", "log-viewer-meta");
+  const logViewerBanner = reg("div", "log-viewer-banner", { hidden: true });
+  const logViewerScroll = reg("div", "log-viewer-scroll");
+  const logViewerContent = reg("pre", "log-viewer-content");
+  const logViewerStatus = reg("div", "log-viewer-status");
+  const logViewerStats = reg("div", "log-viewer-stats");
+  const logViewerWrapBtn = reg("button", "log-viewer-wrap-btn");
+  const logViewerBottomBtn = reg("button", "log-viewer-bottom-btn");
+  const logViewerCopyBtn = reg("button", "log-viewer-copy-btn");
+  const logViewerRefreshBtn = reg("button", "log-viewer-refresh-btn");
+  logViewerScroll.appendChild(logViewerContent);
+  for (const child of [
+    logViewerBackdrop,
+    logViewerCloseBtn,
+    logViewerStreamTabs,
+    logViewerSourceBadge,
+    logViewerMeta,
+    logViewerBanner,
+    logViewerScroll,
+    logViewerStatus,
+    logViewerStats,
+    logViewerWrapBtn,
+    logViewerBottomBtn,
+    logViewerCopyBtn,
+    logViewerRefreshBtn,
+  ]) {
+    logViewerOverlay.appendChild(child);
+  }
 
   // Program Details Modal DOM
   const programOverlay = reg("div", "program-overlay", { hidden: true });
@@ -206,6 +267,7 @@ function buildAppHarness({
   doc.body.appendChild(overlay);
   doc.body.appendChild(programOverlay);
   doc.body.appendChild(settingsOverlay);
+  doc.body.appendChild(logViewerOverlay);
 
   const windowListeners = new Map();
   const intervals = new Map();
@@ -2254,6 +2316,233 @@ test("app.js persists viewMode and lineup with URL > localStorage > default prec
       await flushMicrotasks();
       await flushMicrotasks();
       assert.equal(hConsec.els.lineupBadge.textContent, "CAN-BELLFIBE-MTL-X");
+    } finally {
+      handle.destroy();
+    }
+  });
+});
+
+test("app.js opens admin Server Logs modal, traps focus on Tab, and closes overlays layer-by-layer on Escape", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const harness = buildAppHarness({
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/status") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            auth_required: true,
+            authenticated: true,
+            account_id: "admin",
+            email: "admin@example.com",
+            expires_at: nowSec + 3600,
+          }),
+        };
+      }
+      if (url === "/api/account?include_subscription=0" || url === "/api/account") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            account_id: "admin",
+            email: "admin@example.com",
+            is_admin: true,
+            xtream_username: "ab12cd34",
+            xtream_password: "ef56gh78",
+            xtream_lineup: null,
+            effective_xtream_lineup: "default",
+            xtream_logo_theme: null,
+            effective_xtream_logo_theme: "dark",
+            xtream_prefix_channel_numbers: null,
+            effective_xtream_prefix_channel_numbers: true,
+            available_lineups: [],
+            player_urls: {
+              xtream_server_url: "",
+              m3u_url: "",
+              m3u_hls_url: "",
+              xmltv_url: "",
+            },
+            upstream_subscription: null,
+          }),
+        };
+      }
+      const sampleStreams = [
+        { stream: "error", available: true, source: "file", label: "error.log", message: "" },
+        { stream: "audit", available: true, source: "file", label: "audit.log", message: "" },
+        { stream: "access", available: false, source: "none", label: "disabled", message: "Access log disabled." },
+      ];
+      if (url === "/api/admin/status" || url === "/api/admin/status?refresh=1") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            server_timestamp: nowSec,
+            version: "0.3.1",
+            pipeline_lock: { locked: false, pid: null, started_at: null, phases: [] },
+            schedule: { enabled: true, time: "04:00", timezone: "UTC", next_run_at: nowSec + 3600, due_reasons: [], sync_in_progress: false },
+            last_run: {
+              has_run: true, status: "ok", trigger: "scheduled", started_at: "2026-12-17T04:00:00Z",
+              finished_at: "2026-12-17T04:01:00Z", duration_sec: 60, executed_phases: ["lineup", "export"],
+              skipped_phases: [], new_channels: 1, changed_channels: 0, unchanged_channels: 10, removed_channels: 0,
+              probed_streams: 1, probed_ok: 1, probed_failed: 0, validation_due: 0, validation_skipped_reason: null, error: null,
+            },
+            lineups: [],
+            probing: { validation_enabled: true, total_candidate_streams: 10, validated_ok: 10, validated_failed: 0, unprobed: 0, due_now: 0 },
+            tuners: [],
+            logs: sampleStreams,
+            sync_supported: true,
+          }),
+        };
+      }
+      if (url === "/api/admin/logs/error") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            stream: "error",
+            streams: sampleStreams,
+            available: true,
+            source: "file",
+            label: "error.log",
+            content: "2026-12-17T00:00:00Z ERROR bellhop: sample failure\n",
+            truncated: false,
+            total_bytes: 53,
+            returned_bytes: 53,
+            line_count: 1,
+            modified_at: nowSec,
+            message: "",
+          }),
+        };
+      }
+      if (url === "/api/admin/logs/audit") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            stream: "audit",
+            streams: sampleStreams,
+            available: true,
+            source: "file",
+            label: "audit.log",
+            content: "2026-12-17T00:00:01Z BELLHOP_AUDIT outcome=ok event=login\n",
+            truncated: false,
+            total_bytes: 58,
+            returned_bytes: 58,
+            line_count: 1,
+            modified_at: nowSec,
+            message: "",
+          }),
+        };
+      }
+      if (url.startsWith("/api/lineup")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            server_timestamp: nowSec,
+            active_lineup: "default",
+            available_lineups: [],
+            lineup: {
+              lineup_id: "CAN-X",
+              provider: "Bell",
+              market: "MTL",
+              postal_prefix: "H3B",
+              timezone: "America/Toronto",
+              lineup_updated_at: nowSec,
+              total_channels: 0,
+              category_channels: 0,
+              filtered_channels: 0,
+            },
+            epg_status: {
+              enabled: true,
+              configured: true,
+              refreshing: false,
+              state: "ok",
+              last_updated: nowSec,
+              last_attempt: nowSec,
+              last_reason: "startup",
+              last_error: null,
+              program_count: 0,
+              active_program_count: 0,
+              channels_with_epg: 0,
+              max_stop_timestamp: 0,
+              refresh_hours: 6,
+            },
+            categories: [],
+            channels: [],
+            missing_channels: [],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+
+  await harness.runWithGlobals(async () => {
+    const handle = initGuideApp();
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const settingsBtn = harness.doc.getElementById("settings-btn");
+      const settingsOverlay = harness.doc.getElementById("settings-overlay");
+      const logViewerOverlay = harness.doc.getElementById("log-viewer-overlay");
+      assert.equal(settingsBtn.hidden, false);
+
+      await settingsBtn.dispatch("click");
+      await flushMicrotasks();
+      assert.equal(settingsOverlay.hidden, false);
+
+      const adminTab = harness.doc.getElementById("settings-tab-admin");
+      assert.equal(adminTab.hidden, false);
+      await harness.doc
+        .getElementById("settings-tabs")
+        .dispatch("click", { target: adminTab });
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      const openLogBtn = harness.doc.getElementById("open-log-stream-error");
+      await harness.doc
+        .getElementById("settings-body")
+        .dispatch("click", { target: openLogBtn });
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(logViewerOverlay.hidden, false);
+      assert.equal(
+        harness.doc.getElementById("log-viewer-content").textContent,
+        "2026-12-17T00:00:00Z ERROR bellhop: sample failure\n",
+      );
+
+      // Focus trap keeps Tab / Shift+Tab inside the open Server Logs modal.
+      const closeLogBtn = harness.doc.getElementById("close-log-viewer-btn");
+      const refreshBtn = harness.doc.getElementById("log-viewer-refresh-btn");
+      refreshBtn.focus();
+      const fwdTab = { key: "Tab", shiftKey: false, preventDefault() {} };
+      await harness.win.dispatch("keydown", fwdTab);
+      assert.equal(harness.doc.activeElement, closeLogBtn);
+      const backTab = { key: "Tab", shiftKey: true, preventDefault() {} };
+      await harness.win.dispatch("keydown", backTab);
+      assert.equal(harness.doc.activeElement, refreshBtn);
+
+      // Switching log stream tab inside modal loads Audit log in place.
+      const streamTabsEl = harness.doc.getElementById("log-viewer-stream-tabs");
+      const auditTabBtn = streamTabsEl.querySelector('[data-log-stream="audit"]');
+      await streamTabsEl.dispatch("click", { target: auditTabBtn });
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(
+        harness.doc.getElementById("log-viewer-content").textContent,
+        "2026-12-17T00:00:01Z BELLHOP_AUDIT outcome=ok event=login\n",
+      );
+
+      // First Escape closes the Server Logs modal only, keeping Settings open.
+      await harness.win.dispatch("keydown", { key: "Escape", preventDefault() {} });
+      assert.equal(logViewerOverlay.hidden, true);
+      assert.equal(settingsOverlay.hidden, false);
+
+      // Second Escape closes the Settings drawer.
+      await harness.win.dispatch("keydown", { key: "Escape", preventDefault() {} });
+      assert.equal(settingsOverlay.hidden, true);
     } finally {
       handle.destroy();
     }

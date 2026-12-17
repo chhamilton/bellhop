@@ -9,18 +9,27 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from aiohttp import web
 
+from bellhop import __version__
 from bellhop.common.accounts import (
   LogoTheme,
   UserAccount,
   effective_logo_theme,
+  select_pipeline_accounts,
 )
-from bellhop.common.api_contracts import UpstreamSubscriptionDict
+from bellhop.common.api_contracts import (
+  AdminLogStreamInfoDict,
+  AdminStatusResponseDict,
+  AdminTunerAccountDict,
+  TunerActiveInfoDict,
+  UpstreamSubscriptionDict,
+)
 from bellhop.common.export_bundle import MultiExportBundleReader
 from bellhop.common.http_utils import (
   ClientSessionFactory,
@@ -30,13 +39,18 @@ from bellhop.common.http_utils import (
   start_site,
 )
 from bellhop.common.ipc import ServeIpcServer
+from bellhop.common.logging_utils import (
+  LogStreamName,
+  StreamDestination,
+  inspect_log_streams,
+)
 from bellhop.common.mailer import (
   EmailSenderProtocol,
   MailerConfigError,
   SmtpConfig,
   SmtpMailer,
 )
-from bellhop.common.tuner_usage import TunerUsageTracker
+from bellhop.common.tuner_usage import TunerUsageSnapshot, TunerUsageTracker
 from bellhop.config import (
   DEFAULT_SD_BASE_URL,
   AppConfig,
@@ -56,7 +70,9 @@ from bellhop.epg.sync import (
 from bellhop.epg.xmltv import build_passthrough_xmltv_url
 from bellhop.logos import add_logo_routes, resolve_logo_url
 from bellhop.scheduler import (
+  AdminPipelineSnapshot,
   PipelineScheduler,
+  inspect_admin_pipeline_status,
 )
 from bellhop.scheduler import (
   check_startup_data_freshness as check_startup_data_freshness,
@@ -183,6 +199,105 @@ def _make_email_sender_provider(
   return _provider
 
 
+def _build_admin_tuner_row(
+  acct: UserAccount,
+  snap: TunerUsageSnapshot,
+  *,
+  is_pipeline: bool,
+  active_web: TunerActiveInfoDict | None,
+) -> AdminTunerAccountDict:
+  bellhop_web_active = sum(
+    c.slots for c in snap.bellhop_claims if c.kind == "web_relay"
+  )
+  validator_active = sum(
+    c.slots for c in snap.bellhop_claims if c.kind == "validator"
+  )
+  web_channel, web_mode = WebGuideApp.format_active_web_channel(active_web)
+  return {
+    "account_id": acct.account_id,
+    "email": acct.email,
+    "is_pipeline": is_pipeline,
+    "status": (
+      snap.upstream.status if snap.upstream is not None else "Unknown"
+    ),
+    "active_connections": snap.effective_active,
+    "max_connections": snap.max_connections,
+    "free_slots": snap.free_slots,
+    "bellhop_web_active": bellhop_web_active,
+    "validator_active": validator_active,
+    "xtream_redirect_pending": snap.redirect_pending,
+    "external_active": snap.external_active,
+    "releasing": snap.is_releasing,
+    "web_channel": web_channel,
+    "web_mode": web_mode,
+    "upstream_fetched_at": (
+      snap.upstream.fetched_at
+      if (snap.upstream is not None and snap.upstream.fetched_at > 0)
+      else None
+    ),
+    "upstream_error": snap.upstream_error,
+  }
+
+
+def _build_admin_status_provider(
+  *,
+  mgr: ConfigManager,
+  scheduler: PipelineScheduler,
+  tuner_usage: TunerUsageTracker,
+  log_sources_provider: Callable[[], dict[LogStreamName, StreamDestination]],
+  active_web_lookup: Callable[[str], TunerActiveInfoDict | None],
+) -> Callable[[bool], Awaitable[AdminStatusResponseDict]]:
+  async def _admin_status_provider(
+    force_refresh: bool,
+  ) -> AdminStatusResponseDict:
+    def _load_snapshot() -> tuple[
+      AppConfig, AdminPipelineSnapshot, list[AdminLogStreamInfoDict]
+    ]:
+      cur = mgr.get()
+      pipe_snap = inspect_admin_pipeline_status(cur, scheduler=scheduler)
+      log_rows = inspect_log_streams(log_sources_provider())
+      return cur, pipe_snap, log_rows
+
+    cur, pipe_snap, log_rows = await asyncio.to_thread(_load_snapshot)
+    snapshots = await asyncio.gather(
+      *(
+        tuner_usage.get_usage(
+          cur.xtream.server_url,
+          acct,
+          purpose="status",
+          force_refresh=force_refresh,
+        )
+        for acct in cur.accounts
+      )
+    )
+    pipeline_ids = {
+      a.account_id for a in select_pipeline_accounts(cur.accounts)
+    }
+    tuner_rows = [
+      _build_admin_tuner_row(
+        acct,
+        snap,
+        is_pipeline=(acct.account_id in pipeline_ids),
+        active_web=active_web_lookup(acct.account_id),
+      )
+      for acct, snap in zip(cur.accounts, snapshots, strict=True)
+    ]
+    return {
+      "server_timestamp": int(time.time()),
+      "version": __version__,
+      "pipeline_lock": pipe_snap.pipeline_lock,
+      "schedule": pipe_snap.schedule,
+      "last_run": pipe_snap.last_run,
+      "lineups": list(pipe_snap.lineups),
+      "probing": pipe_snap.probing,
+      "tuners": tuner_rows,
+      "logs": log_rows,
+      "sync_supported": True,
+    }
+
+  return _admin_status_provider
+
+
 class UnifiedServeServer:
   """aiohttp server hosting `WebGuideApp` and `XtreamPassthroughServer`.
 
@@ -303,6 +418,15 @@ class UnifiedServeServer:
     def _public_base_urls_provider() -> tuple[str, ...]:
       return tuple(mgr.get().serve.web.public_base_urls)
 
+    scheduler = PipelineScheduler(mgr)
+
+    def _log_sources_provider() -> dict[LogStreamName, StreamDestination]:
+      cur = mgr.get()
+      return cur.logging.resolve_all_destinations(
+        log_dir=cur.log_dir,
+        project_root=cur.project_root,
+      )
+
     shared_reader = MultiExportBundleReader(
       specs_provider=lambda: mgr.get().lineup_bundle_specs(),
       fallback_xmltv_url_provider=_fallback_xmltv_url_provider,
@@ -385,6 +509,20 @@ class UnifiedServeServer:
           secret_file=cache_dir / "session_secret.key",
         )
       )
+
+      def _active_web_for(account_id: str) -> TunerActiveInfoDict | None:
+        return (
+          web_app.active_tuner_for(account_id) if web_app is not None else None
+        )
+
+      admin_status_provider = _build_admin_status_provider(
+        mgr=mgr,
+        scheduler=scheduler,
+        tuner_usage=tuner_usage,
+        log_sources_provider=_log_sources_provider,
+        active_web_lookup=_active_web_for,
+      )
+
       web_app = WebGuideApp(
         web_store,
         settle_sec=max(0, config.serve.web.settle_ms) / 1000.0,
@@ -413,6 +551,9 @@ class UnifiedServeServer:
         else email_sender_supplier,
         public_base_urls=config.serve.web.public_base_urls,
         public_base_urls_provider=_public_base_urls_provider,
+        log_sources_provider=_log_sources_provider,
+        admin_status_provider=admin_status_provider,
+        admin_sync_trigger=scheduler.trigger_manual_run,
         server_protocol=config.serve.xtream.server_protocol,
       )
 
@@ -431,7 +572,7 @@ class UnifiedServeServer:
       separate_listeners=separate_listeners,
       logos_dir=logos_dir,
       ipc_socket_path=config.serve_socket_path(),
-      scheduler=PipelineScheduler(mgr),
+      scheduler=scheduler,
       tuner_usage=tuner_usage,
     )
 

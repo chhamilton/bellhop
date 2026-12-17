@@ -1,5 +1,5 @@
 /**
- * Unit tests for Bellhop's two-tab Account & Player Setup drawer (`settings.js`).
+ * Unit tests for Bellhop's Account & Player Setup drawer (`settings.js`).
  */
 import assert from "node:assert/strict";
 import test from "node:test";

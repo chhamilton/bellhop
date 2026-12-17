@@ -2735,3 +2735,805 @@ async def test_stepped_teardown_reconcile_fast_slow_persistence_and_cancel(
     assert s7_bo.upstream_error is True
   finally:
     await tr7.close()
+
+
+@pytest.mark.asyncio
+async def test_validator_skips_preemption_for_deterministic_failures_and_retries_api(
+  tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+  """Verify deterministic failures skip preemption & API retries work."""
+  cfg_path = _setup_pipeline_workspace(
+    tmp_path,
+    "http://up.example:8080",
+    stations=[
+      (101, "C1", 101, "C1"),
+      (102, "C2", 102, "C2"),
+      (103, "C3", 103, "C3"),
+      (104, "C4", 104, "C4"),
+      (105, "C5", 105, "C5"),
+    ],
+  )
+  cfg = load_config(cfg_path)
+  acct = cfg.accounts[0]
+
+  async def _no_sleep(_sec: float) -> None:
+    await asyncio.sleep(0)
+
+  # A. Offline placeholders & black-screen checks do NOT trigger preemption.
+  sim_det = SimulatedUpstreamProvider(
+    max_connections=1, onset_lag_sec=0.0, now=100.0
+  )
+  tracker_det = TunerUsageTracker(
+    tmp_path / "det.json",
+    upstream_fetcher=sim_det.fetcher,
+    clock=lambda: sim_det.now,
+  )
+  await tracker_det.get_usage(cfg.xtream.server_url, acct)
+  doc_det, lus_det = _make_mapping_doc_and_lineups(
+    [
+      (101, "C1", 101),
+      (102, "C2", 102),
+      (103, "C3", 103),
+      (104, "C4", 104),
+      (105, "C5", 105),
+    ]
+  )
+  det_outcomes = {
+    101: ProbeResult(
+      stream_id=101,
+      url="http://up.example/live/u/p/101.ts",
+      ok=False,
+      http_status=200,
+      error="Redirected to static offline placeholder (http://185.202.100.52/video/black.ts)",
+    ),
+    102: ProbeResult(
+      stream_id=102,
+      url="http://up.example/live/u/p/102.ts",
+      ok=False,
+      http_status=200,
+      error="Redirected to static offline placeholder (http://185.202.100.52/video/black.ts)",
+    ),
+    103: ProbeResult(
+      stream_id=103,
+      url="http://up.example/live/u/p/103.ts",
+      ok=False,
+      http_status=200,
+      error="Redirected to static offline placeholder (http://185.202.100.52/video/black.ts)",
+    ),
+    104: ProbeResult(
+      stream_id=104,
+      url="http://up.example/live/u/p/104.ts",
+      ok=False,
+      http_status=200,
+      ffprobe_checked=True,
+      black_screen=True,
+      error="Black screen stream detected (1.50s/1.50s black)",
+    ),
+    105: _make_valid_probe(105),
+  }
+  fetches_before_det = sim_det.fetch_count
+  val_det = _ScriptedValidator(
+    cfg,
+    None,
+    det_outcomes,
+    tuner_usage=tracker_det,
+    tuner_server_url=cfg.xtream.server_url,
+    initial_concurrency=1,
+    preemption_settle_sec=0.0,
+    preemption_retry_delays_sec=(0.0, 0.0),
+    sleep_fn=_no_sleep,
+  )
+  await validate_mapping_candidates(doc_det, lus_det, cfg, validator=val_det)
+  assert val_det.aborted_by_tuner_busy is False
+  assert sim_det.fetch_count == fetches_before_det
+  assert val_det.probed_order == [101, 102, 103, 104, 105]
+  assert doc_det.channels["105"].preferred_source == "validated"
+
+  # B. Transient upstream_error responses during preemption recover on retry 3.
+  sim_rec = SimulatedUpstreamProvider(
+    max_connections=1, onset_lag_sec=0.0, now=200.0
+  )
+  tracker_rec = TunerUsageTracker(
+    tmp_path / "rec.json",
+    upstream_fetcher=sim_rec.fetcher,
+    clock=lambda: sim_rec.now,
+  )
+  await tracker_rec.get_usage(cfg.xtream.server_url, acct)
+  sim_rec.advance(1.0)
+  doc_rec, lus_rec = _make_mapping_doc_and_lineups(
+    [(101, "C1", 101), (102, "C2", 102), (103, "C3", 103)]
+  )
+  rec_outcomes = {
+    101: _make_valid_probe(101),
+    102: ProbeResult(
+      stream_id=102,
+      url="http://up.example/live/u/p/102.ts",
+      ok=False,
+      http_status=200,
+      ffprobe_checked=True,
+      error="ffprobe failed: Invalid data",
+    ),
+    103: _make_valid_probe(103),
+  }
+
+  async def _sleep_rec(sec: float) -> None:
+    sim_rec.advance(max(0.01, sec))
+    await asyncio.sleep(0)
+
+  sim_rec.fail_next = 2
+  fetches_before_rec = sim_rec.fetch_count
+  val_rec = _ScriptedValidator(
+    cfg,
+    None,
+    rec_outcomes,
+    tuner_usage=tracker_rec,
+    tuner_server_url=cfg.xtream.server_url,
+    initial_concurrency=1,
+    preemption_settle_sec=0.0,
+    preemption_retry_delays_sec=(0.01, 0.02),
+    sleep_fn=_sleep_rec,
+  )
+  await validate_mapping_candidates(doc_rec, lus_rec, cfg, validator=val_rec)
+  assert val_rec.aborted_by_tuner_busy is False
+  assert sim_rec.fetch_count == fetches_before_rec + 3
+  assert doc_rec.channels["103"].preferred_source == "validated"
+
+  # C. Exhausting retries logs attempt/abort warnings and stops cleanly.
+  sim_ex = SimulatedUpstreamProvider(
+    max_connections=1, onset_lag_sec=0.0, now=300.0
+  )
+  tracker_ex = TunerUsageTracker(
+    tmp_path / "ex.json",
+    upstream_fetcher=sim_ex.fetcher,
+    clock=lambda: sim_ex.now,
+  )
+  await tracker_ex.get_usage(cfg.xtream.server_url, acct)
+  sim_ex.advance(1.0)
+  doc_ex, lus_ex = _make_mapping_doc_and_lineups(
+    [(101, "C1", 101), (102, "C2", 102), (103, "C3", 103)]
+  )
+
+  async def _sleep_ex(sec: float) -> None:
+    sim_ex.advance(max(0.01, sec))
+    await asyncio.sleep(0)
+
+  sim_ex.fail_next = 3
+  val_ex = _ScriptedValidator(
+    cfg,
+    None,
+    rec_outcomes,
+    tuner_usage=tracker_ex,
+    tuner_server_url=cfg.xtream.server_url,
+    initial_concurrency=1,
+    preemption_settle_sec=0.0,
+    preemption_retry_delays_sec=(0.01, 0.02),
+    sleep_fn=_sleep_ex,
+  )
+  with caplog.at_level("WARNING", logger="bellhop.pipeline.validator"):
+    await validate_mapping_candidates(doc_ex, lus_ex, cfg, validator=val_ex)
+  assert val_ex.aborted_by_tuner_busy is True
+  assert "unavailable during preemption check" in str(val_ex.preempted_reason)
+  assert any("retrying in" in r.message for r in caplog.records)
+  assert any("Preemption check aborted" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_validator_preemption_local_cancel_and_epoch_coalescing(
+  tmp_path: Path,
+) -> None:
+  """Cover local preemption abort, cancel reset, & epoch coalescing."""
+  from bellhop.common.tuner_usage import UpstreamTunerInfo
+
+  cfg_path = _setup_pipeline_workspace(
+    tmp_path,
+    "http://upstream.example",
+    stations=[(10552, "YTV", 552, "YTV.ca")],
+    concurrency=2,
+  )
+  cfg = load_config(cfg_path)
+  acct = cfg.accounts[0]
+
+  # 1. Local viewer claim aborts & rolls back with 0 upstream API calls.
+  api_calls = 0
+
+  async def _counting_fetcher(
+    _srv: str, _acct: UserAccount
+  ) -> UpstreamTunerInfo:
+    nonlocal api_calls
+    api_calls += 1
+    return UpstreamTunerInfo(active_connections=0, max_connections=1)
+
+  tracker_local = TunerUsageTracker(
+    tmp_path / "tuner_local.json", upstream_fetcher=_counting_fetcher
+  )
+  tracker_local.record_web_relay(
+    cfg.xtream.server_url, acct, session_token="viewer-1"
+  )
+  val_local = StreamValidator(
+    cfg,
+    tuner_usage=tracker_local,
+    tuner_server_url=cfg.xtream.server_url,
+    initial_concurrency=1,
+    preemption_settle_sec=0.0,
+    preemption_retry_delays_sec=(),
+  )
+  val_local._probe_cache[101] = ProbeResult(
+    stream_id=101, url="http://u/101.ts", ok=False, error="HTTP 458"
+  )
+  out_local = await val_local._check_remote_preemption(
+    {101}, probe_budget=1, trigger_reason="http_458", trigger_sid=101
+  )
+  assert out_local == "aborted"
+  assert val_local.aborted_by_tuner_busy is True
+  assert 101 in val_local.rolled_back_sids
+  assert 101 not in val_local._probe_cache
+  assert api_calls == 0
+
+  # 2. CancelledError resets _preemption_checking cleanly in finally block.
+  in_sleep = asyncio.Event()
+  gate = asyncio.Event()
+
+  async def _blocking_sleep(_sec: float) -> None:
+    in_sleep.set()
+    await gate.wait()
+
+  tracker_cancel = TunerUsageTracker(
+    tmp_path / "tuner_cancel.json", upstream_fetcher=_counting_fetcher
+  )
+  val_cancel = StreamValidator(
+    cfg,
+    tuner_usage=tracker_cancel,
+    tuner_server_url=cfg.xtream.server_url,
+    initial_concurrency=1,
+    preemption_settle_sec=1.0,
+    preemption_retry_delays_sec=(),
+    sleep_fn=_blocking_sleep,
+  )
+  cancel_task = asyncio.create_task(
+    val_cancel._check_remote_preemption({201}, probe_budget=1)
+  )
+  await asyncio.wait_for(in_sleep.wait(), timeout=2.0)
+  checking_mid = val_cancel._preemption_checking
+  assert checking_mid is True
+  cancel_task.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await cancel_task
+  checking_after = val_cancel._preemption_checking
+  assert checking_after is False
+  assert val_cancel._preemption_epoch == 1
+
+  # 3. Concurrent workers coalesce onto same epoch (aborted & scaled_down).
+  next_info = [UpstreamTunerInfo(active_connections=1, max_connections=1)]
+  coa_calls = 0
+
+  async def _coa_fetcher(_srv: str, _acct: UserAccount) -> UpstreamTunerInfo:
+    nonlocal coa_calls
+    coa_calls += 1
+    return next_info[0]
+
+  in_coa_sleep = asyncio.Event()
+  coa_gate = asyncio.Event()
+
+  async def _coa_sleep(_sec: float) -> None:
+    in_coa_sleep.set()
+    await coa_gate.wait()
+
+  tracker_coa = TunerUsageTracker(
+    tmp_path / "tuner_coa.json", upstream_fetcher=_coa_fetcher
+  )
+  val_coa = StreamValidator(
+    cfg,
+    tuner_usage=tracker_coa,
+    tuner_server_url=cfg.xtream.server_url,
+    initial_concurrency=2,
+    preemption_settle_sec=1.0,
+    preemption_retry_delays_sec=(),
+    sleep_fn=_coa_sleep,
+  )
+  t1 = asyncio.create_task(
+    val_coa._check_remote_preemption({301}, probe_budget=2)
+  )
+  await asyncio.wait_for(in_coa_sleep.wait(), timeout=2.0)
+  t2 = asyncio.create_task(
+    val_coa._check_remote_preemption({302}, probe_budget=2)
+  )
+  await asyncio.sleep(0)
+  coa_gate.set()
+  r1, r2 = await asyncio.gather(t1, t2)
+  assert (r1, r2) == ("aborted", "aborted")
+  assert coa_calls == 1
+
+  # Repeat with scaled_down outcome (N=2, 1 external -> concurrency=1).
+  in_scale_sleep = asyncio.Event()
+  scale_gate = asyncio.Event()
+
+  async def _scale_sleep(_sec: float) -> None:
+    in_scale_sleep.set()
+    await scale_gate.wait()
+
+  coa_calls = 0
+  next_info[0] = UpstreamTunerInfo(active_connections=1, max_connections=2)
+  tracker_scale = TunerUsageTracker(
+    tmp_path / "tuner_scale.json", upstream_fetcher=_coa_fetcher
+  )
+  val_scale = StreamValidator(
+    cfg,
+    tuner_usage=tracker_scale,
+    tuner_server_url=cfg.xtream.server_url,
+    initial_concurrency=2,
+    preemption_settle_sec=1.0,
+    preemption_retry_delays_sec=(),
+    sleep_fn=_scale_sleep,
+  )
+  s1 = asyncio.create_task(
+    val_scale._check_remote_preemption({303}, probe_budget=2)
+  )
+  await asyncio.wait_for(in_scale_sleep.wait(), timeout=2.0)
+  s2 = asyncio.create_task(
+    val_scale._check_remote_preemption({304}, probe_budget=2)
+  )
+  await asyncio.sleep(0)
+  scale_gate.set()
+  sr1, sr2 = await asyncio.gather(s1, s2)
+  assert (sr1, sr2) == ("scaled_down", "scaled_down")
+  assert val_scale._max_active_probes == 1
+  assert coa_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_validator_probe_stream_errors_stage1_branches_and_subprocess_cancel(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  """Cover probe_stream, Stage-1 HTTP/HLS edges, & Stage-2/3 cancel/SSRF."""
+  from contextlib import AbstractAsyncContextManager
+
+  from bellhop.common.http_utils import UpstreamTargetBlockedError
+  from tests.http_mock import MockHttpServer
+
+  cfg_path = _setup_pipeline_workspace(
+    tmp_path,
+    "http://upstream.example",
+    stations=[(10552, "YTV", 552, "YTV.ca")],
+  )
+  cfg = load_config(cfg_path)
+  val = StreamValidator(
+    cfg,
+    use_ffprobe=False,
+    detect_black_screen=False,
+    http_timeout_sec=1.0,
+    min_bytes_to_read=256,
+    inter_probe_delay_sec=0.0,
+  )
+
+  # 1. probe_stream unexpected Exception redacts secret; CancelledError evicts.
+  async def _boom_exec(*_a: object, **_k: object) -> ProbeResult:
+    raise RuntimeError("boom http://h/u/up_pass/301.ts")
+
+  monkeypatch.setattr(val, "_execute_two_stage_probe", _boom_exec)
+  async with aiohttp.ClientSession() as sess:
+    res_err = await val.probe_stream(
+      XtreamStream(
+        stream_id=301,
+        name="YTV",
+        direct_source="http://h/u/up_pass/301.ts",
+      ),
+      sess,
+    )
+    assert res_err.ok is False
+    assert "up_pass" not in str(res_err.error)
+    assert "***" in str(res_err.error)
+
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def _hang_exec(*_a: object, **_k: object) -> ProbeResult:
+      entered.set()
+      await gate.wait()
+      return ProbeResult(stream_id=302, url="http://u/302.ts", ok=True)
+
+    monkeypatch.setattr(val, "_execute_two_stage_probe", _hang_exec)
+    p_task = asyncio.create_task(
+      val.probe_stream(
+        XtreamStream(
+          stream_id=302,
+          name="YTV 2",
+          direct_source="http://h/u/up_pass/302.ts",
+        ),
+        sess,
+      )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    p_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await p_task
+    assert 302 not in val._probe_cache
+    assert 302 not in val._inflight
+
+  # 2. _stage1_http_check exception paths via patched open_upstream_url.
+  exc_to_raise: list[BaseException] = []
+
+  def _fail_open(
+    *_a: object, **_k: object
+  ) -> AbstractAsyncContextManager[aiohttp.ClientResponse]:
+    raise exc_to_raise[0]
+
+  val_s1 = StreamValidator(
+    cfg,
+    use_ffprobe=False,
+    detect_black_screen=False,
+    http_timeout_sec=1.0,
+    min_bytes_to_read=256,
+    inter_probe_delay_sec=0.0,
+  )
+  monkeypatch.setattr(validator_mod, "open_upstream_url", _fail_open)
+  async with aiohttp.ClientSession() as sess:
+    exc_to_raise.append(UpstreamTargetBlockedError("ssrf blocked"))
+    r_ssrf = await val_s1._stage1_http_check(401, "http://10.0.0.1/1.ts", sess)
+    assert r_ssrf.ok is False
+    assert "Blocked upstream" in str(r_ssrf.error)
+
+    exc_to_raise[0] = asyncio.TimeoutError()
+    r_to = await val_s1._stage1_http_check(402, "http://x.example/2.ts", sess)
+    assert r_to.ok is False
+    assert "timed out" in str(r_to.error)
+
+    exc_to_raise[0] = aiohttp.ClientConnectionError("err http://h/u/up_pass/3")
+    r_ce = await val_s1._stage1_http_check(403, "http://x.example/3.ts", sess)
+    assert r_ce.ok is False
+    assert "up_pass" not in str(r_ce.error)
+    assert "***" in str(r_ce.error)
+
+  # Restore real open_upstream_url and exercise HTTP/HLS responses over mock.
+  monkeypatch.undo()
+
+  async def _mock_stream(request: web.Request) -> web.Response:
+    p = request.path
+    if p == "/empty.ts":
+      return web.Response(status=200, content_type="video/mp2t", body=b"")
+    if p == "/short.ts":
+      return web.Response(
+        status=200, content_type="video/mp2t", body=b"G" + b"\x00" * 15
+      )
+    if p == "/bad.m3u8":
+      return web.Response(
+        status=200,
+        content_type="application/vnd.apple.mpegurl",
+        text="not an m3u8",
+      )
+    if p == "/empty.m3u8":
+      return web.Response(
+        status=200,
+        content_type="application/vnd.apple.mpegurl",
+        text="#EXTM3U\n#EXT-X-ENDLIST\n",
+      )
+    if p == "/master.m3u8":
+      return web.Response(
+        status=200,
+        content_type="application/vnd.apple.mpegurl",
+        text="#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nvariant.m3u8\n",
+      )
+    if p == "/variant.m3u8":
+      return web.Response(
+        status=200,
+        content_type="application/vnd.apple.mpegurl",
+        text="#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=400000\nmedia.m3u8\n",
+      )
+    if p == "/media.m3u8":
+      return web.Response(
+        status=200,
+        content_type="application/vnd.apple.mpegurl",
+        text="#EXTM3U\n#EXTINF:2.0,\nseg0.ts\n",
+      )
+    return web.Response(status=404)
+
+  async with MockHttpServer(_mock_stream) as mock:
+    origins = frozenset({("127.0.0.1", mock.port)})
+    async with aiohttp.ClientSession() as sess:
+      r_empty = await val_s1._stage1_http_check(
+        501, f"{mock.base_url}/empty.ts", sess, allowed_private_origins=origins
+      )
+      assert r_empty.ok is False and "0 bytes" in str(r_empty.error)
+
+      r_short = await val_s1._stage1_http_check(
+        502, f"{mock.base_url}/short.ts", sess, allowed_private_origins=origins
+      )
+      assert r_short.ok is False
+      assert "Insufficient stream bytes" in str(r_short.error)
+
+      r_bad_hls = await val_s1._stage1_http_check(
+        503, f"{mock.base_url}/bad.m3u8", sess, allowed_private_origins=origins
+      )
+      assert r_bad_hls.ok is False
+      assert "Invalid HLS manifest" in str(r_bad_hls.error)
+
+      r_emp_hls = await val_s1._stage1_http_check(
+        504,
+        f"{mock.base_url}/empty.m3u8",
+        sess,
+        allowed_private_origins=origins,
+      )
+      assert r_emp_hls.ok is False
+      assert "Empty HLS manifest" in str(r_emp_hls.error)
+
+      # Depth-2 HLS chain stops recursion and returns ok=True, is_hls=True.
+      r_depth = await val_s1._stage1_http_check(
+        505,
+        f"{mock.base_url}/master.m3u8",
+        sess,
+        allowed_private_origins=origins,
+      )
+      assert r_depth.ok is True
+      assert r_depth.is_hls is True
+
+  # 3. Stage-2 ffprobe & Stage-3 blackdetect SSRF block & CancelledError kill.
+  val_tools = StreamValidator(
+    cfg,
+    use_ffprobe=False,
+    detect_black_screen=False,
+    ffprobe_timeout_sec=1.0,
+    black_sample_sec=0.5,
+  )
+  val_tools.ffprobe_path = "/usr/bin/ffprobe"
+  val_tools.ffmpeg_path = "/usr/bin/ffmpeg"
+
+  proc_events: list[str] = []
+  started_proc = asyncio.Event()
+  hang_proc_gate = asyncio.Event()
+
+  class _HungSubproc:
+    returncode: int | None = None
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+      started_proc.set()
+      await hang_proc_gate.wait()
+      return (b"", b"")
+
+    def kill(self) -> None:
+      proc_events.append("kill")
+      self.returncode = -9
+
+    async def wait(self) -> int:
+      proc_events.append("wait")
+      return -9
+
+  async def _spawn_tool(*_a: object, **_k: object) -> _HungSubproc:
+    proc_events.append("spawn")
+    return _HungSubproc()
+
+  monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_tool)
+  probe_ssrf2 = ProbeResult(
+    stream_id=601, url="http://169.254.169.254/live/1.ts", ok=True
+  )
+  await val_tools._stage2_ffprobe_check(probe_ssrf2)
+  assert probe_ssrf2.ok is False
+  assert "Blocked upstream URL" in str(probe_ssrf2.error)
+  assert proc_events == []
+
+  probe_ssrf3 = ProbeResult(
+    stream_id=602, url="http://169.254.169.254/live/1.ts", ok=True
+  )
+  await val_tools._stage3_black_screen_check(probe_ssrf3)
+  assert probe_ssrf3.ok is False
+  assert "Blocked upstream URL" in str(probe_ssrf3.error)
+  assert proc_events == []
+
+  local_origins = frozenset({("127.0.0.1", 8080)})
+  probe_c2 = ProbeResult(
+    stream_id=603, url="http://127.0.0.1:8080/live/1.ts", ok=True
+  )
+  t2_c = asyncio.create_task(
+    val_tools._stage2_ffprobe_check(
+      probe_c2, allowed_private_origins=local_origins
+    )
+  )
+  await asyncio.wait_for(started_proc.wait(), timeout=2.0)
+  t2_c.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await t2_c
+  assert proc_events == ["spawn", "kill", "wait"]
+
+  proc_events.clear()
+  started_proc.clear()
+  probe_c3 = ProbeResult(
+    stream_id=604, url="http://127.0.0.1:8080/live/1.ts", ok=True
+  )
+  t3_c = asyncio.create_task(
+    val_tools._stage3_black_screen_check(
+      probe_c3, allowed_private_origins=local_origins
+    )
+  )
+  await asyncio.wait_for(started_proc.wait(), timeout=2.0)
+  t3_c.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await t3_c
+  assert proc_events == ["spawn", "kill", "wait"]
+
+
+@pytest.mark.asyncio
+async def test_validator_channel_fallback_mismatch_and_runner_preempt_dry_run(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  """Cover language-mismatch quality fallback, mid-run preempt, & dry-run."""
+  from bellhop.common.file_utils import read_json_mapping
+  from bellhop.pipeline.models import MappedChannel, MatchCandidate
+
+  # 1. _validate_single_channel picks highest-quality mismatched stream.
+  cfg_path = _setup_pipeline_workspace(
+    tmp_path / "lang_fb",
+    "http://upstream.example",
+    stations=[(10552, "YTV", 552, "YTV.ca")],
+  )
+  cfg_fb = load_config(cfg_path)
+  val_fb = StreamValidator(
+    cfg_fb,
+    use_ffprobe=False,
+    detect_black_screen=False,
+    check_audio_language=True,
+  )
+  scripted: dict[int, ProbeResult] = {
+    701: ProbeResult(
+      stream_id=701, url="http://u/701.ts", ok=False, error="404"
+    ),
+    702: ProbeResult(
+      stream_id=702,
+      url="http://u/702.ts",
+      ok=True,
+      width=1280,
+      height=720,
+      fps=30.0,
+      audio_languages=["en"],
+    ),
+    703: ProbeResult(
+      stream_id=703,
+      url="http://u/703.ts",
+      ok=True,
+      width=1920,
+      height=1080,
+      fps=60.0,
+      audio_languages=["en"],
+    ),
+  }
+
+  async def _fake_probe(
+    stream: XtreamStream, _client: aiohttp.ClientSession, **_k: object
+  ) -> ProbeResult:
+    return scripted[stream.stream_id]
+
+  monkeypatch.setattr(val_fb, "probe_stream", _fake_probe)
+  mapped = MappedChannel(
+    channel=LineupChannel(
+      chno=101,
+      channel_number="101",
+      channel_id="ch-fr",
+      name="French Ch",
+      group="General",
+      language="fr",
+    ),
+    candidates=[
+      MatchCandidate(
+        stream=XtreamStream(stream_id=701, name="C1"), score=100.0
+      ),
+      MatchCandidate(stream=XtreamStream(stream_id=702, name="C2"), score=95.0),
+      MatchCandidate(stream=XtreamStream(stream_id=703, name="C3"), score=90.0),
+    ],
+  )
+  async with aiohttp.ClientSession() as sess:
+    await val_fb._validate_single_channel(mapped, sess)
+  assert mapped.selected is not None
+  assert mapped.selected.stream.stream_id == 703
+  assert mapped.probe is not None
+  assert mapped.probe.ok is True
+  assert mapped.probe.audio_language_mismatch is True
+
+  # 2. PipelineRunner mid-run preemption & --dry-run no-last-run guard.
+  monkeypatch.setattr(validator_mod, "DEFAULT_USE_FFPROBE", False)
+  monkeypatch.setattr(validator_mod, "DEFAULT_INTER_PROBE_DELAY_SEC", 0.0)
+  monkeypatch.setattr(validator_mod, "DEFAULT_MIN_BYTES_TO_READ", 4096)
+  monkeypatch.setattr(validator_mod, "DEFAULT_TEARDOWN_SETTLE_SEC", 0.0)
+  monkeypatch.setattr(validator_mod, "PREEMPTION_API_RETRY_DELAYS_SEC", ())
+  kw_defaults = StreamValidator.__init__.__kwdefaults__
+  assert kw_defaults is not None
+  monkeypatch.setitem(kw_defaults, "preemption_settle_sec", 0.0)
+  monkeypatch.setitem(kw_defaults, "preemption_retry_delays_sec", ())
+
+  sim_state: dict[str, str] = {"active_cons": "0"}
+
+  async def _handle_api(request: web.Request) -> web.Response:
+    action = request.query.get("action", "")
+    if not action:
+      return web.json_response(
+        {
+          "user_info": {
+            "username": "up_user",
+            "status": "Active",
+            "auth": 1,
+            "active_cons": sim_state["active_cons"],
+            "max_connections": "1",
+          },
+          "server_info": {"server_protocol": "http"},
+        }
+      )
+    if action == "get_live_categories":
+      return web.json_response([{"category_id": "1", "category_name": "CA"}])
+    return web.json_response(
+      [
+        {
+          "stream_id": 501,
+          "name": "CA: YTV",
+          "category_id": "1",
+          "epg_channel_id": "YTV.ca",
+        },
+        {
+          "stream_id": 502,
+          "name": "CA FR: RDS",
+          "category_id": "1",
+          "epg_channel_id": "RDS.ca",
+        },
+      ]
+    )
+
+  async def _handle_stream(request: web.Request) -> web.Response:
+    sid = int(request.match_info["sid"].split(".", 1)[0])
+    # Dial 108 (RDS, sid=502) probes before Dial 552 (YTV, sid=501).
+    if sid == 502 and sim_state["active_cons"] == "0":
+      sim_state["active_cons"] = "1"
+      return web.Response(status=200, body=(b"G" + b"\x00" * 187) * 32)
+    return web.Response(status=458, text="tuner busy")
+
+  app = web.Application()
+  app.router.add_get("/player_api.php", _handle_api)
+  app.router.add_get("/live/{u}/{p}/{sid}", _handle_stream)
+  runner = web.AppRunner(app)
+  await runner.setup()
+  site = web.TCPSite(runner, "127.0.0.1", 0)
+  await site.start()
+  try:
+    port = int(runner.addresses[0][1])
+    cfg_run_path = _setup_pipeline_workspace(
+      tmp_path / "runner_preempt",
+      f"http://127.0.0.1:{port}",
+      stations=[
+        (10552, "YTV", 552, "YTV.ca"),
+        (10108, "RDS", 108, "RDS.ca"),
+      ],
+      concurrency=1,
+    )
+    cfg_run = load_config(cfg_run_path)
+    # Seed lineup/catalog/match first without validating.
+    await PipelineRunner(cfg_run).run(
+      PipelineRunOptions(skip_phases=["validate"])
+    )
+
+    res_pre = await PipelineRunner(cfg_run).run(
+      PipelineRunOptions(phases=["validate", "export"])
+    )
+    assert "validate" in res_pre.executed_phases
+    assert res_pre.validation_probed_streams >= 1
+    assert (
+      res_pre.validation_probed_ok + res_pre.validation_probed_failed
+      == res_pre.validation_probed_streams
+    )
+    assert res_pre.validation_skipped_reason is not None
+    assert "tuner busy" in res_pre.validation_skipped_reason.lower()
+    last_doc = read_json_mapping(cfg_run.last_run_path())
+    assert last_doc is not None
+    assert last_doc["probed_streams"] == res_pre.validation_probed_streams
+    assert last_doc["probed_ok"] == res_pre.validation_probed_ok
+    assert last_doc["probed_failed"] == res_pre.validation_probed_failed
+    assert (
+      last_doc["validation_skipped_reason"] == res_pre.validation_skipped_reason
+    )
+
+    # --dry-run exception leaves state/last_run.json absent/unmodified.
+    cfg_run.last_run_path().unlink()
+    dry_runner = PipelineRunner(cfg_run)
+
+    async def _dry_boom(*_a: object, **_k: object) -> object:
+      raise RuntimeError("dry boom")
+
+    monkeypatch.setattr(dry_runner, "_run_phase_catalog", _dry_boom)
+    with pytest.raises(RuntimeError, match="dry boom"):
+      await dry_runner.run(PipelineRunOptions(dry_run=True))
+    assert not cfg_run.last_run_path().exists()
+  finally:
+    await runner.cleanup()

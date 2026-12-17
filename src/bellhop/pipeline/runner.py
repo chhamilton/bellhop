@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -13,13 +14,17 @@ from pathlib import Path
 from typing import Any
 
 from bellhop.common.api_contracts import EpgStatusDict
+from bellhop.common.file_utils import write_private_json
 from bellhop.common.http_utils import (
   ClientSessionFactory,
   extract_explicit_private_origins,
+  redact_url_secrets,
 )
 from bellhop.common.ipc import (
+  BELLHOP_RUN_TRIGGER_ENV,
   IpcReloadAck,
   PipelineLock,
+  build_last_run_record,
   notify_serve_reload,
 )
 from bellhop.common.tuner_usage import TunerUsageTracker
@@ -269,6 +274,8 @@ class PipelineRunResult:
   mapping_saved: bool = False
   mappings: list[MappedChannel] = field(default_factory=list)
   validation_probed_streams: int = 0
+  validation_probed_ok: int = 0
+  validation_probed_failed: int = 0
   validation_would_probe_slots: int = 0
   validation_due_streams: int = 0
   validation_skipped_reason: str | None = None
@@ -436,6 +443,128 @@ class _ValidatePhaseOutcome:
   account_inactive: bool
   active_phases: list[str]
   skipped_phases: list[str]
+  probed_ok: int = 0
+  probed_failed: int = 0
+
+
+def _write_last_run_summary(
+  config: AppConfig, payload: Mapping[str, Any]
+) -> None:
+  """Persist bounded summary metadata for the most recent non-dry-run run."""
+  with contextlib.suppress(OSError):
+    write_private_json(config.last_run_path(), dict(payload))
+
+
+def _extract_channel_deltas(
+  mapping_doc: MappingDocument | None,
+) -> tuple[int, int, int, int]:
+  """Return `(new, changed, unchanged, removed)` channel counts from mapping."""
+  ls = mapping_doc.last_summary if mapping_doc is not None else None
+  if ls is None:
+    return 0, 0, 0, 0
+  changed = (
+    ls.upgraded_slots
+    + ls.replaced_missing_slots
+    + ls.replaced_invalid_slots
+    + ls.candidates_updated_slots
+  )
+  return (
+    ls.new_slots,
+    changed,
+    ls.unchanged_slots,
+    len(ls.removed_channel_ids),
+  )
+
+
+def _collect_config_secrets(config: AppConfig) -> tuple[str, ...]:
+  """Collect non-empty upstream & SD secrets for error/log scrubbing."""
+  return config.pipeline_secrets()
+
+
+def _build_last_run_payload(
+  config: AppConfig,
+  *,
+  result: PipelineRunResult | None = None,
+  started_at: str = "",
+  finished_at: str = "",
+  duration_sec: float = 0.0,
+  executed_phases: Sequence[str] = (),
+  skipped_phases: Sequence[str] = (),
+  error: str | None = None,
+) -> dict[str, Any]:
+  trigger = os.environ.get(BELLHOP_RUN_TRIGGER_ENV, "").strip().lower() or "cli"
+  if result is not None:
+    new_ch, changed_ch, unchanged_ch, removed_ch = _extract_channel_deltas(
+      result.mapping_doc
+    )
+    return build_last_run_record(
+      status="ok",
+      trigger=trigger,
+      started_at=result.started_at,
+      finished_at=result.finished_at,
+      duration_sec=result.duration_sec,
+      executed_phases=result.executed_phases,
+      skipped_phases=result.skipped_phases,
+      new_channels=new_ch,
+      changed_channels=changed_ch,
+      unchanged_channels=unchanged_ch,
+      removed_channels=removed_ch,
+      probed_streams=result.validation_probed_streams,
+      probed_ok=result.validation_probed_ok,
+      probed_failed=result.validation_probed_failed,
+      validation_due=result.validation_due_streams,
+      validation_skipped_reason=result.validation_skipped_reason,
+    )
+  safe_err = (
+    redact_url_secrets(error, secrets=_collect_config_secrets(config))[:300]
+    if error
+    else None
+  )
+  return build_last_run_record(
+    status="error",
+    trigger=trigger,
+    started_at=started_at,
+    finished_at=finished_at,
+    duration_sec=duration_sec,
+    executed_phases=executed_phases,
+    skipped_phases=skipped_phases,
+    error=safe_err,
+  )
+
+
+def _log_pipeline_run_summary(res: PipelineRunResult) -> None:
+  """Emit a structured pipeline completion line with change & probe counts."""
+  new_ch, changed_ch, unchanged_ch, removed_ch = _extract_channel_deltas(
+    res.mapping_doc
+  )
+  epg_part = ""
+  if res.epg_sync_status is not None:
+    epg_part = f", epg={res.epg_sync_status['program_count']}"
+  msg_fmt = (
+    "Pipeline run completed in %.1fs (phases=%s, "
+    "channels=+%d/~%d/=%d/-%d, probed=%d/%d ok=%d failed=%d%s%s)."
+  )
+  defer_part = (
+    f", validation_deferred={res.validation_skipped_reason}"
+    if res.validation_skipped_reason
+    else ""
+  )
+  log_fn = logger.warning if res.validation_skipped_reason else logger.info
+  log_fn(
+    msg_fmt,
+    res.duration_sec,
+    ",".join(res.executed_phases) or "none",
+    new_ch,
+    changed_ch,
+    unchanged_ch,
+    removed_ch,
+    res.validation_probed_streams,
+    res.validation_due_streams,
+    res.validation_probed_ok,
+    res.validation_probed_failed,
+    epg_part,
+    defer_part,
+  )
 
 
 def _collect_failed_validation_reasons(item: LineupRunItem) -> dict[str, str]:
@@ -1150,6 +1279,7 @@ class PipelineRunner:
       )
 
     if not plan.tasks:
+      logger.info("Stream validation: all candidate streams are fresh (0 due).")
       merged_known = extract_probes_from_mapping(global_doc)
       merged_known.update(plan_probes)
       check_audio = getattr(
@@ -1225,6 +1355,12 @@ class PipelineRunner:
         active_tracker=active_tracker,
       )
       if skip_reason is not None:
+        logger.warning(
+          "Skipping stream validation (%d streams due across %d channels): %s",
+          due_streams,
+          would_probe_slots,
+          skip_reason,
+        )
         out_act, out_skip = _mark_skipped()
         return _ValidatePhaseOutcome(
           0,
@@ -1247,6 +1383,18 @@ class PipelineRunner:
       )
 
       redact_sec = _probe_redact_secret(self.config)
+      # Keep strong refs so address reuse never hides overwritten probes.
+      prev_probes = dict(shared_probes)
+      logger.info(
+        "Starting stream validation: %d due streams across %d channels "
+        "(new/changed=%d, unchanged_due=%d, failed_due=%d, concurrency=%d).",
+        due_streams,
+        would_probe_slots,
+        len(plan.new_or_changed_sids),
+        len(plan.due_unchanged_sids),
+        len(plan.due_failed_sids),
+        allowed_concurrency,
+      )
       probed_unique = await validate_mapping_candidates(
         global_doc,
         all_lineups,
@@ -1263,6 +1411,15 @@ class PipelineRunner:
         probes_checkpoint_path=probes_path,
         redact_secret=redact_sec,
       )
+      probed_ok = 0
+      probed_failed = 0
+      for sid in plan.due_sids:
+        probe_res = shared_probes.get(sid)
+        if probe_res is not None and prev_probes.get(sid) is not probe_res:
+          if probe_res.ok:
+            probed_ok += 1
+          else:
+            probed_failed += 1
       for key in lineup_keys:
         items[key].mapping_saved = True
       if (
@@ -1284,9 +1441,25 @@ class PipelineRunner:
           active_validator.preempted_reason
           or "Upstream tuner busy; validation yielded cleanly"
         )
-        logger.warning("%s", preempted_reason)
+        logger.warning(
+          "Stream validation stopped early: probed %d/%d streams "
+          "(ok=%d, failed=%d): %s",
+          probed_unique,
+          due_streams,
+          probed_ok,
+          probed_failed,
+          preempted_reason,
+        )
         if probed_unique == 0:
           out_active, out_skipped = _mark_skipped()
+      else:
+        logger.info(
+          "Stream validation completed: probed %d/%d streams (ok=%d, failed=%d).",
+          probed_unique,
+          due_streams,
+          probed_ok,
+          probed_failed,
+        )
 
       return _ValidatePhaseOutcome(
         probed_unique,
@@ -1296,6 +1469,8 @@ class PipelineRunner:
         False,
         out_active,
         out_skipped,
+        probed_ok=probed_ok,
+        probed_failed=probed_failed,
       )
     finally:
       if local_tracker is not None:
@@ -1521,6 +1696,16 @@ class PipelineRunner:
       skip_phases=opts.skip_phases or None,
       force_validate=opts.validate,
     )
+    started_iso = datetime.now(timezone.utc).isoformat()
+    run_t0 = time.perf_counter()
+    persist_summary = bool(active_phases and not opts.dry_run)
+    logger.info(
+      "Starting pipeline run (phases=%s, skipped=%s, force_refresh=%s, dry_run=%s).",
+      ",".join(active_phases) or "none",
+      ",".join(skipped_phases) or "none",
+      ",".join(sorted(opts.force_refresh)) or "none",
+      opts.dry_run,
+    )
     with contextlib.ExitStack() as stack:
       if active_phases and not opts.dry_run and opts.acquire_lock:
         stack.enter_context(
@@ -1529,13 +1714,36 @@ class PipelineRunner:
             metadata={"phases": active_phases},
           )
         )
-      return await self._run_unlocked(
-        opts,
-        active_phases=active_phases,
-        skipped_phases=skipped_phases,
-        on_validation_progress=on_validation_progress,
-        on_progress=on_progress,
-      )
+      try:
+        res = await self._run_unlocked(
+          opts,
+          active_phases=active_phases,
+          skipped_phases=skipped_phases,
+          on_validation_progress=on_validation_progress,
+          on_progress=on_progress,
+        )
+      except Exception as exc:
+        if persist_summary:
+          _write_last_run_summary(
+            self.config,
+            _build_last_run_payload(
+              self.config,
+              started_at=started_iso,
+              finished_at=datetime.now(timezone.utc).isoformat(),
+              duration_sec=time.perf_counter() - run_t0,
+              executed_phases=active_phases,
+              skipped_phases=skipped_phases,
+              error=f"{type(exc).__name__}: {exc}",
+            ),
+          )
+        raise
+      if persist_summary:
+        _write_last_run_summary(
+          self.config,
+          _build_last_run_payload(self.config, result=res),
+        )
+        _log_pipeline_run_summary(res)
+      return res
 
   async def _run_unlocked(
     self,
@@ -1616,6 +1824,8 @@ class PipelineRunner:
     )
 
     probed_unique = 0
+    probed_ok = 0
+    probed_failed = 0
     would_probe_slots = 0
     due_streams = 0
     validation_skipped_reason: str | None = None
@@ -1639,6 +1849,8 @@ class PipelineRunner:
         on_progress,
       )
       probed_unique = val_outcome.probed_unique
+      probed_ok = val_outcome.probed_ok
+      probed_failed = val_outcome.probed_failed
       would_probe_slots = val_outcome.would_probe_slots
       due_streams = val_outcome.due_streams
       validation_skipped_reason = val_outcome.skipped_reason
@@ -1693,6 +1905,8 @@ class PipelineRunner:
       mapping_saved=primary.mapping_saved,
       mappings=primary.mappings,
       validation_probed_streams=probed_unique,
+      validation_probed_ok=probed_ok,
+      validation_probed_failed=probed_failed,
       validation_would_probe_slots=would_probe_slots,
       validation_due_streams=due_streams,
       validation_skipped_reason=validation_skipped_reason,

@@ -12,7 +12,7 @@ Side B: Xtream (category, title) ───▶ PlaylistPreprocessor ─▶ ThreeB
 
 Instead of matching every stream directly against every lineup channel, each side matches once into canonical `iptv-org` `(channel_id, feed_id)` targets via the same [`ThreeBandMatcher`](src/bellhop/pipeline/matching/engine.py):
 
-- **Side A (Lineup):** Normalizes raw Schedules Direct stations (`SdLineupImporter`) with inferred metro/region hints, callsigns, languages, and optional SD overrides (`pipeline.lineup.schedules_direct.overrides_file`), resolving each unique SD station ID.
+- **Side A (Lineup):** Normalizes raw Schedules Direct stations (`SdLineupImporter`) with inferred metro/region hints, callsigns, languages, and optional SD overrides (`pipeline.lineup.schedules_direct.overrides_file` or `pipeline.lineups.<key>.schedules_direct.overrides_file`), resolving each unique SD station ID.
 - **Side B (Provider):** Preprocesses unique `(category, title)` stream pairs (`PlaylistPreprocessor`) and optional provider overrides (`upstream_xtream.overrides_file`) into cleaned query titles, flags, and priority-ordered `BindingHint` preferences.
 - **Join & Projection:** Matches each SD station to candidate streams sharing `(channel_id, feed_id)` (or falling back to `channel_id`), projects dials onto each configured lineup (collapsing same-dial SD/HD simulcasts onto HD while preserving cross-dial mirrors and broadcast subchannels), and builds global candidate lists in `state/channel_mapping.json`.
 
@@ -68,7 +68,7 @@ rules:
 
 ### Band 0 Overrides (`overrides_file`)
 
-Both `upstream_xtream.overrides_file` (Side B) and `pipeline.lineup.schedules_direct.overrides_file` (Side A) share the same override file schema:
+Both `upstream_xtream.overrides_file` (Side B) and per-lineup `schedules_direct.overrides_file` (`pipeline.lineup.schedules_direct.overrides_file` / `pipeline.lineups.<key>.schedules_direct.overrides_file` for Side A) share the same override file schema:
 
 ```yaml
 version: 1

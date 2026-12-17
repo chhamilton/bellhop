@@ -17,7 +17,11 @@ from bellhop.common.accounts import (
 )
 from bellhop.common.export_bundle import LineupBundleSpec
 from bellhop.common.http_utils import DEFAULT_TRUSTED_PROXY_IPS
-from bellhop.common.ipc import PIPELINE_LOCK_FILENAME, SERVE_SOCKET_FILENAME
+from bellhop.common.ipc import (
+  LAST_RUN_FILENAME,
+  PIPELINE_LOCK_FILENAME,
+  SERVE_SOCKET_FILENAME,
+)
 from bellhop.common.logging_utils import LoggingConfig
 from bellhop.common.mailer import SmtpConfig
 from bellhop.common.schedule import (
@@ -347,6 +351,10 @@ class AppConfig:
     """Return cross-process `bellhop run` writer lock path."""
     return self.resolve_path(self.state.state_dir) / PIPELINE_LOCK_FILENAME
 
+  def last_run_path(self) -> Path:
+    """Return persisted summary JSON path for the latest pipeline run."""
+    return self.resolve_path(self.state.state_dir) / LAST_RUN_FILENAME
+
   def serve_socket_path(self) -> Path:
     """Return `bellhop serve` Unix-domain IPC reload socket path."""
     return self.resolve_path(self.cache_dir) / SERVE_SOCKET_FILENAME
@@ -418,6 +426,19 @@ class AppConfig:
     """Return the primary account used for `bellhop run` catalog/validation."""
     selected = self.pipeline_accounts
     return selected[0] if selected else None
+
+  def pipeline_secrets(self) -> tuple[str, ...]:
+    """Return non-empty pipeline upstream & Schedules Direct secrets."""
+    secrets: list[str] = []
+    for acct in self.pipeline_accounts:
+      if acct.upstream_password:
+        secrets.append(acct.upstream_password)
+    if self.lineup.schedules_direct.password:
+      secrets.append(self.lineup.schedules_direct.password)
+    for lu in self.lineups.values():
+      if lu.schedules_direct.password:
+        secrets.append(lu.schedules_direct.password)
+    return tuple(dict.fromkeys(secrets))
 
   def account_by_id(self, account_id: str) -> UserAccount | None:
     """Look up an account by `account_id`."""
