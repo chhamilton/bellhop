@@ -69,6 +69,17 @@ class PublicChannelDict(TypedDict):
   schedule: list[ProgramItemDict]
 
 
+class MissingChannelDict(TypedDict):
+  """Unavailable lineup slot surfaced in the Web Guide Full Lineup view."""
+
+  chno: int
+  channel_number: str
+  name: str
+  callsign: str | None
+  status: str
+  reason: str
+
+
 class LineupOptionDict(TypedDict):
   """Summary metadata for one configured TV lineup option."""
 
@@ -123,6 +134,7 @@ class LineupApiResponseDict(TypedDict):
   epg_status: EpgStatusDict
   categories: list[GuideCategoryDict]
   channels: list[PublicChannelDict]
+  missing_channels: list[MissingChannelDict]
 
 
 class TunerActiveInfoDict(TypedDict):
@@ -184,6 +196,20 @@ class PlayerUrlsDict(TypedDict):
   xmltv_url: str
 
 
+class _UpstreamSubscriptionRequiredDict(TypedDict):
+  status: str
+  exp_date: str | None
+  is_trial: bool
+  active_connections: int
+  max_connections: int
+
+
+class UpstreamSubscriptionDict(_UpstreamSubscriptionRequiredDict, total=False):
+  """Upstream provider subscription & expiry metadata (secrets omitted)."""
+
+  releasing: bool
+
+
 class AccountInfoResponseDict(TypedDict):
   """Self-service account & external player setup payload (`/api/account`)."""
 
@@ -199,6 +225,7 @@ class AccountInfoResponseDict(TypedDict):
   effective_xtream_prefix_channel_numbers: bool
   available_lineups: list[LineupOptionDict]
   player_urls: PlayerUrlsDict
+  upstream_subscription: UpstreamSubscriptionDict | None
 
 
 class PasswordChangeResponseDict(TypedDict):
@@ -232,6 +259,7 @@ API_CONTRACT_TYPES: tuple[tuple[type[Any], str], ...] = (
   (GuideCategoryDict, "GuideCategory"),
   (ProgramItemDict, "ProgramItem"),
   (PublicChannelDict, "PublicChannel"),
+  (MissingChannelDict, "MissingChannel"),
   (EpgStatusDict, "EpgStatus"),
   (TunerActiveInfoDict, "TunerActiveInfo"),
   (LineupApiResponseDict, "LineupApiResponse"),
@@ -239,6 +267,7 @@ API_CONTRACT_TYPES: tuple[tuple[type[Any], str], ...] = (
   (AuthStatusResponseDict, "AuthStatusResponse"),
   (ChannelEpgResponseDict, "ChannelEpgResponse"),
   (PlayerUrlsDict, "PlayerUrls"),
+  (UpstreamSubscriptionDict, "UpstreamSubscription"),
   (AccountInfoResponseDict, "AccountInfoResponse"),
   (PasswordChangeResponseDict, "PasswordChangeResponse"),
   (ForgotPasswordResponseDict, "ForgotPasswordResponse"),

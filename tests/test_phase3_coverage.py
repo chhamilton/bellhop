@@ -806,14 +806,15 @@ async def test_xtream_client_catalog_fetcher_and_validator_whitelist(
         make_test_account(upstream_username="u", upstream_password="p"),
       ),
       xtream=XtreamConfig(server_url=mock.base_url),
-      validation=ValidationConfig(
-        use_ffprobe=True,
-        detect_black_screen=True,
-        min_bytes_to_read=564,
-        inter_probe_delay_sec=0.0,
-      ),
+      validation=ValidationConfig(),
     )
-    validator = StreamValidator(val_cfg)
+    validator = StreamValidator(
+      val_cfg,
+      use_ffprobe=True,
+      detect_black_screen=True,
+      min_bytes_to_read=564,
+      inter_probe_delay_sec=0.0,
+    )
 
     p_ok = await validator._execute_two_stage_probe(
       XtreamStream(stream_id=1, name="OK"), sess
@@ -1247,8 +1248,10 @@ async def test_remaining_validator_client_auth_and_postal_branches(
   val = StreamValidator(
     AppConfig(
       project_root=tmp_path,
-      validation=ValidationConfig(use_ffprobe=True, detect_black_screen=True),
-    )
+      validation=ValidationConfig(),
+    ),
+    use_ffprobe=True,
+    detect_black_screen=True,
   )
 
   killed = {"count": 0}

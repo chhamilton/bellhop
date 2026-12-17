@@ -115,7 +115,6 @@ pipeline:
     lineup_id: "CAN-0000001-X"
   validation:
     enabled: true
-    only_changed: true
   logos:
     enabled: false
   epg:
@@ -928,7 +927,7 @@ upstream_xtream:
   assert val_events[-1].completed == 3
   assert len(done_calls) == 3
 
-  # Empty validation batch (when only_changed skips already validated channels)
+  # Empty validation batch (when fresh unchanged streams skip live probes)
   doc_all_valid = MappingDocument(
     channels={
       cid: doc.channels[cid]
@@ -942,7 +941,6 @@ upstream_xtream:
       doc_all_valid,
       [lu_a, lu_b],
       cfg,
-      only_changed=True,
       validator=stub_val,
       on_progress=empty_events.append,
     )
@@ -1446,3 +1444,157 @@ pipeline:
   assert "Cable B" in rendered
   assert "dl=2" in rendered
   assert "Acknowledged" in rendered
+
+
+@pytest.mark.asyncio
+async def test_phase_export_preserves_cached_catalog_account_and_cli_expiry(
+  tmp_path: Path,
+) -> None:
+  """Verify `--phase export` preserves cached catalog account & CLI expiry."""
+  import io
+
+  from rich.console import Console
+
+  from bellhop.cli_ui import print_catalog_panel
+  from bellhop.pipeline.catalog_fetcher import (
+    CatalogDiff,
+    CatalogFetchResult,
+    load_cached_catalog_account,
+  )
+  from bellhop.xtream.client import XtreamAccountInfo, XtreamCatalog
+  from tests.fake_xtream_server import FakeStreamDef, FakeXtreamServer
+
+  upstream = FakeXtreamServer(
+    username="alice",
+    password="secret",
+    exp_date="1798066800",
+    max_connections=3,
+    categories=[{"category_id": "1", "category_name": "CA", "parent_id": 0}],
+    streams=[FakeStreamDef(stream_id=101, name="YTV HD", category_id="1")],
+  )
+  await upstream.start()
+  stopped = False
+  try:
+    state_dir = tmp_path / "state"
+    xt_dir = tmp_path / "output" / "xtream"
+    write_mock_sd_snapshot(
+      state_dir,
+      make_mock_sd_lineup_payload(
+        lineup_id="CAN-0000001-X",
+        provider="Sample Fiber TV",
+        market="Montréal, QC",
+        postal_prefix="H3B",
+        stations=[
+          {
+            "stationID": "10552",
+            "name": "YTV",
+            "callsign": "YTV",
+            "broadcastLanguage": ["en"],
+          }
+        ],
+        channel_map=[{"stationID": "10552", "channel": "552"}],
+      ),
+    )
+    creds_path = tmp_path / "credentials.yaml"
+    creds_path.write_text(
+      f"""\
+accounts:
+  alice:
+    email: "alice@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    xtream_username: "alicex01"
+    xtream_password: "alicep01"
+    upstream_username: "alice"
+    upstream_password: "secret"
+""",
+      encoding="utf-8",
+    )
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+      f"""\
+credentials_file: "{creds_path}"
+paths:
+  state_dir: "{state_dir}"
+  cache_dir: "{tmp_path / "cache"}"
+  report_path: "{tmp_path / "output" / "report.json"}"
+  xtream_output_dir: "{xt_dir}"
+upstream_xtream:
+  server_url: "{upstream.base_url}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+  validation:
+    enabled: false
+  logos:
+    enabled: false
+  epg:
+    verify: false
+""",
+      encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    await PipelineRunner(cfg).run(PipelineRunOptions(skip_phases=["validate"]))
+
+    await upstream.stop()
+    stopped = True
+
+    export_res = await PipelineRunner(cfg).run(
+      PipelineRunOptions(phases=["export"])
+    )
+    assert export_res.executed_phases == ["export"]
+    cached_acc = load_cached_catalog_account(cfg)
+    assert cached_acc is not None
+    assert cached_acc.exp_date == "1798066800"
+    assert cached_acc.max_connections == 3
+
+    bundle = json.loads(
+      (xt_dir / "bellhop_xtream_playlist.json").read_text(encoding="utf-8")
+    )
+    assert bundle["user_info"]["exp_date"] == "1798066800"
+    assert bundle["user_info"]["max_connections"] == "3"
+    assert bundle["user_info"]["username"] == "alice"
+
+    buf_exp = io.StringIO()
+    con_exp = Console(file=buf_exp, width=140, force_terminal=False)
+    print_catalog_panel(
+      con_exp,
+      CatalogFetchResult(
+        catalog=XtreamCatalog(
+          account=XtreamAccountInfo(username="alice", exp_date="1798066800"),
+          categories={"1": "CA"},
+          streams=[],
+        ),
+        from_cache=True,
+        age_hours=1.0,
+        diff=CatalogDiff(),
+        snapshot_path=cfg.catalog_snapshot_path(),
+      ),
+      cfg,
+      dry_run=False,
+    )
+    out_exp = buf_exp.getvalue()
+    assert "Expires:" in out_exp
+    assert "2026-12-23 23:00 UTC" in out_exp
+
+    buf_none = io.StringIO()
+    con_none = Console(file=buf_none, width=140, force_terminal=False)
+    print_catalog_panel(
+      con_none,
+      CatalogFetchResult(
+        catalog=XtreamCatalog(
+          account=XtreamAccountInfo(username="alice", exp_date=None),
+          categories={"1": "CA"},
+          streams=[],
+        ),
+        from_cache=True,
+        age_hours=1.0,
+        diff=CatalogDiff(),
+        snapshot_path=cfg.catalog_snapshot_path(),
+      ),
+      cfg,
+      dry_run=False,
+    )
+    assert "Unlimited / None" in buf_none.getvalue()
+  finally:
+    if not stopped:
+      await upstream.stop()

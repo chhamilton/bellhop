@@ -7,14 +7,18 @@
  */
 
 import {
+  type ChannelCategoryGroup,
   DEFAULT_UPDATE_CHECK_INTERVAL_MS,
+  type GuideEntry,
   buildUrlQueryString,
   computeCategorySummaries,
   createLineupUpdatePoller,
   escapeHtml,
   groupChannelsByCategory,
   matchesCategory,
+  matchesMissingSearch,
   matchesSecondaryFilters,
+  mergeFullLineupEntries,
   parseUrlState,
   refreshScheduleWindows,
   resolveBrowserTimezone,
@@ -44,9 +48,10 @@ interface AppState {
   lineupMeta: LineupMeta | null;
   categories: GuideCategory[];
   channels: PublicChannel[];
+  missingChannels: MissingChannel[];
   filteredChannels: PublicChannel[];
   selectedCategory: string;
-  hideEmptyGuide: boolean;
+  showMissing: boolean;
   searchRaw: string;
   searchQuery: string;
   viewMode: ViewMode;
@@ -152,9 +157,20 @@ class ProgramModalController {
 }
 
 export const initGuideApp = (): GuideAppHandle => {
-  const urlLineupParam =
-    new URLSearchParams(window.location.search).get("lineup")?.trim() || "";
-  const savedLineupPref = window.BellhopSettings?.getLineup?.() || "";
+  const initialSearchParams = new URLSearchParams(window.location.search);
+  let urlLockedView = initialSearchParams.has("view");
+  let urlLockedLineup = initialSearchParams.has("lineup");
+
+  const getSavedLineup = (): string =>
+    (window.BellhopSettings?.getLineup?.() || "").trim();
+  const getSavedViewMode = (): ViewMode =>
+    window.BellhopSettings?.getViewMode?.() === "grid" ? "grid" : "cards";
+  const initialUrlState = parseUrlState(
+    window.location.search,
+    window.location.hash,
+    [],
+    { viewMode: getSavedViewMode(), lineup: getSavedLineup() },
+  );
   const browserTimezone = resolveBrowserTimezone();
   const resolveActiveTimezone = (fallbackTz?: string | null): string => {
     const savedTz = window.BellhopSettings?.get?.("ui.timezone", "");
@@ -165,14 +181,15 @@ export const initGuideApp = (): GuideAppHandle => {
     });
   };
   const state: AppState = {
-    activeLineup: urlLineupParam || savedLineupPref,
+    activeLineup: initialUrlState.lineup,
     availableLineups: [],
     lineupMeta: null,
     categories: [],
     channels: [],
+    missingChannels: [],
     filteredChannels: [],
     selectedCategory: "distinct",
-    hideEmptyGuide: false,
+    showMissing: false,
     searchRaw: "",
     searchQuery: "",
     viewMode: "cards",
@@ -226,8 +243,8 @@ export const initGuideApp = (): GuideAppHandle => {
   const elTimelineBody = requireEl<HTMLElement>("timeline-body");
   const elEmptyState = requireEl<HTMLElement>("empty-state");
   const elResetFiltersBtn = requireEl<HTMLButtonElement>("reset-filters-btn");
-  const elHideEmptyEpgBtn = document.getElementById(
-    "hide-empty-epg-btn",
+  const elShowMissingBtn = document.getElementById(
+    "show-missing-btn",
   ) as HTMLButtonElement | null;
   const elRefreshBtn = requireEl<HTMLButtonElement>("refresh-btn");
   const elLogoutBtn = document.getElementById(
@@ -280,14 +297,20 @@ export const initGuideApp = (): GuideAppHandle => {
     }
   };
 
-  const readStateFromUrl = (): number | null => {
+  const readStateFromUrl = (
+    saved: { viewMode?: ViewMode; lineup?: string } = {},
+  ): number | null => {
     const parsed = parseUrlState(
       window.location.search,
       window.location.hash,
       state.categories,
+      {
+        viewMode: saved.viewMode ?? getSavedViewMode(),
+        lineup: saved.lineup ?? getSavedLineup(),
+      },
     );
     state.selectedCategory = parsed.selectedCategory;
-    state.hideEmptyGuide = parsed.hideEmptyGuide;
+    state.showMissing = parsed.showMissing;
     state.searchRaw = parsed.searchRaw;
     state.searchQuery = parsed.searchQuery;
     state.viewMode = parsed.viewMode;
@@ -311,11 +334,16 @@ export const initGuideApp = (): GuideAppHandle => {
     elSearchInput.value = state.searchRaw;
     elSearchClear.hidden = !state.searchQuery;
 
-    if (elHideEmptyEpgBtn) {
-      elHideEmptyEpgBtn.classList.toggle("active", state.hideEmptyGuide);
-      elHideEmptyEpgBtn.setAttribute(
+    if (elShowMissingBtn) {
+      elShowMissingBtn.hidden = state.missingChannels.length === 0;
+      const showMissingActive =
+        state.missingChannels.length > 0 &&
+        state.showMissing &&
+        state.selectedCategory === "all";
+      elShowMissingBtn.classList.toggle("active", showMissingActive);
+      elShowMissingBtn.setAttribute(
         "aria-pressed",
-        state.hideEmptyGuide ? "true" : "false",
+        showMissingActive ? "true" : "false",
       );
     }
     document.querySelectorAll<HTMLElement>("[data-view]").forEach((btn) => {
@@ -326,7 +354,8 @@ export const initGuideApp = (): GuideAppHandle => {
 
   const syncUrlFromState = ({
     replace = false,
-  }: { replace?: boolean } = {}): void => {
+    omitLineup = false,
+  }: { replace?: boolean; omitLineup?: boolean } = {}): void => {
     const urlHasLineup = new URLSearchParams(window.location.search).has(
       "lineup",
     );
@@ -334,6 +363,7 @@ export const initGuideApp = (): GuideAppHandle => {
       (opt) => opt.key === state.activeLineup,
     );
     const includeLineup =
+      !omitLineup &&
       Boolean(state.activeLineup) &&
       state.activeLineup !== "default" &&
       (state.availableLineups.length > 1
@@ -342,7 +372,7 @@ export const initGuideApp = (): GuideAppHandle => {
     const qs = buildUrlQueryString({
       lineup: includeLineup ? state.activeLineup : "",
       selectedCategory: state.selectedCategory,
-      hideEmptyGuide: state.hideEmptyGuide,
+      showMissing: state.showMissing,
       searchRaw: state.searchRaw,
       viewMode: state.viewMode,
       timelineOffsetSec: state.timelineOffsetSec,
@@ -351,12 +381,32 @@ export const initGuideApp = (): GuideAppHandle => {
     });
     const targetUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}`;
     const currentUrl = `${window.location.pathname}${window.location.search}`;
-    if (targetUrl === currentUrl && !window.location.hash) return;
+    const histState = {
+      viewMode: state.viewMode,
+      lineup: state.activeLineup,
+    };
+    const sameUrl = targetUrl === currentUrl && !window.location.hash;
     try {
       if (replace) {
-        window.history.replaceState(null, "", targetUrl);
+        if (sameUrl && window.history.state) return;
+        window.history.replaceState(histState, "", targetUrl);
       } else {
-        window.history.pushState(null, "", targetUrl);
+        if (sameUrl) {
+          const curHist = window.history.state as
+            | { viewMode?: unknown; lineup?: unknown }
+            | null
+            | undefined;
+          if (
+            curHist &&
+            curHist.viewMode === histState.viewMode &&
+            curHist.lineup === histState.lineup
+          ) {
+            return;
+          }
+          window.history.replaceState(histState, "", targetUrl);
+          return;
+        }
+        window.history.pushState(histState, "", targetUrl);
       }
     } catch {
       // Ignore history errors in restricted frames.
@@ -377,18 +427,45 @@ export const initGuideApp = (): GuideAppHandle => {
   const isFlatCategoryView = (): boolean =>
     state.selectedCategory === "distinct" || state.selectedCategory === "all";
 
-  const renderTimeline = (): void => {
-    lastTimelineStickyWidthPx = readTimelineStickyColWidthPx();
-    const flatView = isFlatCategoryView();
-    const groups = flatView
+  const resolveDisplayedEntries = (): {
+    includeMissing: boolean;
+    filteredMissing: MissingChannel[];
+    displayEntries: GuideEntry[];
+  } => {
+    const includeMissing =
+      state.selectedCategory === "all" &&
+      state.showMissing &&
+      state.missingChannels.length > 0;
+    const filteredMissing = includeMissing
+      ? state.missingChannels.filter((m) =>
+          matchesMissingSearch(m, state.searchQuery),
+        )
+      : [];
+    const displayEntries: GuideEntry[] = includeMissing
+      ? mergeFullLineupEntries(state.filteredChannels, filteredMissing)
+      : state.filteredChannels;
+    return { includeMissing, filteredMissing, displayEntries };
+  };
+
+  const buildDisplayedGroups = (
+    entries: GuideEntry[],
+  ): ChannelCategoryGroup[] =>
+    isFlatCategoryView()
       ? [
           {
             category_id: state.selectedCategory,
             category_name: "",
-            channels: state.filteredChannels,
+            channels: entries,
           },
         ]
       : groupChannelsByCategory(state.filteredChannels, state.categories);
+
+  const renderTimeline = (
+    entries = resolveDisplayedEntries().displayEntries,
+  ): void => {
+    lastTimelineStickyWidthPx = readTimelineStickyColWidthPx();
+    const flatView = isFlatCategoryView();
+    const groups = buildDisplayedGroups(entries);
     renderTimelineViewDom({
       elTimelineView,
       elTimelineHeader,
@@ -510,12 +587,13 @@ export const initGuideApp = (): GuideAppHandle => {
       matchesCategory(ch, state.selectedCategory),
     );
     state.filteredChannels = categoryChannels.filter((ch) =>
-      matchesSecondaryFilters(ch, state.hideEmptyGuide, state.searchQuery),
+      matchesSecondaryFilters(ch, state.searchQuery),
     );
+    const { includeMissing, filteredMissing, displayEntries } =
+      resolveDisplayedEntries();
 
     const epgSuffix =
       state.epgStatus && state.epgStatus.refreshing ? " • Updating guide…" : "";
-    elChannelCounter.textContent = `${state.filteredChannels.length} of ${categoryChannels.length} channels${epgSuffix}`;
     const activeCatLabel =
       state.selectedCategory === "distinct"
         ? "All Distinct"
@@ -524,21 +602,37 @@ export const initGuideApp = (): GuideAppHandle => {
           : state.categories.find(
               (c) => c.category_id === state.selectedCategory,
             )?.category_name || "";
-    elChannelCounter.title = activeCatLabel
-      ? `${state.filteredChannels.length} of ${categoryChannels.length} channels in ${activeCatLabel}`
-      : `${state.filteredChannels.length} of ${categoryChannels.length} channels`;
+    if (includeMissing) {
+      const combinedTotal =
+        categoryChannels.length + state.missingChannels.length;
+      const counterBase = state.searchQuery
+        ? `${displayEntries.length} of ${combinedTotal} channels (${state.filteredChannels.length} playable, ${filteredMissing.length} missing)`
+        : `${categoryChannels.length} of ${combinedTotal} channels (${state.missingChannels.length} missing)`;
+      elChannelCounter.textContent = `${counterBase}${epgSuffix}`;
+      elChannelCounter.title = activeCatLabel
+        ? `${counterBase} in ${activeCatLabel}`
+        : counterBase;
+    } else {
+      elChannelCounter.textContent = `${state.filteredChannels.length} of ${categoryChannels.length} channels${epgSuffix}`;
+      elChannelCounter.title = activeCatLabel
+        ? `${state.filteredChannels.length} of ${categoryChannels.length} channels in ${activeCatLabel}`
+        : `${state.filteredChannels.length} of ${categoryChannels.length} channels`;
+    }
 
     elCategoryList.innerHTML = renderCategoriesHtml(
       computeCategorySummaries(
         state.categories,
         state.channels,
         state.selectedCategory,
-        state.hideEmptyGuide,
         state.searchQuery,
+        {
+          showMissing: state.showMissing,
+          missingChannels: state.missingChannels,
+        },
       ),
     );
 
-    const isEmpty = state.filteredChannels.length === 0;
+    const isEmpty = displayEntries.length === 0;
     elEmptyState.hidden = !isEmpty;
 
     const isTimeline = state.viewMode === "grid";
@@ -549,15 +643,7 @@ export const initGuideApp = (): GuideAppHandle => {
       elTimelineView.hidden = true;
       if (!isEmpty) {
         const flatView = isFlatCategoryView();
-        const cardGroups = flatView
-          ? [
-              {
-                category_id: state.selectedCategory,
-                category_name: "",
-                channels: state.filteredChannels,
-              },
-            ]
-          : groupChannelsByCategory(state.filteredChannels, state.categories);
+        const cardGroups = buildDisplayedGroups(displayEntries);
         elCardsView.innerHTML = renderCardsSectionsHtml(
           cardGroups,
           state.timezone,
@@ -576,7 +662,7 @@ export const initGuideApp = (): GuideAppHandle => {
       elCardsView.hidden = true;
       elTimelineView.hidden = isEmpty;
       if (!isEmpty) {
-        renderTimeline();
+        renderTimeline(displayEntries);
         if (focusedChno) {
           elTimelineBody
             .querySelector<HTMLElement>(`.tl-ch-cell[data-chno="${focusedChno}"]`)
@@ -698,16 +784,21 @@ export const initGuideApp = (): GuideAppHandle => {
     }
   };
 
+  let lineupLoadSeq = 0;
+
   const loadLineup = async (): Promise<void> => {
+    const reqSeq = ++lineupLoadSeq;
     elRefreshBtn.disabled = true;
     try {
       const resp = await fetch(withLineupQuery("/api/lineup"));
+      if (reqSeq !== lineupLoadSeq) return;
       if (resp.status === 401) {
         redirectToLogin();
         return;
       }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json()) as LineupApiResponse;
+      if (reqSeq !== lineupLoadSeq) return;
       state.availableLineups = Array.isArray(data.available_lineups)
         ? data.available_lineups
         : [];
@@ -724,6 +815,13 @@ export const initGuideApp = (): GuideAppHandle => {
       state.timezone = resolveActiveTimezone(state.lineupMeta.timezone);
       state.categories = data.categories || [];
       state.channels = data.channels || [];
+      state.missingChannels = Array.isArray(data.missing_channels)
+        ? data.missing_channels
+        : [];
+      if (state.missingChannels.length === 0 && state.showMissing) {
+        state.showMissing = false;
+        syncUrlFromState({ replace: true });
+      }
 
       const resolvedCat = resolveSelectedCategory(
         state.selectedCategory,
@@ -731,6 +829,9 @@ export const initGuideApp = (): GuideAppHandle => {
       );
       if (resolvedCat !== state.selectedCategory) {
         state.selectedCategory = resolvedCat;
+        if (resolvedCat !== "all") {
+          state.showMissing = false;
+        }
         syncUrlFromState({ replace: true });
       }
 
@@ -783,10 +884,54 @@ export const initGuideApp = (): GuideAppHandle => {
         state.epgPollTimer = null;
       }
     } catch (err: unknown) {
+      if (reqSeq !== lineupLoadSeq) return;
       elChannelCounter.textContent = `Error loading lineup: ${errorMessage(err)}`;
     } finally {
-      elRefreshBtn.disabled = false;
+      if (reqSeq === lineupLoadSeq) {
+        elRefreshBtn.disabled = false;
+      }
     }
+  };
+
+  const switchActiveLineup = (
+    nextKey: string,
+    {
+      replaceUrl = true,
+      omitLineupParam = false,
+      parsed = null,
+    }: {
+      replaceUrl?: boolean;
+      omitLineupParam?: boolean;
+      parsed?: ReturnType<typeof parseUrlState> | null;
+    } = {},
+  ): void => {
+    programModal.close({ restore: false });
+    if (!elOverlay.hidden) {
+      state.activeChannel = null;
+      void player.closeOverlay({ updateUrl: false });
+    }
+    state.activeLineup = nextKey;
+    if (parsed) {
+      state.selectedCategory = parsed.selectedCategory;
+      state.showMissing = parsed.showMissing;
+      state.searchRaw = parsed.searchRaw;
+      state.searchQuery = parsed.searchQuery;
+      state.viewMode = parsed.viewMode;
+      state.timelineOffsetSec = parsed.timelineOffsetSec;
+      state.streamMode = parsed.streamMode;
+      state.pendingChannel = parsed.pendingChannel;
+    } else {
+      state.selectedCategory = "distinct";
+      state.showMissing = false;
+      state.timelineOffsetSec = 0;
+      state.pendingChannel = null;
+    }
+    elTimelineView.scrollLeft = 0;
+    syncControlsFromState();
+    if (!parsed) {
+      syncUrlFromState({ replace: replaceUrl, omitLineup: omitLineupParam });
+    }
+    void loadLineup();
   };
 
   const triggerEpgRefresh = async (): Promise<void> => {
@@ -866,6 +1011,10 @@ export const initGuideApp = (): GuideAppHandle => {
     const cat = btn?.dataset["cat"];
     if (!cat) return;
     state.selectedCategory = cat;
+    if (cat !== "all") {
+      state.showMissing = false;
+      syncControlsFromState();
+    }
     syncUrlFromState();
     applyFiltersAndRender();
     if (isMobileViewport() && mobileDrawerOpen) {
@@ -873,9 +1022,15 @@ export const initGuideApp = (): GuideAppHandle => {
     }
   });
 
-  if (elHideEmptyEpgBtn) {
-    elHideEmptyEpgBtn.addEventListener("click", () => {
-      state.hideEmptyGuide = !state.hideEmptyGuide;
+  if (elShowMissingBtn) {
+    elShowMissingBtn.addEventListener("click", () => {
+      if (state.missingChannels.length === 0) return;
+      if (!state.showMissing) {
+        state.showMissing = true;
+        state.selectedCategory = "all";
+      } else {
+        state.showMissing = false;
+      }
       syncControlsFromState();
       syncUrlFromState();
       applyFiltersAndRender();
@@ -885,11 +1040,12 @@ export const initGuideApp = (): GuideAppHandle => {
   document.querySelectorAll<HTMLElement>("[data-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
       programModal.close({ restore: false });
-      document
-        .querySelectorAll<HTMLElement>("[data-view]")
-        .forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.viewMode = btn.dataset["view"] === "grid" ? "grid" : "cards";
+      const nextView: ViewMode =
+        btn.dataset["view"] === "grid" ? "grid" : "cards";
+      urlLockedView = false;
+      state.viewMode = nextView;
+      window.BellhopSettings?.setViewMode?.(nextView);
+      syncControlsFromState();
       syncUrlFromState();
       applyFiltersAndRender();
     });
@@ -897,7 +1053,7 @@ export const initGuideApp = (): GuideAppHandle => {
 
   elResetFiltersBtn.addEventListener("click", () => {
     state.selectedCategory = "distinct";
-    state.hideEmptyGuide = false;
+    state.showMissing = false;
     state.searchRaw = "";
     state.searchQuery = "";
     syncControlsFromState();
@@ -913,19 +1069,9 @@ export const initGuideApp = (): GuideAppHandle => {
     elLineupSelect.addEventListener("change", () => {
       const nextKey = elLineupSelect.value.trim();
       if (!nextKey || nextKey === state.activeLineup) return;
-      programModal.close({ restore: false });
-      if (!elOverlay.hidden) {
-        state.activeChannel = null;
-        void player.closeOverlay({ updateUrl: false });
-      }
-      state.activeLineup = nextKey;
+      urlLockedLineup = false;
       window.BellhopSettings?.setLineup?.(nextKey);
-      state.selectedCategory = "distinct";
-      state.timelineOffsetSec = 0;
-      state.pendingChannel = null;
-      elTimelineView.scrollLeft = 0;
-      syncUrlFromState({ replace: true });
-      void loadLineup();
+      switchActiveLineup(nextKey, { replaceUrl: true });
     });
   }
 
@@ -964,6 +1110,9 @@ export const initGuideApp = (): GuideAppHandle => {
   });
 
   const activateTimelineItem = (item: HTMLElement): boolean => {
+    if (item.classList.contains("is-missing")) {
+      return false;
+    }
     if (item.classList.contains("tl-prog")) {
       const chno = Number(item.dataset["chno"]);
       const progIdx = Number(item.dataset["progIdx"]);
@@ -1019,12 +1168,14 @@ export const initGuideApp = (): GuideAppHandle => {
 
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       const allRows = Array.from(
-        elTimelineBody.querySelectorAll<HTMLElement>(".tl-row"),
+        elTimelineBody.querySelectorAll<HTMLElement>(".tl-row:not(.is-missing)"),
       );
       const rIdx = allRows.indexOf(row);
       if (rIdx === -1) return;
       const targetRow = allRows[rIdx + (e.key === "ArrowDown" ? 1 : -1)];
-      const targetCell = targetRow?.querySelector<HTMLElement>(".tl-ch-cell");
+      const targetCell = targetRow?.querySelector<HTMLElement>(
+        ".tl-ch-cell:not(.is-missing)",
+      );
       if (targetCell) {
         e.preventDefault();
         targetCell.focus();
@@ -1050,11 +1201,30 @@ export const initGuideApp = (): GuideAppHandle => {
     renderTimeline();
   });
 
-  const onPopState = (): void => {
+  const onPopState = (event?: PopStateEvent): void => {
+    const histState =
+      (event?.state as { viewMode?: unknown; lineup?: unknown } | null) ??
+      null;
+    const params = new URLSearchParams(window.location.search);
+    urlLockedView = params.has("view");
+    urlLockedLineup = params.has("lineup");
+    const viewFallback: ViewMode =
+      !urlLockedView &&
+      (histState?.viewMode === "cards" || histState?.viewMode === "grid")
+        ? histState.viewMode
+        : getSavedViewMode();
+    const lineupFallback: string =
+      !urlLockedLineup &&
+      typeof histState?.lineup === "string" &&
+      histState.lineup.trim()
+        ? histState.lineup.trim()
+        : getSavedLineup();
+
     const rawParsed = parseUrlState(
       window.location.search,
       window.location.hash,
       [],
+      { viewMode: viewFallback, lineup: lineupFallback },
     );
     if (state.availableLineups.length > 1) {
       const nextLineup =
@@ -1062,27 +1232,15 @@ export const initGuideApp = (): GuideAppHandle => {
         state.availableLineups.find((l) => l.is_default)?.key ||
         state.activeLineup;
       if (nextLineup && nextLineup !== state.activeLineup) {
-        programModal.close({ restore: false });
-        if (!elOverlay.hidden) {
-          state.activeChannel = null;
-          void player.closeOverlay({ updateUrl: false });
-        }
-        state.activeLineup = nextLineup;
-        window.BellhopSettings?.setLineup?.(nextLineup);
-        state.selectedCategory = rawParsed.selectedCategory;
-        state.hideEmptyGuide = rawParsed.hideEmptyGuide;
-        state.searchRaw = rawParsed.searchRaw;
-        state.searchQuery = rawParsed.searchQuery;
-        state.viewMode = rawParsed.viewMode;
-        state.timelineOffsetSec = rawParsed.timelineOffsetSec;
-        state.streamMode = rawParsed.streamMode;
-        state.pendingChannel = rawParsed.pendingChannel;
-        void loadLineup();
+        switchActiveLineup(nextLineup, { parsed: rawParsed });
         return;
       }
     }
 
-    const targetChno = readStateFromUrl();
+    const targetChno = readStateFromUrl({
+      viewMode: viewFallback,
+      lineup: lineupFallback,
+    });
     syncControlsFromState();
     applyFiltersAndRender();
 
@@ -1252,7 +1410,10 @@ export const initGuideApp = (): GuideAppHandle => {
       const nextStickyWidthPx = readTimelineStickyColWidthPx();
       if (nextStickyWidthPx === lastTimelineStickyWidthPx) return;
       lastTimelineStickyWidthPx = nextStickyWidthPx;
-      if (state.viewMode === "grid" && state.filteredChannels.length > 0) {
+      if (
+        state.viewMode === "grid" &&
+        resolveDisplayedEntries().displayEntries.length > 0
+      ) {
         renderTimeline();
       }
     }, 120);
@@ -1261,17 +1422,58 @@ export const initGuideApp = (): GuideAppHandle => {
   window.addEventListener("orientationchange", onViewportResize);
 
   const unsubThemeLogos =
-    window.BellhopSettings?.subscribe?.((next) => {
+    window.BellhopSettings?.subscribe?.((next, source) => {
       const nextTheme: ThemeMode =
         next.ui.theme === "light" ? "light" : "dark";
       syncRenderedLogoThemes(document, nextTheme);
       desktopSidebarCollapsed = Boolean(next.ui.sidebarCollapsed);
       syncSidebarUi();
+      if (source !== "storage") return;
+
+      if (!urlLockedView) {
+        const nextView: ViewMode =
+          next.ui.viewMode === "grid" ? "grid" : "cards";
+        if (state.viewMode !== nextView) {
+          programModal.close({ restore: false });
+          state.viewMode = nextView;
+          syncControlsFromState();
+          applyFiltersAndRender();
+        }
+      }
+      if (!urlLockedLineup && state.availableLineups.length > 1) {
+        const savedKey =
+          typeof next.ui.lineup === "string" ? next.ui.lineup.trim() : "";
+        const targetLineup =
+          savedKey ||
+          state.availableLineups.find((l) => l.is_default)?.key ||
+          "";
+        if (
+          targetLineup &&
+          targetLineup !== state.activeLineup &&
+          state.availableLineups.some((l) => l.key === targetLineup)
+        ) {
+          switchActiveLineup(targetLineup, {
+            replaceUrl: true,
+            omitLineupParam: true,
+          });
+        }
+      }
     }) ?? null;
   if (window.BellhopSettings && elThemeToggleBtn) {
     window.BellhopSettings.bindThemeToggle(elThemeToggleBtn);
   }
   state.pendingChannel = readStateFromUrl();
+  try {
+    if (!window.history.state) {
+      window.history.replaceState(
+        { viewMode: state.viewMode, lineup: state.activeLineup },
+        "",
+        `${window.location.pathname}${window.location.search}${window.location.hash}`,
+      );
+    }
+  } catch {
+    // Ignore history errors in restricted frames.
+  }
   syncControlsFromState();
   syncSidebarUi();
   updateClock();
@@ -1281,6 +1483,7 @@ export const initGuideApp = (): GuideAppHandle => {
 
   const destroy = (): void => {
     unsubThemeLogos?.();
+    settings.destroy();
     window.clearInterval(tickTimerId);
     if (resizeTimerId !== null) {
       clearTimeout(resizeTimerId);

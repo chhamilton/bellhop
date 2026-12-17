@@ -38,6 +38,7 @@ from bellhop.config.model import (
   ServeWebConfig,
   ServeXtreamConfig,
   StateConfig,
+  ValidationAgePolicy,
   ValidationConfig,
   XtreamConfig,
 )
@@ -66,6 +67,7 @@ __all__ = [
   "SmtpConfig",
   "StateConfig",
   "UserAccount",
+  "ValidationAgePolicy",
   "ValidationConfig",
   "XtreamConfig",
   "find_project_root",

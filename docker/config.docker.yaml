@@ -68,20 +68,15 @@ pipeline:
       overrides_file: null
 
   validation:
-    # Opt-in live stream probing (consumes the `pipeline: true` tuner; override via `--validate`).
-    enabled: false
-    only_changed: true
-    concurrency: 2
-    ignore_account_limit: false
-    inter_probe_delay_sec: 0.35
-    http_timeout_sec: 8.0
-    min_bytes_to_read: 8192
-    use_ffprobe: true
-    ffprobe_timeout_sec: 12.0
-    detect_black_screen: true
-    black_sample_sec: 1.5
-    check_audio_language: true
-    max_candidates_per_channel: 5
+    # Live stream probing coordinates with active viewers via `TunerUsageTracker`.
+    enabled: true
+    max_tuner_count: 1
+    unchanged:
+      min_age_hours: 18.0
+      max_age_hours: 42.0
+    failed:
+      min_age_hours: 1.0
+      max_age_hours: 6.0
 
   logos:
     enabled: true

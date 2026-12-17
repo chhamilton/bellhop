@@ -108,7 +108,14 @@ async def _read_first_ts_chunk(
 @pytest.mark.asyncio
 async def test_e2e_pipeline_to_web_guide_passthrough_epg_and_single_tuner(
   tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+  from bellhop.pipeline import validator as val_mod
+
+  monkeypatch.setattr(val_mod, "DEFAULT_INTER_PROBE_DELAY_SEC", 0.05)
+  monkeypatch.setattr(val_mod, "DEFAULT_HTTP_TIMEOUT_SEC", 5.0)
+  monkeypatch.setattr(val_mod, "DEFAULT_MIN_BYTES_TO_READ", 4096)
+  monkeypatch.setattr(val_mod, "DEFAULT_USE_FFPROBE", False)
   now_ts = int(time.time())
   fake = FakeXtreamServer(
     username="e2e_user",
@@ -216,13 +223,13 @@ pipeline:
     lineup_id: "CAN-0000001-X"
   validation:
     enabled: true
-    only_changed: true
-    concurrency: 4
-    ignore_account_limit: false
-    inter_probe_delay_sec: 0.05
-    http_timeout_sec: 5.0
-    min_bytes_to_read: 4096
-    use_ffprobe: false
+    max_tuner_count: 4
+    unchanged:
+      min_age_hours: 18.0
+      max_age_hours: 42.0
+    failed:
+      min_age_hours: 1.0
+      max_age_hours: 6.0
   epg:
     verify: true
     refresh_hours: 6.0

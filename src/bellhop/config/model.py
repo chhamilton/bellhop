@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Any
 
 from bellhop.common.accounts import (
   UserAccount,
+  normalize_upstream_host_key,
   select_pipeline_accounts,
   validate_accounts_collection,
 )
@@ -22,6 +24,10 @@ from bellhop.common.schedule import (
   DEFAULT_SCHEDULE_TIME,
   ScheduleWindow,
   compute_schedule_window,
+)
+from bellhop.common.tuner_usage import (
+  BELLHOP_TUNER_STATE_ENV,
+  TUNER_USAGE_FILENAME,
 )
 
 DEFAULT_SD_BASE_URL = "https://json.schedulesdirect.org/20141201"
@@ -38,11 +44,7 @@ def catalog_snapshot_path_for(
   state_dir: Path, server_url: str, username: str
 ) -> Path:
   """Return expected Phase (2) provider catalog snapshot path."""
-  norm = server_url.strip().rstrip("/").lower()
-  for prefix in ("https://", "http://"):
-    if norm.startswith(prefix):
-      norm = norm[len(prefix) :]
-      break
+  norm = normalize_upstream_host_key(server_url)
   ident = f"{norm}|{username}" if (norm or username) else "local_catalog"
   digest = hashlib.sha256(ident.encode("utf-8")).hexdigest()[:16]
   return state_dir / "catalogs" / f"iptv_catalog_{digest}.json"
@@ -68,22 +70,29 @@ class XtreamConfig:
 
 
 @dataclass(slots=True)
-class ValidationConfig:
-  """Phase (4) live stream HTTP/MPEG-TS/HLS/ffprobe validation settings."""
+class ValidationAgePolicy:
+  """Age bounds (`min_age_hours`, `max_age_hours`) for stream revalidation."""
 
-  enabled: bool = False
-  only_changed: bool = True
-  concurrency: int = 2
-  ignore_account_limit: bool = False
-  inter_probe_delay_sec: float = 0.35
-  http_timeout_sec: float = 8.0
-  min_bytes_to_read: int = 8192
-  use_ffprobe: bool = True
-  ffprobe_timeout_sec: float = 12.0
-  detect_black_screen: bool = True
-  black_sample_sec: float = 1.5
-  check_audio_language: bool = True
-  max_candidates_per_channel: int = 5
+  min_age_hours: float
+  max_age_hours: float | None
+
+
+@dataclass(slots=True)
+class ValidationConfig:
+  """Phase (4) live stream validation schedule and tuner cap settings."""
+
+  enabled: bool = True
+  max_tuner_count: int = 1
+  unchanged: ValidationAgePolicy = field(
+    default_factory=lambda: ValidationAgePolicy(
+      min_age_hours=18.0, max_age_hours=42.0
+    )
+  )
+  failed: ValidationAgePolicy = field(
+    default_factory=lambda: ValidationAgePolicy(
+      min_age_hours=1.0, max_age_hours=6.0
+    )
+  )
 
 
 @dataclass(slots=True)
@@ -341,6 +350,18 @@ class AppConfig:
   def serve_socket_path(self) -> Path:
     """Return `bellhop serve` Unix-domain IPC reload socket path."""
     return self.resolve_path(self.cache_dir) / SERVE_SOCKET_FILENAME
+
+  def tuner_usage_path(self) -> Path:
+    """Return shared cross-process `tuner_usage.json` rendezvous path."""
+    override = os.environ.get(BELLHOP_TUNER_STATE_ENV, "").strip()
+    if override:
+      candidate = Path(os.path.abspath(os.path.expanduser(override)))
+      if not candidate.name or candidate.is_symlink() or candidate.is_dir():
+        raise ValueError(
+          f"Invalid {BELLHOP_TUNER_STATE_ENV} path: {override!r}"
+        )
+      return candidate
+    return self.resolve_path(self.cache_dir) / TUNER_USAGE_FILENAME
 
   def report_path_for(self, key: str | None = None) -> Path:
     """Return diagnostics JSON report path for `key`."""

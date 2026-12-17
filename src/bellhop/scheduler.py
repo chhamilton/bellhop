@@ -17,7 +17,10 @@ from bellhop.common.file_utils import read_json_mapping
 from bellhop.common.schedule import (
   ScheduleWindow,
   compute_schedule_window,
+  compute_stream_fingerprint,
   is_cache_fresh,
+  parse_iso_timestamp,
+  select_due_revalidation_ids,
 )
 from bellhop.config import AppConfig, ConfigManager
 
@@ -199,6 +202,99 @@ def check_startup_data_freshness(
   return warnings
 
 
+def _validation_is_due(
+  config: AppConfig,
+  *,
+  now: float,
+  schedule_window: ScheduleWindow | None,
+) -> bool:
+  if not config.validation.enabled:
+    return False
+  mapping_raw = read_json_mapping(config.mapping_path_for())
+  channels_raw = (
+    mapping_raw.get("channels") if isinstance(mapping_raw, Mapping) else None
+  )
+  if not isinstance(channels_raw, Mapping) or not channels_raw:
+    return False
+
+  cand_fps: dict[int, str] = {}
+  fallback_probes: dict[int, Mapping[str, object]] = {}
+  for slot_raw in channels_raw.values():
+    if not isinstance(slot_raw, Mapping):
+      continue
+    cands_raw = slot_raw.get("candidates")
+    if not isinstance(cands_raw, Sequence) or isinstance(
+      cands_raw, (str, bytes)
+    ):
+      continue
+    for c_raw in cands_raw:
+      if not isinstance(c_raw, Mapping):
+        continue
+      raw_sid = c_raw.get("stream_id")
+      if isinstance(raw_sid, bool) or not isinstance(raw_sid, (int, str)):
+        continue
+      try:
+        sid = int(raw_sid)
+      except ValueError:
+        continue
+      if sid not in cand_fps:
+        cand_fps[sid] = compute_stream_fingerprint(
+          str(c_raw.get("category_name") or ""),
+          str(c_raw.get("name") or ""),
+          str(c_raw.get("url_fingerprint") or ""),
+        )
+      if sid not in fallback_probes:
+        cand_probe = c_raw.get("probe")
+        if isinstance(cand_probe, Mapping):
+          fallback_probes[sid] = cand_probe
+
+  if not cand_fps:
+    return False
+
+  probes_raw = read_json_mapping(config.stream_probes_path())
+  probes_map = (
+    probes_raw.get("probes") if isinstance(probes_raw, Mapping) else None
+  )
+  unchanged_ts: dict[int, float] = {}
+  failed_ts: dict[int, float] = {}
+
+  for sid, expected_fp in cand_fps.items():
+    pr_raw = (
+      probes_map.get(str(sid)) if isinstance(probes_map, Mapping) else None
+    )
+    pr = pr_raw if isinstance(pr_raw, Mapping) else fallback_probes.get(sid)
+    if not isinstance(pr, Mapping):
+      return True
+    if str(pr.get("stream_fingerprint") or "") != expected_fp:
+      return True
+    checked_ts = parse_iso_timestamp(pr.get("checked_at"))
+    if checked_ts is None:
+      return True
+    if bool(pr.get("ok", False)):
+      unchanged_ts[sid] = checked_ts
+    else:
+      failed_ts[sid] = checked_ts
+
+  u_overdue, u_paced = select_due_revalidation_ids(
+    unchanged_ts,
+    min_age_hours=config.validation.unchanged.min_age_hours,
+    max_age_hours=config.validation.unchanged.max_age_hours,
+    now=now,
+    schedule_window=schedule_window,
+  )
+  if u_overdue or u_paced:
+    return True
+
+  f_overdue, f_paced = select_due_revalidation_ids(
+    failed_ts,
+    min_age_hours=config.validation.failed.min_age_hours,
+    max_age_hours=config.validation.failed.max_age_hours,
+    now=now,
+    schedule_window=schedule_window,
+  )
+  return bool(f_overdue or f_paced)
+
+
 def find_due_pipeline_reasons(
   config: AppConfig,
   *,
@@ -251,6 +347,9 @@ def find_due_pipeline_reasons(
       schedule_window=eff_window,
     ):
       reasons.append("logos")
+
+  if _validation_is_due(config, now=ref_now, schedule_window=eff_window):
+    reasons.append("validation")
 
   return reasons
 

@@ -2,7 +2,7 @@
  * DOM rendering, focus-trap utilities, and in-place 30s live progress updates
  * for the Bellhop Web Guide (Cards & 2D Timeline).
  */
-import { TIMELINE_SLOT_COUNT, TIMELINE_SLOT_SEC, TIMELINE_STICKY_COL_DEFAULT_PX, computeProgramProgressPct, computeTimelineGeometry, escapeHtml, formatAirDateMeta, formatChannelNumber, formatDurationMinutes, formatProgramDate, formatProgramSubtitle, formatTime, formatTimeRange, isProgramLive, makeInitials, programKey, qualityBadgeClass, } from "./guide_logic.js";
+import { TIMELINE_SLOT_COUNT, TIMELINE_SLOT_SEC, TIMELINE_STICKY_COL_DEFAULT_PX, computeProgramProgressPct, computeTimelineGeometry, describeMissingStatus, escapeHtml, formatAirDateMeta, formatChannelNumber, formatDurationMinutes, formatProgramDate, formatProgramSubtitle, formatTime, formatTimeRange, isMissingChannel, isProgramLive, makeInitials, programKey, qualityBadgeClass, } from "./guide_logic.js";
 const FOCUSABLE_SELECTOR = [
     "button:not([disabled]):not([tabindex='-1'])",
     "[href]",
@@ -108,7 +108,36 @@ const renderQualityBadgeHtml = (tier) => {
         ? `<span class="quality-badge ${qualityBadgeClass(tier)}">${escapeHtml(qTier)}</span>`
         : "";
 };
+export const renderMissingCardHtml = (ch) => {
+    const chLabel = formatChannelNumber(ch);
+    const meta = describeMissingStatus(ch.status);
+    const reasonText = (ch.reason || meta.defaultHint).trim();
+    const csSpan = ch.callsign
+        ? `<span class="card-callsign">${escapeHtml(ch.callsign)}</span><span class="card-sub-sep" aria-hidden="true">&bull;</span>`
+        : "";
+    const initials = escapeHtml(makeInitials(ch.callsign || ch.name));
+    return `
+    <article class="channel-card is-missing" data-missing-chno="${escapeHtml(String(ch.chno))}" aria-label="${escapeHtml(ch.name)} — ${escapeHtml(meta.label)}">
+      <div class="card-top">
+        <div class="logo-tile is-missing"><span class="logo-fallback">${initials}</span></div>
+        <div class="card-ident">
+          <div class="card-title-row">
+            <span class="chno-pill">${escapeHtml(chLabel)}</span>
+            <span class="ch-name" title="${escapeHtml(ch.name)}">${escapeHtml(ch.name)}</span>
+          </div>
+          <div class="card-sub-row">${csSpan}<span class="missing-chip ${meta.cssModifier}" title="${escapeHtml(reasonText)}">${escapeHtml(meta.label)}</span></div>
+        </div>
+      </div>
+      <div class="card-epg is-missing">
+        <div class="epg-empty" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</div>
+      </div>
+    </article>
+  `;
+};
 export const renderCardHtml = (ch, timezone, theme = currentUiTheme()) => {
+    if (isMissingChannel(ch)) {
+        return renderMissingCardHtml(ch);
+    }
     const qBadge = renderQualityBadgeHtml(ch.quality_tier);
     const csText = ch.callsign ? `${escapeHtml(ch.callsign)} • ` : "";
     let epgHtml = `<div class="epg-empty">Live stream ready — no schedule listing at this hour</div>`;
@@ -222,6 +251,29 @@ export const renderTimelineViewDom = (opts) => {
       `;
         }
         for (const ch of grp.channels) {
+            const chLabel = formatChannelNumber(ch);
+            if (isMissingChannel(ch)) {
+                const meta = describeMissingStatus(ch.status);
+                const reasonText = (ch.reason || meta.defaultHint).trim();
+                const subText = ch.callsign ? escapeHtml(ch.callsign) : "&mdash;";
+                rowsHtml += `
+          <div class="tl-row is-missing" style="width:${totalRowWidth}px;min-width:${totalRowWidth}px">
+            <div class="tl-ch-cell is-missing" title="${escapeHtml(`${chLabel} ${ch.name} — ${reasonText}`)}">
+              <span class="tl-ch-num">${escapeHtml(chLabel)}</span>
+              <div class="tl-logo is-missing"><span class="logo-fallback">${escapeHtml(makeInitials(ch.callsign || ch.name))}</span></div>
+              <div class="tl-ch-meta">
+                <div class="tl-ch-name">${escapeHtml(ch.name)}</div>
+                <div class="tl-ch-sub">${subText}</div>
+                <div class="tl-ch-cat-row"><span class="tl-ch-cat missing-chip ${meta.cssModifier}" title="${escapeHtml(reasonText)}">${escapeHtml(meta.label)}</span></div>
+              </div>
+            </div>
+            <div class="tl-track is-missing" style="width:${geom.trackWidthPx}px;min-width:${geom.trackWidthPx}px">
+              <div class="tl-empty-hint is-missing" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</div>
+            </div>
+          </div>
+        `;
+                continue;
+            }
             let blocksHtml = "";
             const sched = ch.schedule || [];
             let renderedAny = false;
@@ -259,7 +311,6 @@ export const renderTimelineViewDom = (opts) => {
             const catChipHtml = showCategoryChip && ch.category_name
                 ? `<div class="tl-ch-cat-row"><span class="tl-ch-cat" title="${escapeHtml(ch.category_name)}">${escapeHtml(ch.category_name)}</span></div>`
                 : "";
-            const chLabel = formatChannelNumber(ch);
             rowsHtml += `
         <div class="tl-row" style="width:${totalRowWidth}px;min-width:${totalRowWidth}px">
           <div class="tl-ch-cell" data-chno="${ch.chno}" tabindex="0" role="button" aria-label="Watch ${escapeHtml(ch.name)} (channel ${escapeHtml(chLabel)})" title="Watch ${escapeHtml(`${chLabel} ${ch.name}`)}">

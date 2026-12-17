@@ -29,13 +29,19 @@ from bellhop.pipeline.matching import (
   SideBCacheDocument,
   SideBCacheEntry,
   ThreeBandMatcher,
+  partition_lineup_filters,
 )
 from bellhop.pipeline.models import (
   LineupChannel,
+  MappedChannel,
+  MatchCandidate,
   XtreamAccountInfo,
   XtreamStream,
 )
-from bellhop.pipeline.xtream_exporter import export_xtream_playlist_and_guide
+from bellhop.pipeline.xtream_exporter import (
+  build_xtream_export_bundle,
+  export_xtream_playlist_and_guide,
+)
 from bellhop.xtream import XtreamCatalog, load_catalog_from_json
 from tests.conftest import (
   TEST_PASSWORD_HASH,
@@ -302,6 +308,7 @@ async def test_phase6_xtream_export_collapsed_hd_and_passthrough_epg(
   assert bundle["epg_guide"]["verified"] is True
   assert "secret_pw" not in bundle["epg_guide"]["verification"]["url"]
   assert "secret_pw" not in json.dumps(bundle)
+  assert bundle["missing_channels"] == []
 
   roundtrip = load_catalog_from_json(res.bundle_path)
   assert roundtrip.account.username == "sub_user"
@@ -557,3 +564,183 @@ async def test_verify_epg_endpoint_redacts_secrets_in_error_and_bundle(
   bundle = json.loads(res.bundle_path.read_text(encoding="utf-8"))
   ver_err = bundle["epg_guide"]["verification"]["error"]
   assert "s3cr3t_epg_pw" not in ver_err
+
+
+@pytest.mark.asyncio
+async def test_export_missing_channels_classification_and_xtream_isolation(
+  tmp_path: Path,
+) -> None:
+  active_ch = LineupChannel(
+    chno=1101,
+    name="ICI Tele",
+    callsign="CBFT",
+    tvg_id="ICITeleMontreal.ca",
+    gracenote_station_id="10101",
+    group="General",
+    language="fr",
+  )
+  failed_ch = LineupChannel(
+    chno=334,
+    name="Adult Swim",
+    callsign="ADSM",
+    tvg_id="AdultSwim.ca",
+    gracenote_station_id="70001",
+    group="Entertainment",
+    language="en",
+  )
+  dropped_ch = LineupChannel(
+    chno=100,
+    name="EPG Local Origination",
+    callsign="EPGLO",
+    tvg_id=None,
+    gracenote_station_id="27733",
+    group="General",
+    language="en",
+  )
+  no_stream_ch = LineupChannel(
+    chno=102,
+    name="Noovo",
+    callsign="CFJP",
+    tvg_id="Noovo.ca",
+    gracenote_station_id="15988",
+    group="General",
+    language="fr",
+  )
+  unmatched_ch = LineupChannel(
+    chno=999,
+    name="Barker 999",
+    callsign="BRK999",
+    tvg_id=None,
+    gracenote_station_id="99999",
+    group="General",
+    language="en",
+  )
+  audio_ch = LineupChannel(
+    chno=550,
+    name="Stingray Jazz",
+    callsign="SJAZZ",
+    tvg_id=None,
+    gracenote_station_id="88550",
+    group="Music & Audio",
+    macro_genre="Music & Audio",
+    language="en",
+  )
+  manual_excl_ch = LineupChannel(
+    chno=2,
+    name="Aquarium",
+    callsign="AQUA",
+    tvg_id=None,
+    gracenote_station_id="88002",
+    group="General",
+    language="en",
+  )
+
+  raw_lineup = CableLineup(
+    lineup_id="CAN-TEST-X",
+    provider="Test Cable",
+    market="Montreal",
+    postal_prefix="H3B",
+    channels=[
+      manual_excl_ch,
+      dropped_ch,
+      no_stream_ch,
+      failed_ch,
+      audio_ch,
+      unmatched_ch,
+      active_ch,
+    ],
+  )
+  filtered_lineup, excluded_items = partition_lineup_filters(
+    raw_lineup,
+    excluded_channels={2},
+    exclude_audio=True,
+  )
+  assert [c.chno for c, _ in excluded_items] == [2, 550]
+
+  stream_ok = XtreamStream(
+    stream_id=410101,
+    name="CA FR: ICI",
+    category_id="1",
+    category_name="FR",
+    stream_icon="",
+    epg_channel_id="ICITeleMontreal.ca",
+    num=1,
+  )
+  stream_bad = XtreamStream(
+    stream_id=410334,
+    name="CA EN: ADULT SWIM",
+    category_id="2",
+    category_name="EN",
+    stream_icon="",
+    epg_channel_id="AdultSwim.ca",
+    num=2,
+  )
+
+  mappings = [
+    MappedChannel(
+      channel=active_ch,
+      candidates=[MatchCandidate(stream=stream_ok, score=100.0)],
+      selected=MatchCandidate(stream=stream_ok, score=100.0),
+    ),
+    MappedChannel(
+      channel=failed_ch,
+      candidates=[MatchCandidate(stream=stream_bad, score=100.0)],
+      selected=None,
+      probes_attempted=1,
+    ),
+    MappedChannel(channel=dropped_ch),
+    MappedChannel(channel=no_stream_ch),
+    MappedChannel(channel=unmatched_ch),
+  ]
+
+  cfg = AppConfig(
+    project_root=tmp_path,
+    accounts=(make_test_account(),),
+    xtream=XtreamConfig(
+      server_url="http://provider.example", stream_format="ts"
+    ),
+    lineup=LineupConfig(lineup_id="CAN-TEST-X"),
+    epg=EpgConfig(verify=False),
+    output=OutputConfig(xtream_dir=Path("output/xtream")),
+  )
+
+  bundle_obj = build_xtream_export_bundle(
+    filtered_lineup,
+    mappings,
+    cfg,
+    excluded_channels=excluded_items,
+    dropped_station_ids=frozenset({"27733"}),
+    failed_reasons={failed_ch.channel_id: "HTTP 503"},
+  )
+  assert [(m.chno, m.status) for m in bundle_obj.missing_channels] == [
+    (2, "excluded"),
+    (100, "dropped"),
+    (102, "no_stream"),
+    (334, "failed_validation"),
+    (550, "excluded"),
+    (999, "unmatched"),
+  ]
+  by_chno = {m.chno: m for m in bundle_obj.missing_channels}
+  assert by_chno[334].reason == "Stream validation failed: HTTP 503"
+  assert "Noovo.ca" in by_chno[102].reason
+  assert "Excluded" in by_chno[2].reason
+  assert "Audio channel excluded" in by_chno[550].reason
+
+  res = await export_xtream_playlist_and_guide(
+    filtered_lineup,
+    mappings,
+    cfg,
+    verify_epg=False,
+    excluded_channels=excluded_items,
+    dropped_station_ids=frozenset({"27733"}),
+    failed_reasons={failed_ch.channel_id: "HTTP 503"},
+  )
+  bundle_json = json.loads(res.bundle_path.read_text(encoding="utf-8"))
+  live_streams_json = json.loads(
+    res.live_streams_path.read_text(encoding="utf-8")
+  )
+  cats_json = json.loads(res.live_categories_path.read_text(encoding="utf-8"))
+  assert [s["stream_id"] for s in live_streams_json] == [1101]
+  assert [s["stream_id"] for s in bundle_json["live_streams"]] == [1101]
+  assert sum(1 for c in cats_json if c["category_id"] != "1") == 1
+  assert len(bundle_json["missing_channels"]) == 6

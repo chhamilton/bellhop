@@ -47,7 +47,7 @@ from bellhop.pipeline.semantic_grouping import assign_semantic_groups
 from bellhop.xtream.client import XtreamStream
 
 PROJECTION_ALGO_VERSION = 2
-JOIN_ALGO_VERSION = 3
+JOIN_ALGO_VERSION = 4
 
 _HD_TITLE_TOKEN_RE = re.compile(
   r"\b(?:HD|FHD|4K|UHD|DT|SD|Channel|Network|Television|TV|Feed|Satellite)\b",
@@ -186,6 +186,41 @@ class _ProjectedSlot:
   is_4k: bool
 
 
+def partition_lineup_filters(
+  lineup: CableLineup,
+  *,
+  excluded_channels: set[int] | None = None,
+  exclude_audio: bool = False,
+) -> tuple[CableLineup, list[tuple[LineupChannel, str]]]:
+  """Split lineup into `(kept_lineup, [(excluded_channel, reason), ...])`."""
+  excluded = excluded_channels or set()
+  kept: list[LineupChannel] = []
+  excluded_items: list[tuple[LineupChannel, str]] = []
+  for c in lineup.channels:
+    if excluded and (
+      c.chno in excluded or (c.sd_chno is not None and c.sd_chno in excluded)
+    ):
+      excluded_items.append((c, "Excluded by lineup configuration"))
+      continue
+    if exclude_audio and (
+      "music & audio" in c.group.lower()
+      or c.macro_genre.lower() == "music & audio"
+    ):
+      excluded_items.append((c, "Audio channel excluded by configuration"))
+      continue
+    kept.append(c)
+  filtered_lineup = CableLineup(
+    lineup_id=lineup.lineup_id,
+    provider=lineup.provider,
+    market=lineup.market,
+    postal_prefix=lineup.postal_prefix,
+    retrieved_at=lineup.retrieved_at,
+    metadata=dict(lineup.metadata),
+    channels=kept,
+  )
+  return filtered_lineup, excluded_items
+
+
 def apply_lineup_filters(
   lineup: CableLineup,
   *,
@@ -193,31 +228,12 @@ def apply_lineup_filters(
   exclude_audio: bool = False,
 ) -> CableLineup:
   """Apply per-lineup `excluded_channels` & `exclude_audio` filters."""
-  excluded = excluded_channels or set()
-  channels = list(lineup.channels)
-  if excluded:
-    channels = [
-      c
-      for c in channels
-      if c.chno not in excluded
-      and (c.sd_chno is None or c.sd_chno not in excluded)
-    ]
-  if exclude_audio:
-    channels = [
-      c
-      for c in channels
-      if "music & audio" not in c.group.lower()
-      and c.macro_genre.lower() != "music & audio"
-    ]
-  return CableLineup(
-    lineup_id=lineup.lineup_id,
-    provider=lineup.provider,
-    market=lineup.market,
-    postal_prefix=lineup.postal_prefix,
-    retrieved_at=lineup.retrieved_at,
-    metadata=dict(lineup.metadata),
-    channels=channels,
+  filtered, _ = partition_lineup_filters(
+    lineup,
+    excluded_channels=excluded_channels,
+    exclude_audio=exclude_audio,
   )
+  return filtered
 
 
 def project_raw_sd_lineup(
@@ -604,7 +620,6 @@ def join_two_sided_candidates(
   invalid_by_cid: Mapping[str | int, set[int]],
   globally_invalid_ids: set[int],
   prior_validation: Mapping[int, tuple[str, ProbeResult | None]],
-  max_candidates: int = 5,
   on_progress: PipelineProgressCallback | None = None,
 ) -> dict[str, list[MatchCandidate]]:
   """Join Side A (`iptv-org`) and Side B (`iptv-org`) matches per channel."""
@@ -616,7 +631,6 @@ def join_two_sided_candidates(
     if sb is not None and sb.status == "matched" and sb.channel_id:
       streams_by_cid[sb.channel_id].append((s, sb))
 
-  max_cands = max(1, max_candidates)
   results: dict[str, list[MatchCandidate]] = {}
 
   for _idx, ch in iter_progress(
@@ -700,6 +714,6 @@ def join_two_sided_candidates(
         )
 
     ranked.sort(key=lambda item: item[0])
-    results[ch.channel_id] = [mc for _, mc in ranked[:max_cands]]
+    results[ch.channel_id] = [mc for _, mc in ranked]
 
   return results

@@ -167,14 +167,17 @@ def _add_run_execution_args(parser: argparse.ArgumentParser) -> None:
     "--validate",
     action="store_true",
     help=(
-      "Enable Phase (4) `validate` on this run even when "
+      "Force-enable Phase (4) `validate` on this run even when "
       "`pipeline.validation.enabled: false` in config.yaml."
     ),
   )
   parser.add_argument(
     "--reprobe-all",
     action="store_true",
-    help="In `validate` phase, probe all matched slots instead of only changed/unvalidated slots.",
+    help=(
+      "In `validate` phase, ignore probe age policies and reprobe all "
+      "matched streams."
+    ),
   )
   parser.add_argument(
     "--reset-mapping",

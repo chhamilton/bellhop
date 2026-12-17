@@ -74,6 +74,15 @@ interface PublicChannel {
   schedule: ProgramItem[];
 }
 
+interface MissingChannel {
+  chno: number;
+  channel_number: string;
+  name: string;
+  callsign: string | null;
+  status: string;
+  reason: string;
+}
+
 interface EpgStatus {
   enabled: boolean;
   configured: boolean;
@@ -107,6 +116,7 @@ interface LineupApiResponse {
   epg_status: EpgStatus;
   categories: GuideCategory[];
   channels: PublicChannel[];
+  missing_channels: MissingChannel[];
 }
 
 interface HealthApiResponse {
@@ -149,6 +159,15 @@ interface PlayerUrls {
   xmltv_url: string;
 }
 
+interface UpstreamSubscription {
+  status: string;
+  exp_date: string | null;
+  is_trial: boolean;
+  active_connections: number;
+  max_connections: number;
+  releasing?: boolean;
+}
+
 interface AccountInfoResponse {
   account_id: string;
   email: string;
@@ -162,6 +181,7 @@ interface AccountInfoResponse {
   effective_xtream_prefix_channel_numbers: boolean;
   available_lineups: LineupOption[];
   player_urls: PlayerUrls;
+  upstream_subscription: UpstreamSubscription | null;
 }
 
 interface PasswordChangeResponse {

@@ -20,6 +20,7 @@ from bellhop.common.accounts import (
   UserAccount,
   effective_logo_theme,
 )
+from bellhop.common.api_contracts import UpstreamSubscriptionDict
 from bellhop.common.export_bundle import MultiExportBundleReader
 from bellhop.common.http_utils import (
   ClientSessionFactory,
@@ -35,6 +36,7 @@ from bellhop.common.mailer import (
   SmtpConfig,
   SmtpMailer,
 )
+from bellhop.common.tuner_usage import TunerUsageTracker
 from bellhop.config import (
   DEFAULT_SD_BASE_URL,
   AppConfig,
@@ -62,6 +64,12 @@ from bellhop.scheduler import (
 from bellhop.web.auth import WebAuthConfig, WebAuthManager
 from bellhop.web.server import WebGuideApp
 from bellhop.web.store import LineupGuideStore
+from bellhop.xtream.client import (
+  DEFAULT_ACCOUNT_INFO_TIMEOUT_SEC,
+  XtreamAccountInfo,
+  make_upstream_tuner_fetcher,
+  upstream_tuner_to_account_info,
+)
 from bellhop.xtream.server import (
   XtreamExportStore,
   XtreamPassthroughServer,
@@ -202,6 +210,7 @@ class UnifiedServeServer:
     logos_dir: Path | None = None,
     ipc_socket_path: Path | None = None,
     scheduler: PipelineScheduler | None = None,
+    tuner_usage: TunerUsageTracker | None = None,
   ) -> None:
     self.web_app: WebGuideApp | None = web_app
     self.xtream_app = xtream_app
@@ -220,6 +229,7 @@ class UnifiedServeServer:
     self.logos_dir = logos_dir.resolve() if logos_dir is not None else None
     self.ipc_socket_path = ipc_socket_path
     self.scheduler: PipelineScheduler | None = scheduler
+    self._tuner_usage = tuner_usage
 
     self._runners: list[web.AppRunner] = []
     self._ipc_server: ServeIpcServer | None = None
@@ -251,6 +261,39 @@ class UnifiedServeServer:
     def _upstream_config_provider() -> tuple[str, str]:
       cur = mgr.get()
       return cur.xtream.server_url, cur.xtream.stream_format
+
+    tuner_usage = TunerUsageTracker(
+      config.tuner_usage_path(),
+      upstream_fetcher=make_upstream_tuner_fetcher(
+        timeout_sec=DEFAULT_ACCOUNT_INFO_TIMEOUT_SEC,
+        session_factory=session_factory,
+      ),
+      auto_reconcile=True,
+    )
+
+    async def _provide_xtream_account(
+      account: UserAccount,
+    ) -> XtreamAccountInfo | None:
+      server_url, _ = _upstream_config_provider()
+      snap = await tuner_usage.get_usage(
+        server_url, account, purpose="status", force_refresh=False
+      )
+      if snap.upstream is None:
+        return None
+      return upstream_tuner_to_account_info(
+        account.upstream_username,
+        snap.upstream,
+        active_connections=snap.effective_active,
+      )
+
+    async def _fetch_web_upstream_subscription(
+      account: UserAccount, force_refresh: bool
+    ) -> UpstreamSubscriptionDict | None:
+      server_url, _ = _upstream_config_provider()
+      snap = await tuner_usage.get_usage(
+        server_url, account, purpose="status", force_refresh=force_refresh
+      )
+      return snap.to_subscription_dict()
 
     def _fallback_xmltv_url_provider() -> str:
       return build_passthrough_xmltv_url(mgr.get(), redact_secret=False)
@@ -317,6 +360,8 @@ class UnifiedServeServer:
       upstream_server_url=config.xtream.server_url,
       upstream_stream_format=config.xtream.stream_format,
       upstream_config_provider=_upstream_config_provider,
+      upstream_account_provider=_provide_xtream_account,
+      tuner_usage=tuner_usage,
       host=config.serve.xtream_host,
       port=config.serve.xtream_port,
       public_host=config.serve.xtream.public_host,
@@ -359,6 +404,8 @@ class UnifiedServeServer:
         account_lineup_setter=mgr.set_account_xtream_lineup,
         account_logo_theme_setter=mgr.set_account_logo_theme,
         account_prefix_setter=mgr.set_account_prefix_channel_numbers,
+        upstream_account_provider=_fetch_web_upstream_subscription,
+        tuner_usage=tuner_usage,
         logos_dir=logos_dir,
         email_sender=email_sender,
         email_sender_provider=None
@@ -385,6 +432,7 @@ class UnifiedServeServer:
       logos_dir=logos_dir,
       ipc_socket_path=config.serve_socket_path(),
       scheduler=PipelineScheduler(mgr),
+      tuner_usage=tuner_usage,
     )
 
   @property
@@ -482,6 +530,8 @@ class UnifiedServeServer:
     _ = lineups
     if self.config_manager is not None:
       await asyncio.to_thread(self.config_manager.get)
+    if self._tuner_usage is not None:
+      self._tuner_usage.invalidate_upstream()
 
     lineup_updated_at = 0.0
     reloaded_lineups: list[str] = []
@@ -649,6 +699,8 @@ class UnifiedServeServer:
       await self.web_app.shutdown()
     elif self.epg_refresher is not None:
       await self.epg_refresher.stop()
+    if self._tuner_usage is not None:
+      await self._tuner_usage.close()
     if runners:
       logger.info("Bellhop server stopped.")
 

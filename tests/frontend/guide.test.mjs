@@ -18,6 +18,8 @@ import {
   computeProgramProgressPct,
   computeTimelineGeometry,
   createLineupUpdatePoller,
+  describeMissingStatus,
+  dialSortTuple,
   escapeHtml,
   formatAirDateMeta,
   formatChannelParam,
@@ -29,11 +31,14 @@ import {
   groupChannelsByCategory,
   hasEpgUpdated,
   hasLineupUpdated,
+  isMissingChannel,
   isProgramLive,
   isValidTimezone,
   makeInitials,
   matchesCategory,
+  matchesMissingSearch,
   matchesSecondaryFilters,
+  mergeFullLineupEntries,
   parseChannelParam,
   parseUrlState,
   programKey,
@@ -176,7 +181,6 @@ test("computeCategorySummaries and groupChannelsByCategory preserve category-rel
     categories,
     channels,
     "distinct",
-    false,
     "",
   );
   assert.equal(unfiltered[0].category_id, "distinct");
@@ -194,16 +198,115 @@ test("computeCategorySummaries and groupChannelsByCategory preserve category-rel
   assert.equal(matchesCategory(channels[3], "distinct"), false);
   assert.equal(matchesCategory(channels[3], "2"), false);
 
-  // With EPG-only filter active AND Sports selected, News still reports 1/2 matched!
-  const filtered = computeCategorySummaries(categories, channels, "2", true, "");
-  assert.equal(filtered[0].badge, "2/3");
-  assert.equal(filtered[0].countClass, "cat-count is-matched");
-  assert.equal(filtered[1].badge, "3/4");
-  assert.equal(filtered[2].badge, "1/2");
-  assert.equal(filtered[3].badge, "1/1");
-  assert.equal(filtered[3].isActive, true);
-  assert.equal(filtered[4].badge, "0/0");
-  assert.equal(filtered[4].countClass, "cat-count is-empty");
+  // With Sports selected & search query "cbc", News still reports 1/2 matched.
+  const searched = computeCategorySummaries(categories, channels, "2", "cbc");
+  assert.equal(searched[0].badge, "1/3");
+  assert.equal(searched[0].countClass, "cat-count is-matched");
+  assert.equal(searched[1].badge, "1/4");
+  assert.equal(searched[2].badge, "1/2");
+  assert.equal(searched[3].badge, "0/1");
+  assert.equal(searched[3].isActive, true);
+  assert.equal(searched[4].badge, "0/0");
+  assert.equal(searched[4].countClass, "cat-count is-empty");
+
+  // With Show Missing active on Full Lineup ("all"), only Full Lineup's
+  // denominator expands to include missing channels.
+  const missingList = [
+    {
+      chno: 334,
+      channel_number: "334",
+      name: "Adult Swim",
+      callsign: "ADSM",
+      status: "failed_validation",
+      reason: "Stream validation failed: HTTP 503",
+    },
+    {
+      chno: 999,
+      channel_number: "999",
+      name: "Barker 999",
+      callsign: null,
+      status: "unmatched",
+      reason: "No match in iptv-org database",
+    },
+  ];
+  const withMissingAll = computeCategorySummaries(
+    categories,
+    channels,
+    "all",
+    "",
+    { showMissing: true, missingChannels: missingList },
+  );
+  assert.equal(withMissingAll[0].badge, "3");
+  assert.equal(withMissingAll[1].badge, "4/6");
+  assert.equal(withMissingAll[1].countClass, "cat-count");
+  assert.equal(withMissingAll[2].badge, "2");
+
+  const zeroPlayableWithMissing = computeCategorySummaries(
+    categories,
+    [],
+    "all",
+    "",
+    { showMissing: true, missingChannels: missingList },
+  );
+  assert.equal(zeroPlayableWithMissing[1].badge, "0/2");
+  assert.equal(zeroPlayableWithMissing[1].matched, 0);
+  assert.equal(zeroPlayableWithMissing[1].isEmpty, false);
+
+  const zeroPlayableMissSearch = computeCategorySummaries(
+    categories,
+    [],
+    "all",
+    "nomatch-term",
+    { showMissing: true, missingChannels: missingList },
+  );
+  assert.equal(zeroPlayableMissSearch[1].isEmpty, true);
+
+  const searchWithMissing = computeCategorySummaries(
+    categories,
+    channels,
+    "all",
+    "failed validation",
+    { showMissing: true, missingChannels: missingList },
+  );
+  assert.equal(searchWithMissing[0].badge, "0/3");
+  assert.equal(searchWithMissing[1].badge, "1/6");
+  assert.equal(searchWithMissing[1].countClass, "cat-count is-matched");
+
+  const withMissingDistinct = computeCategorySummaries(
+    categories,
+    channels,
+    "distinct",
+    "",
+    { showMissing: true, missingChannels: missingList },
+  );
+  assert.equal(withMissingDistinct[1].badge, "4");
+
+  assert.equal(matchesMissingSearch(missingList[0], "adult"), true);
+  assert.equal(matchesMissingSearch(missingList[0], "failed validation"), true);
+  assert.equal(matchesMissingSearch(missingList[0], "503"), true);
+  assert.equal(matchesMissingSearch(missingList[0], "barker"), false);
+
+  const subMissing = {
+    chno: 100501,
+    channel_number: "5.1",
+    name: "Sub 5.1",
+    callsign: null,
+    status: "no_stream",
+    reason: "No matching stream in provider catalog",
+  };
+  const ch5 = { ...channels[0], chno: 5, channel_number: "5", name: "CH5", stream_url: "/api/stream/5.ts" };
+  const ch6 = { ...channels[1], chno: 6, channel_number: "6", name: "CH6", stream_url: "/api/stream/6.ts" };
+  const dupMissing = { ...missingList[0], chno: 5, channel_number: "5" };
+  const merged = mergeFullLineupEntries([ch6, ch5], [subMissing, dupMissing, missingList[1]]);
+  assert.deepEqual(
+    merged.map((m) => m.chno),
+    [5, 100501, 6, 999],
+  );
+  assert.equal(isMissingChannel(merged[0]), false);
+  assert.equal(isMissingChannel(merged[1]), true);
+  assert.deepEqual(dialSortTuple(subMissing), [5, 1, 100501]);
+  assert.equal(describeMissingStatus("failed_validation").label, "Failed Validation");
+  assert.equal(describeMissingStatus("excluded").cssModifier, "is-excluded");
 
   const groups = groupChannelsByCategory(
     channels.filter((c) => !c.is_duplicate),
@@ -225,14 +328,14 @@ test("parseUrlState, buildUrlQueryString, and computeTimelineGeometry round-trip
   ];
 
   const parsed = parseUrlState(
-    "?cat=Sports&epg=1&q= RDS &view=timeline&offset=-60&mode=hls&ch=1108",
+    "?cat=all&missing=1&q= RDS &view=timeline&offset=-60&mode=hls&ch=1108",
     "",
     categories,
   );
   assert.deepEqual(parsed, {
     lineup: "",
-    selectedCategory: "2",
-    hideEmptyGuide: true,
+    selectedCategory: "all",
+    showMissing: true,
     searchRaw: " RDS ",
     searchQuery: "rds",
     viewMode: "grid",
@@ -243,14 +346,32 @@ test("parseUrlState, buildUrlQueryString, and computeTimelineGeometry round-trip
 
   const qs = buildUrlQueryString({
     selectedCategory: parsed.selectedCategory,
-    hideEmptyGuide: parsed.hideEmptyGuide,
+    showMissing: parsed.showMissing,
     searchRaw: parsed.searchRaw,
     viewMode: parsed.viewMode,
     timelineOffsetSec: parsed.timelineOffsetSec,
     streamMode: parsed.streamMode,
     activeChno: parsed.pendingChannel,
   });
-  assert.equal(qs, "cat=2&epg=1&q=RDS&view=timeline&offset=-60&mode=hls&ch=1108");
+  assert.equal(qs, "cat=all&missing=1&q=RDS&view=timeline&offset=-60&mode=hls&ch=1108");
+
+  // ?missing=1 promotes selectedCategory to "all" even if another category was set;
+  // buildUrlQueryString omits missing=1 when selectedCategory !== "all".
+  const promoted = parseUrlState("?cat=Sports&missing=1", "", categories);
+  assert.equal(promoted.showMissing, true);
+  assert.equal(promoted.selectedCategory, "all");
+  assert.equal(
+    buildUrlQueryString({
+      selectedCategory: "2",
+      showMissing: true,
+      searchRaw: "",
+      viewMode: "cards",
+      timelineOffsetSec: 0,
+      streamMode: "mpegts",
+      activeChno: null,
+    }),
+    "cat=2",
+  );
 
   // Multi-lineup & fractional broadcast subchannel deep-link round-trip
   assert.equal(parseChannelParam("206.1"), 1020601);
@@ -266,6 +387,7 @@ test("parseUrlState, buildUrlQueryString, and computeTimelineGeometry round-trip
   const subParsed = parseUrlState("?lineup=ota_east&ch=206.1", "", categories);
   assert.equal(subParsed.lineup, "ota_east");
   assert.equal(subParsed.selectedCategory, "distinct");
+  assert.equal(subParsed.showMissing, false);
   assert.equal(subParsed.pendingChannel, 1020601);
   assert.equal(
     parseUrlState("?cat=all", "", categories).selectedCategory,
@@ -275,7 +397,7 @@ test("parseUrlState, buildUrlQueryString, and computeTimelineGeometry round-trip
     buildUrlQueryString({
       lineup: "ota_east",
       selectedCategory: "all",
-      hideEmptyGuide: false,
+      showMissing: false,
       searchRaw: "",
       viewMode: "cards",
       timelineOffsetSec: 0,
@@ -288,7 +410,7 @@ test("parseUrlState, buildUrlQueryString, and computeTimelineGeometry round-trip
     buildUrlQueryString({
       lineup: "ota_east",
       selectedCategory: "distinct",
-      hideEmptyGuide: false,
+      showMissing: false,
       searchRaw: "",
       viewMode: "cards",
       timelineOffsetSec: 0,
@@ -301,7 +423,7 @@ test("parseUrlState, buildUrlQueryString, and computeTimelineGeometry round-trip
     buildUrlQueryString({
       lineup: "default",
       selectedCategory: "distinct",
-      hideEmptyGuide: false,
+      showMissing: false,
       searchRaw: "",
       viewMode: "cards",
       timelineOffsetSec: 0,
@@ -311,10 +433,44 @@ test("parseUrlState, buildUrlQueryString, and computeTimelineGeometry round-trip
     "",
   );
 
-  // Legacy hash fallback (#cat=1&epg=only) still parses when search string is empty.
+  // Hash fallback without ?missing leaves showMissing false and ignores removed ?epg=only.
   const fromHash = parseUrlState("", "#cat=1&epg=only", categories);
   assert.equal(fromHash.selectedCategory, "1");
-  assert.equal(fromHash.hideEmptyGuide, true);
+  assert.equal(fromHash.showMissing, false);
+
+  // Precedence: explicit URL > saved localStorage defaults > built-in defaults.
+  const fromSaved = parseUrlState("", "", categories, {
+    viewMode: "grid",
+    lineup: "directv_vt",
+  });
+  assert.equal(fromSaved.viewMode, "grid");
+  assert.equal(fromSaved.lineup, "directv_vt");
+
+  const explicitOverridesSaved = parseUrlState(
+    "?view=cards&lineup=bell_fibe",
+    "",
+    categories,
+    { viewMode: "grid", lineup: "directv_vt" },
+  );
+  assert.equal(explicitOverridesSaved.viewMode, "cards");
+  assert.equal(explicitOverridesSaved.lineup, "bell_fibe");
+
+  const explicitTimelineOverridesCards = parseUrlState(
+    "?view=timeline",
+    "",
+    categories,
+    { viewMode: "cards", lineup: "bell_fibe" },
+  );
+  assert.equal(explicitTimelineOverridesCards.viewMode, "grid");
+  assert.equal(explicitTimelineOverridesCards.lineup, "bell_fibe");
+
+  const invalidViewFallsBackToSaved = parseUrlState(
+    "?view=bogus",
+    "",
+    categories,
+    { viewMode: "grid" },
+  );
+  assert.equal(invalidViewFallsBackToSaved.viewMode, "grid");
 
   const geom = computeTimelineGeometry(3700, 0);
   assert.equal(geom.windowStart, 3600);
@@ -587,6 +743,6 @@ test("canonical program helpers evaluate live windows, progress, guide entries, 
     up_next: null,
     schedule: [],
   };
-  assert.equal(matchesSecondaryFilters(sportsCh, false, "canadiens"), true);
-  assert.equal(matchesSecondaryFilters(sportsCh, false, "leafs"), false);
+  assert.equal(matchesSecondaryFilters(sportsCh, "canadiens"), true);
+  assert.equal(matchesSecondaryFilters(sportsCh, "leafs"), false);
 });

@@ -327,7 +327,7 @@ def test_dockerfile_compose_and_env_contract(tmp_path: Path) -> None:
     encoding="utf-8",
   )
   cfg = load_config(seeded_cfg)
-  assert cfg.validation.enabled is False
+  assert cfg.validation.enabled is True
   assert len(cfg.accounts) == 1
   acct = cfg.accounts[0]
   assert acct.account_id == "admin"
@@ -519,6 +519,13 @@ async def test_container_entrypoint_end_to_end_pipeline_and_serve(
       .replace(
         '  host: "0.0.0.0"\n  port: 8080',
         f'  host: "127.0.0.1"\n  port: {port}',
+      )
+      .replace(
+        "  validation:\n"
+        "    # Live stream probing coordinates with active viewers via "
+        "`TunerUsageTracker`.\n"
+        "    enabled: true",
+        "  validation:\n    enabled: false",
       )
       .replace(
         "  logos:\n    enabled: true",

@@ -41,10 +41,12 @@ from bellhop.common.api_contracts import (
   ForgotPasswordResponseDict,
   HealthApiResponseDict,
   LineupApiResponseDict,
+  MissingChannelDict,
   PasswordChangeResponseDict,
   PlayerUrlsDict,
   ResetPasswordResponseDict,
   TunerActiveInfoDict,
+  UpstreamSubscriptionDict,
 )
 from bellhop.common.dial import default_channel_number, resolve_channel_id
 from bellhop.common.http_utils import (
@@ -74,6 +76,10 @@ from bellhop.common.http_utils import (
 from bellhop.common.logging_utils import emit_audit_event
 from bellhop.common.mailer import EmailSenderProtocol
 from bellhop.common.text_utils import is_offline_placeholder_url
+from bellhop.common.tuner_usage import (
+  DEFAULT_BELLHOP_CLAIM_TTL_SEC,
+  TunerUsageTracker,
+)
 from bellhop.epg.constants import EPG_RECENT_FLOOR_SEC
 from bellhop.epg.refresh import (
   EpgRefreshService,
@@ -97,10 +103,11 @@ from bellhop.web.store import (
   WebChannel,
 )
 from bellhop.web.tuner import (
-  ActiveTunerSession as ActiveTunerSession,
+  HLS_SESSION_LEASE_SEC,
+  HlsRelayState,
 )
 from bellhop.web.tuner import (
-  HlsRelayState,
+  ActiveTunerSession as ActiveTunerSession,
 )
 from bellhop.web.tuner import (
   TunerSessionManager as TunerSessionManager,
@@ -134,6 +141,10 @@ RESET_ACCOUNT_COOLDOWN_SEC = 60.0
 RESET_ACCOUNT_WINDOW_MAX = 3
 RESET_ACCOUNT_WINDOW_SEC = 900.0
 _MAX_ACCOUNT_RESET_TRACKED = 1024
+HLS_TUNER_CLAIM_TTL_SEC = max(
+  DEFAULT_BELLHOP_CLAIM_TTL_SEC, HLS_SESSION_LEASE_SEC + 10.0
+)
+MANUAL_REFRESH_COOLDOWN_SEC = 5.0
 _REQ_SESSION_KEY: web.RequestKey[SessionInfo] = web.RequestKey(
   "bellhop_session", SessionInfo
 )
@@ -181,6 +192,11 @@ class WebGuideApp:
     | None = None,
     account_prefix_setter: Callable[[str, bool | None], UserAccount]
     | None = None,
+    upstream_account_provider: (
+      Callable[[UserAccount, bool], Awaitable[UpstreamSubscriptionDict | None]]
+      | None
+    ) = None,
+    tuner_usage: TunerUsageTracker | None = None,
     logos_dir: Path | None = None,
     email_sender: EmailSenderProtocol | None = None,
     email_sender_provider: Callable[[], EmailSenderProtocol | None]
@@ -232,6 +248,11 @@ class WebGuideApp:
     self._account_lineup_setter = account_lineup_setter
     self._account_logo_theme_setter = account_logo_theme_setter
     self._account_prefix_setter = account_prefix_setter
+    self._upstream_account_provider = upstream_account_provider
+    self._tuner_usage = tuner_usage
+    self._active_web_accounts: dict[str, UserAccount] = {}
+    self._last_claim_renew_at: dict[str, float] = {}
+    self._last_manual_refresh_at: dict[str, float] = {}
     self.logos_dir = logos_dir
     self._email_sender = email_sender
     self._email_sender_provider = email_sender_provider
@@ -303,6 +324,11 @@ class WebGuideApp:
       await self.epg_refresher.stop()
     for tuner in list(self._tuners.values()):
       await tuner.release_all()
+    if self._tuner_usage is not None:
+      for acct in list(self._active_web_accounts.values()):
+        self._release_web_claim(acct)
+      self._active_web_accounts.clear()
+      self._last_claim_renew_at.clear()
     if self._client is not None:
       await self._client.close()
       self._client = None
@@ -991,7 +1017,14 @@ class WebGuideApp:
       )
     client_id = request.query.get("client", "").strip() or None
     if client_id and session is not None:
-      await self.tuner_for(session.account_id).release_all(client_id=client_id)
+      released = await self.tuner_for(session.account_id).release_all(
+        client_id=client_id
+      )
+      if released:
+        self._hls.clear_account(session.account_id)
+        acct = self.auth.account_by_id(session.account_id)
+        if acct is not None:
+          self._release_web_claim(acct)
     extra = {
       "Set-Cookie": self.auth.build_clear_cookie_header(
         secure=self._is_https_request(request)
@@ -1221,9 +1254,19 @@ class WebGuideApp:
     return self.store.resolve_lineup_key(requested or None)
 
   async def _account_info_payload(
-    self, request: web.Request, account: UserAccount
+    self,
+    request: web.Request,
+    account: UserAccount,
+    *,
+    force_refresh: bool = False,
+    include_subscription: bool = True,
   ) -> AccountInfoResponseDict:
     options = await self.store.async_list_lineup_options()
+    upstream_sub = (
+      await self._upstream_account_provider(account, force_refresh)
+      if (include_subscription and self._upstream_account_provider is not None)
+      else None
+    )
     return {
       "account_id": account.account_id,
       "email": account.email,
@@ -1241,13 +1284,38 @@ class WebGuideApp:
       ),
       "available_lineups": options,
       "player_urls": self._build_player_urls(request, account),
+      "upstream_subscription": upstream_sub,
     }
 
   async def _handle_account_get(
     self, request: web.Request
   ) -> web.StreamResponse:
     _session, account = self._require_request_context(request)
-    return json_response(await self._account_info_payload(request, account))
+    include_raw = request.query.get("include_subscription", "").strip().lower()
+    include_subscription = include_raw not in {"0", "false", "no"}
+    force_refresh = request.query.get("refresh", "").strip().lower() in {
+      "1",
+      "true",
+      "yes",
+    }
+    if force_refresh and include_subscription:
+      now = self._clock()
+      last_manual = self._last_manual_refresh_at.get(account.account_id)
+      if (
+        last_manual is not None
+        and (now - last_manual) < MANUAL_REFRESH_COOLDOWN_SEC
+      ):
+        force_refresh = False
+      else:
+        self._last_manual_refresh_at[account.account_id] = now
+    return json_response(
+      await self._account_info_payload(
+        request,
+        account,
+        force_refresh=force_refresh,
+        include_subscription=include_subscription,
+      )
+    )
 
   async def _handle_account_password(
     self, request: web.Request
@@ -1508,6 +1576,7 @@ class WebGuideApp:
       and (not client_id or not owner_client or owner_client == client_id)
     ):
       self._hls.clear_account(account_id)
+      self._release_web_claim(_account)
     return json_response({"released": released})
 
   async def _handle_lineup(self, request: web.Request) -> web.StreamResponse:
@@ -1609,6 +1678,22 @@ class WebGuideApp:
 
         channels_out.append(pub)
 
+      missing_out: list[MissingChannelDict] = []
+      for mch in snap.missing_channels:
+        if search_q:
+          ch_label = default_channel_number(
+            mch.chno, mch.channel_number
+          ).lower()
+          hay = (
+            f"{ch_label} {mch.chno} {mch.name.lower()} "
+            f"{(mch.callsign or '').lower()} "
+            f"{mch.status.lower()} {mch.status.replace('_', ' ').lower()} "
+            f"{mch.reason.lower()}"
+          )
+          if search_q not in hay:
+            continue
+        missing_out.append(mch.to_dict())
+
       epg_st = (
         refresher.status_dict(now_ts=now_ts)
         if refresher is not None
@@ -1632,6 +1717,7 @@ class WebGuideApp:
         "epg_status": epg_st,
         "categories": [c.to_dict() for c in snap.categories],
         "channels": channels_out,
+        "missing_channels": missing_out,
       }
       return json.dumps(lineup_payload, ensure_ascii=False).encode("utf-8")
 
@@ -1693,6 +1779,85 @@ class WebGuideApp:
     if self._upstream_config_provider is not None:
       return self._upstream_config_provider()
     return self._upstream_server_url, self._upstream_stream_format
+
+  def _record_web_claim(
+    self,
+    account: UserAccount,
+    *,
+    session_token: str,
+    ttl_sec: float | None = None,
+  ) -> None:
+    if self._tuner_usage is None:
+      return
+    server_url, _ = self._upstream_settings()
+    try:
+      cid = self._tuner_usage.record_web_relay(
+        server_url,
+        account,
+        session_token=session_token,
+        ttl_sec=ttl_sec,
+      )
+      if cid:
+        self._active_web_accounts[account.account_id] = account
+        self._last_claim_renew_at[account.account_id] = self._clock()
+    except OSError as exc:
+      logger.warning("Failed recording web tuner claim: %s", exc)
+
+  def _renew_web_claim(
+    self,
+    account: UserAccount,
+    *,
+    session_token: str = "",
+    ttl_sec: float | None = None,
+    min_interval_sec: float = 0.0,
+  ) -> None:
+    if self._tuner_usage is None:
+      return
+    now = self._clock()
+    if min_interval_sec > 0.0:
+      last = self._last_claim_renew_at.get(account.account_id, 0.0)
+      if (now - last) < min_interval_sec:
+        return
+    server_url, _ = self._upstream_settings()
+    try:
+      renewed = self._tuner_usage.renew_web_relay(
+        server_url,
+        account,
+        session_token=session_token,
+        ttl_sec=ttl_sec,
+      )
+      if not renewed and session_token:
+        cid = self._tuner_usage.record_web_relay(
+          server_url,
+          account,
+          session_token=session_token,
+          ttl_sec=ttl_sec,
+        )
+        renewed = bool(cid)
+      if renewed:
+        self._active_web_accounts[account.account_id] = account
+        self._last_claim_renew_at[account.account_id] = now
+    except OSError as exc:
+      logger.warning("Failed renewing web tuner claim: %s", exc)
+
+  def _release_web_claim(
+    self,
+    account: UserAccount,
+    *,
+    session_token: str = "",
+  ) -> None:
+    if self._tuner_usage is None:
+      return
+    server_url, _ = self._upstream_settings()
+    try:
+      released = self._tuner_usage.release_web_relay(
+        server_url, account, session_token=session_token
+      )
+      if released or not session_token:
+        self._active_web_accounts.pop(account.account_id, None)
+        self._last_claim_renew_at.pop(account.account_id, None)
+    except OSError as exc:
+      logger.warning("Failed releasing web tuner claim: %s", exc)
 
   def _candidate_urls_for(
     self, ch: WebChannel, account: UserAccount | None = None
@@ -1779,6 +1944,7 @@ class WebGuideApp:
     chunk_size: int,
     cancel_event: asyncio.Event | None = None,
     on_started: Callable[[web.StreamResponse], None] | None = None,
+    on_heartbeat: Callable[[], None] | None = None,
   ) -> web.StreamResponse:
     response = web.StreamResponse(status=HTTPStatus.OK, headers=headers)
     response.enable_chunked_encoding()
@@ -1787,12 +1953,18 @@ class WebGuideApp:
     await asyncio.wait_for(
       response.prepare(request), timeout=self.write_timeout_sec
     )
+    last_hb = self._clock()
     async for chunk in upstream_resp.content.iter_chunked(chunk_size):
       if cancel_event is not None and cancel_event.is_set():
         break
       await asyncio.wait_for(
         response.write(chunk), timeout=self.write_timeout_sec
       )
+      if on_heartbeat is not None:
+        now = self._clock()
+        if (now - last_hb) >= 10.0:
+          last_hb = now
+          on_heartbeat()
     await asyncio.wait_for(response.write_eof(), timeout=self.write_timeout_sec)
     return response
 
@@ -1831,8 +2003,11 @@ class WebGuideApp:
       on_preempt=lambda: self._hls.clear_account(account_id),
     )
     if session.cancel_event.is_set():
+      if tuner.active_info is None:
+        self._release_web_claim(account)
       return web.Response(status=HTTPStatus.SERVICE_UNAVAILABLE)
 
+    session_tok = str(session.session_id)
     response: web.StreamResponse | None = None
 
     def _on_started(resp_obj: web.StreamResponse) -> None:
@@ -1841,6 +2016,7 @@ class WebGuideApp:
 
     last_err = "No candidate stream succeeded"
     try:
+      self._record_web_claim(account, session_token=session_tok)
       for idx, target_url in enumerate(cand_urls):
         if session.cancel_event.is_set():
           break
@@ -1881,6 +2057,9 @@ class WebGuideApp:
               chunk_size=16384,
               cancel_event=session.cancel_event,
               on_started=_on_started,
+              on_heartbeat=lambda: self._renew_web_claim(
+                account, session_token=session_tok
+              ),
             )
         except UpstreamTargetBlockedError as exc:
           logger.warning(
@@ -1915,7 +2094,10 @@ class WebGuideApp:
       # Preempted by another viewer (tuner handoff) or stalled/dead client.
       return response or web.Response(status=HTTPStatus.SERVICE_UNAVAILABLE)
     finally:
-      await tuner.mark_closed(session)
+      try:
+        self._release_web_claim(account, session_token=session_tok)
+      finally:
+        await tuner.mark_closed(session)
 
   async def _fetch_text(
     self,
@@ -1961,18 +2143,35 @@ class WebGuideApp:
       ),
     )
     if session is None or session.cancel_event.is_set():
+      if tuner.active_info is None:
+        self._release_web_claim(account)
       return json_response(
         {"error": "Stream preempted by another viewer"},
         status=HTTPStatus.SERVICE_UNAVAILABLE,
       )
-    if client_id:
-      self._hls.set_owner_client(account_id, client_id)
+    session_tok = str(session.session_id)
 
     def _reg_asset(resolved_u: str) -> str:
       return self._register_hls_asset(ch, account, resolved_u)
 
     served_manifest = False
     try:
+      if is_new:
+        self._record_web_claim(
+          account,
+          session_token=session_tok,
+          ttl_sec=HLS_TUNER_CLAIM_TTL_SEC,
+        )
+      else:
+        self._renew_web_claim(
+          account,
+          session_token=session_tok,
+          ttl_sec=HLS_TUNER_CLAIM_TTL_SEC,
+          min_interval_sec=5.0,
+        )
+      if client_id:
+        self._hls.set_owner_client(account_id, client_id)
+
       # 1. Reuse the cached edge playlist URL so 5s hls.js polls stay on one
       #    edge session for this account & station.
       edge_url = self._hls.get_edge_url(account_id, ch.channel_id)
@@ -1981,6 +2180,11 @@ class WebGuideApp:
           status, final_url, text = await self._fetch_text(
             edge_url, allowed_private_origins=allowed_origins
           )
+          if session.cancel_event.is_set():
+            return json_response(
+              {"error": "Stream preempted by another viewer"},
+              status=HTTPStatus.SERVICE_UNAVAILABLE,
+            )
           if status == 200 and "#EXTM3U" in text:
             self._hls.set_edge_url(account_id, ch.channel_id, final_url)
             tuner.touch_hls_lease(ch.channel_id)
@@ -1995,7 +2199,8 @@ class WebGuideApp:
             )
         except UPSTREAM_ERRORS:
           pass
-        self._hls.pop_edge_url(account_id, ch.channel_id)
+        if not session.cancel_event.is_set():
+          self._hls.pop_edge_url(account_id, ch.channel_id)
 
       # 2. Acquire a fresh HLS session across candidate URLs (skipping black.ts
       #    placeholders).
@@ -2025,6 +2230,11 @@ class WebGuideApp:
           )
           last_err = "HLS upstream connection failed"
           continue
+        if session.cancel_event.is_set():
+          return json_response(
+            {"error": "Stream preempted by another viewer"},
+            status=HTTPStatus.SERVICE_UNAVAILABLE,
+          )
         if status != 200:
           last_err = f"Upstream HLS returned HTTP {status}"
           continue
@@ -2054,9 +2264,13 @@ class WebGuideApp:
         status=HTTPStatus.SERVICE_UNAVAILABLE,
       )
     finally:
-      session.task = None
+      if session.task is asyncio.current_task():
+        session.task = None
       if session.cancel_event.is_set() or (is_new and not served_manifest):
-        await tuner.mark_closed(session)
+        try:
+          self._release_web_claim(account, session_token=session_tok)
+        finally:
+          await tuner.mark_closed(session)
 
   @staticmethod
   def _manifest_response(manifest: str) -> web.Response:
@@ -2092,6 +2306,14 @@ class WebGuideApp:
         {"error": "HLS session preempted"},
         status=HTTPStatus.SERVICE_UNAVAILABLE,
       )
+    active_sess = tuner._active
+    active_tok = str(active_sess.session_id) if active_sess is not None else ""
+    self._renew_web_claim(
+      account,
+      session_token=active_tok,
+      ttl_sec=HLS_TUNER_CLAIM_TTL_SEC,
+      min_interval_sec=5.0,
+    )
 
     allowed_origins = self._allowed_private_origins_for(ch, account)
     response: web.StreamResponse | None = None

@@ -39,6 +39,7 @@ from bellhop.common.file_utils import ensure_private_dir, write_private_text
 from bellhop.common.schedule import is_cache_fresh
 from bellhop.config import AppConfig
 from bellhop.xtream.client import (
+  XtreamAccountInfo,
   XtreamCatalog,
   XtreamError,
   XtreamStream,
@@ -145,6 +146,23 @@ def _save_catalog_state(
     "streams": [asdict(s) for s in catalog.streams],
   }
   write_private_text(snap_path, json.dumps(payload, ensure_ascii=False))
+
+
+def load_cached_catalog_account(config: AppConfig) -> XtreamAccountInfo | None:
+  """Read cached `XtreamAccountInfo` from catalog snapshot without streams."""
+  snap_path = config.catalog_snapshot_path()
+  if not snap_path.is_file():
+    return None
+  try:
+    raw_meta = json.loads(snap_path.read_text(encoding="utf-8"))
+  except (OSError, ValueError, TypeError):
+    return None
+  if not isinstance(raw_meta, dict):
+    return None
+  try:
+    return XtreamAccountInfo.from_catalog_payload(raw_meta)
+  except (ValueError, TypeError):
+    return None
 
 
 async def fetch_daily_iptv_catalog(

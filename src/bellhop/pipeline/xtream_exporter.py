@@ -67,6 +67,8 @@ from __future__ import annotations
 import contextlib
 import os
 import time
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -78,6 +80,7 @@ import aiohttp
 from bellhop.common.accounts import UserAccount, normalize_upstream_base_url
 from bellhop.common.dial import default_channel_number, dial_sort_key
 from bellhop.common.export_bundle import (
+  ExportMissingChannelRecord,
   assign_unique_slot_epg_ids,
   resolve_preferred_epg_base_id,
 )
@@ -93,7 +96,11 @@ from bellhop.epg.xmltv import (
   verify_epg_endpoint,
 )
 from bellhop.pipeline.lineup_loader import CableLineup
-from bellhop.pipeline.models import MappedChannel, XtreamAccountInfo
+from bellhop.pipeline.models import (
+  LineupChannel,
+  MappedChannel,
+  XtreamAccountInfo,
+)
 from bellhop.pipeline.playlist import (
   resolve_playback_url,
   resolve_stream_url,
@@ -253,6 +260,9 @@ class XtreamExportBundle:
   epg_xmltv_url: str
   epg_verification: EpgVerificationResult | None
   channel_guides: dict[str, ExportedChannelGuideBinding]
+  missing_channels: list[ExportMissingChannelRecord] = field(
+    default_factory=list
+  )
 
   def to_export_tuple(
     self,
@@ -280,6 +290,7 @@ class XtreamExportBundle:
       "live_streams": stream_dicts,
       "available_channels": available_channels,
       "epg_guide": epg_guide_block,
+      "missing_channels": [m.to_dict() for m in self.missing_channels],
     }
     return bundle_dict, cat_dicts, stream_dicts
 
@@ -405,6 +416,76 @@ def _build_bundle_info_blocks(
   return user_info, server_info, lineup_info
 
 
+def _classify_missing_mapping(
+  mapped: MappedChannel,
+  *,
+  dropped_station_ids: AbstractSet[str],
+  failed_reasons: Mapping[str, str],
+) -> tuple[str, str]:
+  ch = mapped.channel
+  if mapped.candidates:
+    detail = failed_reasons.get(ch.channel_id, "").strip()
+    reason = (
+      f"Stream validation failed: {detail}"
+      if detail
+      else "Candidate stream(s) failed validation"
+    )
+    return "failed_validation", reason
+  gn_sid = (ch.gracenote_station_id or "").strip()
+  if gn_sid and gn_sid in dropped_station_ids:
+    return "dropped", "Dropped by lineup filter or override"
+  if ch.tvg_id:
+    return (
+      "no_stream",
+      f"No matching stream in provider catalog ({ch.tvg_id})",
+    )
+  return "unmatched", "No match in iptv-org database"
+
+
+def _collect_missing_channels(
+  mappings: Sequence[MappedChannel],
+  active_chnos: AbstractSet[int],
+  *,
+  excluded_channels: Sequence[tuple[LineupChannel, str]] = (),
+  dropped_station_ids: AbstractSet[str] = frozenset(),
+  failed_reasons: Mapping[str, str] | None = None,
+) -> list[ExportMissingChannelRecord]:
+  reasons_map = failed_reasons or {}
+  out: list[ExportMissingChannelRecord] = []
+  seen_chnos: set[int] = set()
+
+  def _append_missing(ch: LineupChannel, status: str, reason: str) -> None:
+    if ch.chno in active_chnos or ch.chno in seen_chnos:
+      return
+    seen_chnos.add(ch.chno)
+    out.append(
+      ExportMissingChannelRecord(
+        chno=ch.chno,
+        channel_number=ch.channel_number or default_channel_number(ch.chno),
+        name=ch.name,
+        callsign=ch.callsign,
+        status=status,
+        reason=reason,
+      )
+    )
+
+  for mapped in mappings:
+    if mapped.selected is not None:
+      continue
+    status, reason = _classify_missing_mapping(
+      mapped,
+      dropped_station_ids=dropped_station_ids,
+      failed_reasons=reasons_map,
+    )
+    _append_missing(mapped.channel, status, reason)
+  for ch, excl_reason in excluded_channels:
+    _append_missing(
+      ch, "excluded", excl_reason or "Excluded by lineup configuration"
+    )
+  out.sort(key=lambda item: dial_sort_key(item.chno, item.channel_number))
+  return out
+
+
 def build_xtream_export_bundle(
   lineup: CableLineup,
   mappings: list[MappedChannel],
@@ -412,6 +493,9 @@ def build_xtream_export_bundle(
   *,
   account: XtreamAccountInfo | None = None,
   epg_verification: EpgVerificationResult | None = None,
+  excluded_channels: Sequence[tuple[LineupChannel, str]] = (),
+  dropped_station_ids: AbstractSet[str] = frozenset(),
+  failed_reasons: Mapping[str, str] | None = None,
 ) -> XtreamExportBundle:
   """Build a typed `XtreamExportBundle` from mapped channels and lineup."""
   now_epoch = int(time.time())
@@ -596,6 +680,15 @@ def build_xtream_export_bundle(
     category_count=len(categories),
   )
 
+  active_chnos = {s.num for s in streams}
+  missing_channels = _collect_missing_channels(
+    mappings,
+    active_chnos,
+    excluded_channels=excluded_channels,
+    dropped_station_ids=dropped_station_ids,
+    failed_reasons=failed_reasons,
+  )
+
   return XtreamExportBundle(
     user_info=user_info,
     server_info=server_info,
@@ -605,6 +698,7 @@ def build_xtream_export_bundle(
     epg_xmltv_url=upstream_xmltv_url,
     epg_verification=epg_verification,
     channel_guides=channel_guides,
+    missing_channels=missing_channels,
   )
 
 
@@ -642,6 +736,9 @@ async def stage_xtream_playlist_and_guide(
   output_dir: Path | None = None,
   verify_epg: bool | None = None,
   client: aiohttp.ClientSession | None = None,
+  excluded_channels: Sequence[tuple[LineupChannel, str]] = (),
+  dropped_station_ids: AbstractSet[str] = frozenset(),
+  failed_reasons: Mapping[str, str] | None = None,
 ) -> StagedXtreamExport:
   """Write live streams/categories and stage `bellhop_xtream_playlist.json`."""
   dest_dir = config.resolve_path(output_dir or config.output.xtream_dir)
@@ -664,6 +761,9 @@ async def stage_xtream_playlist_and_guide(
     config,
     account=account,
     epg_verification=epg_ver,
+    excluded_channels=excluded_channels,
+    dropped_station_ids=dropped_station_ids,
+    failed_reasons=failed_reasons,
   ).to_export_tuple()
 
   bundle_path = dest_dir / "bellhop_xtream_playlist.json"
@@ -714,6 +814,9 @@ async def export_xtream_playlist_and_guide(
   output_dir: Path | None = None,
   verify_epg: bool | None = None,
   client: aiohttp.ClientSession | None = None,
+  excluded_channels: Sequence[tuple[LineupChannel, str]] = (),
+  dropped_station_ids: AbstractSet[str] = frozenset(),
+  failed_reasons: Mapping[str, str] | None = None,
 ) -> XtreamExportResult:
   """Phase (5): Verify XMLTV passthrough and export Xtream JSON feeds."""
   staged = await stage_xtream_playlist_and_guide(
@@ -724,6 +827,9 @@ async def export_xtream_playlist_and_guide(
     output_dir=output_dir,
     verify_epg=verify_epg,
     client=client,
+    excluded_channels=excluded_channels,
+    dropped_station_ids=dropped_station_ids,
+    failed_reasons=failed_reasons,
   )
   try:
     staged.commit()

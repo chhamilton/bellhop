@@ -153,8 +153,6 @@ pipeline:
     excluded_channels: {excluded_yaml}
   validation:
     enabled: true
-    only_changed: true
-    use_ffprobe: false
   logos:
     enabled: false
   epg:

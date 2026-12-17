@@ -275,15 +275,7 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
       state_dir=Path("state"),
       mapping_path=Path("state/channel_mapping.json"),
     ),
-    validation=ValidationConfig(
-      concurrency=1,
-      inter_probe_delay_sec=0.0,
-      min_bytes_to_read=2048,
-      use_ffprobe=True,
-      detect_black_screen=True,
-      black_sample_sec=1.5,
-      check_audio_language=True,
-    ),
+    validation=ValidationConfig(),
   )
 
   # Phase (3) initial two-sided mapping: #4001 and #5001 win initially by FHD +
@@ -444,7 +436,15 @@ async def test_black_screen_rejection_and_slot_relative_audio_language_failover_
 
   async with MockHttpServer(stream_handler) as mock:
     validator = StreamValidator(
-      cfg, catalog.account, session_factory=mock.session_factory
+      cfg,
+      catalog.account,
+      session_factory=mock.session_factory,
+      inter_probe_delay_sec=0.0,
+      min_bytes_to_read=2048,
+      use_ffprobe=True,
+      detect_black_screen=True,
+      black_sample_sec=1.5,
+      check_audio_language=True,
     )
     validator.ffprobe_path = ffprobe_bin
     validator.ffmpeg_path = ffmpeg_bin
@@ -713,14 +713,7 @@ print(json.dumps({{"streams": streams}}))
     state=StateConfig(
       state_dir=Path("state"), mapping_path=Path("state/channel_mapping.json")
     ),
-    validation=ValidationConfig(
-      concurrency=1,
-      inter_probe_delay_sec=0.0,
-      min_bytes_to_read=2048,
-      use_ffprobe=True,
-      detect_black_screen=False,
-      check_audio_language=True,
-    ),
+    validation=ValidationConfig(),
   )
 
   iptv_dir = make_mini_iptv_org_dir(
@@ -831,7 +824,14 @@ print(json.dumps({{"streams": streams}}))
   mapping_path = tmp_path / "state" / "channel_mapping.json"
   async with MockHttpServer(stream_handler) as mock:
     validator = StreamValidator(
-      cfg, catalog.account, session_factory=mock.session_factory
+      cfg,
+      catalog.account,
+      session_factory=mock.session_factory,
+      inter_probe_delay_sec=0.0,
+      min_bytes_to_read=2048,
+      use_ffprobe=True,
+      detect_black_screen=False,
+      check_audio_language=True,
     )
     validator.ffprobe_path = str(ffprobe_script)
     validator.ffmpeg_path = str(ffmpeg_script)
@@ -852,14 +852,13 @@ print(json.dumps({{"streams": streams}}))
   assert amc_slot.candidates[0].quality_tier == "fhd"
   assert amc_slot.candidates[1].quality_tier == "sd"
   assert amc_slot.candidates[0].score > amc_slot.candidates[1].score
-  # Re-running _sync_slot_validation stays completely idempotent on scores!
+  # Re-running sync validation stays completely idempotent on scores!
   score_before = amc_slot.candidates[0].score
   await validate_mapping_candidates(
     doc,
     lineup,
     cfg,
     catalog.account,
-    only_changed=False,
     validator=validator,
   )
   assert amc_slot.candidates[0].score == score_before

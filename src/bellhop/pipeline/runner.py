@@ -22,6 +22,7 @@ from bellhop.common.ipc import (
   PipelineLock,
   notify_serve_reload,
 )
+from bellhop.common.tuner_usage import TunerUsageTracker
 from bellhop.config import AppConfig
 from bellhop.epg.sync import (
   build_epg_refresher_from_config,
@@ -40,6 +41,7 @@ from bellhop.logos import (
 from bellhop.pipeline.catalog_fetcher import (
   CatalogFetchResult,
   fetch_daily_iptv_catalog,
+  load_cached_catalog_account,
 )
 from bellhop.pipeline.iptv_org import IptvOrgStore
 from bellhop.pipeline.lineup_loader import CableLineup
@@ -51,6 +53,7 @@ from bellhop.pipeline.lineup_retriever import (
 )
 from bellhop.pipeline.mapping_state import (
   MappingDocument,
+  build_validation_plan,
   collect_slot_validation_history,
   extract_probes_from_mapping,
   load_mapping_document,
@@ -59,6 +62,7 @@ from bellhop.pipeline.mapping_state import (
   reconcile_two_sided_mapping,
   save_mapping_document,
   save_stream_probe_cache,
+  sync_mapping_from_probes,
   validate_mapping_candidates,
 )
 from bellhop.pipeline.matching import (
@@ -68,14 +72,15 @@ from bellhop.pipeline.matching import (
   SideACacheDocument,
   SideACacheEntry,
   ThreeBandMatcher,
-  apply_lineup_filters,
   compute_projection_digest,
   load_side_a_cache,
+  partition_lineup_filters,
   project_raw_sd_lineup,
   run_side_a_cached,
   run_side_b_cached,
 )
 from bellhop.pipeline.models import (
+  LineupChannel,
   MappedChannel,
   PipelineProgressCallback,
   PipelineProgressEvent,
@@ -83,13 +88,21 @@ from bellhop.pipeline.models import (
 )
 from bellhop.pipeline.playlist import write_report
 from bellhop.pipeline.providers import LineupProvider
-from bellhop.pipeline.validator import ProgressCallback, StreamValidator
+from bellhop.pipeline.validator import (
+  ProgressCallback,
+  StreamValidator,
+  effective_concurrency,
+)
 from bellhop.pipeline.xtream_exporter import (
   StagedXtreamExport,
   XtreamExportResult,
   stage_xtream_playlist_and_guide,
 )
-from bellhop.xtream.client import fetch_xtream_account_info
+from bellhop.xtream.client import (
+  XtreamAccountInfo,
+  make_upstream_tuner_fetcher,
+  upstream_tuner_to_account_info,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +244,9 @@ class LineupRunItem:
   mapping_path: Path | None = None
   mapping_saved: bool = False
   mappings: list[MappedChannel] = field(default_factory=list)
+  excluded_channels: list[tuple[LineupChannel, str]] = field(
+    default_factory=list
+  )
   report_path: Path | None = None
   xtream_result: XtreamExportResult | None = None
 
@@ -254,6 +270,7 @@ class PipelineRunResult:
   mappings: list[MappedChannel] = field(default_factory=list)
   validation_probed_streams: int = 0
   validation_would_probe_slots: int = 0
+  validation_due_streams: int = 0
   validation_skipped_reason: str | None = None
   report_path: Path | None = None
   xtream_result: XtreamExportResult | None = None
@@ -336,7 +353,7 @@ def _project_and_filter_lineup(
   reset_mapping: bool,
   dry_run: bool,
   on_progress: PipelineProgressCallback | None = None,
-) -> CableLineup:
+) -> tuple[CableLineup, list[tuple[LineupChannel, str]]]:
   proj_digest = compute_projection_digest(lu_res.raw_lineup, side_a)
   if (
     not reset_mapping
@@ -362,11 +379,82 @@ def _project_and_filter_lineup(
         diff=lu_res.diff,
         saved_timestamp=lu_res.saved_timestamp or None,
       )
-  return apply_lineup_filters(
+  return partition_lineup_filters(
     projected,
     excluded_channels=lu_cfg.lineup.excluded_channels,
     exclude_audio=lu_cfg.lineup.exclude_audio,
   )
+
+
+def _format_probe_failure(probe: ProbeResult) -> str:
+  """Return a fixed, secret-free failure label safe for Web Guide display."""
+  if probe.black_screen:
+    return "Black screen detected"
+  if probe.audio_language_mismatch:
+    return "Audio language mismatch"
+  if probe.http_status is not None and probe.http_status >= 400:
+    return f"HTTP {probe.http_status}"
+  err = (probe.error or "").lower()
+  if "offline placeholder" in err:
+    return "Offline placeholder stream"
+  if "blocked upstream" in err:
+    return "Blocked by upstream network policy"
+  if "timed out" in err:
+    return "Stream read timed out"
+  if "hls manifest" in err or (probe.is_hls and not probe.ffprobe_checked):
+    return "Invalid HLS manifest"
+  if "no decodable video stream" in err:
+    return "No decodable video stream"
+  if "empty stream response" in err:
+    return "Empty stream response (0 bytes)"
+  if "insufficient stream bytes" in err:
+    return "Insufficient stream data"
+  if "non-media payload" in err:
+    return "Non-media response returned"
+  if "mpeg-ts" in err:
+    return "Invalid MPEG-TS stream"
+  if "ffprobe" in err or probe.ffprobe_checked:
+    return "Media decode check failed"
+  if "http error" in err or "unexpected probe error" in err:
+    return "Upstream connection failed"
+  return "Stream probe failed"
+
+
+def _inactive_account_reason(status: str) -> str | None:
+  cleaned = status.strip().lower()
+  if cleaned not in {"active", "unknown", ""}:
+    return f"Xtream account status is {status!r}"
+  return None
+
+
+@dataclass(slots=True)
+class _ValidatePhaseOutcome:
+  probed_unique: int
+  would_probe_slots: int
+  due_streams: int
+  skipped_reason: str | None
+  account_inactive: bool
+  active_phases: list[str]
+  skipped_phases: list[str]
+
+
+def _collect_failed_validation_reasons(item: LineupRunItem) -> dict[str, str]:
+  reasons: dict[str, str] = {}
+  if item.mapping_doc is None:
+    return reasons
+  slots = item.mapping_doc.channels
+  for mapped in item.mappings:
+    if mapped.selected is not None or not mapped.candidates:
+      continue
+    cid = mapped.channel.channel_id
+    slot = slots.get(cid)
+    if slot is None:
+      continue
+    for cand in slot.candidates:
+      if cand.probe is not None and not cand.probe.ok:
+        reasons[cid] = _format_probe_failure(cand.probe)
+        break
+  return reasons
 
 
 def _probe_redact_secret(config: AppConfig) -> str:
@@ -501,6 +589,7 @@ class PipelineRunner:
     iptv_org_store: IptvOrgStore | None = None,
     logo_session_factory: ClientSessionFactory | None = None,
     logo_service: LogoCacheService | None = None,
+    tuner_usage: TunerUsageTracker | None = None,
   ) -> None:
     self.config = config
     self._custom_validator = validator
@@ -508,6 +597,7 @@ class PipelineRunner:
     self._iptv_org_store = iptv_org_store
     self._logo_session_factory = logo_session_factory
     self._logo_service = logo_service
+    self._tuner_usage = tuner_usage
 
   def _run_side_a_and_project(
     self,
@@ -548,7 +638,7 @@ class PipelineRunner:
     all_lineups: list[CableLineup] = []
     for key in lineup_keys:
       lu_res = raw_results[key]
-      filtered = _project_and_filter_lineup(
+      filtered, excluded_items = _project_and_filter_lineup(
         lu_res,
         self.config.for_lineup(key),
         side_a=side_a_doc,
@@ -558,6 +648,7 @@ class PipelineRunner:
         on_progress=on_progress,
       )
       items[key].lineup = filtered
+      items[key].excluded_channels = excluded_items
       lu_res.lineup = filtered
       all_lineups.append(filtered)
     return matcher, side_a_doc, side_a_recomputed, all_lineups, warnings
@@ -916,12 +1007,13 @@ class PipelineRunner:
           lu_res = raw_results[key]
           if lu_res.lineup is not None:
             lu_cfg = self.config.for_lineup(key)
-            filtered = apply_lineup_filters(
+            filtered, excluded_items = partition_lineup_filters(
               lu_res.lineup,
               excluded_channels=lu_cfg.lineup.excluded_channels,
               exclude_audio=lu_cfg.lineup.exclude_audio,
             )
             items[key].lineup = filtered
+            items[key].excluded_channels = excluded_items
             lu_res.lineup = filtered
             all_lineups.append(filtered)
 
@@ -945,6 +1037,73 @@ class PipelineRunner:
       opt_diags,
     )
 
+  async def _preflight_validation_tuner(
+    self,
+    *,
+    account: XtreamAccountInfo | None,
+    tuner_server_url: str,
+    live_xtream: bool,
+    active_tracker: TunerUsageTracker | None,
+  ) -> tuple[
+    XtreamAccountInfo | None,
+    int | None,
+    int,
+    set[tuple[str, float]],
+    str | None,
+    bool,
+  ]:
+    if not live_xtream:
+      reason = _inactive_account_reason(account.status) if account else None
+      return account, None, 0, set(), reason, reason is not None
+
+    assert active_tracker is not None
+    pipe_acct = self.config.pipeline_account
+    assert pipe_acct is not None
+
+    usage = await active_tracker.get_usage(
+      tuner_server_url, pipe_acct, purpose="validation_preflight"
+    )
+    if usage.upstream is not None and not usage.upstream_error:
+      inactive = _inactive_account_reason(usage.upstream.status)
+      if inactive is not None:
+        return account, None, 0, set(), inactive, True
+    if usage.free_slots <= 0:
+      return (
+        account,
+        None,
+        0,
+        set(),
+        f"Upstream tuner busy ({usage.effective_active}/{usage.max_connections} active); "
+        "deferring validation",
+        False,
+      )
+    if usage.upstream is None or usage.upstream_error:
+      return (
+        account,
+        None,
+        0,
+        set(),
+        "Upstream Xtream account status unavailable (tuner availability unknown)",
+        False,
+      )
+    resolved = upstream_tuner_to_account_info(
+      pipe_acct.upstream_username,
+      usage.upstream,
+      active_connections=usage.upstream_active,
+    )
+    allowed_concurrency = min(
+      effective_concurrency(self.config, resolved), usage.free_slots
+    )
+    redirect_keys = {(c.claim_id, c.created_at) for c in usage.redirect_claims}
+    return (
+      resolved,
+      allowed_concurrency,
+      usage.upstream_external_active,
+      redirect_keys,
+      None,
+      False,
+    )
+
   async def _run_phase_validate(
     self,
     global_doc: MappingDocument,
@@ -958,96 +1117,189 @@ class PipelineRunner:
     active_phases: list[str],
     skipped_phases: list[str],
     opts: PipelineRunOptions,
+    configured_server_url: str,
     on_validation_progress: ProgressCallback | None,
     on_progress: PipelineProgressCallback | None,
-  ) -> tuple[int, int, str | None, list[str], list[str]]:
-    only_changed = (
-      False if opts.reprobe_all else self.config.validation.only_changed
+  ) -> _ValidatePhaseOutcome:
+    now_ts = time.time()
+    sched_window = self.config.schedule_window(now=now_ts)
+    plan_probes: dict[int, ProbeResult] = dict(shared_probes)
+    if self._custom_validator is not None:
+      for sid, pr in self._custom_validator._probe_cache.items():
+        plan_probes.setdefault(sid, pr)
+
+    plan = build_validation_plan(
+      global_doc,
+      plan_probes,
+      self.config,
+      now=now_ts,
+      schedule_window=sched_window,
+      reprobe_all=opts.reprobe_all,
     )
-    would_probe_slots = sum(
-      1
-      for sl in global_doc.channels.values()
-      if sl.needs_validation(only_changed=only_changed)
-    )
+    would_probe_slots = len(plan.affected_channel_ids)
+    due_streams = len(plan.tasks)
     if opts.dry_run:
-      return 0, would_probe_slots, None, active_phases, skipped_phases
-
-    account = catalog_res.catalog.account if catalog_res else None
-    xt = self.config.xtream
-    pipe_acct = self.config.pipeline_account
-    if (
-      self._custom_validator is None
-      and xt.seed_json is None
-      and bool(
-        xt.server_url
-        and pipe_acct is not None
-        and pipe_acct.upstream_username
-        and pipe_acct.upstream_password
+      return _ValidatePhaseOutcome(
+        0,
+        would_probe_slots,
+        due_streams,
+        None,
+        False,
+        active_phases,
+        skipped_phases,
       )
-      and (catalog_res is None or catalog_res.from_cache)
-    ):
-      account = await fetch_xtream_account_info(self.config, account=pipe_acct)
 
-    if account is not None and account.status.strip().lower() not in {
-      "active",
-      "unknown",
-      "",
-    }:
-      reason = f"Xtream account status is {account.status!r}"
-      new_active = [p for p in active_phases if p != "validate"]
-      new_skipped = (
-        skipped_phases
-        if "validate" in skipped_phases
-        else [*skipped_phases, "validate"]
+    if not plan.tasks:
+      merged_known = extract_probes_from_mapping(global_doc)
+      merged_known.update(plan_probes)
+      check_audio = getattr(
+        self._custom_validator, "_check_audio_language", True
       )
-      return 0, would_probe_slots, reason, new_active, new_skipped
-
-    probed_unique = 0
-    if would_probe_slots > 0:
-      active_validator = self._custom_validator or StreamValidator(
-        self.config, account
-      )
-      if not opts.reprobe_all:
-        for sid, pr in shared_probes.items():
-          active_validator._probe_cache.setdefault(sid, pr)
-      initial_cached_sids = set(active_validator._probe_cache)
-
-      await validate_mapping_candidates(
+      sync_mapping_from_probes(
         global_doc,
         all_lineups,
-        self.config,
-        account=account,
-        only_changed=only_changed,
-        on_channel_done=on_validation_progress,
-        on_progress=on_progress,
-        validator=active_validator,
-        checkpoint_path=global_mpath,
+        merged_known,
+        check_audio_language=check_audio,
       )
       save_mapping_document(global_doc, global_mpath)
       for key in lineup_keys:
         items[key].mapping_saved = True
-      shared_probes.update(extract_probes_from_mapping(global_doc))
-      probed_unique = len(
-        set(active_validator._probe_cache) - initial_cached_sids
-      )
-      shared_probes.update(active_validator._probe_cache)
-      if shared_probes or self.config.is_multi_lineup_layout:
-        save_stream_probe_cache(
-          shared_probes,
-          probes_path,
-          redact_secret=_probe_redact_secret(self.config),
-        )
-    else:
       _emit_progress(
         on_progress,
         stage="validate",
         message="Validating streams",
         completed=0,
         total=0,
-        detail="all channels already validated",
+        detail="all candidate streams fresh",
         finished=True,
       )
-    return probed_unique, would_probe_slots, None, active_phases, skipped_phases
+      return _ValidatePhaseOutcome(
+        0, 0, 0, None, False, active_phases, skipped_phases
+      )
+
+    def _mark_skipped() -> tuple[list[str], list[str]]:
+      return (
+        [p for p in active_phases if p != "validate"],
+        skipped_phases
+        if "validate" in skipped_phases
+        else [*skipped_phases, "validate"],
+      )
+
+    account = catalog_res.catalog.account if catalog_res else None
+    xt = self.config.xtream
+    pipe_acct = self.config.pipeline_account
+    tuner_url = (configured_server_url or xt.server_url).strip()
+    live_xtream = bool(
+      self._custom_validator is None
+      and xt.seed_json is None
+      and tuner_url
+      and pipe_acct is not None
+      and pipe_acct.upstream_username
+      and pipe_acct.upstream_password
+    )
+
+    local_tracker: TunerUsageTracker | None = None
+    active_tracker: TunerUsageTracker | None = self._tuner_usage
+    try:
+      if live_xtream and active_tracker is None:
+        local_tracker = TunerUsageTracker(
+          self.config.tuner_usage_path(),
+          upstream_fetcher=make_upstream_tuner_fetcher(
+            timeout_sec=min(xt.request_timeout_sec, 15.0), warn_on_error=True
+          ),
+          auto_reconcile=False,
+        )
+        active_tracker = local_tracker
+
+      (
+        account,
+        allowed_concurrency,
+        baseline_external,
+        redirect_keys,
+        skip_reason,
+        account_inactive,
+      ) = await self._preflight_validation_tuner(
+        account=account,
+        tuner_server_url=tuner_url,
+        live_xtream=live_xtream,
+        active_tracker=active_tracker,
+      )
+      if skip_reason is not None:
+        out_act, out_skip = _mark_skipped()
+        return _ValidatePhaseOutcome(
+          0,
+          would_probe_slots,
+          due_streams,
+          skip_reason,
+          account_inactive,
+          out_act,
+          out_skip,
+        )
+
+      active_validator = self._custom_validator or StreamValidator(
+        self.config,
+        account,
+        tuner_usage=active_tracker if live_xtream else None,
+        tuner_server_url=tuner_url,
+        initial_concurrency=allowed_concurrency,
+        baseline_external=baseline_external,
+        initial_redirect_keys=redirect_keys,
+      )
+
+      redact_sec = _probe_redact_secret(self.config)
+      probed_unique = await validate_mapping_candidates(
+        global_doc,
+        all_lineups,
+        self.config,
+        account=account,
+        shared_probes=shared_probes,
+        reprobe_all=opts.reprobe_all,
+        now=now_ts,
+        schedule_window=sched_window,
+        on_channel_done=on_validation_progress,
+        on_progress=on_progress,
+        validator=active_validator,
+        checkpoint_path=global_mpath,
+        probes_checkpoint_path=probes_path,
+        redact_secret=redact_sec,
+      )
+      for key in lineup_keys:
+        items[key].mapping_saved = True
+      if (
+        shared_probes
+        or self.config.is_multi_lineup_layout
+        or probes_path.exists()
+      ):
+        save_stream_probe_cache(
+          shared_probes,
+          probes_path,
+          redact_secret=redact_sec,
+        )
+
+      preempted_reason: str | None = None
+      out_active = active_phases
+      out_skipped = skipped_phases
+      if active_validator.aborted_by_tuner_busy:
+        preempted_reason = (
+          active_validator.preempted_reason
+          or "Upstream tuner busy; validation yielded cleanly"
+        )
+        logger.warning("%s", preempted_reason)
+        if probed_unique == 0:
+          out_active, out_skipped = _mark_skipped()
+
+      return _ValidatePhaseOutcome(
+        probed_unique,
+        would_probe_slots,
+        due_streams,
+        preempted_reason,
+        False,
+        out_active,
+        out_skipped,
+      )
+    finally:
+      if local_tracker is not None:
+        await local_tracker.close()
 
   async def _sync_sqlite_epg_for_staged_exports(
     self,
@@ -1083,7 +1335,7 @@ class PipelineRunner:
     matcher_obj: ThreeBandMatcher | None,
     side_a_obj: SideACacheDocument | None,
     active_phases: Sequence[str],
-    validation_skipped_reason: str | None,
+    account_inactive: bool,
     opts: PipelineRunOptions,
     on_progress: PipelineProgressCallback | None,
   ) -> tuple[LogoSyncStats | None, EpgStatusDict | None, IpcReloadAck | None]:
@@ -1101,10 +1353,12 @@ class PipelineRunner:
     raw_fallback = (
       len(catalog_res.catalog.streams) if catalog_res is not None else 0
     )
-    account = catalog_res.catalog.account if catalog_res is not None else None
-    should_verify_epg = (
-      self.config.epg.verify and validation_skipped_reason is None
+    account = (
+      catalog_res.catalog.account
+      if catalog_res is not None
+      else load_cached_catalog_account(self.config)
     )
+    should_verify_epg = self.config.epg.verify and not account_inactive
     explicit_epg = ("epg" in opts.force_refresh) or any(
       tok.strip().lower() == "epg"
       for item_tok in (opts.phases or [])
@@ -1117,11 +1371,22 @@ class PipelineRunner:
       )
       for lu_cfg in (self.config.for_lineup(k) for k in lineup_keys)
     )
-    will_sync_epg = validation_skipped_reason is None and (
+    will_sync_epg = (not account_inactive) and (
       explicit_epg or (self.config.epg.verify and has_sd_epg)
     )
     export_total = len(lineup_keys) + (1 if will_sync_epg else 0)
     epg_sync_status: EpgStatusDict | None = None
+    sa_entries: Mapping[str, SideACacheEntry]
+    if side_a_obj is not None:
+      sa_entries = side_a_obj.entries
+    else:
+      sa_cache = load_side_a_cache(
+        self.config.resolve_path(self.config.side_a_cache_path())
+      )
+      sa_entries = sa_cache.entries if sa_cache is not None else {}
+    dropped_station_ids = frozenset(
+      sid for sid, entry in sa_entries.items() if entry.status == "dropped"
+    )
 
     staged_exports: dict[str, StagedXtreamExport] = {}
     try:
@@ -1167,6 +1432,9 @@ class PipelineRunner:
           lu_cfg,
           account=account,
           verify_epg=(should_verify_epg and idx == 0),
+          excluded_channels=item.excluded_channels,
+          dropped_station_ids=dropped_station_ids,
+          failed_reasons=_collect_failed_validation_reasons(item),
         )
         staged_exports[key] = staged
         item.xtream_result = staged.result
@@ -1280,6 +1548,7 @@ class PipelineRunner:
   ) -> PipelineRunResult:
     t0 = time.perf_counter()
     started_iso = datetime.now(timezone.utc).isoformat()
+    configured_server_url = self.config.xtream.server_url
 
     lineup_keys = list(self.config.lineups.keys()) or ["default"]
     default_key = (
@@ -1348,16 +1617,12 @@ class PipelineRunner:
 
     probed_unique = 0
     would_probe_slots = 0
+    due_streams = 0
     validation_skipped_reason: str | None = None
+    validation_account_inactive = False
     if "validate" in active_phases:
       assert global_doc is not None
-      (
-        probed_unique,
-        would_probe_slots,
-        validation_skipped_reason,
-        active_phases,
-        skipped_phases,
-      ) = await self._run_phase_validate(
+      val_outcome = await self._run_phase_validate(
         global_doc,
         all_lineups,
         catalog_res,
@@ -1369,9 +1634,17 @@ class PipelineRunner:
         active_phases,
         skipped_phases,
         opts,
+        configured_server_url,
         on_validation_progress,
         on_progress,
       )
+      probed_unique = val_outcome.probed_unique
+      would_probe_slots = val_outcome.would_probe_slots
+      due_streams = val_outcome.due_streams
+      validation_skipped_reason = val_outcome.skipped_reason
+      validation_account_inactive = val_outcome.account_inactive
+      active_phases = val_outcome.active_phases
+      skipped_phases = val_outcome.skipped_phases
 
     for key in lineup_keys:
       item = items[key]
@@ -1397,7 +1670,7 @@ class PipelineRunner:
         matcher_obj,
         side_a_obj,
         active_phases,
-        validation_skipped_reason,
+        validation_account_inactive,
         opts,
         on_progress,
       )
@@ -1421,6 +1694,7 @@ class PipelineRunner:
       mappings=primary.mappings,
       validation_probed_streams=probed_unique,
       validation_would_probe_slots=would_probe_slots,
+      validation_due_streams=due_streams,
       validation_skipped_reason=validation_skipped_reason,
       report_path=primary.report_path,
       xtream_result=primary.xtream_result,

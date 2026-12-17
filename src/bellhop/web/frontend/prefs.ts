@@ -26,13 +26,29 @@
       theme: "dark" as ThemeMode,
       lineup: "",
       sidebarCollapsed: false,
+      viewMode: "cards" as ViewMode,
     }),
   });
 
   const listeners = new Set<SettingsListener>();
 
+  const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+  const LINEUP_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+
   const isValidTheme = (val: unknown): val is ThemeMode =>
     val === "dark" || val === "light";
+
+  const normalizeLineupKey = (val: unknown): string => {
+    if (typeof val !== "string") return "";
+    const cleaned = val.trim();
+    return LINEUP_KEY_RE.test(cleaned) ? cleaned : "";
+  };
+
+  const normalizeViewMode = (val: unknown): ViewMode => {
+    if (typeof val !== "string") return "cards";
+    const norm = val.trim().toLowerCase();
+    return norm === "grid" || norm === "timeline" ? "grid" : "cards";
+  };
 
   const isPlainObject = (val: unknown): val is JsonObject =>
     val !== null && typeof val === "object" && !Array.isArray(val);
@@ -44,6 +60,7 @@
     if (isPlainObject(val)) {
       const out: JsonObject = {};
       for (const [k, v] of Object.entries(val)) {
+        if (FORBIDDEN_KEYS.has(k)) continue;
         out[k] = cloneJson(v);
       }
       return out as T;
@@ -54,7 +71,10 @@
   const deepMerge = (base: JsonObject, override: JsonObject): JsonObject => {
     const result = cloneJson(base);
     for (const [key, val] of Object.entries(override)) {
-      const existing = result[key];
+      if (FORBIDDEN_KEYS.has(key)) continue;
+      const existing = Object.prototype.hasOwnProperty.call(result, key)
+        ? result[key]
+        : undefined;
       if (isPlainObject(val) && isPlainObject(existing)) {
         result[key] = deepMerge(existing, val);
       } else if (val !== undefined) {
@@ -75,12 +95,12 @@
     const uiRaw = merged["ui"];
     const uiObj: JsonObject = isPlainObject(uiRaw) ? uiRaw : {};
     uiObj["theme"] = isValidTheme(uiObj["theme"]) ? uiObj["theme"] : "dark";
-    uiObj["lineup"] =
-      typeof uiObj["lineup"] === "string" ? uiObj["lineup"].trim() : "";
+    uiObj["lineup"] = normalizeLineupKey(uiObj["lineup"]);
     uiObj["sidebarCollapsed"] =
       typeof uiObj["sidebarCollapsed"] === "boolean"
         ? uiObj["sidebarCollapsed"]
         : false;
+    uiObj["viewMode"] = normalizeViewMode(uiObj["viewMode"]);
     merged["ui"] = uiObj;
     return merged as BellhopClientSettings;
   };
@@ -122,14 +142,16 @@
     return cloneJson(cache);
   };
 
-  const parsePath = (path: string | readonly string[]): string[] => {
-    if (Array.isArray(path)) {
-      return path.filter((p): p is string => typeof p === "string" && p.length > 0);
+  const parsePath = (path: string | readonly string[]): string[] | null => {
+    const rawParts = Array.isArray(path)
+      ? path.filter((p): p is string => typeof p === "string" && p.length > 0)
+      : typeof path === "string"
+        ? path.split(".").filter(Boolean)
+        : [];
+    if (rawParts.some((p) => FORBIDDEN_KEYS.has(p))) {
+      return null;
     }
-    if (typeof path === "string") {
-      return path.split(".").filter(Boolean);
-    }
-    return [];
+    return rawParts;
   };
 
   function getValue<T extends JsonValue = JsonValue>(
@@ -144,9 +166,16 @@
     fallback?: JsonValue,
   ): JsonValue | undefined {
     const parts = parsePath(path);
+    if (parts === null) return fallback;
     let cur: JsonValue = cache;
     for (const key of parts) {
-      if (!isPlainObject(cur) || !(key in cur)) return fallback;
+      if (
+        !isPlainObject(cur) ||
+        !Object.prototype.hasOwnProperty.call(cur, key) ||
+        FORBIDDEN_KEYS.has(key)
+      ) {
+        return fallback;
+      }
       const next: JsonValue | undefined = cur[key];
       if (next === undefined) return fallback;
       cur = next;
@@ -159,13 +188,17 @@
     value: JsonValue,
   ): BellhopClientSettings => {
     const parts = parsePath(path);
-    if (parts.length === 0) return cloneJson(cache);
+    if (parts === null || parts.length === 0) return cloneJson(cache);
     const next = cloneJson(cache) as JsonObject;
     let cur: JsonObject = next;
     for (let i = 0; i < parts.length - 1; i += 1) {
       const key = parts[i];
-      if (key === undefined) continue;
-      const existing = cur[key];
+      if (key === undefined || FORBIDDEN_KEYS.has(key)) {
+        return cloneJson(cache);
+      }
+      const existing = Object.prototype.hasOwnProperty.call(cur, key)
+        ? cur[key]
+        : undefined;
       if (!isPlainObject(existing)) {
         const created: JsonObject = {};
         cur[key] = created;
@@ -175,9 +208,10 @@
       }
     }
     const leafKey = parts[parts.length - 1];
-    if (leafKey !== undefined) {
-      cur[leafKey] = cloneJson(value);
+    if (leafKey === undefined || FORBIDDEN_KEYS.has(leafKey)) {
+      return cloneJson(cache);
     }
+    cur[leafKey] = cloneJson(value);
     return writeState(next);
   };
 
@@ -222,13 +256,10 @@
   const toggleTheme = (): ThemeMode =>
     setTheme(getTheme() === "light" ? "dark" : "light");
 
-  const getLineup = (): string => {
-    const raw = getValue("ui.lineup", "");
-    return typeof raw === "string" ? raw.trim() : "";
-  };
+  const getLineup = (): string => normalizeLineupKey(getValue("ui.lineup", ""));
 
   const setLineup = (lineupKey: string): string => {
-    const cleaned = String(lineupKey || "").trim();
+    const cleaned = normalizeLineupKey(lineupKey);
     setValue("ui.lineup", cleaned);
     return cleaned;
   };
@@ -239,6 +270,15 @@
   const setSidebarCollapsed = (collapsed: boolean): boolean => {
     const resolved = Boolean(collapsed);
     setValue("ui.sidebarCollapsed", resolved);
+    return resolved;
+  };
+
+  const getViewMode = (): ViewMode =>
+    normalizeViewMode(getValue("ui.viewMode", "cards"));
+
+  const setViewMode = (viewMode: string): ViewMode => {
+    const resolved = normalizeViewMode(viewMode);
+    setValue("ui.viewMode", resolved);
     return resolved;
   };
 
@@ -274,7 +314,7 @@
 
   // Sync across open tabs when localStorage changes.
   window.addEventListener("storage", (event: StorageEvent) => {
-    if (event.key !== STORAGE_KEY) return;
+    if (event.key !== null && event.key !== STORAGE_KEY) return;
     cache = readState();
     applyTheme(getTheme());
     notify(cache, "storage");
@@ -303,5 +343,7 @@
     setLineup,
     getSidebarCollapsed,
     setSidebarCollapsed,
+    getViewMode,
+    setViewMode,
   });
 })();

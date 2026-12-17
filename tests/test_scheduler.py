@@ -21,6 +21,8 @@ from bellhop.common.logging_utils import LoggingConfig, setup_logging
 from bellhop.common.schedule import (
   DEFAULT_SCHEDULE_TIME,
   compute_schedule_window,
+  compute_stream_fingerprint,
+  compute_url_fingerprint,
   is_cache_fresh,
   normalize_time_of_day,
   parse_time_of_day,
@@ -86,6 +88,7 @@ def _write_cfg(
   schedule_block: str = "",
   logos_enabled: bool = False,
   epg_verify: bool = False,
+  validation_enabled: bool = False,
   refresh_hours: float = 24.0,
 ) -> Path:
   cfg_path = tmp_path / "config.yaml"
@@ -110,6 +113,8 @@ pipeline:
   lineup:
     lineup_id: "CAN-0000001-X"
     refresh_days: 30.0
+  validation:
+    enabled: {str(validation_enabled).lower()}
   logos:
     enabled: {str(logos_enabled).lower()}
     refresh_days: 30.0
@@ -843,3 +848,338 @@ schedule:
     assert server.scheduler.is_running is False
   finally:
     await fake_xt.stop()
+
+
+def test_find_due_pipeline_reasons_validation_policy(tmp_path: Path) -> None:
+  """Verify scheduler `validation` reason honours pool ages, & null caps."""
+  from datetime import timedelta
+
+  day0 = datetime(2026, 6, 1, 4, 0, 1, tzinfo=timezone.utc)
+  day0_ts = day0.timestamp()
+  win0 = compute_schedule_window("04:00", tz_name="UTC", now=day0_ts)
+
+  creds_path = tmp_path / "credentials.yaml"
+  _write_creds(creds_path)
+  write_minimal_xtream_export(tmp_path / "output" / "xtream")
+
+  ufp1 = compute_url_fingerprint("http://provider.example/live/u/p/101.ts")
+  ufp2 = compute_url_fingerprint("http://provider.example/live/u/p/102.ts")
+  fp1 = compute_stream_fingerprint("CA", "CA: ONE", ufp1)
+  fp2 = compute_stream_fingerprint("CA", "CA: TWO", ufp2)
+
+  # 1. Absent mapping -> no validation due even when enabled.
+  cfg_path = _write_cfg(
+    tmp_path,
+    creds_path=creds_path,
+    validation_enabled=True,
+    schedule_block="""\
+schedule:
+  enabled: true
+  time: "04:00"
+  timezone: "UTC"
+""",
+  )
+  cfg_on = load_config(cfg_path)
+  write_mock_sd_snapshot(
+    tmp_path / "state",
+    make_mock_sd_lineup_payload(lineup_id="CAN-0000001-X"),
+    saved_ts=day0_ts - 60.0,
+  )
+  assert (
+    find_due_pipeline_reasons(cfg_on, now=day0_ts, schedule_window=win0) == []
+  )
+
+  # 2. Candidates present without probes -> due only when enabled.
+  mapping_path = cfg_on.mapping_path_for()
+  probes_path = cfg_on.stream_probes_path()
+
+  def _write_mapping(with_candidates: bool = True) -> None:
+    cands = (
+      [
+        {
+          "stream_id": 101,
+          "name": "CA: ONE",
+          "category_name": "CA",
+          "url_fingerprint": ufp1,
+        },
+        {
+          "stream_id": 102,
+          "name": "CA: TWO",
+          "category_name": "CA",
+          "url_fingerprint": ufp2,
+        },
+      ]
+      if with_candidates
+      else []
+    )
+    write_private_json(
+      mapping_path,
+      {
+        "version": 1,
+        "channels": {
+          "c1": {
+            "chno": 1,
+            "name": "One",
+            "candidates": cands,
+          }
+        },
+      },
+    )
+
+  _write_mapping(with_candidates=False)
+  assert (
+    find_due_pipeline_reasons(cfg_on, now=day0_ts, schedule_window=win0) == []
+  )
+
+  _write_mapping(with_candidates=True)
+  assert find_due_pipeline_reasons(
+    cfg_on, now=day0_ts, schedule_window=win0
+  ) == ["validation"]
+
+  cfg_off = load_config(
+    _write_cfg(
+      tmp_path,
+      creds_path=creds_path,
+      validation_enabled=False,
+      schedule_block="""\
+schedule:
+  enabled: true
+  time: "04:00"
+  timezone: "UTC"
+""",
+    )
+  )
+  assert (
+    find_due_pipeline_reasons(cfg_off, now=day0_ts, schedule_window=win0) == []
+  )
+
+  # Restore enabled config file for remaining checks.
+  cfg_on = load_config(
+    _write_cfg(
+      tmp_path,
+      creds_path=creds_path,
+      validation_enabled=True,
+      schedule_block="""\
+schedule:
+  enabled: true
+  time: "04:00"
+  timezone: "UTC"
+""",
+    )
+  )
+
+  # 3. Mismatched fingerprint, empty fingerprint, or invalid timestamp -> due.
+  write_private_json(
+    probes_path,
+    {
+      "version": 1,
+      "probes": {
+        "101": {
+          "stream_id": 101,
+          "ok": True,
+          "checked_at": day0.isoformat(),
+          "stream_fingerprint": fp1,
+        },
+        "102": {
+          "stream_id": 102,
+          "ok": True,
+          "checked_at": day0.isoformat(),
+          "stream_fingerprint": "wrongfp000000000",
+        },
+      },
+    },
+  )
+  assert find_due_pipeline_reasons(
+    cfg_on, now=day0_ts, schedule_window=win0
+  ) == ["validation"]
+  write_private_json(
+    probes_path,
+    {
+      "version": 1,
+      "probes": {
+        "101": {
+          "stream_id": 101,
+          "ok": True,
+          "checked_at": day0.isoformat(),
+          "stream_fingerprint": fp1,
+        },
+        "102": {
+          "stream_id": 102,
+          "ok": True,
+          "checked_at": "not-a-ts",
+          "stream_fingerprint": fp2,
+        },
+      },
+    },
+  )
+  assert find_due_pipeline_reasons(
+    cfg_on, now=day0_ts, schedule_window=win0
+  ) == ["validation"]
+
+  # 4. Both fresh on Day 0 -> not due; Day 1 (1/N paced) -> due until 1 runs.
+  write_private_json(
+    probes_path,
+    {
+      "version": 1,
+      "probes": {
+        "101": {
+          "stream_id": 101,
+          "ok": True,
+          "checked_at": day0.isoformat(),
+          "stream_fingerprint": fp1,
+        },
+        "102": {
+          "stream_id": 102,
+          "ok": True,
+          "checked_at": day0.isoformat(),
+          "stream_fingerprint": fp2,
+        },
+      },
+    },
+  )
+  later0_ts = (day0 + timedelta(hours=2)).timestamp()
+  win0_later = compute_schedule_window("04:00", tz_name="UTC", now=later0_ts)
+  assert (
+    find_due_pipeline_reasons(cfg_on, now=later0_ts, schedule_window=win0_later)
+    == []
+  )
+
+  day1 = day0 + timedelta(days=1)
+  day1_ts = day1.timestamp()
+  win1 = compute_schedule_window("04:00", tz_name="UTC", now=day1_ts)
+  assert find_due_pipeline_reasons(
+    cfg_on, now=day1_ts, schedule_window=win1
+  ) == ["validation"]
+
+  # Updating stream 101 to Day 1 fulfills the 1/2 daily target -> not due.
+  write_private_json(
+    probes_path,
+    {
+      "version": 1,
+      "probes": {
+        "101": {
+          "stream_id": 101,
+          "ok": True,
+          "checked_at": day1.isoformat(),
+          "stream_fingerprint": fp1,
+        },
+        "102": {
+          "stream_id": 102,
+          "ok": True,
+          "checked_at": day0.isoformat(),
+          "stream_fingerprint": fp2,
+        },
+      },
+    },
+  )
+  day1_after_ts = (day1 + timedelta(hours=1)).timestamp()
+  win1_after = compute_schedule_window(
+    "04:00", tz_name="UTC", now=day1_after_ts
+  )
+  assert (
+    find_due_pipeline_reasons(
+      cfg_on, now=day1_after_ts, schedule_window=win1_after
+    )
+    == []
+  )
+
+  # 5. Failed stream checked 7h ago -> overdue (>= 6h); < 1h or 3h -> skipped.
+  day1_mid = day1 + timedelta(hours=10)
+  day1_mid_ts = day1_mid.timestamp()
+  win1_mid = compute_schedule_window("04:00", tz_name="UTC", now=day1_mid_ts)
+  write_private_json(
+    probes_path,
+    {
+      "version": 1,
+      "probes": {
+        "101": {
+          "stream_id": 101,
+          "ok": True,
+          "checked_at": day1_mid.isoformat(),
+          "stream_fingerprint": fp1,
+        },
+        "102": {
+          "stream_id": 102,
+          "ok": False,
+          "checked_at": (day1_mid - timedelta(hours=7)).isoformat(),
+          "stream_fingerprint": fp2,
+        },
+      },
+    },
+  )
+  assert find_due_pipeline_reasons(
+    cfg_on, now=day1_mid_ts, schedule_window=win1_mid
+  ) == ["validation"]
+
+  write_private_json(
+    probes_path,
+    {
+      "version": 1,
+      "probes": {
+        "101": {
+          "stream_id": 101,
+          "ok": True,
+          "checked_at": day1_mid.isoformat(),
+          "stream_fingerprint": fp1,
+        },
+        "102": {
+          "stream_id": 102,
+          "ok": False,
+          "checked_at": (day1_mid - timedelta(hours=3)).isoformat(),
+          "stream_fingerprint": fp2,
+        },
+      },
+    },
+  )
+  assert (
+    find_due_pipeline_reasons(cfg_on, now=day1_mid_ts, schedule_window=win1_mid)
+    == []
+  )
+
+  # 6. `max_age_hours: null` suppresses revalidation even for very old probes.
+  null_cfg_path = tmp_path / "config_null.yaml"
+  null_cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_path}"
+paths:
+  cache_dir: "{tmp_path / "cache"}"
+  state_dir: "{tmp_path / "state"}"
+  log_dir: "{tmp_path / "logs"}"
+  mapping_path: "{mapping_path}"
+  report_path: "{tmp_path / "output" / "lineup_report.json"}"
+  xtream_output_dir: "{tmp_path / "output" / "xtream"}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+    refresh_days: 30.0
+  validation:
+    enabled: true
+    unchanged:
+      min_age_hours: 18.0
+      max_age_hours: null
+    failed:
+      min_age_hours: 1.0
+      max_age_hours: null
+  logos:
+    enabled: false
+  epg:
+    verify: false
+schedule:
+  enabled: true
+  time: "04:00"
+  timezone: "UTC"
+""",
+    encoding="utf-8",
+  )
+  cfg_null = load_config(null_cfg_path)
+  day20_ts = (day0 + timedelta(days=20)).timestamp()
+  win20 = compute_schedule_window("04:00", tz_name="UTC", now=day20_ts)
+  write_mock_sd_snapshot(
+    tmp_path / "state",
+    make_mock_sd_lineup_payload(lineup_id="CAN-0000001-X"),
+    saved_ts=day20_ts - 60.0,
+  )
+  assert (
+    find_due_pipeline_reasons(cfg_null, now=day20_ts, schedule_window=win20)
+    == []
+  )

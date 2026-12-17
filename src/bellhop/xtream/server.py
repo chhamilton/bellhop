@@ -33,6 +33,7 @@ import asyncio
 import json
 import logging
 import re
+import secrets
 import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
@@ -80,8 +81,10 @@ from bellhop.common.http_utils import (
 )
 from bellhop.common.logging_utils import emit_audit_event
 from bellhop.common.text_utils import sanitize_single_line_text
+from bellhop.common.tuner_usage import TunerUsageTracker, client_key_for
 from bellhop.epg.models import DEFAULT_LINEUP_KEY
 from bellhop.logos import add_logo_routes, resolve_logo_url
+from bellhop.xtream.client import XtreamAccountInfo
 
 __all__ = [
   "PassthroughCategory",
@@ -288,6 +291,7 @@ class XtreamExportSnapshot:
   )
   exp_date: str | None = None
   is_trial: str = "0"
+  account_username: str = ""
   xmltv_url: str = ""
   all_category_id: str = ""
   categories: list[PassthroughCategory] = field(default_factory=list)
@@ -503,6 +507,7 @@ class XtreamExportStore:
       allowed_output_formats=list(bundle_data.allowed_output_formats),
       exp_date=bundle_data.exp_date,
       is_trial=bundle_data.is_trial,
+      account_username=bundle_data.account_username,
       xmltv_url=bundle_data.xmltv_url,
       all_category_id=bundle_data.all_category_id,
       categories=categories,
@@ -553,6 +558,10 @@ class XtreamPassthroughServer:
     upstream_server_url: str = "",
     upstream_stream_format: str = "ts",
     upstream_config_provider: Callable[[], tuple[str, str]] | None = None,
+    upstream_account_provider: (
+      Callable[[UserAccount], Awaitable[XtreamAccountInfo | None]] | None
+    ) = None,
+    tuner_usage: TunerUsageTracker | None = None,
     host: str = "0.0.0.0",
     port: int = 8081,
     public_host: str | None = None,
@@ -574,6 +583,8 @@ class XtreamPassthroughServer:
     self._upstream_server_url = upstream_server_url
     self._upstream_stream_format = upstream_stream_format or "ts"
     self._upstream_config_provider = upstream_config_provider
+    self._upstream_account_provider = upstream_account_provider
+    self._tuner_usage = tuner_usage
     self.bind_host = resolve_bind_host(host)
     self.port = port
     self.public_host = public_host
@@ -587,6 +598,7 @@ class XtreamPassthroughServer:
     self.logos_dir = logos_dir.resolve() if logos_dir is not None else None
     self.epg_xmltv_chunks_provider = epg_xmltv_chunks_provider
     self.epg_short_provider = epg_short_provider
+    self._client_key_salt = secrets.token_bytes(32)
     self._runner: web.AppRunner | None = None
     self._created_at = int(time.time())
 
@@ -886,29 +898,73 @@ class XtreamPassthroughServer:
       return cleaned
     return ""
 
+  @staticmethod
+  def _snapshot_matches_account(
+    snap: XtreamExportSnapshot,
+    account: UserAccount,
+    accounts: Sequence[UserAccount],
+  ) -> bool:
+    return len(accounts) <= 1 or bool(
+      snap.account_username
+      and account.upstream_username
+      and snap.account_username == account.upstream_username
+    )
+
+  async def _resolve_upstream_account_info(
+    self, account: UserAccount
+  ) -> XtreamAccountInfo | None:
+    if self._upstream_account_provider is None:
+      return None
+    return await self._upstream_account_provider(account)
+
   def _build_user_and_server_info(
     self,
     snap: XtreamExportSnapshot,
     headers: Mapping[str, str],
     *,
     account: UserAccount,
+    upstream_info: XtreamAccountInfo | None = None,
   ) -> tuple[dict[str, Any], dict[str, Any]]:
     now_epoch = int(time.time())
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     adv_host, adv_port = self._resolve_advertised_host_port(headers)
+
+    if upstream_info is not None:
+      status = upstream_info.status or "Active"
+      exp_date = upstream_info.exp_date
+      is_trial = "1" if upstream_info.is_trial else "0"
+      active_cons = str(upstream_info.active_connections)
+      max_cons = str(upstream_info.max_connections)
+      allowed_formats = list(upstream_info.allowed_output_formats) or list(
+        snap.allowed_output_formats
+      )
+    elif self._snapshot_matches_account(snap, account, self.current_accounts()):
+      status = "Active"
+      exp_date = snap.exp_date
+      is_trial = snap.is_trial
+      active_cons = "0"
+      max_cons = snap.max_connections
+      allowed_formats = list(snap.allowed_output_formats)
+    else:
+      status = "Active"
+      exp_date = None
+      is_trial = "0"
+      active_cons = "0"
+      max_cons = "1"
+      allowed_formats = list(snap.allowed_output_formats)
 
     user_info: dict[str, Any] = {
       "username": account.xtream_username,
       "password": account.xtream_password,
       "message": f"{snap.provider} ({snap.market}) [{snap.lineup_id}]",
       "auth": 1,
-      "status": "Active",
-      "exp_date": snap.exp_date,
-      "is_trial": snap.is_trial,
-      "active_cons": "0",
+      "status": status,
+      "exp_date": exp_date,
+      "is_trial": is_trial,
+      "active_cons": active_cons,
       "created_at": str(self._created_at),
-      "max_connections": snap.max_connections,
-      "allowed_output_formats": list(snap.allowed_output_formats),
+      "max_connections": max_cons,
+      "allowed_output_formats": allowed_formats,
     }
     server_info: dict[str, Any] = {
       "url": adv_host,
@@ -1013,8 +1069,9 @@ class XtreamPassthroughServer:
           return json_response({"epg_listings": listings})
       return json_response({"epg_listings": []})
 
+    upstream_info = await self._resolve_upstream_account_info(acct)
     user_info, server_info = self._build_user_and_server_info(
-      snap, request.headers, account=acct
+      snap, request.headers, account=acct, upstream_info=upstream_info
     )
     return json_response({"user_info": user_info, "server_info": server_info})
 
@@ -1036,8 +1093,9 @@ class XtreamPassthroughServer:
     base = self.format_public_base_url(request.headers)
     logo_theme = _resolve_request_logo_theme(params, acct)
     prefix_chno = _resolve_request_prefix_channel_numbers(params, acct)
+    upstream_info = await self._resolve_upstream_account_info(acct)
     user_info, server_info = self._build_user_and_server_info(
-      snap, request.headers, account=acct
+      snap, request.headers, account=acct, upstream_info=upstream_info
     )
     return json_response(
       {
@@ -1146,6 +1204,26 @@ class XtreamPassthroughServer:
       return bytes_response(
         b"Stream not found", "text/plain", status=HTTPStatus.NOT_FOUND
       )
+
+    if (
+      request.method != "HEAD"
+      and self._tuner_usage is not None
+      and item is not None
+    ):
+      server_url, _fmt = self._upstream_settings()
+      ckey = client_key_for(
+        self.resolve_client_ip(request),
+        request.headers.get("User-Agent", ""),
+        salt=self._client_key_salt,
+      )
+      try:
+        self._tuner_usage.record_xtream_redirect(
+          server_url,
+          acct,
+          client_key=ckey,
+        )
+      except OSError as exc:
+        logger.warning("Failed recording Xtream redirect claim: %s", exc)
 
     logger.debug("Passthrough redirect stream %s -> upstream", stream_key)
     return redirect_response(target_url)

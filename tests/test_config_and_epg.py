@@ -102,7 +102,13 @@ pipeline:
     excluded_channels: [1107]
   validation:
     enabled: false
-    max_candidates_per_channel: 7
+    max_tuner_count: 2
+    unchanged:
+      min_age_hours: 12.0
+      max_age_hours: 48.0
+    failed:
+      min_age_hours: 2.0
+      max_age_hours: 12.0
   epg:
     verify: true
     refresh_hours: 4.0
@@ -132,7 +138,11 @@ pipeline:
   )
 
   assert cfg.validation.enabled is False
-  assert cfg.validation.max_candidates_per_channel == 7
+  assert cfg.validation.max_tuner_count == 2
+  assert cfg.validation.unchanged.min_age_hours == 12.0
+  assert cfg.validation.unchanged.max_age_hours == 48.0
+  assert cfg.validation.failed.min_age_hours == 2.0
+  assert cfg.validation.failed.max_age_hours == 12.0
   assert cfg.epg.verify is True
   assert cfg.epg.refresh_hours == 4.0
   assert cfg.output.report_path == tmp_path / "custom_report.json"

@@ -59,6 +59,7 @@ from bellhop.pipeline.matching.two_sided import (
   is_4k_candidate_compatible,
   is_backup_stream,
   join_two_sided_candidates,
+  partition_lineup_filters,
   project_raw_sd_lineup,
   score_probe_and_tech_modifiers,
 )
@@ -108,6 +109,7 @@ __all__ = [
   "join_two_sided_candidates",
   "load_side_a_cache",
   "load_side_b_cache",
+  "partition_lineup_filters",
   "project_raw_sd_lineup",
   "run_side_a_cached",
   "run_side_b_cached",

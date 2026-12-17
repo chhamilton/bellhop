@@ -25,10 +25,25 @@
             theme: "dark",
             lineup: "",
             sidebarCollapsed: false,
+            viewMode: "cards",
         }),
     });
     const listeners = new Set();
+    const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+    const LINEUP_KEY_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
     const isValidTheme = (val) => val === "dark" || val === "light";
+    const normalizeLineupKey = (val) => {
+        if (typeof val !== "string")
+            return "";
+        const cleaned = val.trim();
+        return LINEUP_KEY_RE.test(cleaned) ? cleaned : "";
+    };
+    const normalizeViewMode = (val) => {
+        if (typeof val !== "string")
+            return "cards";
+        const norm = val.trim().toLowerCase();
+        return norm === "grid" || norm === "timeline" ? "grid" : "cards";
+    };
     const isPlainObject = (val) => val !== null && typeof val === "object" && !Array.isArray(val);
     const cloneJson = (val) => {
         if (Array.isArray(val)) {
@@ -37,6 +52,8 @@
         if (isPlainObject(val)) {
             const out = {};
             for (const [k, v] of Object.entries(val)) {
+                if (FORBIDDEN_KEYS.has(k))
+                    continue;
                 out[k] = cloneJson(v);
             }
             return out;
@@ -46,7 +63,11 @@
     const deepMerge = (base, override) => {
         const result = cloneJson(base);
         for (const [key, val] of Object.entries(override)) {
-            const existing = result[key];
+            if (FORBIDDEN_KEYS.has(key))
+                continue;
+            const existing = Object.prototype.hasOwnProperty.call(result, key)
+                ? result[key]
+                : undefined;
             if (isPlainObject(val) && isPlainObject(existing)) {
                 result[key] = deepMerge(existing, val);
             }
@@ -64,12 +85,12 @@
         const uiRaw = merged["ui"];
         const uiObj = isPlainObject(uiRaw) ? uiRaw : {};
         uiObj["theme"] = isValidTheme(uiObj["theme"]) ? uiObj["theme"] : "dark";
-        uiObj["lineup"] =
-            typeof uiObj["lineup"] === "string" ? uiObj["lineup"].trim() : "";
+        uiObj["lineup"] = normalizeLineupKey(uiObj["lineup"]);
         uiObj["sidebarCollapsed"] =
             typeof uiObj["sidebarCollapsed"] === "boolean"
                 ? uiObj["sidebarCollapsed"]
                 : false;
+        uiObj["viewMode"] = normalizeViewMode(uiObj["viewMode"]);
         merged["ui"] = uiObj;
         return merged;
     };
@@ -108,20 +129,27 @@
         return cloneJson(cache);
     };
     const parsePath = (path) => {
-        if (Array.isArray(path)) {
-            return path.filter((p) => typeof p === "string" && p.length > 0);
+        const rawParts = Array.isArray(path)
+            ? path.filter((p) => typeof p === "string" && p.length > 0)
+            : typeof path === "string"
+                ? path.split(".").filter(Boolean)
+                : [];
+        if (rawParts.some((p) => FORBIDDEN_KEYS.has(p))) {
+            return null;
         }
-        if (typeof path === "string") {
-            return path.split(".").filter(Boolean);
-        }
-        return [];
+        return rawParts;
     };
     function getValue(path, fallback) {
         const parts = parsePath(path);
+        if (parts === null)
+            return fallback;
         let cur = cache;
         for (const key of parts) {
-            if (!isPlainObject(cur) || !(key in cur))
+            if (!isPlainObject(cur) ||
+                !Object.prototype.hasOwnProperty.call(cur, key) ||
+                FORBIDDEN_KEYS.has(key)) {
                 return fallback;
+            }
             const next = cur[key];
             if (next === undefined)
                 return fallback;
@@ -131,15 +159,18 @@
     }
     const setValue = (path, value) => {
         const parts = parsePath(path);
-        if (parts.length === 0)
+        if (parts === null || parts.length === 0)
             return cloneJson(cache);
         const next = cloneJson(cache);
         let cur = next;
         for (let i = 0; i < parts.length - 1; i += 1) {
             const key = parts[i];
-            if (key === undefined)
-                continue;
-            const existing = cur[key];
+            if (key === undefined || FORBIDDEN_KEYS.has(key)) {
+                return cloneJson(cache);
+            }
+            const existing = Object.prototype.hasOwnProperty.call(cur, key)
+                ? cur[key]
+                : undefined;
             if (!isPlainObject(existing)) {
                 const created = {};
                 cur[key] = created;
@@ -150,9 +181,10 @@
             }
         }
         const leafKey = parts[parts.length - 1];
-        if (leafKey !== undefined) {
-            cur[leafKey] = cloneJson(value);
+        if (leafKey === undefined || FORBIDDEN_KEYS.has(leafKey)) {
+            return cloneJson(cache);
         }
+        cur[leafKey] = cloneJson(value);
         return writeState(next);
     };
     const patchState = (partial) => {
@@ -188,12 +220,9 @@
         return resolved;
     };
     const toggleTheme = () => setTheme(getTheme() === "light" ? "dark" : "light");
-    const getLineup = () => {
-        const raw = getValue("ui.lineup", "");
-        return typeof raw === "string" ? raw.trim() : "";
-    };
+    const getLineup = () => normalizeLineupKey(getValue("ui.lineup", ""));
     const setLineup = (lineupKey) => {
-        const cleaned = String(lineupKey || "").trim();
+        const cleaned = normalizeLineupKey(lineupKey);
         setValue("ui.lineup", cleaned);
         return cleaned;
     };
@@ -201,6 +230,12 @@
     const setSidebarCollapsed = (collapsed) => {
         const resolved = Boolean(collapsed);
         setValue("ui.sidebarCollapsed", resolved);
+        return resolved;
+    };
+    const getViewMode = () => normalizeViewMode(getValue("ui.viewMode", "cards"));
+    const setViewMode = (viewMode) => {
+        const resolved = normalizeViewMode(viewMode);
+        setValue("ui.viewMode", resolved);
         return resolved;
     };
     const syncToggleButton = (btn, theme) => {
@@ -235,7 +270,7 @@
     };
     // Sync across open tabs when localStorage changes.
     window.addEventListener("storage", (event) => {
-        if (event.key !== STORAGE_KEY)
+        if (event.key !== null && event.key !== STORAGE_KEY)
             return;
         cache = readState();
         applyTheme(getTheme());
@@ -263,5 +298,7 @@
         setLineup,
         getSidebarCollapsed,
         setSidebarCollapsed,
+        getViewMode,
+        setViewMode,
     });
 })();

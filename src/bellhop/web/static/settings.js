@@ -3,17 +3,67 @@
  */
 import { escapeHtml } from "./guide_logic.js";
 import { restoreFocus } from "./render.js";
+export const SETTINGS_REFRESH_INTERVAL_MS = 30_000;
+export const SETTINGS_RELEASING_REFRESH_INTERVAL_MS = 4_000;
 const MAX_PASSWORD_CHARS = 256;
 const MAX_PASSWORD_BYTES = 1024;
+const MAX_VALID_EPOCH_SEC = 8_640_000_000_000;
 const errorMessage = (err) => err instanceof Error ? err.message : String(err);
+export const formatSubscriptionExpiry = (expDate, nowMs = Date.now()) => {
+    const cleaned = (expDate || "").trim();
+    if (!cleaned) {
+        return { label: "Unlimited / No expiry", severity: "neutral" };
+    }
+    if (/^\d+$/.test(cleaned)) {
+        const epochSec = Number(cleaned);
+        if (Number.isFinite(epochSec) &&
+            epochSec > 0 &&
+            epochSec <= MAX_VALID_EPOCH_SEC) {
+            const targetMs = epochSec * 1000;
+            let dateStr;
+            try {
+                dateStr = new Intl.DateTimeFormat(undefined, {
+                    year: "numeric",
+                    month: "short",
+                    day: "numeric",
+                }).format(new Date(targetMs));
+            }
+            catch {
+                return { label: cleaned, severity: "neutral" };
+            }
+            const diffMs = targetMs - nowMs;
+            if (diffMs <= 0) {
+                return { label: `${dateStr} (Expired)`, severity: "expired" };
+            }
+            const daysLeft = Math.floor(diffMs / 86_400_000);
+            const rel = daysLeft === 0
+                ? "Expires today"
+                : daysLeft === 1
+                    ? "in 1 day"
+                    : `in ${daysLeft} days`;
+            return {
+                label: `${dateStr} (${rel})`,
+                severity: daysLeft <= 7 ? "warn" : "ok",
+            };
+        }
+    }
+    return { label: cleaned, severity: "neutral" };
+};
 const defaultConfirmRegenerate = () => window.confirm("Regenerate both your Bellhop Xtream username and password? " +
     "Any external IPTV players using the old credentials must be updated.");
 export const createSettingsController = (deps) => {
-    const { elPlayerOverlay, elSettingsBtn, elSettingsOverlay, elSettingsBackdrop, elSettingsCloseBtn, elSettingsEmailBadge, elSettingsTabs = null, elSettingsBody, elSettingsStatus, elSettingsReloadBtn, redirectToLogin, confirmRegenerate = defaultConfirmRegenerate, } = deps;
+    const { elPlayerOverlay, elSettingsBtn, elSettingsOverlay, elSettingsBackdrop, elSettingsCloseBtn, elSettingsEmailBadge, elSettingsTabs = null, elSettingsBody, elSettingsStatus, elSettingsReloadBtn, redirectToLogin, confirmRegenerate = defaultConfirmRegenerate, pollIntervalMs = SETTINGS_REFRESH_INTERVAL_MS, releasingPollIntervalMs = SETTINGS_RELEASING_REFRESH_INTERVAL_MS, } = deps;
     let lastFocusedBeforeSettings = null;
     let revealPassword = false;
     let activeTab = "stream";
     let lastAccountInfo = null;
+    let refreshTimerId = null;
+    let activePollIntervalMs = null;
+    let visibilityListenerAttached = false;
+    let backgroundRefreshInFlight = false;
+    let accountRequestSeq = 0;
+    let activeReloadSeq = 0;
+    let mutationInFlight = false;
     const setSettingsStatus = (msg, kind = "") => {
         if (!elSettingsStatus)
             return;
@@ -44,6 +94,7 @@ export const createSettingsController = (deps) => {
         }
     };
     const setActiveTab = (nextTab, opts = {}) => {
+        const prevTab = activeTab;
         activeTab = nextTab === "password" ? "password" : "stream";
         syncTabDom();
         if (opts.focusTab && elSettingsTabs) {
@@ -52,6 +103,11 @@ export const createSettingsController = (deps) => {
         }
         if (opts.clearStatus !== false) {
             setSettingsStatus("");
+        }
+        if (activeTab === "stream" &&
+            prevTab !== "stream" &&
+            isDrawerOpenAndVisible()) {
+            void refreshSubscriptionInPlace();
         }
     };
     const renderCopyField = (id, label, value, { inputType = "text", hint = "", span2 = false, toggleReveal = false, } = {}) => `
@@ -67,10 +123,90 @@ export const createSettingsController = (deps) => {
       ${hint ? `<span class="field-hint">${escapeHtml(hint)}</span>` : ""}
     </div>
   `;
-    const renderAccountView = (info) => {
-        lastAccountInfo = info;
+    const computeSubscriptionView = (sub) => {
+        const exp = formatSubscriptionExpiry(sub.exp_date);
+        const statusText = (sub.status || "Active").trim() || "Active";
+        const statusActive = statusText.toLowerCase() === "active";
+        const badgeSeverity = !statusActive
+            ? "expired"
+            : exp.severity === "neutral"
+                ? "ok"
+                : exp.severity;
+        const badgeLabel = sub.is_trial ? `${statusText} (Trial)` : statusText;
+        const connsBase = `${String(sub.active_connections)} active / ${String(sub.max_connections)} max`;
+        const connsLabel = sub.releasing
+            ? `${connsBase} (releasing…)`
+            : connsBase;
+        return {
+            badgeLabel,
+            badgeSeverity,
+            expiryLabel: exp.label,
+            expirySeverity: exp.severity,
+            connsLabel,
+        };
+    };
+    const renderSubscriptionMarkup = (sub) => {
+        if (!sub)
+            return "";
+        const view = computeSubscriptionView(sub);
+        return `
+      <div class="settings-group" id="acct-upstream-subscription">
+        <h3>Upstream Provider Subscription</h3>
+        <div class="sub-summary-row">
+          <div class="sub-meta-item">
+            <span class="sub-meta-label">Status</span>
+            <span id="acct-sub-status" class="sub-badge is-${view.badgeSeverity}">${escapeHtml(view.badgeLabel)}</span>
+          </div>
+          <div class="sub-meta-item">
+            <span class="sub-meta-label">Expires</span>
+            <span id="acct-sub-expiry" class="sub-meta-value is-${view.expirySeverity}">${escapeHtml(view.expiryLabel)}</span>
+          </div>
+          <div class="sub-meta-item">
+            <span class="sub-meta-label">Connections</span>
+            <span id="acct-sub-conns" class="sub-meta-value">${escapeHtml(view.connsLabel)}</span>
+          </div>
+        </div>
+      </div>
+    `;
+    };
+    const patchSubscriptionDom = (sub) => {
         if (!elSettingsBody)
             return;
+        const slotEl = elSettingsBody.querySelector("#acct-upstream-subscription-slot");
+        if (!slotEl)
+            return;
+        if (!sub) {
+            if (slotEl.querySelector("#acct-upstream-subscription")) {
+                slotEl.innerHTML = "";
+            }
+            return;
+        }
+        const statusEl = elSettingsBody.querySelector("#acct-sub-status");
+        const expiryEl = elSettingsBody.querySelector("#acct-sub-expiry");
+        const connsEl = elSettingsBody.querySelector("#acct-sub-conns");
+        if (!statusEl || !expiryEl || !connsEl) {
+            slotEl.innerHTML = renderSubscriptionMarkup(sub);
+            return;
+        }
+        const view = computeSubscriptionView(sub);
+        statusEl.className = `sub-badge is-${view.badgeSeverity}`;
+        statusEl.textContent = view.badgeLabel;
+        expiryEl.className = `sub-meta-value is-${view.expirySeverity}`;
+        expiryEl.textContent = view.expiryLabel;
+        connsEl.textContent = view.connsLabel;
+    };
+    const renderAccountView = (info) => {
+        lastAccountInfo = info;
+        syncSubscriptionPolling();
+        if (!elSettingsBody)
+            return;
+        const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+        const focusedId = activeEl &&
+            typeof activeEl.id === "string" &&
+            activeEl.id &&
+            elSettingsBody.contains(activeEl)
+            ? activeEl.id
+            : "";
         if (elSettingsEmailBadge) {
             elSettingsEmailBadge.textContent = info.email;
         }
@@ -132,8 +268,10 @@ export const createSettingsController = (deps) => {
           Xtream API listener is disabled (<code>xtream_server.enabled: false</code> in <code>config.yaml</code>). Enable it to connect external IPTV players.
         </div>
       `;
+        const subscriptionSlot = `<div id="acct-upstream-subscription-slot">${renderSubscriptionMarkup(info.upstream_subscription)}</div>`;
         elSettingsBody.innerHTML = `
       <section id="settings-pane-stream" class="settings-pane" role="tabpanel" aria-labelledby="settings-tab-stream"${activeTab === "stream" ? "" : " hidden"}>
+        ${subscriptionSlot}
         <div class="settings-group">
           <h3>Bellhop Xtream Stream Credentials</h3>
           <div class="settings-grid">
@@ -212,12 +350,29 @@ export const createSettingsController = (deps) => {
                         ? "true"
                         : "false";
         }
+        if (focusedId && typeof document !== "undefined") {
+            const nextFocus = document.getElementById(focusedId);
+            if (nextFocus &&
+                elSettingsBody.contains(nextFocus) &&
+                !nextFocus.disabled) {
+                nextFocus.focus();
+            }
+        }
     };
-    const loadAccountIntoDrawer = async () => {
+    const loadAccountIntoDrawer = async (forceRefresh = false) => {
+        const reqSeq = ++accountRequestSeq;
+        const reloadSeq = forceRefresh ? ++activeReloadSeq : 0;
+        if (forceRefresh &&
+            elSettingsReloadBtn &&
+            "disabled" in elSettingsReloadBtn) {
+            elSettingsReloadBtn.disabled = true;
+        }
         setSettingsStatus("Loading account details…");
         try {
-            const resp = await fetch("/api/account");
+            const url = forceRefresh ? "/api/account?refresh=1" : "/api/account";
+            const resp = await fetch(url);
             if (resp.status === 401) {
+                stopSubscriptionPolling();
                 redirectToLogin();
                 return;
             }
@@ -225,26 +380,171 @@ export const createSettingsController = (deps) => {
                 throw new Error(`HTTP ${resp.status}`);
             }
             const data = (await resp.json());
+            if (reqSeq !== accountRequestSeq ||
+                !elSettingsOverlay ||
+                elSettingsOverlay.hidden) {
+                return;
+            }
             renderAccountView(data);
             setSettingsStatus("");
         }
         catch (err) {
+            if (reqSeq !== accountRequestSeq ||
+                !elSettingsOverlay ||
+                elSettingsOverlay.hidden) {
+                return;
+            }
             setSettingsStatus(`Unable to load account details: ${errorMessage(err)}`, "error");
+        }
+        finally {
+            if (forceRefresh &&
+                reloadSeq === activeReloadSeq &&
+                elSettingsReloadBtn &&
+                "disabled" in elSettingsReloadBtn) {
+                elSettingsReloadBtn.disabled = false;
+            }
+        }
+    };
+    const isDrawerOpenAndVisible = () => {
+        if (!elSettingsOverlay || elSettingsOverlay.hidden)
+            return false;
+        if (typeof document !== "undefined" &&
+            document.visibilityState === "hidden") {
+            return false;
+        }
+        return true;
+    };
+    const refreshSubscriptionInPlace = async () => {
+        if (backgroundRefreshInFlight ||
+            mutationInFlight ||
+            activeTab === "password" ||
+            !isDrawerOpenAndVisible()) {
+            return;
+        }
+        const seqAtStart = accountRequestSeq;
+        backgroundRefreshInFlight = true;
+        try {
+            const resp = await fetch("/api/account");
+            if (resp.status === 401) {
+                stopSubscriptionPolling();
+                redirectToLogin();
+                return;
+            }
+            if (!resp.ok)
+                return;
+            if (seqAtStart !== accountRequestSeq ||
+                mutationInFlight ||
+                !elSettingsOverlay ||
+                elSettingsOverlay.hidden) {
+                return;
+            }
+            const data = (await resp.json());
+            if (seqAtStart !== accountRequestSeq ||
+                mutationInFlight ||
+                !elSettingsOverlay ||
+                elSettingsOverlay.hidden) {
+                return;
+            }
+            if (!elSettingsBody ||
+                !elSettingsBody.querySelector("#acct-upstream-subscription-slot")) {
+                renderAccountView(data);
+                setSettingsStatus("");
+                return;
+            }
+            lastAccountInfo = lastAccountInfo
+                ? {
+                    ...lastAccountInfo,
+                    upstream_subscription: data.upstream_subscription,
+                }
+                : data;
+            patchSubscriptionDom(data.upstream_subscription);
+            syncSubscriptionPolling();
+        }
+        catch {
+            // Transient background polling errors are ignored silently.
+        }
+        finally {
+            backgroundRefreshInFlight = false;
+        }
+    };
+    const onVisibilityChange = () => {
+        if (isDrawerOpenAndVisible()) {
+            void refreshSubscriptionInPlace();
+        }
+    };
+    const stopSubscriptionPolling = () => {
+        if (refreshTimerId !== null &&
+            typeof window !== "undefined" &&
+            typeof window.clearInterval === "function") {
+            window.clearInterval(refreshTimerId);
+        }
+        refreshTimerId = null;
+        activePollIntervalMs = null;
+        if (visibilityListenerAttached &&
+            typeof document !== "undefined" &&
+            typeof document.removeEventListener === "function") {
+            document.removeEventListener("visibilitychange", onVisibilityChange);
+        }
+        visibilityListenerAttached = false;
+    };
+    const desiredPollIntervalMs = () => {
+        if (pollIntervalMs <= 0)
+            return 0;
+        if (lastAccountInfo?.upstream_subscription?.releasing) {
+            return Math.min(pollIntervalMs, Math.max(500, releasingPollIntervalMs));
+        }
+        return pollIntervalMs;
+    };
+    const syncSubscriptionPolling = () => {
+        if (!elSettingsOverlay || elSettingsOverlay.hidden) {
+            stopSubscriptionPolling();
+            return;
+        }
+        const desired = desiredPollIntervalMs();
+        if (desired <= 0) {
+            stopSubscriptionPolling();
+            return;
+        }
+        if (refreshTimerId !== null && activePollIntervalMs === desired) {
+            return;
+        }
+        if (refreshTimerId !== null &&
+            typeof window !== "undefined" &&
+            typeof window.clearInterval === "function") {
+            window.clearInterval(refreshTimerId);
+            refreshTimerId = null;
+        }
+        if (typeof window !== "undefined" &&
+            typeof window.setInterval === "function") {
+            refreshTimerId = window.setInterval(() => {
+                void refreshSubscriptionInPlace();
+            }, desired);
+            activePollIntervalMs = desired;
+        }
+        if (!visibilityListenerAttached &&
+            typeof document !== "undefined" &&
+            typeof document.addEventListener === "function") {
+            document.addEventListener("visibilitychange", onVisibilityChange);
+            visibilityListenerAttached = true;
         }
     };
     const openSettingsDrawer = async (initialTab = "stream") => {
         if (!elSettingsOverlay)
             return;
-        lastFocusedBeforeSettings = document.activeElement;
+        if (elSettingsOverlay.hidden) {
+            lastFocusedBeforeSettings = document.activeElement;
+        }
         activeTab = initialTab === "password" ? "password" : "stream";
         syncTabDom();
         elSettingsOverlay.hidden = false;
         elSettingsCloseBtn?.focus();
         await loadAccountIntoDrawer();
+        syncSubscriptionPolling();
     };
     const closeSettingsDrawer = () => {
         if (!elSettingsOverlay)
             return;
+        stopSubscriptionPolling();
         elSettingsOverlay.hidden = true;
         restoreFocus(lastFocusedBeforeSettings, !elPlayerOverlay.hidden ? elPlayerOverlay : elSettingsBtn);
         lastFocusedBeforeSettings = null;
@@ -253,7 +553,7 @@ export const createSettingsController = (deps) => {
         if (!elSettingsBtn)
             return;
         try {
-            const resp = await fetch("/api/account");
+            const resp = await fetch("/api/account?include_subscription=0");
             if (!resp.ok)
                 return;
             const data = (await resp.json());
@@ -296,6 +596,8 @@ export const createSettingsController = (deps) => {
     const handleRegenerateCredentials = async (btn) => {
         if (!confirmRegenerate())
             return;
+        mutationInFlight = true;
+        accountRequestSeq += 1;
         btn.disabled = true;
         setSettingsStatus("Regenerating stream credentials…");
         try {
@@ -303,6 +605,7 @@ export const createSettingsController = (deps) => {
                 method: "POST",
             });
             if (resp.status === 401) {
+                stopSubscriptionPolling();
                 redirectToLogin();
                 return;
             }
@@ -318,6 +621,7 @@ export const createSettingsController = (deps) => {
             setSettingsStatus(`Network error regenerating credentials: ${errorMessage(err)}`, "error");
         }
         finally {
+            mutationInFlight = false;
             btn.disabled = false;
         }
     };
@@ -326,6 +630,8 @@ export const createSettingsController = (deps) => {
         const wireVal = serializeValue
             ? serializeValue(nextValue)
             : nextValue || null;
+        mutationInFlight = true;
+        accountRequestSeq += 1;
         selectEl.disabled = true;
         setSettingsStatus(pendingMsg);
         try {
@@ -335,6 +641,7 @@ export const createSettingsController = (deps) => {
                 body: JSON.stringify({ [payloadKey]: wireVal }),
             });
             if (resp.status === 401) {
+                stopSubscriptionPolling();
                 redirectToLogin();
                 return;
             }
@@ -353,6 +660,7 @@ export const createSettingsController = (deps) => {
             setSettingsStatus(`${errPrefix}: ${errorMessage(err)}`, "error");
         }
         finally {
+            mutationInFlight = false;
             selectEl.disabled = false;
         }
     };
@@ -453,6 +761,7 @@ export const createSettingsController = (deps) => {
                 }),
             });
             if (resp.status === 401) {
+                stopSubscriptionPolling();
                 redirectToLogin();
                 return;
             }
@@ -487,7 +796,7 @@ export const createSettingsController = (deps) => {
     }
     if (elSettingsReloadBtn) {
         elSettingsReloadBtn.addEventListener("click", () => {
-            void loadAccountIntoDrawer();
+            void loadAccountIntoDrawer(true);
         });
     }
     if (elSettingsTabs) {
@@ -573,5 +882,6 @@ export const createSettingsController = (deps) => {
         closeSettingsDrawer,
         checkSettingsAvailability,
         setActiveTab,
+        destroy: stopSubscriptionPolling,
     };
 };

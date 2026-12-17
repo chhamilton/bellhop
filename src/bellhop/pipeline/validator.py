@@ -6,14 +6,23 @@ Runs Stage 1 HTTP/HLS/MPEG-TS checks, Stage 2 ffprobe, and Stage 3 blackdetect.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 import shutil
 import time
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import (
+  AsyncIterator,
+  Awaitable,
+  Callable,
+  Collection,
+  Mapping,
+  Sequence,
+)
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from typing import Literal, TypeVar
 from urllib.parse import urljoin
 
 import aiohttp
@@ -27,9 +36,18 @@ from bellhop.common.http_utils import (
   redact_url_secrets,
   validate_upstream_url,
 )
+from bellhop.common.schedule import (
+  compute_stream_fingerprint,
+  compute_url_fingerprint,
+)
 from bellhop.common.text_utils import (
   ISO_LANG_TO_ISO1,
   is_offline_placeholder_url,
+)
+from bellhop.common.tuner_usage import (
+  DEFAULT_TEARDOWN_SETTLE_SEC,
+  TunerClaim,
+  TunerUsageTracker,
 )
 from bellhop.config import AppConfig, UserAccount
 from bellhop.pipeline.models import (
@@ -50,6 +68,18 @@ TS_PACKET_SIZE = 188
 TS_SYNC_BYTE = 0x47
 AUDIO_LANG_MISMATCH_PREFIX = "Audio track language mismatch"
 BLACK_DURATION_RE = re.compile(r"black_duration:\s*([0-9]+(?:\.[0-9]+)?)")
+
+DEFAULT_INTER_PROBE_DELAY_SEC: float = 0.35
+DEFAULT_HTTP_TIMEOUT_SEC: float = 8.0
+DEFAULT_MIN_BYTES_TO_READ: int = 8192
+DEFAULT_FFPROBE_TIMEOUT_SEC: float = 12.0
+DEFAULT_BLACK_SAMPLE_SEC: float = 1.5
+DEFAULT_USE_FFPROBE: bool = True
+DEFAULT_DETECT_BLACK_SCREEN: bool = True
+DEFAULT_CHECK_AUDIO_LANGUAGE: bool = True
+
+_ItemT = TypeVar("_ItemT")
+_ResT = TypeVar("_ResT")
 
 UNDETERMINED_LANG_CODES = frozenset(
   {
@@ -149,9 +179,9 @@ def parse_blackdetect_duration(stderr_text: str) -> float:
 def effective_concurrency(
   config: AppConfig, account: XtreamAccountInfo | None = None
 ) -> int:
-  """Compute safe probe concurrency respecting `max_connections`."""
-  desired = max(1, config.validation.concurrency)
-  if config.validation.ignore_account_limit or account is None:
+  """Compute safe probe concurrency hard-capped at `max_connections`."""
+  desired = max(1, config.validation.max_tuner_count)
+  if account is None:
     return desired
   return max(1, min(desired, max(1, account.max_connections)))
 
@@ -237,6 +267,19 @@ def _probe_quality_sort_key(probe: ProbeResult) -> tuple[int, int, float]:
   )
 
 
+class TunerPreemptedError(Exception):
+  """Raised internally when live validation yields the tuner to a viewer."""
+
+
+@dataclass(slots=True)
+class StreamProbeTask:
+  """Single deduplicated candidate stream queued for Phase (4) validation."""
+
+  stream: XtreamStream
+  stream_fingerprint: str = ""
+  allow_audio_only: bool = False
+
+
 class StreamValidator:
   """Validates candidate live streams via HTTP/HLS, ffprobe, & ffmpeg."""
 
@@ -247,6 +290,21 @@ class StreamValidator:
     *,
     pipeline_account: UserAccount | None = None,
     session_factory: ClientSessionFactory | None = None,
+    tuner_usage: TunerUsageTracker | None = None,
+    tuner_server_url: str = "",
+    initial_concurrency: int | None = None,
+    baseline_external: int = 0,
+    initial_redirect_keys: Collection[tuple[str, float]] = (),
+    preemption_settle_sec: float = DEFAULT_TEARDOWN_SETTLE_SEC,
+    sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    inter_probe_delay_sec: float | None = None,
+    http_timeout_sec: float | None = None,
+    min_bytes_to_read: int | None = None,
+    ffprobe_timeout_sec: float | None = None,
+    black_sample_sec: float | None = None,
+    use_ffprobe: bool | None = None,
+    detect_black_screen: bool | None = None,
+    check_audio_language: bool | None = None,
   ) -> None:
     self.config = config
     self.val_cfg = config.validation
@@ -258,22 +316,104 @@ class StreamValidator:
       if self.pipeline_account is not None
       else ""
     )
-    self.concurrency = effective_concurrency(config, account)
-    self._semaphore = asyncio.Semaphore(self.concurrency)
+    self.concurrency = (
+      max(1, initial_concurrency)
+      if initial_concurrency is not None
+      else effective_concurrency(config, account)
+    )
+    self._max_active_probes: int = self.concurrency
+    self._active_probes: int = 0
+    self._preemption_checking: bool = False
+    self._slot_cond = asyncio.Condition()
+    self._preemption_lock = asyncio.Lock()
+    self._preemption_epoch: int = 0
+    self._last_preemption_outcome: Literal[
+      "aborted", "scaled_down", "false_alarm"
+    ] = "false_alarm"
+    self._tuner_usage = tuner_usage
+    self._tuner_server_url = (
+      tuner_server_url or config.xtream.server_url
+    ).strip()
+    self._enforce_tuner_gate = bool(
+      tuner_usage is not None
+      and self.pipeline_account is not None
+      and self._tuner_server_url
+      and self.pipeline_account.upstream_username
+    )
+    self._validator_claim_id = (
+      tuner_usage.validator_claim_id_for(self.pipeline_account)
+      if (tuner_usage is not None and self.pipeline_account is not None)
+      else ""
+    )
+    self._baseline_external: int = max(0, int(baseline_external))
+    self._seen_redirect_keys: set[tuple[str, float]] = set(
+      initial_redirect_keys
+    )
+    self._preemption_settle_sec = max(0.0, float(preemption_settle_sec))
+    self._sleep_fn = sleep_fn
+    self._inter_probe_delay_sec = max(
+      0.0,
+      DEFAULT_INTER_PROBE_DELAY_SEC
+      if inter_probe_delay_sec is None
+      else float(inter_probe_delay_sec),
+    )
+    self._http_timeout_sec = (
+      DEFAULT_HTTP_TIMEOUT_SEC
+      if http_timeout_sec is None
+      else float(http_timeout_sec)
+    )
+    self._min_bytes_to_read = max(
+      512,
+      DEFAULT_MIN_BYTES_TO_READ
+      if min_bytes_to_read is None
+      else int(min_bytes_to_read),
+    )
+    self._ffprobe_timeout_sec = (
+      DEFAULT_FFPROBE_TIMEOUT_SEC
+      if ffprobe_timeout_sec is None
+      else float(ffprobe_timeout_sec)
+    )
+    self._black_sample_sec = max(
+      0.5,
+      DEFAULT_BLACK_SAMPLE_SEC
+      if black_sample_sec is None
+      else float(black_sample_sec),
+    )
+    self._use_ffprobe = (
+      DEFAULT_USE_FFPROBE if use_ffprobe is None else bool(use_ffprobe)
+    )
+    self._detect_black_screen = (
+      DEFAULT_DETECT_BLACK_SCREEN
+      if detect_black_screen is None
+      else bool(detect_black_screen)
+    )
+    self._check_audio_language = (
+      DEFAULT_CHECK_AUDIO_LANGUAGE
+      if check_audio_language is None
+      else bool(check_audio_language)
+    )
+    self._last_claim_heartbeat: float = 0.0
+    self._had_any_ok_probe: bool = False
+    self._consecutive_stage1_failures: int = 0
+    self._consecutive_initial_stage1_failures: int = 0
+    self._checked_initial_preemption: bool = False
+    self._recent_stage1_fail_sids: list[int] = []
+    self.rolled_back_sids: set[int] = set()
+    self.preempted_reason: str | None = None
     self._session_factory: ClientSessionFactory = (
       session_factory or default_session_factory
     )
     self._probe_cache: dict[int, ProbeResult] = {}
     self._inflight: dict[int, asyncio.Future[ProbeResult]] = {}
     self.ffprobe_path: str | None = (
-      shutil.which("ffprobe") if self.val_cfg.use_ffprobe else None
+      shutil.which("ffprobe") if self._use_ffprobe else None
     )
     self.ffmpeg_path: str | None = (
       shutil.which("ffmpeg")
-      if (self.val_cfg.use_ffprobe and self.val_cfg.detect_black_screen)
+      if (self._use_ffprobe and self._detect_black_screen)
       else None
     )
-    if self.val_cfg.use_ffprobe and not self.ffprobe_path:
+    if self._use_ffprobe and not self.ffprobe_path:
       logger.warning(
         "ffprobe not found on PATH; proceeding with Stage 1 HTTP/MPEG-TS/HLS stream checks only."
       )
@@ -283,6 +423,353 @@ class StreamValidator:
       stream, self.config, account=self.pipeline_account
     )
 
+  def _stream_fingerprint_for(self, stream: XtreamStream) -> str:
+    direct = stream.direct_source.strip()
+    if direct:
+      url_fp = compute_url_fingerprint(direct)
+    elif self.config.xtream.server_url.strip():
+      url_fp = compute_url_fingerprint(self.build_stream_url(stream))
+    else:
+      url_fp = ""
+    return compute_stream_fingerprint(stream.category_name, stream.name, url_fp)
+
+  @property
+  def aborted_by_tuner_busy(self) -> bool:
+    """Return `True` when validation yielded early due to busy tuner."""
+    return self.preempted_reason is not None
+
+  def _claim_now(self) -> float:
+    return (
+      self._tuner_usage.clock()
+      if self._tuner_usage is not None
+      else time.monotonic()
+    )
+
+  def _sync_validator_claim(self, slots: int) -> None:
+    if not self._enforce_tuner_gate:
+      return
+    assert self._tuner_usage is not None
+    assert self.pipeline_account is not None
+    try:
+      self._tuner_usage.acquire_validator_claim(
+        self._tuner_server_url, self.pipeline_account, slots=slots
+      )
+      self._last_claim_heartbeat = self._claim_now()
+    except OSError as exc:
+      logger.warning("Failed updating validator tuner claim: %s", exc)
+
+  def _evict_failed_probes(self, sids: Collection[int]) -> None:
+    for sid in sids:
+      self._probe_cache.pop(sid, None)
+      self.rolled_back_sids.add(sid)
+
+  def _update_seen_redirects(
+    self,
+    redirect_claims: Sequence[TunerClaim],
+    *,
+    max_connections: int,
+  ) -> None:
+    current_keys = {(c.claim_id, c.created_at) for c in redirect_claims}
+    disappeared = self._seen_redirect_keys - current_keys
+    if disappeared:
+      self._baseline_external = min(
+        max(1, max_connections), self._baseline_external + len(disappeared)
+      )
+    self._seen_redirect_keys = current_keys
+
+  def _abort_tuner_busy_locked(self, reason: str) -> TunerPreemptedError:
+    msg = reason or "Upstream tuner busy; deferring remaining validation"
+    self.preempted_reason = msg
+    self._slot_cond.notify_all()
+    return TunerPreemptedError(msg)
+
+  async def _acquire_probe_slot(self) -> int:
+    async with self._slot_cond:
+      while True:
+        if self.aborted_by_tuner_busy:
+          raise TunerPreemptedError(
+            self.preempted_reason
+            or "Upstream tuner busy; deferring remaining validation"
+          )
+        if not self._preemption_checking:
+          if self._enforce_tuner_gate:
+            assert self._tuner_usage is not None
+            assert self.pipeline_account is not None
+            local_snap = self._tuner_usage.get_local_usage(
+              self._tuner_server_url, self.pipeline_account
+            )
+            self._update_seen_redirects(
+              local_snap.redirect_claims,
+              max_connections=local_snap.max_connections,
+            )
+            free = local_snap.free_slots_for_validator(
+              baseline_external=self._baseline_external,
+              exclude_claim_id=self._validator_claim_id,
+            )
+            next_budget = min(self._max_active_probes, free)
+            if next_budget <= 0:
+              raise self._abort_tuner_busy_locked(
+                f"Upstream tuner claimed by viewer "
+                f"({local_snap.effective_active}/{local_snap.max_connections} active); "
+                "deferring remaining validation"
+              )
+            now = self._claim_now()
+            if (
+              next_budget != self._max_active_probes
+              or (now - self._last_claim_heartbeat) >= 5.0
+            ):
+              self._max_active_probes = next_budget
+              self._sync_validator_claim(next_budget)
+          if self._active_probes < self._max_active_probes:
+            self._active_probes += 1
+            return self._max_active_probes
+        await self._slot_cond.wait()
+
+  async def _release_probe_slot(self) -> None:
+    async with self._slot_cond:
+      self._active_probes = max(0, self._active_probes - 1)
+      self._slot_cond.notify_all()
+
+  async def _check_remote_preemption(
+    self, failed_sids: set[int], *, probe_budget: int
+  ) -> Literal["aborted", "scaled_down", "false_alarm"]:
+    if not self._enforce_tuner_gate:
+      return "false_alarm"
+    assert self._tuner_usage is not None
+    assert self.pipeline_account is not None
+
+    captured_epoch = self._preemption_epoch
+    async with self._preemption_lock:
+      if self.aborted_by_tuner_busy:
+        self._evict_failed_probes(failed_sids)
+        return "aborted"
+      if self._preemption_epoch != captured_epoch:
+        if self._last_preemption_outcome == "scaled_down":
+          self._evict_failed_probes(failed_sids)
+        return self._last_preemption_outcome
+
+      async with self._slot_cond:
+        self._preemption_checking = True
+        while self._active_probes > 0 and not self.aborted_by_tuner_busy:
+          await self._slot_cond.wait()
+
+      to_rollback = failed_sids | set(self._recent_stage1_fail_sids)
+      outcome: Literal["aborted", "scaled_down", "false_alarm"] = "aborted"
+      try:
+        local_snap = self._tuner_usage.get_local_usage(
+          self._tuner_server_url, self.pipeline_account
+        )
+        self._update_seen_redirects(
+          local_snap.redirect_claims,
+          max_connections=local_snap.max_connections,
+        )
+        local_free = local_snap.free_slots_for_validator(
+          baseline_external=self._baseline_external,
+          exclude_claim_id=self._validator_claim_id,
+        )
+        if local_free <= 0:
+          self._evict_failed_probes(to_rollback)
+          async with self._slot_cond:
+            self._abort_tuner_busy_locked(
+              f"Upstream tuner claimed by viewer "
+              f"({local_snap.effective_active}/{local_snap.max_connections} active); "
+              "deferring remaining validation"
+            )
+          outcome = "aborted"
+        else:
+          with contextlib.suppress(OSError):
+            self._tuner_usage.release_validator_claim(
+              self._tuner_server_url, self.pipeline_account
+            )
+          if self._preemption_settle_sec > 0.0:
+            await self._sleep_fn(self._preemption_settle_sec)
+          snap = await self._tuner_usage.get_usage(
+            self._tuner_server_url,
+            self.pipeline_account,
+            purpose="preemption_check",
+            force_refresh=True,
+          )
+          if snap.upstream is None or snap.upstream_error:
+            free = 0
+            reason = (
+              "Upstream Xtream account status unavailable during preemption check; "
+              "deferring remaining validation"
+            )
+          else:
+            self._baseline_external = snap.upstream_external_active
+            self._seen_redirect_keys = {
+              (c.claim_id, c.created_at) for c in snap.redirect_claims
+            }
+            free = snap.free_slots
+            reason = (
+              f"Upstream tuner busy during validation "
+              f"({snap.effective_active}/{snap.max_connections} active); "
+              "deferring remaining validation"
+            )
+
+          if free <= 0:
+            self._evict_failed_probes(to_rollback)
+            async with self._slot_cond:
+              self._abort_tuner_busy_locked(reason)
+            outcome = "aborted"
+          else:
+            self._consecutive_stage1_failures = 0
+            self._recent_stage1_fail_sids.clear()
+            if free < probe_budget:
+              self._evict_failed_probes(to_rollback)
+              self._max_active_probes = min(self._max_active_probes, free)
+              outcome = "scaled_down"
+            else:
+              outcome = "false_alarm"
+            self._sync_validator_claim(self._max_active_probes)
+      except BaseException:
+        if outcome == "aborted" and self.preempted_reason is None:
+          self.preempted_reason = (
+            "Preemption check interrupted; deferring remaining validation"
+          )
+        raise
+      finally:
+        self._preemption_epoch += 1
+        self._last_preemption_outcome = outcome
+        self._preemption_checking = False
+        async with self._slot_cond:
+          self._slot_cond.notify_all()
+
+      return outcome
+
+  @contextlib.asynccontextmanager
+  async def _validator_tuner_session(
+    self,
+  ) -> AsyncIterator[aiohttp.ClientSession]:
+    stop_heartbeat = asyncio.Event()
+    heartbeat_task: asyncio.Task[None] | None = None
+    if self._enforce_tuner_gate:
+      self._sync_validator_claim(self._max_active_probes)
+
+      async def _heartbeat() -> None:
+        while not stop_heartbeat.is_set() and not self.aborted_by_tuner_busy:
+          try:
+            await asyncio.wait_for(stop_heartbeat.wait(), timeout=10.0)
+          except asyncio.TimeoutError:
+            if (
+              self._enforce_tuner_gate
+              and not self._preemption_checking
+              and not self.aborted_by_tuner_busy
+            ):
+              self._sync_validator_claim(self._max_active_probes)
+
+      heartbeat_task = asyncio.create_task(_heartbeat())
+
+    timeout = aiohttp.ClientTimeout(
+      total=None,
+      connect=min(5.0, self._http_timeout_sec),
+      sock_read=self._http_timeout_sec,
+    )
+    try:
+      async with self._session_factory(
+        timeout=timeout,
+        headers={"User-Agent": STREAM_USER_AGENT, "Icy-MetaData": "0"},
+      ) as client:
+        yield client
+    finally:
+      stop_heartbeat.set()
+      if heartbeat_task is not None:
+        if not heartbeat_task.done():
+          heartbeat_task.cancel()
+        await asyncio.gather(heartbeat_task, return_exceptions=True)
+      if self._enforce_tuner_gate:
+        assert self._tuner_usage is not None
+        assert self.pipeline_account is not None
+        with contextlib.suppress(OSError):
+          self._tuner_usage.release_validator_claim(
+            self._tuner_server_url, self.pipeline_account
+          )
+
+  async def _run_worker_pool(
+    self,
+    items: Sequence[_ItemT],
+    run_item: Callable[[_ItemT, aiohttp.ClientSession], Awaitable[_ResT]],
+    *,
+    on_start: Callable[[_ItemT, int, int], None] | None = None,
+    on_done: Callable[[_ItemT, _ResT, int, int], None] | None = None,
+  ) -> None:
+    if not items:
+      return
+    async with self._validator_tuner_session() as client:
+      total = len(items)
+      completed = 0
+      queue: asyncio.Queue[_ItemT] = asyncio.Queue()
+      for item in items:
+        queue.put_nowait(item)
+
+      async def _worker() -> None:
+        nonlocal completed
+        while not queue.empty():
+          if self.aborted_by_tuner_busy:
+            return
+          try:
+            item = queue.get_nowait()
+          except asyncio.QueueEmpty:
+            return
+          if on_start is not None:
+            on_start(item, completed, total)
+          try:
+            res = await run_item(item, client)
+          except TunerPreemptedError:
+            return
+          else:
+            completed += 1
+            if on_done is not None:
+              on_done(item, res, completed, total)
+          finally:
+            queue.task_done()
+
+      worker_count = min(max(1, self.concurrency), max(1, total))
+      workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+      await asyncio.gather(*workers)
+
+  async def validate_streams(
+    self,
+    tasks: Sequence[StreamProbeTask],
+    *,
+    on_stream_start: Callable[[StreamProbeTask, int, int], None] | None = None,
+    on_stream_done: Callable[[StreamProbeTask, ProbeResult, int, int], None]
+    | None = None,
+  ) -> dict[int, ProbeResult]:
+    """Probe deduplicated stream tasks once each while respecting limits."""
+    results: dict[int, ProbeResult] = {}
+
+    async def _run_stream(
+      task: StreamProbeTask, client: aiohttp.ClientSession
+    ) -> ProbeResult:
+      probe = await self.probe_stream(
+        task.stream,
+        client,
+        allow_audio_only=task.allow_audio_only,
+      )
+      updated = probe
+      if (
+        task.stream_fingerprint
+        and updated.stream_fingerprint != task.stream_fingerprint
+      ):
+        updated = replace(updated, stream_fingerprint=task.stream_fingerprint)
+      if not updated.checked_at:
+        updated = replace(
+          updated, checked_at=datetime.now(timezone.utc).isoformat()
+        )
+      if updated is not probe:
+        self._probe_cache[task.stream.stream_id] = updated
+      results[task.stream.stream_id] = updated
+      return updated
+
+    await self._run_worker_pool(
+      tasks,
+      _run_stream,
+      on_start=on_stream_start,
+      on_done=on_stream_done,
+    )
+    return results
+
   async def validate_mappings(
     self,
     mappings: list[MappedChannel],
@@ -290,43 +777,29 @@ class StreamValidator:
     on_channel_done: ProgressCallback | None = None,
     on_channel_start: ProgressCallback | None = None,
   ) -> list[MappedChannel]:
-    """Validate ranked candidates per channel, stopping on first winner."""
-    timeout = aiohttp.ClientTimeout(
-      total=None,
-      connect=min(5.0, self.val_cfg.http_timeout_sec),
-      sock_read=self.val_cfg.http_timeout_sec,
+    """Validate candidates per channel, stopping on first winner."""
+
+    async def _run_channel(
+      mapped: MappedChannel, client: aiohttp.ClientSession
+    ) -> MappedChannel:
+      await self._validate_single_channel(mapped, client)
+      return mapped
+
+    def _on_done(
+      mapped: MappedChannel,
+      _res: MappedChannel,
+      completed: int,
+      total: int,
+    ) -> None:
+      if on_channel_done is not None:
+        on_channel_done(mapped, completed, total)
+
+    await self._run_worker_pool(
+      mappings,
+      _run_channel,
+      on_start=on_channel_start,
+      on_done=_on_done if on_channel_done is not None else None,
     )
-    async with self._session_factory(
-      timeout=timeout,
-      headers={"User-Agent": STREAM_USER_AGENT, "Icy-MetaData": "0"},
-    ) as client:
-      total = len(mappings)
-      completed = 0
-      queue: asyncio.Queue[MappedChannel] = asyncio.Queue()
-      for item in mappings:
-        queue.put_nowait(item)
-
-      async def _worker() -> None:
-        nonlocal completed
-        while not queue.empty():
-          try:
-            mapped = queue.get_nowait()
-          except asyncio.QueueEmpty:
-            return
-          if on_channel_start is not None:
-            on_channel_start(mapped, completed, total)
-          try:
-            await self._validate_single_channel(mapped, client)
-          finally:
-            completed += 1
-            if on_channel_done is not None:
-              on_channel_done(mapped, completed, total)
-            queue.task_done()
-
-      worker_count = min(max(1, self.concurrency), max(1, total))
-      workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
-      await asyncio.gather(*workers)
-
     return mappings
 
   async def _validate_single_channel(
@@ -337,13 +810,12 @@ class StreamValidator:
     if not mapped.candidates:
       return
 
-    max_tries = self.val_cfg.max_candidates_per_channel
     last_probe: ProbeResult | None = None
     fallback_sd: tuple[MatchCandidate, ProbeResult] | None = None
     fallback_mismatch: tuple[MatchCandidate, ProbeResult] | None = None
     allow_audio_only = is_audio_group(mapped.channel.group)
 
-    for candidate in mapped.candidates[:max_tries]:
+    for candidate in mapped.candidates:
       if candidate.is_fallback and (
         fallback_sd is not None or fallback_mismatch is not None
       ):
@@ -368,7 +840,7 @@ class StreamValidator:
       if probed_tier is not None:
         candidate.quality_tier = probed_tier
 
-      if self.val_cfg.check_audio_language:
+      if self._check_audio_language:
         compat, _ = check_audio_language_compatibility(
           mapped.channel.language,
           probe.audio_languages,
@@ -424,31 +896,106 @@ class StreamValidator:
     allow_audio_only: bool = False,
   ) -> ProbeResult:
     """Probe one Xtream stream (deduplicated across sharing channels)."""
+    if self.aborted_by_tuner_busy:
+      raise TunerPreemptedError(
+        self.preempted_reason
+        or "Upstream tuner busy; deferring remaining validation"
+      )
     sid = stream.stream_id
     if sid in self._probe_cache:
       return self._probe_cache[sid]
 
     if sid in self._inflight:
-      return await self._inflight[sid]
+      return await asyncio.shield(self._inflight[sid])
 
+    eff_fp = self._stream_fingerprint_for(stream)
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[ProbeResult] = loop.create_future()
     self._inflight[sid] = fut
 
     try:
-      async with self._semaphore:
+      result: ProbeResult | None = None
+      for attempt in range(2):
+        probe_budget = await self._acquire_probe_slot()
         try:
-          result = await self._execute_two_stage_probe(
-            stream,
-            client,
-            allow_audio_only=allow_audio_only,
-          )
+          try:
+            result = await self._execute_two_stage_probe(
+              stream,
+              client,
+              allow_audio_only=allow_audio_only,
+            )
+          finally:
+            if self._inter_probe_delay_sec > 0:
+              await self._sleep_fn(self._inter_probe_delay_sec)
         finally:
-          if self.val_cfg.inter_probe_delay_sec > 0:
-            await asyncio.sleep(self.val_cfg.inter_probe_delay_sec)
+          await self._release_probe_slot()
+
+        if result.ok:
+          self._had_any_ok_probe = True
+          self._consecutive_stage1_failures = 0
+          self._consecutive_initial_stage1_failures = 0
+          self._recent_stage1_fail_sids.clear()
+          break
+
+        if not self._enforce_tuner_gate:
+          break
+
+        stage1_then_later_fail = bool(
+          result.ffprobe_checked and not result.black_screen
+        )
+        preemption_http = result.http_status in {403, 458}
+        if not stage1_then_later_fail:
+          if self._had_any_ok_probe:
+            self._consecutive_stage1_failures += 1
+            if sid not in self._recent_stage1_fail_sids:
+              self._recent_stage1_fail_sids.append(sid)
+          elif not self._checked_initial_preemption:
+            self._consecutive_initial_stage1_failures += 1
+            if sid not in self._recent_stage1_fail_sids:
+              self._recent_stage1_fail_sids.append(sid)
+
+        should_check_initial = (
+          not self._had_any_ok_probe
+          and not self._checked_initial_preemption
+          and self._consecutive_initial_stage1_failures >= 3
+        )
+        if (
+          stage1_then_later_fail
+          or preemption_http
+          or self._consecutive_stage1_failures >= 3
+          or should_check_initial
+        ):
+          if should_check_initial:
+            self._checked_initial_preemption = True
+          outcome = await self._check_remote_preemption(
+            {sid, *self._recent_stage1_fail_sids},
+            probe_budget=probe_budget,
+          )
+          if outcome == "aborted":
+            raise TunerPreemptedError(
+              self.preempted_reason
+              or "Upstream tuner busy; deferring remaining validation"
+            )
+          if outcome == "scaled_down" and attempt == 0:
+            continue
+        break
+
+      assert result is not None
+      if not result.stream_fingerprint:
+        result.stream_fingerprint = eff_fp
+      if not result.checked_at:
+        result.checked_at = datetime.now(timezone.utc).isoformat()
+      self.rolled_back_sids.discard(sid)
       self._probe_cache[sid] = result
-      fut.set_result(result)
+      if not fut.done():
+        fut.set_result(result)
       return result
+    except TunerPreemptedError as exc:
+      self._probe_cache.pop(sid, None)
+      if not fut.done():
+        fut.set_exception(exc)
+        _ = fut.exception()
+      raise
     except Exception as exc:
       fallback = ProbeResult(
         stream_id=sid,
@@ -459,11 +1006,19 @@ class StreamValidator:
           secret=self._upstream_secret,
         ),
         checked_at=datetime.now(timezone.utc).isoformat(),
+        stream_fingerprint=eff_fp,
       )
+      self.rolled_back_sids.discard(sid)
       self._probe_cache[sid] = fallback
       if not fut.done():
         fut.set_result(fallback)
       return fallback
+    except BaseException as exc:
+      self._probe_cache.pop(sid, None)
+      if not fut.done():
+        fut.set_exception(exc)
+        _ = fut.exception()
+      raise
     finally:
       self._inflight.pop(sid, None)
 
@@ -491,8 +1046,8 @@ class StreamValidator:
     if self.ffprobe_path:
       # Give max_connections=1 Xtream panels time to release Stage 1's tuner
       # slot
-      if self.val_cfg.inter_probe_delay_sec > 0:
-        await asyncio.sleep(self.val_cfg.inter_probe_delay_sec)
+      if self._inter_probe_delay_sec > 0:
+        await self._sleep_fn(self._inter_probe_delay_sec)
       await self._stage2_ffprobe_check(
         result,
         allow_audio_only=allow_audio_only,
@@ -502,12 +1057,12 @@ class StreamValidator:
     if (
       result.ok
       and self.ffmpeg_path
-      and self.val_cfg.detect_black_screen
+      and self._detect_black_screen
       and not allow_audio_only
       and result.video_codec
     ):
-      if self.val_cfg.inter_probe_delay_sec > 0:
-        await asyncio.sleep(self.val_cfg.inter_probe_delay_sec)
+      if self._inter_probe_delay_sec > 0:
+        await self._sleep_fn(self._inter_probe_delay_sec)
       await self._stage3_black_screen_check(
         result,
         allowed_private_origins=allowed_origins,
@@ -604,9 +1159,7 @@ class StreamValidator:
               if len(buf) >= read_limit:
                 break
 
-        await asyncio.wait_for(
-          _read_initial(), timeout=self.val_cfg.http_timeout_sec
-        )
+        await asyncio.wait_for(_read_initial(), timeout=self._http_timeout_sec)
         return (None, status, content_type, final_url, is_hls_hint, bytes(buf))
     except UpstreamTargetBlockedError as exc:
       return (
@@ -742,7 +1295,7 @@ class StreamValidator:
   ) -> ProbeResult:
     checked_at = datetime.now(timezone.utc).isoformat()
     t0 = time.perf_counter()
-    min_bytes = self.val_cfg.min_bytes_to_read
+    min_bytes = self._min_bytes_to_read
     eff_origins = (
       allowed_private_origins
       if allowed_private_origins is not None
@@ -907,16 +1460,23 @@ class StreamValidator:
       )
       stdout, stderr = await asyncio.wait_for(
         proc.communicate(),
-        timeout=self.val_cfg.ffprobe_timeout_sec,
+        timeout=self._ffprobe_timeout_sec,
       )
     except asyncio.TimeoutError:
       if proc is not None and proc.returncode is None:
-        proc.kill()
+        with contextlib.suppress(ProcessLookupError):
+          proc.kill()
         await proc.wait()
       probe.ffprobe_checked = True
       probe.ok = False
       probe.error = "ffprobe timed out"
       return
+    except asyncio.CancelledError:
+      if proc is not None and proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+          proc.kill()
+        await proc.wait()
+      raise
     except OSError as exc:
       logger.warning(
         "Failed to execute ffprobe (%s); keeping Stage 1 result.", exc
@@ -1010,7 +1570,7 @@ class StreamValidator:
       probe.ok = False
       probe.error = f"Blocked upstream URL: {exc}"
       return
-    sample_sec = max(0.5, float(self.val_cfg.black_sample_sec))
+    sample_sec = max(0.5, float(self._black_sample_sec))
     min_black_dur = round(sample_sec * 0.85, 2)
     cmd = [
       self.ffmpeg_path,
@@ -1045,17 +1605,24 @@ class StreamValidator:
       )
       _stdout, stderr = await asyncio.wait_for(
         proc.communicate(),
-        timeout=self.val_cfg.ffprobe_timeout_sec,
+        timeout=self._ffprobe_timeout_sec,
       )
     except asyncio.TimeoutError:
       if proc is not None and proc.returncode is None:
-        proc.kill()
+        with contextlib.suppress(ProcessLookupError):
+          proc.kill()
         await proc.wait()
       logger.warning(
         "ffmpeg blackdetect timed out on stream #%s; keeping Stage 2 result.",
         probe.stream_id,
       )
       return
+    except asyncio.CancelledError:
+      if proc is not None and proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+          proc.kill()
+        await proc.wait()
+      raise
     except OSError as exc:
       logger.warning(
         "Failed to execute ffmpeg blackdetect (%s); keeping Stage 2 result.",

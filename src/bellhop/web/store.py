@@ -17,6 +17,9 @@ from bellhop.common.api_contracts import (
   LineupOptionDict as LineupOptionDict,
 )
 from bellhop.common.api_contracts import (
+  MissingChannelDict as MissingChannelDict,
+)
+from bellhop.common.api_contracts import (
   ProgramItemDict as ProgramItemDict,
 )
 from bellhop.common.api_contracts import (
@@ -31,6 +34,7 @@ from bellhop.common.export_bundle import (
   CachedBundleStore,
   ExportBundleData,
   ExportBundleReader,
+  ExportMissingChannelRecord,
   MultiExportBundleReader,
   build_epg_chains_from_pairs,
   build_epg_lookup_from_pairs,
@@ -163,6 +167,9 @@ class WebChannel:
     }
 
 
+WebMissingChannel = ExportMissingChannelRecord
+
+
 @dataclass(slots=True)
 class LineupSnapshot:
   """Immutable in-memory snapshot of lineup categories and mapped channels."""
@@ -176,6 +183,7 @@ class LineupSnapshot:
   xmltv_url: str = ""
   categories: list[GuideCategory] = field(default_factory=list)
   channels: list[WebChannel] = field(default_factory=list)
+  missing_channels: list[WebMissingChannel] = field(default_factory=list)
   channels_by_chno: dict[int, WebChannel] = field(default_factory=dict)
   channels_by_id: dict[str, WebChannel] = field(default_factory=dict)
   _epg_lookup: dict[str, str] | None = field(
@@ -350,6 +358,9 @@ class LineupGuideStore:
         channels_by_id[web_ch.channel_id] = web_ch
 
     channels.sort(key=lambda c: dial_sort_key(c.chno, c.channel_number))
+    missing_channels = [
+      m for m in bundle_data.missing_channels if m.chno not in channels_by_chno
+    ]
 
     snap = LineupSnapshot(
       lineup_id=bundle_data.lineup_id,
@@ -361,6 +372,7 @@ class LineupGuideStore:
       xmltv_url=bundle_data.xmltv_url or overlay_url,
       categories=normalized_cats,
       channels=channels,
+      missing_channels=missing_channels,
       channels_by_chno=channels_by_chno,
       channels_by_id=channels_by_id,
     )

@@ -949,6 +949,43 @@ html, body {
   font-style: italic;
 }
 
+/* Unavailable / Missing Channel Cards & Status Reason Chips */
+.channel-card.is-missing {
+  cursor: default;
+  border-style: dashed;
+  background: var(--bg-surface);
+  opacity: 0.76;
+}
+
+.channel-card.is-missing:hover {
+  background: var(--bg-surface);
+  border-color: var(--border-subtle);
+  transform: none;
+  box-shadow: var(--card-shadow);
+}
+
+.channel-card.is-missing .chno-pill {
+  color: var(--text-secondary);
+  background: var(--cat-count-bg);
+}
+
+.card-callsign {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.card-sub-sep {
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+
+.card-epg.is-missing .epg-empty {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Timeline EPG Grid View (2D Vertical + Horizontal Scroll with Sticky Headers & Channel Column) */
 .timeline-wrapper {
   flex: 1;
@@ -1185,6 +1222,49 @@ html, body {
   vertical-align: middle;
 }
 
+.missing-chip,
+.tl-ch-cat.missing-chip {
+  display: inline-block;
+  max-width: 100%;
+  font-size: 0.62rem;
+  font-weight: 700;
+  line-height: 1.25;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--cat-count-bg);
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+.missing-chip.is-failed-validation,
+.tl-ch-cat.missing-chip.is-failed-validation {
+  background: var(--close-bg);
+  border-color: var(--close-border);
+  color: var(--close-text);
+}
+
+.missing-chip.is-dropped,
+.missing-chip.is-excluded,
+.tl-ch-cat.missing-chip.is-dropped,
+.tl-ch-cat.missing-chip.is-excluded {
+  background: var(--q4k-bg);
+  border-color: var(--q4k-border);
+  color: var(--q4k-text);
+}
+
+.missing-chip.is-no-stream,
+.missing-chip.is-unmatched,
+.tl-ch-cat.missing-chip.is-no-stream,
+.tl-ch-cat.missing-chip.is-unmatched {
+  background: var(--cat-count-empty-bg);
+  border-color: var(--border-subtle);
+  color: var(--text-secondary);
+}
+
 .tl-track {
   position: relative;
   flex-shrink: 0;
@@ -1209,6 +1289,28 @@ html, body {
   font-style: italic;
   border: 1px dashed var(--border-subtle);
   border-radius: 6px;
+}
+
+.tl-ch-cell.is-missing {
+  cursor: default;
+  background: var(--tl-ch-bg);
+}
+
+.tl-ch-cell.is-missing:hover {
+  background: var(--tl-ch-bg);
+}
+
+.tl-ch-cell.is-missing > * {
+  opacity: 0.74;
+}
+
+.tl-ch-cell.is-missing .tl-ch-num {
+  color: var(--text-secondary);
+  background: var(--cat-count-bg);
+}
+
+.tl-track.is-missing {
+  opacity: 0.85;
 }
 
 .tl-prog {
@@ -2118,6 +2220,75 @@ html, body {
   color: var(--accent-cyan);
 }
 
+.sub-summary-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 14px;
+}
+
+.sub-meta-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sub-meta-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.sub-meta-value {
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.sub-meta-value.is-warn {
+  color: var(--q4k-text);
+}
+
+.sub-meta-value.is-expired {
+  color: var(--status-error);
+}
+
+.sub-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  background: var(--cat-count-bg);
+  color: var(--text-secondary);
+}
+
+.sub-badge.is-ok {
+  background: var(--qfhd-bg);
+  color: var(--qfhd-text);
+}
+
+.sub-badge.is-warn {
+  background: var(--q4k-bg);
+  color: var(--q4k-text);
+}
+
+.sub-badge.is-expired {
+  background: var(--close-bg);
+  color: var(--close-text);
+}
+
+@media (max-width: 560px) {
+  .sub-summary-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2547,6 +2718,9 @@ html, body {
   .tl-ch-cat-row {
     display: none;
   }
+  .tl-ch-cell.is-missing .tl-ch-cat-row {
+    display: block;
+  }
   .tl-cat-sticky {
     max-width: calc(100vw - 24px);
     overflow: hidden;
@@ -2595,10 +2769,10 @@ html, body {
 }
 
 @media (max-width: 480px) {
-  #hide-empty-epg-btn {
+  #show-missing-btn {
     padding: 7px 10px;
   }
-  #hide-empty-epg-btn span,
+  #show-missing-btn span,
   .player-actions #fullscreen-btn span {
     display: none;
   }

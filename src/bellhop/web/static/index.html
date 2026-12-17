@@ -63,19 +63,19 @@
         </div>
 
         <button
-          id="hide-empty-epg-btn"
+          id="show-missing-btn"
           class="action-btn toggle-btn"
           type="button"
           aria-pressed="false"
-          title="Hide channels with empty EPG guide data"
+          aria-label="Show unavailable channels in Full Lineup"
+          title="Show unavailable channels in Full Lineup"
+          hidden
         >
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect>
-            <line x1="16" y1="2" x2="16" y2="6"></line>
-            <line x1="8" y1="2" x2="8" y2="6"></line>
-            <line x1="3" y1="10" x2="21" y2="10"></line>
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+            <circle cx="12" cy="12" r="3"></circle>
           </svg>
-          <span>With Guide</span>
+          <span>Show Missing</span>
         </button>
 
         <div class="segmented" role="group" aria-label="View mode">

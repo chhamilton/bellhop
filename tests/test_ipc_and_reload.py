@@ -309,33 +309,47 @@ async def test_serve_ipc_server_deep_paths_stale_recovery_and_resilience(
     await ServeIpcServer(sym_sock, _handler).start()
 
 
-def test_validation_default_false_and_cli_validate_override(
+def test_validation_default_true_and_cli_validate_override(
   tmp_path: Path,
 ) -> None:
-  """Verify `validation.enabled` defaults false and `--validate` enables it."""
-  assert ValidationConfig().enabled is False
+  """Verify `validation.enabled` defaults true & `--validate` overrides."""
+  assert ValidationConfig().enabled is True
 
   creds_path = tmp_path / "credentials.yaml"
   _write_creds(creds_path)
   cfg_path = _write_basic_config(tmp_path, creds_path=creds_path)
   cfg = load_config(cfg_path)
-  assert cfg.validation.enabled is False
+  assert cfg.validation.enabled is True
 
   active_def, skipped_def = resolve_active_phases(cfg)
-  assert active_def == ["lineup", "catalog", "match", "export"]
-  assert skipped_def == ["validate"]
+  assert active_def == ["lineup", "catalog", "match", "validate", "export"]
+  assert skipped_def == []
 
-  active_val, skipped_val = resolve_active_phases(cfg, force_validate=True)
+  cfg_disabled = load_config(
+    _write_basic_config(
+      tmp_path, creds_path=creds_path, validation_enabled=False
+    )
+  )
+  assert cfg_disabled.validation.enabled is False
+  active_dis, skipped_dis = resolve_active_phases(cfg_disabled)
+  assert active_dis == ["lineup", "catalog", "match", "export"]
+  assert skipped_dis == ["validate"]
+
+  active_val, skipped_val = resolve_active_phases(
+    cfg_disabled, force_validate=True
+  )
   assert active_val == ["lineup", "catalog", "match", "validate", "export"]
   assert skipped_val == []
 
   active_partial, _ = resolve_active_phases(
-    cfg, include_phases=["match"], force_validate=True
+    cfg_disabled, include_phases=["match"], force_validate=True
   )
   assert active_partial == ["match", "validate"]
 
   with pytest.raises(PipelineConfigError, match="Cannot combine"):
-    resolve_active_phases(cfg, skip_phases=["validate"], force_validate=True)
+    resolve_active_phases(
+      cfg_disabled, skip_phases=["validate"], force_validate=True
+    )
 
   assert (
     cli_main(
@@ -556,6 +570,7 @@ async def test_staged_switchover_epg_precommit_and_post_ack_logo_prune(
       tmp_path,
       creds_path=creds_path,
       server_url=fake_xt.base_url,
+      validation_enabled=False,
       logos_enabled=True,
       epg_verify=True,
     )
@@ -823,6 +838,7 @@ async def test_multi_lineup_staged_switchover_and_ipc_reload(
       creds_path=creds_path,
       server_url=fake_xt.base_url,
       multi_lineup=True,
+      validation_enabled=False,
       logos_enabled=False,
       epg_verify=True,
     )

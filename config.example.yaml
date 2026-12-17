@@ -9,6 +9,7 @@ credentials_file: "credentials.yaml"
 strict: false
 
 paths:
+  # Cache dir stores `epg.sqlite3`, `logos/`, `tuner_usage.json`, `serve.sock`, and auth secrets/keys.
   cache_dir: "cache"
   state_dir: "state"
   log_dir: "logs"
@@ -97,21 +98,18 @@ pipeline:
   #     postal_code: "10001"
 
   validation:
-    # Live stream probing is opt-in (consumes the `pipeline: true` account's tuner slot).
-    # Enable here or pass `bellhop run --validate` for one-off validation runs.
-    enabled: false
-    only_changed: true
-    concurrency: 2
-    ignore_account_limit: false
-    inter_probe_delay_sec: 0.35
-    http_timeout_sec: 8.0
-    min_bytes_to_read: 8192
-    use_ffprobe: true
-    ffprobe_timeout_sec: 12.0
-    detect_black_screen: true
-    black_sample_sec: 1.5
-    check_audio_language: true
-    max_candidates_per_channel: 5
+    # Live stream probing uses `TunerUsageTracker` so it yields when viewers watch.
+    # Streams are partitioned by upstream `(category, name, url)` fingerprint:
+    # new/changed streams probe first; unchanged/failed pools enforce `min_age_hours`
+    # and pace at 1/ceil(max_age_hours / 24) per daily run (`max_age_hours: null` disables).
+    enabled: true
+    max_tuner_count: 1
+    unchanged:
+      min_age_hours: 18.0
+      max_age_hours: 42.0
+    failed:
+      min_age_hours: 1.0
+      max_age_hours: 6.0
 
   logos:
     enabled: true

@@ -37,7 +37,7 @@ services:
       - ./docker-data/config:/config
       # Stateful lineup/catalog snapshots & channel_mapping.json
       - ./docker-data/state:/data/state
-      # Web Guide SQLite EPG cache, sd_token.json & session_secret.key
+      # Web Guide SQLite EPG cache, tuner_usage.json, sd_token.json & session_secret.key
       - ./docker-data/cache:/data/cache
       # Lineup diagnostics report & exported Xtream JSON bundle
       - ./docker-data/output:/data/output

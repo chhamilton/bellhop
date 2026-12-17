@@ -74,7 +74,11 @@ class FakeXtreamServer:
   username: str = "test_user"
   password: str = "test_pass"
   extra_accounts: dict[str, str] = field(default_factory=dict)
+  exp_date: str | None = None
+  exp_date_by_user: dict[str, str | None] = field(default_factory=dict)
+  status_by_user: dict[str, str] = field(default_factory=dict)
   max_connections: int = 1
+  max_connections_by_user: dict[str, int] = field(default_factory=dict)
   enforce_max_connections: bool = True
   categories: list[dict[str, Any]] = field(default_factory=list)
   streams: list[FakeStreamDef] = field(default_factory=list)
@@ -101,6 +105,9 @@ class FakeXtreamServer:
   connection_limit_violations: int = field(default=0, init=False)
   xmltv_requests: int = field(default=0, init=False)
   xmltv_requests_by_user: list[str] = field(default_factory=list, init=False)
+  player_api_requests_by_user: list[str] = field(
+    default_factory=list, init=False
+  )
   stream_requests: list[int] = field(default_factory=list, init=False)
   stream_requests_by_user: list[tuple[str, int]] = field(
     default_factory=list, init=False
@@ -369,6 +376,10 @@ class FakeXtreamServer:
       await self._send_json(writer, 200, payload)
       return
 
+    self.player_api_requests_by_user.append(user)
+    max_cons = self.max_connections_by_user.get(user, self.max_connections)
+    exp_date = self.exp_date_by_user.get(user, self.exp_date)
+    acct_status = self.status_by_user.get(user, "Active")
     await self._send_json(
       writer,
       200,
@@ -376,10 +387,11 @@ class FakeXtreamServer:
         "user_info": {
           "username": user,
           "auth": 1,
-          "status": "Active",
+          "status": acct_status,
+          "exp_date": exp_date,
           "is_trial": "0",
           "active_cons": str(self.active_streams_by_user.get(user, 0)),
-          "max_connections": str(self.max_connections),
+          "max_connections": str(max_cons),
           "allowed_output_formats": ["m3u8", "ts"],
         },
         "server_info": {

@@ -10,12 +10,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import math
 import re
 import secrets
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 LogoTheme = Literal["dark", "light"]
 VALID_LOGO_THEMES: frozenset[str] = frozenset({"dark", "light"})
@@ -41,7 +42,9 @@ __all__ = [
   "hash_web_password",
   "is_valid_password_hash",
   "normalize_email",
+  "normalize_exp_date",
   "normalize_upstream_base_url",
+  "normalize_upstream_host_key",
   "password_hash_version",
   "select_pipeline_accounts",
   "validate_accounts_collection",
@@ -327,6 +330,33 @@ def format_xtream_channel_name(
   return f"{num_label} - {name}"
 
 
+def normalize_exp_date(raw: object) -> str | None:
+  """Normalize Xtream `exp_date` (treating empty/zero/unlimited as `None`)."""
+  if raw is None or isinstance(raw, bool):
+    return None
+  if isinstance(raw, int):
+    return str(raw) if raw > 0 else None
+  if isinstance(raw, float):
+    if not math.isfinite(raw):
+      return None
+    val = int(raw)
+    return str(val) if val > 0 else None
+  text = str(raw).strip()
+  if not text or text.lower() in {"null", "none", "unlimited"}:
+    return None
+  try:
+    epoch = int(text)
+  except ValueError:
+    try:
+      epoch_f = float(text)
+    except ValueError:
+      return text
+    if not math.isfinite(epoch_f):
+      return None
+    epoch = int(epoch_f)
+  return str(epoch) if epoch > 0 else None
+
+
 def normalize_upstream_base_url(server_url: str) -> str:
   """Normalize an Xtream upstream base URL (`http://host[:port]`)."""
   base = server_url.strip().rstrip("/")
@@ -335,6 +365,36 @@ def normalize_upstream_base_url(server_url: str) -> str:
   if not base.startswith(("http://", "https://")):
     return f"http://{base}"
   return base
+
+
+def normalize_upstream_host_key(server_url: str) -> str:
+  """Normalize an upstream Xtream URL to a scheme-free `host[:port][/path]`."""
+  cleaned = server_url.strip().lower()
+  if not cleaned:
+    return ""
+  had_https = cleaned.startswith("https://")
+  for prefix in ("https://", "http://"):
+    if cleaned.startswith(prefix):
+      cleaned = cleaned[len(prefix) :]
+      break
+  cleaned = cleaned.strip("/")
+  if not cleaned:
+    return ""
+  scheme = "https" if had_https else "http"
+  try:
+    parts = urlsplit(f"{scheme}://{cleaned}")
+    port = parts.port
+  except ValueError:
+    return cleaned
+  host = (parts.hostname or "").rstrip(".").lower()
+  if not host:
+    return cleaned
+  if ":" in host:
+    host = f"[{host}]"
+  default_port = 443 if had_https else 80
+  netloc = host if (port is None or port == default_port) else f"{host}:{port}"
+  path = parts.path.rstrip("/")
+  return f"{netloc}{path}"
 
 
 def build_upstream_stream_url(

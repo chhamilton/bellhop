@@ -11,6 +11,47 @@ export const TIMELINE_SLOT_SEC = 1800;
 export const DEFAULT_UPDATE_CHECK_INTERVAL_MS = 60000;
 export const SUBCHANNEL_CHNO_BASE = 1_000_000;
 export const MAX_PLAYER_GUIDE_ENTRIES = 12;
+export const isMissingChannel = (entry) => !("stream_url" in entry);
+export const describeMissingStatus = (status) => {
+    switch (String(status || "").trim().toLowerCase()) {
+        case "no_stream":
+            return {
+                label: "No Stream",
+                cssModifier: "is-no-stream",
+                defaultHint: "No matching stream in provider catalog",
+            };
+        case "unmatched":
+            return {
+                label: "Unmatched",
+                cssModifier: "is-unmatched",
+                defaultHint: "No match in channel database",
+            };
+        case "failed_validation":
+            return {
+                label: "Failed Validation",
+                cssModifier: "is-failed-validation",
+                defaultHint: "Candidate stream(s) failed validation",
+            };
+        case "dropped":
+            return {
+                label: "Dropped",
+                cssModifier: "is-dropped",
+                defaultHint: "Dropped by lineup filter or override",
+            };
+        case "excluded":
+            return {
+                label: "Excluded",
+                cssModifier: "is-excluded",
+                defaultHint: "Excluded by lineup configuration",
+            };
+        default:
+            return {
+                label: "Unavailable",
+                cssModifier: "is-unmatched",
+                defaultHint: "Channel unavailable",
+            };
+    }
+};
 export const escapeHtml = (str) => {
     if (str === null || str === undefined || str === "")
         return "";
@@ -238,10 +279,37 @@ export const refreshScheduleWindows = (channels, nowSec) => {
     }
     return boundaryCrossed;
 };
-export const hasGuideData = (ch) => Boolean(ch.now_playing ||
-    ch.up_next ||
-    (Array.isArray(ch.schedule) && ch.schedule.length > 0));
 export const formatChannelNumber = (ch) => ch.channel_number || String(ch.chno);
+export const dialSortTuple = (entry) => {
+    const cleaned = (entry.channel_number || "").trim();
+    if (cleaned) {
+        const m = /^0*(\d+)(?:[.-]0*(\d+))?$/.exec(cleaned);
+        if (m) {
+            const major = Number(m[1]);
+            const minor = m[2] !== undefined ? Number(m[2]) : 0;
+            if (major > 0)
+                return [major, minor, entry.chno];
+        }
+    }
+    if (entry.chno >= SUBCHANNEL_CHNO_BASE) {
+        const rem = entry.chno - SUBCHANNEL_CHNO_BASE;
+        return [Math.floor(rem / 100), rem % 100, entry.chno];
+    }
+    return [entry.chno, 0, entry.chno];
+};
+export const mergeFullLineupEntries = (playable, missing) => {
+    const playableChnos = new Set(playable.map((c) => c.chno));
+    const merged = [
+        ...playable,
+        ...missing.filter((m) => !playableChnos.has(m.chno)),
+    ];
+    merged.sort((a, b) => {
+        const ka = dialSortTuple(a);
+        const kb = dialSortTuple(b);
+        return ka[0] - kb[0] || ka[1] - kb[1] || ka[2] - kb[2];
+    });
+    return merged;
+};
 export const parseChannelParam = (raw) => {
     const trimmed = (raw || "").trim();
     if (!trimmed)
@@ -288,10 +356,7 @@ export const matchesCategory = (ch, catFilter) => {
         return !ch.is_duplicate;
     return !ch.is_duplicate && ch.category_id === catFilter;
 };
-export const matchesSecondaryFilters = (ch, hideEmptyGuide, searchQuery) => {
-    if (hideEmptyGuide && !hasGuideData(ch)) {
-        return false;
-    }
+export const matchesSecondaryFilters = (ch, searchQuery) => {
     if (searchQuery) {
         const nowTitle = ch.now_playing ? ch.now_playing.title.toLowerCase() : "";
         const nowSub = (ch.now_playing?.sub_title || "").toLowerCase();
@@ -302,8 +367,16 @@ export const matchesSecondaryFilters = (ch, hideEmptyGuide, searchQuery) => {
     }
     return true;
 };
-export const computeCategorySummaries = (categories, channels, selectedCategory, hideEmptyGuide, searchQuery) => {
-    const filtering = Boolean(hideEmptyGuide || searchQuery);
+export const matchesMissingSearch = (ch, searchQuery) => {
+    if (!searchQuery)
+        return true;
+    const meta = describeMissingStatus(ch.status);
+    const chLabel = formatChannelNumber(ch).toLowerCase();
+    const hay = `${chLabel} ${ch.chno} ${ch.name.toLowerCase()} ${(ch.callsign || "").toLowerCase()} ${ch.status.toLowerCase()} ${meta.label.toLowerCase()} ${(ch.reason || "").toLowerCase()}`;
+    return hay.includes(searchQuery);
+};
+export const computeCategorySummaries = (categories, channels, selectedCategory, searchQuery, opts = {}) => {
+    const filtering = Boolean(searchQuery);
     const countClassFor = (matched) => {
         if (matched === 0)
             return "cat-count is-empty";
@@ -314,12 +387,32 @@ export const computeCategorySummaries = (categories, channels, selectedCategory,
     const distinctChannels = channels.filter((ch) => !ch.is_duplicate);
     const distinctTotal = distinctChannels.length;
     const distinctMatched = filtering
-        ? distinctChannels.filter((ch) => matchesSecondaryFilters(ch, hideEmptyGuide, searchQuery)).length
+        ? distinctChannels.filter((ch) => matchesSecondaryFilters(ch, searchQuery)).length
         : distinctTotal;
     const allTotal = channels.length;
     const allMatched = filtering
-        ? channels.filter((ch) => matchesSecondaryFilters(ch, hideEmptyGuide, searchQuery)).length
+        ? channels.filter((ch) => matchesSecondaryFilters(ch, searchQuery)).length
         : allTotal;
+    const missingList = opts.missingChannels || [];
+    const showMissingInAll = Boolean(opts.showMissing && selectedCategory === "all" && missingList.length > 0);
+    let fullLineupTotal = allTotal;
+    let fullLineupMatched = allMatched;
+    let fullLineupBadge = filtering ? `${allMatched}/${allTotal}` : String(allTotal);
+    let fullLineupCountClass = countClassFor(allMatched);
+    if (showMissingInAll) {
+        fullLineupTotal = allTotal + missingList.length;
+        if (filtering) {
+            const missingMatched = missingList.filter((m) => matchesMissingSearch(m, searchQuery)).length;
+            fullLineupMatched = allMatched + missingMatched;
+            fullLineupBadge = `${fullLineupMatched}/${fullLineupTotal}`;
+            fullLineupCountClass = countClassFor(fullLineupMatched);
+        }
+        else {
+            fullLineupMatched = allTotal;
+            fullLineupBadge = `${allTotal}/${fullLineupTotal}`;
+            fullLineupCountClass = allTotal === 0 ? "cat-count is-empty" : "cat-count";
+        }
+    }
     const items = [
         {
             category_id: "distinct",
@@ -336,19 +429,19 @@ export const computeCategorySummaries = (categories, channels, selectedCategory,
         {
             category_id: "all",
             category_name: "Full Lineup",
-            total: allTotal,
-            matched: allMatched,
-            badge: filtering ? `${allMatched}/${allTotal}` : String(allTotal),
-            countClass: countClassFor(allMatched),
+            total: fullLineupTotal,
+            matched: fullLineupMatched,
+            badge: fullLineupBadge,
+            countClass: fullLineupCountClass,
             isActive: selectedCategory === "all",
-            isEmpty: allMatched === 0,
+            isEmpty: fullLineupMatched === 0 && !(showMissingInAll && !filtering),
         },
     ];
     for (const cat of categories) {
         const inCat = channels.filter((ch) => matchesCategory(ch, cat.category_id));
         const catTotal = inCat.length;
         const catMatched = filtering
-            ? inCat.filter((ch) => matchesSecondaryFilters(ch, hideEmptyGuide, searchQuery)).length
+            ? inCat.filter((ch) => matchesSecondaryFilters(ch, searchQuery)).length
             : catTotal;
         items.push({
             category_id: cat.category_id,
@@ -408,23 +501,29 @@ export const resolveSelectedCategory = (rawCat, categories) => {
     const byName = categories.find((c) => String(c.category_name || "").toLowerCase() === rawCat.toLowerCase());
     return byName ? String(byName.category_id) : "distinct";
 };
-export const parseUrlState = (search, hash, categories) => {
+export const parseUrlState = (search, hash, categories, defaults) => {
     const searchStr = search.startsWith("?") ? search.slice(1) : search;
     const hashStr = hash.replace(/^#\/?/, "");
     const params = new URLSearchParams(searchStr || (hashStr.includes("=") ? hashStr : ""));
-    const lineup = (params.get("lineup") || "").trim();
+    const rawLineup = (params.get("lineup") || "").trim();
+    const lineup = rawLineup || (defaults?.lineup || "").trim();
+    const rawMissing = (params.get("missing") || "").trim().toLowerCase();
+    const showMissing = rawMissing === "1" || rawMissing === "true";
     const rawCat = (params.get("cat") || "").trim();
-    const selectedCategory = rawCat
-        ? resolveSelectedCategory(rawCat, categories)
-        : "distinct";
-    const rawEpg = (params.get("epg") || params.get("hide_empty") || "")
-        .trim()
-        .toLowerCase();
-    const hideEmptyGuide = rawEpg === "1" || rawEpg === "true" || rawEpg === "only";
+    const selectedCategory = showMissing
+        ? "all"
+        : rawCat
+            ? resolveSelectedCategory(rawCat, categories)
+            : "distinct";
     const searchRaw = params.get("q") || "";
     const searchQuery = searchRaw.trim().toLowerCase();
     const rawView = (params.get("view") || "").trim().toLowerCase();
-    const viewMode = rawView === "timeline" || rawView === "grid" ? "grid" : "cards";
+    const fallbackView = defaults?.viewMode === "grid" ? "grid" : "cards";
+    const viewMode = rawView === "timeline" || rawView === "grid"
+        ? "grid"
+        : rawView === "cards"
+            ? "cards"
+            : fallbackView;
     let timelineOffsetSec = 0;
     const rawOffset = params.get("offset");
     if (rawOffset !== null && rawOffset !== "") {
@@ -439,7 +538,7 @@ export const parseUrlState = (search, hash, categories) => {
     return {
         lineup,
         selectedCategory,
-        hideEmptyGuide,
+        showMissing,
         searchRaw,
         searchQuery,
         viewMode,
@@ -457,8 +556,8 @@ export const buildUrlQueryString = (opts) => {
     if (opts.selectedCategory && opts.selectedCategory !== "distinct") {
         params.set("cat", opts.selectedCategory);
     }
-    if (opts.hideEmptyGuide) {
-        params.set("epg", "1");
+    if (opts.showMissing && opts.selectedCategory === "all") {
+        params.set("missing", "1");
     }
     if (opts.searchRaw.trim()) {
         params.set("q", opts.searchRaw.trim());

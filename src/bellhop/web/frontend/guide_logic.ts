@@ -35,11 +35,63 @@ export interface LineupUpdatePoller {
   stop(): void;
 }
 
+export type GuideEntry = PublicChannel | MissingChannel;
+
+export const isMissingChannel = (entry: GuideEntry): entry is MissingChannel =>
+  !("stream_url" in entry);
+
 export interface ChannelCategoryGroup {
   category_id: string;
   category_name: string;
-  channels: PublicChannel[];
+  channels: GuideEntry[];
 }
+
+export interface MissingStatusMeta {
+  label: string;
+  cssModifier: string;
+  defaultHint: string;
+}
+
+export const describeMissingStatus = (status: string): MissingStatusMeta => {
+  switch (String(status || "").trim().toLowerCase()) {
+    case "no_stream":
+      return {
+        label: "No Stream",
+        cssModifier: "is-no-stream",
+        defaultHint: "No matching stream in provider catalog",
+      };
+    case "unmatched":
+      return {
+        label: "Unmatched",
+        cssModifier: "is-unmatched",
+        defaultHint: "No match in channel database",
+      };
+    case "failed_validation":
+      return {
+        label: "Failed Validation",
+        cssModifier: "is-failed-validation",
+        defaultHint: "Candidate stream(s) failed validation",
+      };
+    case "dropped":
+      return {
+        label: "Dropped",
+        cssModifier: "is-dropped",
+        defaultHint: "Dropped by lineup filter or override",
+      };
+    case "excluded":
+      return {
+        label: "Excluded",
+        cssModifier: "is-excluded",
+        defaultHint: "Excluded by lineup configuration",
+      };
+    default:
+      return {
+        label: "Unavailable",
+        cssModifier: "is-unmatched",
+        defaultHint: "Channel unavailable",
+      };
+  }
+};
 
 export interface CategorySummaryItem {
   category_id: string;
@@ -55,7 +107,7 @@ export interface CategorySummaryItem {
 export interface ParsedUrlGuideState {
   lineup: string;
   selectedCategory: string;
-  hideEmptyGuide: boolean;
+  showMissing: boolean;
   searchRaw: string;
   searchQuery: string;
   viewMode: ViewMode;
@@ -377,16 +429,45 @@ export const refreshScheduleWindows = (
   return boundaryCrossed;
 };
 
-export const hasGuideData = (ch: PublicChannel): boolean =>
-  Boolean(
-    ch.now_playing ||
-      ch.up_next ||
-      (Array.isArray(ch.schedule) && ch.schedule.length > 0),
-  );
-
 export const formatChannelNumber = (
-  ch: Pick<PublicChannel, "chno" | "channel_number">,
+  ch: Pick<PublicChannel | MissingChannel, "chno" | "channel_number">,
 ): string => ch.channel_number || String(ch.chno);
+
+export const dialSortTuple = (
+  entry: Pick<PublicChannel | MissingChannel, "chno" | "channel_number">,
+): [number, number, number] => {
+  const cleaned = (entry.channel_number || "").trim();
+  if (cleaned) {
+    const m = /^0*(\d+)(?:[.-]0*(\d+))?$/.exec(cleaned);
+    if (m) {
+      const major = Number(m[1]);
+      const minor = m[2] !== undefined ? Number(m[2]) : 0;
+      if (major > 0) return [major, minor, entry.chno];
+    }
+  }
+  if (entry.chno >= SUBCHANNEL_CHNO_BASE) {
+    const rem = entry.chno - SUBCHANNEL_CHNO_BASE;
+    return [Math.floor(rem / 100), rem % 100, entry.chno];
+  }
+  return [entry.chno, 0, entry.chno];
+};
+
+export const mergeFullLineupEntries = (
+  playable: readonly PublicChannel[],
+  missing: readonly MissingChannel[],
+): GuideEntry[] => {
+  const playableChnos = new Set(playable.map((c) => c.chno));
+  const merged: GuideEntry[] = [
+    ...playable,
+    ...missing.filter((m) => !playableChnos.has(m.chno)),
+  ];
+  merged.sort((a, b) => {
+    const ka = dialSortTuple(a);
+    const kb = dialSortTuple(b);
+    return ka[0] - kb[0] || ka[1] - kb[1] || ka[2] - kb[2];
+  });
+  return merged;
+};
 
 export const parseChannelParam = (
   raw: string | null | undefined,
@@ -441,12 +522,8 @@ export const matchesCategory = (
 
 export const matchesSecondaryFilters = (
   ch: PublicChannel,
-  hideEmptyGuide: boolean,
   searchQuery: string,
 ): boolean => {
-  if (hideEmptyGuide && !hasGuideData(ch)) {
-    return false;
-  }
   if (searchQuery) {
     const nowTitle = ch.now_playing ? ch.now_playing.title.toLowerCase() : "";
     const nowSub = (ch.now_playing?.sub_title || "").toLowerCase();
@@ -457,14 +534,30 @@ export const matchesSecondaryFilters = (
   return true;
 };
 
+export const matchesMissingSearch = (
+  ch: MissingChannel,
+  searchQuery: string,
+): boolean => {
+  if (!searchQuery) return true;
+  const meta = describeMissingStatus(ch.status);
+  const chLabel = formatChannelNumber(ch).toLowerCase();
+  const hay = `${chLabel} ${ch.chno} ${ch.name.toLowerCase()} ${(ch.callsign || "").toLowerCase()} ${ch.status.toLowerCase()} ${meta.label.toLowerCase()} ${(ch.reason || "").toLowerCase()}`;
+  return hay.includes(searchQuery);
+};
+
+export interface CategorySummaryOptions {
+  showMissing?: boolean;
+  missingChannels?: readonly MissingChannel[];
+}
+
 export const computeCategorySummaries = (
   categories: readonly GuideCategory[],
   channels: readonly PublicChannel[],
   selectedCategory: string,
-  hideEmptyGuide: boolean,
   searchQuery: string,
+  opts: CategorySummaryOptions = {},
 ): CategorySummaryItem[] => {
-  const filtering = Boolean(hideEmptyGuide || searchQuery);
+  const filtering = Boolean(searchQuery);
   const countClassFor = (matched: number): string => {
     if (matched === 0) return "cat-count is-empty";
     if (filtering) return "cat-count is-matched";
@@ -475,16 +568,38 @@ export const computeCategorySummaries = (
   const distinctTotal = distinctChannels.length;
   const distinctMatched = filtering
     ? distinctChannels.filter((ch) =>
-        matchesSecondaryFilters(ch, hideEmptyGuide, searchQuery),
+        matchesSecondaryFilters(ch, searchQuery),
       ).length
     : distinctTotal;
 
   const allTotal = channels.length;
   const allMatched = filtering
-    ? channels.filter((ch) =>
-        matchesSecondaryFilters(ch, hideEmptyGuide, searchQuery),
-      ).length
+    ? channels.filter((ch) => matchesSecondaryFilters(ch, searchQuery)).length
     : allTotal;
+
+  const missingList = opts.missingChannels || [];
+  const showMissingInAll = Boolean(
+    opts.showMissing && selectedCategory === "all" && missingList.length > 0,
+  );
+  let fullLineupTotal = allTotal;
+  let fullLineupMatched = allMatched;
+  let fullLineupBadge = filtering ? `${allMatched}/${allTotal}` : String(allTotal);
+  let fullLineupCountClass = countClassFor(allMatched);
+  if (showMissingInAll) {
+    fullLineupTotal = allTotal + missingList.length;
+    if (filtering) {
+      const missingMatched = missingList.filter((m) =>
+        matchesMissingSearch(m, searchQuery),
+      ).length;
+      fullLineupMatched = allMatched + missingMatched;
+      fullLineupBadge = `${fullLineupMatched}/${fullLineupTotal}`;
+      fullLineupCountClass = countClassFor(fullLineupMatched);
+    } else {
+      fullLineupMatched = allTotal;
+      fullLineupBadge = `${allTotal}/${fullLineupTotal}`;
+      fullLineupCountClass = allTotal === 0 ? "cat-count is-empty" : "cat-count";
+    }
+  }
 
   const items: CategorySummaryItem[] = [
     {
@@ -502,12 +617,12 @@ export const computeCategorySummaries = (
     {
       category_id: "all",
       category_name: "Full Lineup",
-      total: allTotal,
-      matched: allMatched,
-      badge: filtering ? `${allMatched}/${allTotal}` : String(allTotal),
-      countClass: countClassFor(allMatched),
+      total: fullLineupTotal,
+      matched: fullLineupMatched,
+      badge: fullLineupBadge,
+      countClass: fullLineupCountClass,
       isActive: selectedCategory === "all",
-      isEmpty: allMatched === 0,
+      isEmpty: fullLineupMatched === 0 && !(showMissingInAll && !filtering),
     },
   ];
 
@@ -517,9 +632,7 @@ export const computeCategorySummaries = (
     );
     const catTotal = inCat.length;
     const catMatched = filtering
-      ? inCat.filter((ch) =>
-          matchesSecondaryFilters(ch, hideEmptyGuide, searchQuery),
-        ).length
+      ? inCat.filter((ch) => matchesSecondaryFilters(ch, searchQuery)).length
       : catTotal;
     items.push({
       category_id: cat.category_id,
@@ -592,6 +705,7 @@ export const parseUrlState = (
   search: string,
   hash: string,
   categories: readonly GuideCategory[],
+  defaults?: { viewMode?: ViewMode; lineup?: string },
 ): ParsedUrlGuideState => {
   const searchStr = search.startsWith("?") ? search.slice(1) : search;
   const hashStr = hash.replace(/^#\/?/, "");
@@ -599,25 +713,31 @@ export const parseUrlState = (
     searchStr || (hashStr.includes("=") ? hashStr : ""),
   );
 
-  const lineup = (params.get("lineup") || "").trim();
+  const rawLineup = (params.get("lineup") || "").trim();
+  const lineup = rawLineup || (defaults?.lineup || "").trim();
+
+  const rawMissing = (params.get("missing") || "").trim().toLowerCase();
+  const showMissing = rawMissing === "1" || rawMissing === "true";
 
   const rawCat = (params.get("cat") || "").trim();
-  const selectedCategory = rawCat
-    ? resolveSelectedCategory(rawCat, categories)
-    : "distinct";
-
-  const rawEpg = (params.get("epg") || params.get("hide_empty") || "")
-    .trim()
-    .toLowerCase();
-  const hideEmptyGuide =
-    rawEpg === "1" || rawEpg === "true" || rawEpg === "only";
+  const selectedCategory = showMissing
+    ? "all"
+    : rawCat
+      ? resolveSelectedCategory(rawCat, categories)
+      : "distinct";
 
   const searchRaw = params.get("q") || "";
   const searchQuery = searchRaw.trim().toLowerCase();
 
   const rawView = (params.get("view") || "").trim().toLowerCase();
+  const fallbackView: ViewMode =
+    defaults?.viewMode === "grid" ? "grid" : "cards";
   const viewMode: ViewMode =
-    rawView === "timeline" || rawView === "grid" ? "grid" : "cards";
+    rawView === "timeline" || rawView === "grid"
+      ? "grid"
+      : rawView === "cards"
+        ? "cards"
+        : fallbackView;
 
   let timelineOffsetSec = 0;
   const rawOffset = params.get("offset");
@@ -639,7 +759,7 @@ export const parseUrlState = (
   return {
     lineup,
     selectedCategory,
-    hideEmptyGuide,
+    showMissing,
     searchRaw,
     searchQuery,
     viewMode,
@@ -652,7 +772,7 @@ export const parseUrlState = (
 export const buildUrlQueryString = (opts: {
   lineup?: string;
   selectedCategory: string;
-  hideEmptyGuide: boolean;
+  showMissing: boolean;
   searchRaw: string;
   viewMode: ViewMode;
   timelineOffsetSec: number;
@@ -668,8 +788,8 @@ export const buildUrlQueryString = (opts: {
   if (opts.selectedCategory && opts.selectedCategory !== "distinct") {
     params.set("cat", opts.selectedCategory);
   }
-  if (opts.hideEmptyGuide) {
-    params.set("epg", "1");
+  if (opts.showMissing && opts.selectedCategory === "all") {
+    params.set("missing", "1");
   }
   if (opts.searchRaw.trim()) {
     params.set("q", opts.searchRaw.trim());

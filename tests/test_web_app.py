@@ -100,6 +100,24 @@ def _write_sample_xtream_dir(xt_dir: Path, _now_ts: int = 0) -> None:
       },
     },
   ]
+  missing_channels = [
+    {
+      "chno": 334,
+      "channel_number": "334",
+      "name": "Adult Swim",
+      "callsign": "ADSM",
+      "status": "failed_validation",
+      "reason": "Stream validation failed: HTTP 503",
+    },
+    {
+      "chno": 999,
+      "channel_number": "999",
+      "name": "Fireplace Channel",
+      "callsign": "FIRE",
+      "status": "unmatched",
+      "reason": "No match in iptv-org database",
+    },
+  ]
   bundle = {
     "lineup_info": {
       "lineup_id": "CAN-BELLFIBE-MTL-X",
@@ -110,6 +128,7 @@ def _write_sample_xtream_dir(xt_dir: Path, _now_ts: int = 0) -> None:
     "server_info": {"timezone": "UTC"},
     "live_categories": categories,
     "live_streams": streams,
+    "missing_channels": missing_channels,
   }
 
   (xt_dir / "bellhop_xtream_playlist.json").write_text(
@@ -229,10 +248,11 @@ async def test_web_guide_api_filtering_search_and_stream_proxy(
           idx_text = await idx_resp.text()
           assert "player-overlay" in idx_text
           assert "fullscreen-btn" in idx_text
-          assert "hide-empty-epg-btn" in idx_text
+          assert "show-missing-btn" in idx_text
+          assert "hide-empty-epg-btn" not in idx_text
           assert "data-lang=" not in idx_text
         async with client.get(
-          "/?cat=2&epg=1&view=timeline&mode=hls&ch=1101"
+          "/?cat=all&missing=1&view=timeline&mode=hls&ch=1101"
         ) as deep_resp:
           assert deep_resp.status == 200
           assert "player-overlay" in await deep_resp.text()
@@ -241,7 +261,7 @@ async def test_web_guide_api_filtering_search_and_stream_proxy(
           app_js_text = await app_js_resp.text()
           assert "readStateFromUrl" in app_js_text
           assert "syncUrlFromState" in app_js_text
-          assert "hideEmptyGuide" in app_js_text
+          assert "showMissing" in app_js_text
         async with client.get("/static/vendor/mpegts.js") as r_mpegts:
           assert r_mpegts.status == 200
         async with client.get("/static/vendor/hls.min.js") as r_hls:
@@ -254,10 +274,13 @@ async def test_web_guide_api_filtering_search_and_stream_proxy(
         assert health["category_count"] == 2
         assert health["epg_program_count"] == 3
 
-        # 3. Lineup endpoint: logos, live EPG progress, credential redaction
+        # 3. Lineup endpoint: logos, live EPG progress, missing channels,
+        #    credential redaction
         async with client.get("/api/lineup") as r_lu:
           lu = await r_lu.json()
         assert len(lu["channels"]) == 2
+        assert lu["lineup"]["total_channels"] == 2
+        assert [m["chno"] for m in lu["missing_channels"]] == [334, 999]
         raw_json = json.dumps(lu)
         assert (
           "secret_p" not in raw_json
@@ -269,6 +292,10 @@ async def test_web_guide_api_filtering_search_and_stream_proxy(
         assert 40.0 <= ch_ici["now_playing"]["progress_pct"] <= 60.0
         assert ch_ici["up_next"]["title"] == "Tout le monde en parle"
 
+        # Missing channels are non-streamable directly.
+        async with client.get("/api/stream/334.ts") as missing_stream_resp:
+          assert missing_stream_resp.status == 404
+
         # 4. Category filter, search filter & empty-guide (`has_epg=1`) filter
         async with client.get("/api/lineup", params={"category": "2"}) as r_sp:
           sports_lu = await r_sp.json()
@@ -279,6 +306,12 @@ async def test_web_guide_api_filtering_search_and_stream_proxy(
         ) as r_q:
           search_lu = await r_q.json()
         assert [c["chno"] for c in search_lu["channels"]] == [1101]
+        assert search_lu["missing_channels"] == []
+
+        async with client.get("/api/lineup", params={"q": "adult"}) as r_miss_q:
+          miss_q = await r_miss_q.json()
+        assert miss_q["channels"] == []
+        assert [m["chno"] for m in miss_q["missing_channels"]] == [334]
 
         # Remove TSN1.ca from SQLite EPG schedules and confirm `has_epg=1` hides
         # it

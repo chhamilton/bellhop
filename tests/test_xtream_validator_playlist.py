@@ -179,12 +179,7 @@ async def test_validator_candidate_fallback_and_hls(tmp_path: Path) -> None:
       server_url="http://panel.example:8080",
       stream_format="ts",
     ),
-    validation=ValidationConfig(
-      concurrency=4,
-      inter_probe_delay_sec=0.0,
-      min_bytes_to_read=4096,
-      use_ffprobe=False,
-    ),
+    validation=ValidationConfig(max_tuner_count=4),
   )
   account = XtreamAccountInfo(username="u", status="Active", max_connections=1)
   assert effective_concurrency(cfg, account) == 1
@@ -220,7 +215,12 @@ async def test_validator_candidate_fallback_and_hls(tmp_path: Path) -> None:
   )
   async with MockHttpServer(stream_handler) as mock:
     validator = StreamValidator(
-      cfg, account, session_factory=mock.session_factory
+      cfg,
+      account,
+      session_factory=mock.session_factory,
+      inter_probe_delay_sec=0.0,
+      min_bytes_to_read=4096,
+      use_ffprobe=False,
     )
     await validator.validate_mappings([m_rds])
 
@@ -240,7 +240,12 @@ async def test_validator_candidate_fallback_and_hls(tmp_path: Path) -> None:
       candidates=[MatchCandidate(stream=s_hls, score=92.0)],
     )
     hls_validator = StreamValidator(
-      cfg, account, session_factory=mock.session_factory
+      cfg,
+      account,
+      session_factory=mock.session_factory,
+      inter_probe_delay_sec=0.0,
+      min_bytes_to_read=4096,
+      use_ffprobe=False,
     )
     await hls_validator.validate_mappings([m_ctv])
     assert m_ctv.selected is not None
@@ -680,13 +685,7 @@ async def test_validator_and_report_redact_secrets_inside_error_strings(
       server_url="http://provider.example",
       stream_format="ts",
     ),
-    validation=ValidationConfig(
-      concurrency=1,
-      inter_probe_delay_sec=0.0,
-      min_bytes_to_read=512,
-      use_ffprobe=True,
-      detect_black_screen=False,
-    ),
+    validation=ValidationConfig(),
   )
 
   ts_payload = _make_mpegts_payload(20)
@@ -715,6 +714,10 @@ async def test_validator_and_report_redact_secrets_inside_error_strings(
       cfg,
       XtreamAccountInfo(username="alice", max_connections=1),
       session_factory=mock.session_factory,
+      inter_probe_delay_sec=0.0,
+      min_bytes_to_read=512,
+      use_ffprobe=True,
+      detect_black_screen=False,
     )
     validator.ffprobe_path = "/usr/bin/ffprobe"
     res = await validator.probe_stream(stream, client)

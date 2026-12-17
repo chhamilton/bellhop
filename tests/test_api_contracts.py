@@ -19,6 +19,7 @@ from bellhop.common.api_contracts import (
   PasswordChangeResponseDict,
   PlayerUrlsDict,
   ResetPasswordResponseDict,
+  UpstreamSubscriptionDict,
   build_api_json_schemas,
   validate_typed_dict_payload,
 )
@@ -64,6 +65,51 @@ def test_json_schema_generation_and_validator_negative_cases() -> None:
     },
     PlayerUrlsDict,
   )
+
+  validate_typed_dict_payload(
+    {
+      "status": "Active",
+      "exp_date": "1798066800",
+      "is_trial": False,
+      "active_connections": 0,
+      "max_connections": 1,
+    },
+    UpstreamSubscriptionDict,
+  )
+  validate_typed_dict_payload(
+    {
+      "status": "Active",
+      "exp_date": "1798066800",
+      "is_trial": False,
+      "active_connections": 1,
+      "max_connections": 1,
+      "releasing": True,
+    },
+    UpstreamSubscriptionDict,
+  )
+  with pytest.raises(AssertionError, match="releasing"):
+    validate_typed_dict_payload(
+      {
+        "status": "Active",
+        "exp_date": None,
+        "is_trial": False,
+        "active_connections": 1,
+        "max_connections": 1,
+        "releasing": 1,
+      },
+      UpstreamSubscriptionDict,
+    )
+  with pytest.raises(AssertionError, match="max_connections"):
+    validate_typed_dict_payload(
+      {
+        "status": "Active",
+        "exp_date": None,
+        "is_trial": False,
+        "active_connections": 0,
+        "max_connections": True,
+      },
+      UpstreamSubscriptionDict,
+    )
 
   # Bool rejected where int/float expected
   with pytest.raises(AssertionError, match="expires_at"):
@@ -130,6 +176,16 @@ async def test_live_http_endpoints_conform_to_generated_ts_contracts(
               "language": "fr",
               "quality_tier": "fhd",
             },
+          }
+        ],
+        "missing_channels": [
+          {
+            "chno": 334,
+            "channel_number": "334",
+            "name": "Adult Swim",
+            "callsign": "ADSM",
+            "status": "failed_validation",
+            "reason": "Stream validation failed: HTTP 503",
           }
         ],
       }
@@ -222,6 +278,8 @@ xtream_server:
       lineup_r = await client.get("/api/lineup")
       assert lineup_r.status_code == 200
       validate_typed_dict_payload(lineup_r.json(), LineupApiResponseDict)
+      assert len(lineup_r.json()["missing_channels"]) == 1
+      assert lineup_r.json()["missing_channels"][0]["chno"] == 334
       assert "logo_light" in lineup_r.json()["channels"][0]
       lineup_prog = lineup_r.json()["channels"][0]["schedule"][0]
       assert lineup_prog["episode_num"] == "S01E02"
@@ -229,6 +287,18 @@ xtream_server:
       assert lineup_prog["rating"] == "G"
       assert lineup_prog["is_new"] is True
       assert lineup_prog["is_live_airing"] is True
+
+      # Missing channels never leak into Xtream get_live_streams.
+      xt_streams_r = await client.get(
+        "/player_api.php",
+        params={
+          "username": "xtuser01",
+          "password": "xtpass01",
+          "action": "get_live_streams",
+        },
+      )
+      assert xt_streams_r.status_code == 200
+      assert [s["num"] for s in xt_streams_r.json()] == [1108]
 
       epg_r = await client.get("/api/epg/1108")
       assert epg_r.status_code == 200

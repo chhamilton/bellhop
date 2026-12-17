@@ -286,6 +286,27 @@ def test_export_bundle_option1a_all_category_dedup_and_coalesced_epg(
             },
           },
         ],
+        "missing_channels": [
+          {
+            "chno": 100501,
+            "channel_number": "5.1",
+            "name": "Local Sub",
+            "callsign": None,
+            "status": "no_stream",
+            "reason": "No matching stream in provider catalog (Sub.us)",
+          },
+          {
+            "chno": 3,
+            "name": "Barker",
+            "callsign": "BRK",
+            "status": "dropped",
+          },
+          {
+            "chno": 3,
+            "name": "Duplicate Barker",
+            "status": "unmatched",
+          },
+        ],
       }
     ),
     encoding="utf-8",
@@ -303,3 +324,9 @@ def test_export_bundle_option1a_all_category_dedup_and_coalesced_epg(
   assert by_no[215].upstream_stream_id == 9001
   assert by_no[1614].is_duplicate is False
   assert by_no[215].epg_channel_id == by_no[1614].epg_channel_id
+  assert [
+    (m.chno, m.channel_number, m.status) for m in bundle.missing_channels
+  ] == [
+    (3, "3", "dropped"),
+    (100501, "5.1", "no_stream"),
+  ]

@@ -21,6 +21,7 @@ interface BellhopUiSettings extends JsonObject {
   theme: ThemeMode;
   lineup: string;
   sidebarCollapsed: boolean;
+  viewMode: ViewMode;
 }
 
 interface BellhopClientSettings extends JsonObject {
@@ -58,6 +59,8 @@ interface BellhopSettingsApi {
   setLineup(lineupKey: string): string;
   getSidebarCollapsed(): boolean;
   setSidebarCollapsed(collapsed: boolean): boolean;
+  getViewMode(): ViewMode;
+  setViewMode(viewMode: string): ViewMode;
 }
 
 interface MpegtsPlayer {

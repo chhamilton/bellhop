@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from types import TracebackType
 
@@ -31,7 +32,7 @@ from bellhop.common.logging_utils import (
   LoggingConfig,
   LogStreamName,
 )
-from bellhop.config import AppConfig
+from bellhop.config import AppConfig, ValidationAgePolicy
 from bellhop.logos import LogoSyncStats
 from bellhop.pipeline.catalog_fetcher import CatalogFetchResult
 from bellhop.pipeline.lineup_loader import CableLineup
@@ -311,6 +312,19 @@ def print_lineup_panel(
   )
 
 
+def _format_exp_date(exp_date: str | None) -> str:
+  cleaned = (exp_date or "").strip()
+  if not cleaned:
+    return "Unlimited / None"
+  if cleaned.isdigit() and int(cleaned) > 0:
+    try:
+      dt = datetime.fromtimestamp(int(cleaned), tz=timezone.utc)
+      return dt.strftime("%Y-%m-%d %H:%M UTC")
+    except (OverflowError, OSError, ValueError):
+      return cleaned
+  return cleaned
+
+
 def print_catalog_panel(
   out: Console, res: CatalogFetchResult, cfg: AppConfig, *, dry_run: bool
 ) -> None:
@@ -329,7 +343,9 @@ def print_catalog_panel(
   d = res.diff
   out.print(
     Panel.fit(
-      f"[bold]Account:[/bold]          {acc.username}  |  [bold]Status:[/bold] {acc.status}\n"
+      f"[bold]Account:[/bold]          {escape_markup(acc.username)}  |  "
+      f"[bold]Status:[/bold] {escape_markup(acc.status)}  |  "
+      f"[bold]Expires:[/bold] {escape_markup(_format_exp_date(acc.exp_date))}\n"
       f"[bold]Connections:[/bold]      {acc.active_connections} active / {acc.max_connections} max\n"
       f"[bold]Categories:[/bold]       {len(res.catalog.categories)}  |  "
       f"[bold]Live Streams:[/bold] {len(res.catalog.streams):,}\n"
@@ -409,6 +425,13 @@ def print_mapping_panel(
   )
 
 
+def _format_age_policy(policy: ValidationAgePolicy) -> str:
+  max_label = (
+    "inf" if policy.max_age_hours is None else f"{policy.max_age_hours:g}h"
+  )
+  return f"{policy.min_age_hours:g}h / {max_label}"
+
+
 def print_validation_panel(
   out: Console,
   doc: MappingDocument,
@@ -416,7 +439,8 @@ def print_validation_panel(
   would_probe_slots: int,
   *,
   dry_run: bool,
-  only_changed: bool,
+  due_streams: int = 0,
+  policy_summary: str = "",
   skipped_reason: str | None = None,
 ) -> None:
   """Render Phase (4) candidate stream validation summary panel."""
@@ -424,12 +448,29 @@ def print_validation_panel(
     1 for sl in doc.channels.values() if sl.preferred_source == "validated"
   )
   total_channels = len(doc.channels)
-  if skipped_reason:
+  policy_line = (
+    f"\n[bold]Age Policy:[/bold]        {policy_summary}"
+    if policy_summary
+    else ""
+  )
+  if skipped_reason and probed_unique == 0:
     out.print(
       Panel.fit(
         f"[bold yellow]Auto-Skipped:[/bold yellow]       {skipped_reason} (implicit `--skip validate`)\n"
-        f"[bold]Channels Deferred:[/bold]  {would_probe_slots} channels preserved unprobed (only_changed={only_changed})\n"
-        f"[bold]Currently Verified:[/bold] {valid_channels} / {total_channels} channels",
+        f"[bold]Streams Deferred:[/bold]   {due_streams} due streams across {would_probe_slots} channels\n"
+        f"[bold]Currently Verified:[/bold] {valid_channels} / {total_channels} channels"
+        f"{policy_line}",
+        title="Phase (4) — Candidate Stream Validation (`validate`)",
+        border_style="yellow",
+      )
+    )
+  elif skipped_reason:
+    out.print(
+      Panel.fit(
+        f"[bold yellow]Paused Mid-Run:[/bold yellow]     {skipped_reason}\n"
+        f"[bold]Unique Candidate Streams Probed:[/bold] {probed_unique} / {due_streams} due\n"
+        f"[bold green]Currently Verified:[/bold green] {valid_channels} / {total_channels} channels"
+        f"{policy_line}",
         title="Phase (4) — Candidate Stream Validation (`validate`)",
         border_style="yellow",
       )
@@ -438,8 +479,9 @@ def print_validation_panel(
     out.print(
       Panel.fit(
         f"[bold yellow]Dry-Run Mode:[/bold yellow]       No live stream connections opened\n"
-        f"[bold]Channels Queued:[/bold]    {would_probe_slots} channels eligible for probing (only_changed={only_changed})\n"
-        f"[bold]Currently Verified:[/bold] {valid_channels} / {total_channels} channels",
+        f"[bold]Streams Queued:[/bold]     {due_streams} due streams across {would_probe_slots} channels\n"
+        f"[bold]Currently Verified:[/bold] {valid_channels} / {total_channels} channels"
+        f"{policy_line}",
         title="Phase (4) — Candidate Stream Validation (`validate`)",
         border_style="yellow",
       )
@@ -447,9 +489,10 @@ def print_validation_panel(
   else:
     out.print(
       Panel.fit(
-        f"[bold]Channels Checked:[/bold]                {would_probe_slots} (only_changed={only_changed})\n"
+        f"[bold]Streams Due:[/bold]                     {due_streams} across {would_probe_slots} channels\n"
         f"[bold]Unique Candidate Streams Probed:[/bold] {probed_unique}\n"
-        f"[bold green]Validated Active Channels:[/bold green]       {valid_channels} / {total_channels}",
+        f"[bold green]Validated Active Channels:[/bold green]       {valid_channels} / {total_channels}"
+        f"{policy_line}",
         title="Phase (4) — Candidate Stream Validation (`validate`)",
         border_style="green",
       )
@@ -625,14 +668,22 @@ def print_global_run_panels(
     "validate" in result.executed_phases
     or result.validation_skipped_reason is not None
   ):
-    only_changed = False if reprobe_all else cfg.validation.only_changed
+    policy_summary = (
+      "reprobe-all (age policies bypassed)"
+      if reprobe_all
+      else (
+        f"unchanged={_format_age_policy(cfg.validation.unchanged)}, "
+        f"failed={_format_age_policy(cfg.validation.failed)}"
+      )
+    )
     print_validation_panel(
       out,
       result.mapping_doc,
       result.validation_probed_streams,
       result.validation_would_probe_slots,
       dry_run=result.dry_run,
-      only_changed=only_changed,
+      due_streams=result.validation_due_streams,
+      policy_summary=policy_summary,
       skipped_reason=result.validation_skipped_reason,
     )
 

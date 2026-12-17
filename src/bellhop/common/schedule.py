@@ -7,8 +7,12 @@ same daily window and lookahead cache freshness policy.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -17,10 +21,14 @@ __all__ = [
   "DEFAULT_SCHEDULE_TIME",
   "ScheduleWindow",
   "compute_schedule_window",
+  "compute_stream_fingerprint",
+  "compute_url_fingerprint",
   "is_cache_fresh",
   "normalize_time_of_day",
+  "parse_iso_timestamp",
   "parse_time_of_day",
   "resolve_schedule_tz",
+  "select_due_revalidation_ids",
 ]
 
 DEFAULT_SCHEDULE_TIME = "04:00"
@@ -154,3 +162,89 @@ def is_cache_fresh(
     if saved_ts < schedule_window.prev_run_ts or ttl_sec > time_to_next:
       return False
   return True
+
+
+def compute_url_fingerprint(url: str) -> str:
+  """Return a deterministic short SHA-256 fingerprint for a stream URL."""
+  cleaned = url.strip()
+  if not cleaned:
+    return ""
+  return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+
+
+def compute_stream_fingerprint(
+  category_name: str, stream_name: str, url_fingerprint: str
+) -> str:
+  """Return deterministic digest over upstream stream identity attributes."""
+  raw = json.dumps(
+    [category_name.strip(), stream_name.strip(), url_fingerprint.strip()],
+    separators=(",", ":"),
+    ensure_ascii=False,
+  )
+  return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def parse_iso_timestamp(raw: object) -> float | None:
+  """Parse an ISO-8601 timestamp into POSIX seconds, defaulting naive to UTC."""
+  if not isinstance(raw, str):
+    return None
+  cleaned = raw.strip()
+  if not cleaned:
+    return None
+  if cleaned.endswith(("Z", "z")):
+    cleaned = f"{cleaned[:-1]}+00:00"
+  try:
+    dt = datetime.fromisoformat(cleaned)
+  except ValueError:
+    return None
+  if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=timezone.utc)
+  return dt.timestamp()
+
+
+def select_due_revalidation_ids(
+  timestamps_by_id: Mapping[int, float],
+  *,
+  min_age_hours: float,
+  max_age_hours: float | None,
+  now: float,
+  schedule_window: ScheduleWindow | None = None,
+) -> tuple[set[int], set[int]]:
+  """Select `(overdue_ids, paced_ids)` due for stream revalidation."""
+  if max_age_hours is None or not timestamps_by_id:
+    return set(), set()
+
+  min_age_sec = max(0.0, float(min_age_hours)) * 3600.0
+  eligible = [
+    sid for sid, ts in timestamps_by_id.items() if (now - ts) >= min_age_sec
+  ]
+  if not eligible:
+    return set(), set()
+
+  if max_age_hours <= 0.0:
+    return set(eligible), set()
+
+  max_age_sec = float(max_age_hours) * 3600.0
+  overdue = {
+    sid for sid in eligible if (now - timestamps_by_id[sid]) >= max_age_sec
+  }
+
+  n_days = max(1, math.ceil(float(max_age_hours) / 24.0))
+  target = math.ceil(len(timestamps_by_id) / n_days)
+  cycle_start = (
+    schedule_window.prev_run_ts
+    if schedule_window is not None
+    else (now - min(max_age_sec, 20.0 * 3600.0))
+  )
+  already_probed = sum(
+    1 for ts in timestamps_by_id.values() if ts >= cycle_start
+  )
+  remaining = max(0, target - already_probed - len(overdue))
+  if remaining <= 0:
+    return overdue, set()
+
+  candidates = sorted(
+    (sid for sid in eligible if sid not in overdue),
+    key=lambda sid: (timestamps_by_id[sid], sid),
+  )
+  return overdue, set(candidates[:remaining])

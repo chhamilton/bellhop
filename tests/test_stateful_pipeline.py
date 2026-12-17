@@ -6,6 +6,7 @@ and M3U8 exports.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 
 import aiohttp
@@ -36,6 +37,7 @@ from bellhop.pipeline.mapping_state import (
   ChannelMappingSlot,
   MappingDocument,
   MappingUpdateSummary,
+  build_validation_plan,
   compute_catalog_membership_digest,
   mapping_document_to_mapped_channels,
   reconcile_two_sided_mapping,
@@ -810,12 +812,7 @@ async def test_candidate_only_validation_and_xtream_export(
     project_root=tmp_path,
     accounts=(make_test_account(upstream_username="u", upstream_password="p"),),
     xtream=XtreamConfig(server_url="provider.example"),
-    validation=ValidationConfig(
-      concurrency=1,
-      inter_probe_delay_sec=0.0,
-      min_bytes_to_read=2048,
-      use_ffprobe=False,
-    ),
+    validation=ValidationConfig(),
   )
 
   matcher = ThreeBandMatcher.from_store(
@@ -869,6 +866,9 @@ async def test_candidate_only_validation_and_xtream_export(
       cfg,
       catalog.account,
       session_factory=mock.session_factory,
+      inter_probe_delay_sec=0.0,
+      min_bytes_to_read=2048,
+      use_ffprobe=False,
     )
     count = await validate_mapping_candidates(
       doc, lineup, cfg, catalog.account, validator=validator
@@ -879,7 +879,7 @@ async def test_candidate_only_validation_and_xtream_export(
     assert _slot_by_chno(doc, 1101).preferred_source == "validated"
 
     # Re-reconcile on next day with no changes + run
-    # validate_mapping_candidates(only_changed=True):
+    # validate_mapping_candidates:
     # should perform ZERO probes because 1101 is validated & unchanged!
     doc_day2 = reconcile_two_sided_mapping(
       doc,
@@ -896,13 +896,15 @@ async def test_candidate_only_validation_and_xtream_export(
       cfg,
       catalog.account,
       session_factory=mock.session_factory,
+      inter_probe_delay_sec=0.0,
+      min_bytes_to_read=2048,
+      use_ffprobe=False,
     )
     count2 = await validate_mapping_candidates(
       doc_day2,
       lineup,
       cfg,
       catalog.account,
-      only_changed=True,
       validator=validator2,
     )
     assert count2 == 0
@@ -1468,6 +1470,7 @@ overrides:
           CandidateRecord(
             stream_id=1,
             name="CA: SHOWCASE",
+            category_name="CA",
             score=130.0,
             validation_status="valid",
             is_fallback=True,
@@ -1554,12 +1557,7 @@ async def test_validator_prefers_native_sd_over_fallback_and_falls_back_when_all
     project_root=tmp_path,
     accounts=(make_test_account(upstream_username="u", upstream_password="p"),),
     xtream=XtreamConfig(server_url="http://panel.example"),
-    validation=ValidationConfig(
-      concurrency=1,
-      inter_probe_delay_sec=0.0,
-      min_bytes_to_read=2048,
-      use_ffprobe=False,
-    ),
+    validation=ValidationConfig(),
   )
 
   # Native candidate #101 probes SD, fallback candidate #102 should NOT even be
@@ -1621,8 +1619,10 @@ async def test_validator_prefers_native_sd_over_fallback_and_falls_back_when_all
       cfg,
       XtreamAccountInfo(username="u", max_connections=1),
       session_factory=mock.session_factory,
+      inter_probe_delay_sec=0.0,
+      min_bytes_to_read=2048,
+      use_ffprobe=False,
     )
-    validator.val_cfg.use_ffprobe = False
     await validator.validate_mappings([m1, m2])
 
   assert m1.selected is not None and m1.selected.stream.stream_id == 101
@@ -1792,10 +1792,24 @@ def test_fast_path_reconcile_preserves_pending_and_unmatched_slots(
   assert doc_out.last_summary.fast_path == "unchanged"
   pending_out = doc_out.channels[ch_pending.channel_id]
   assert pending_out.change_status == "upgraded_pending_validation"
-  assert pending_out.needs_validation(only_changed=True) is True
   unmatched_out = doc_out.channels[ch_unmatched.channel_id]
   assert unmatched_out.change_status == "unmatched"
-  assert unmatched_out.needs_validation(only_changed=True) is True
   stable_out = doc_out.channels[ch_stable.channel_id]
   assert stable_out.change_status == "unchanged"
-  assert stable_out.needs_validation(only_changed=True) is False
+  now_iso = datetime.now(timezone.utc).isoformat()
+  shared_probes = {
+    cand.stream_id: ProbeResult(
+      stream_id=cand.stream_id,
+      url="",
+      ok=True,
+      checked_at=now_iso,
+      stream_fingerprint=cand.stream_fingerprint(),
+    )
+    for slot in doc_out.channels.values()
+    if slot.channel_id != ch_pending.channel_id
+    for cand in slot.candidates
+  }
+  plan = build_validation_plan(doc_out, shared_probes, cfg)
+  assert pending_out.candidates
+  assert plan.due_sids == {c.stream_id for c in pending_out.candidates}
+  assert plan.affected_channel_ids == {ch_pending.channel_id}

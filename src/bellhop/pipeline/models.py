@@ -109,6 +109,7 @@ class ProbeResultDict(TypedDict):
   fps: float | None
   error: str | None
   checked_at: str
+  stream_fingerprint: str
 
 
 @dataclass(slots=True)
@@ -239,6 +240,7 @@ class ProbeResult:
   fps: float | None = None
   error: str | None = None
   checked_at: str = ""
+  stream_fingerprint: str = ""
 
   @property
   def probed_quality_tier(self) -> str | None:
@@ -289,6 +291,7 @@ class ProbeResult:
       "fps": self.fps,
       "error": safe_error,
       "checked_at": self.checked_at,
+      "stream_fingerprint": self.stream_fingerprint,
     }
 
   @classmethod
@@ -324,6 +327,7 @@ class ProbeResult:
       fps=opt_float(data.get("fps")),
       error=str(data["error"]) if data.get("error") is not None else None,
       checked_at=str(data.get("checked_at", "")),
+      stream_fingerprint=str(data.get("stream_fingerprint", "")),
     )
 
 

@@ -10,20 +10,32 @@ from pathlib import Path
 
 import pytest
 
+import bellhop.pipeline.validator as validator_mod
 from bellhop.common.accounts import (
   STREAM_CREDENTIAL_ALPHABET,
   STREAM_CREDENTIAL_LENGTH,
   hash_web_password,
 )
+from bellhop.common.api_contracts import (
+  AccountInfoResponseDict,
+  validate_typed_dict_payload,
+)
+from bellhop.common.tuner_usage import TunerUsageTracker
 from bellhop.config import load_config
 from bellhop.pipeline.runner import PipelineRunner, PipelineRunOptions
 from bellhop.serve import UnifiedServeServer
 from bellhop.xtream import (
+  XtreamExportSnapshot,
   XtreamExportStore,
   XtreamPassthroughServer,
   fetch_xtream_catalog,
+  make_upstream_tuner_fetcher,
+  normalize_exp_date,
+  upstream_tuner_to_account_info,
 )
 from tests.conftest import (
+  TEST_PASSWORD_HASH,
+  TEST_WEB_PASSWORD,
   await_until,
   make_mock_sd_lineup_payload,
   make_test_account,
@@ -81,7 +93,11 @@ def _seed_xtream_server_snapshot(state_dir: Path) -> None:
 @pytest.mark.asyncio
 async def test_bellhop_serve_xtream_contract_and_302_passthrough(
   tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+  monkeypatch.setattr(validator_mod, "DEFAULT_USE_FFPROBE", False)
+  monkeypatch.setattr(validator_mod, "DEFAULT_INTER_PROBE_DELAY_SEC", 0.02)
+  monkeypatch.setattr(validator_mod, "DEFAULT_MIN_BYTES_TO_READ", 4096)
   now_ts = int(time.time())
   upstream = FakeXtreamServer(
     username="upstream_u",
@@ -159,9 +175,6 @@ pipeline:
     lineup_id: "CAN-0000001-X"
   validation:
     enabled: true
-    use_ffprobe: false
-    inter_probe_delay_sec: 0.02
-    min_bytes_to_read: 4096
   logos:
     enabled: false
   epg:
@@ -2272,3 +2285,613 @@ async def test_xtream_fractional_channel_prefix_and_account_toggle(
       assert ",245.1 - TNT HD (Pacific)\n" in r_force_on.text
   finally:
     await srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_upstream_account_info_cache_and_exp_date_normalization(
+  tmp_path: Path,
+) -> None:
+  """Verify `normalize_exp_date` and `TunerUsageTracker` cache lifecycle."""
+  for raw_empty in (
+    None,
+    "",
+    "  ",
+    "0",
+    0,
+    -5,
+    0.0,
+    "0.0",
+    "null",
+    "None",
+    "unlimited",
+    "UNLIMITED",
+    True,
+    False,
+  ):
+    assert normalize_exp_date(raw_empty) is None
+
+  assert normalize_exp_date("1798066800") == "1798066800"
+  assert normalize_exp_date(1798066800) == "1798066800"
+  assert normalize_exp_date(" 1798066800 ") == "1798066800"
+
+  upstream = FakeXtreamServer(
+    username="up_alice",
+    password="up_alice_pw",
+    exp_date="1798066800",
+    max_connections=2,
+  )
+  await upstream.start()
+  clock = [100.0]
+  tracker = TunerUsageTracker(
+    tmp_path / "tuner_usage.json",
+    upstream_fetcher=make_upstream_tuner_fetcher(),
+    upstream_ttl_sec=60.0,
+    error_ttl_sec=15.0,
+    clock=lambda: clock[0],
+  )
+  acct = make_test_account(
+    account_id="alice",
+    upstream_username="up_alice",
+    upstream_password="up_alice_pw",
+  )
+
+  stopped = False
+  try:
+    # 1. Cold miss hits upstream once
+    snap1 = await tracker.get_usage(upstream.base_url, acct)
+    assert snap1.upstream is not None
+    info1 = upstream_tuner_to_account_info(
+      acct.upstream_username, snap1.upstream
+    )
+    assert info1.exp_date == "1798066800"
+    assert info1.max_connections == 2
+    assert info1.status == "Active"
+    assert len(upstream.player_api_requests_by_user) == 1
+
+    # 2. Second lookup inside TTL uses cache
+    clock[0] = 130.0
+    snap2 = await tracker.get_usage(upstream.base_url, acct)
+    assert snap2.upstream is not None
+    assert snap2.upstream.exp_date == "1798066800"
+    assert len(upstream.player_api_requests_by_user) == 1
+
+    # 3. `force_refresh=True` bypasses fresh TTL
+    upstream.exp_date_by_user["up_alice"] = "1810000000"
+    snap3 = await tracker.get_usage(upstream.base_url, acct, force_refresh=True)
+    assert snap3.upstream is not None
+    assert snap3.upstream.exp_date == "1810000000"
+    assert len(upstream.player_api_requests_by_user) == 2
+
+    # 4. Concurrent callers after TTL expiry coalesce into a single handshake
+    clock[0] = 200.0
+    upstream.exp_date_by_user["up_alice"] = "1820000000"
+    gathered = await asyncio.gather(
+      tracker.get_usage(upstream.base_url, acct),
+      tracker.get_usage(upstream.base_url, acct),
+      tracker.get_usage(upstream.base_url, acct),
+    )
+    assert all(
+      item.upstream is not None and item.upstream.exp_date == "1820000000"
+      for item in gathered
+    )
+    assert len(upstream.player_api_requests_by_user) == 3
+
+    # 5. Stale-while-error + error_ttl_sec backoff when upstream stops
+    await upstream.stop()
+    stopped = True
+    clock[0] = 270.0
+    stale = await tracker.get_usage(upstream.base_url, acct)
+    assert stale.upstream is not None
+    assert stale.upstream.exp_date == "1820000000"
+
+    # Negative backoff window prevents retry inside `error_ttl_sec`
+    clock[0] = 275.0
+    stale2 = await tracker.get_usage(upstream.base_url, acct)
+    assert stale2.upstream is not None
+    assert stale2.upstream.exp_date == "1820000000"
+
+    # 6. `invalidate_upstream()` clears cached data; lookup returns `None`
+    tracker.invalidate_upstream()
+    cleared = await tracker.get_usage(upstream.base_url, acct)
+    assert cleared.upstream is None
+  finally:
+    await tracker.close()
+    if not stopped:
+      await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_per_account_upstream_expiry_forwarding_xtream_and_web_api(
+  tmp_path: Path,
+) -> None:
+  """Verify per-account upstream expiry on Xtream API & `/api/account`."""
+  upstream = FakeXtreamServer(
+    username="up_alice",
+    password="up_alice_pw",
+    extra_accounts={
+      "up_bob": "up_bob_pw",
+      "up_carol": "up_carol_pw",
+    },
+    exp_date_by_user={
+      "up_alice": "1798066800",
+      "up_bob": "1801000000",
+      "up_carol": "0",
+    },
+    status_by_user={
+      "up_alice": "Active",
+      "up_bob": "Expired",
+      "up_carol": "Active",
+    },
+    max_connections_by_user={
+      "up_alice": 2,
+      "up_bob": 1,
+      "up_carol": 3,
+    },
+    categories=[
+      {"category_id": "1", "category_name": "Sports", "parent_id": 0}
+    ],
+    streams=[FakeStreamDef(stream_id=101, name="RDS HD", category_id="1")],
+  )
+  await upstream.start()
+
+  upstream_stopped = False
+  srv: UnifiedServeServer | None = None
+  try:
+    cache_dir = tmp_path / "cache"
+    state_dir = tmp_path / "state"
+    xt_dir = tmp_path / "output" / "xtream"
+    xt_dir.mkdir(parents=True)
+    # Seed snapshot owned by `up_alice` so fallback exercises bleed guard.
+    (xt_dir / "bellhop_xtream_playlist.json").write_text(
+      json.dumps(
+        {
+          "user_info": {
+            "username": "up_alice",
+            "status": "Active",
+            "exp_date": "1798066800",
+            "is_trial": "0",
+            "max_connections": "2",
+            "allowed_output_formats": ["ts", "m3u8"],
+          },
+          "lineup_info": {
+            "lineup_id": "CAN-0000001-X",
+            "provider": "Sample Fiber TV",
+            "market": "Montréal, QC",
+            "timezone": "America/Toronto",
+            "all_category_id": "1",
+          },
+          "live_categories": [{"category_id": "1", "category_name": "All"}],
+          "live_streams": [
+            {
+              "num": 1108,
+              "name": "RDS HD",
+              "stream_id": 1108,
+              "epg_channel_id": "10108",
+              "category_id": "1",
+              "category_ids": [1],
+              "guide": {
+                "channel_number": "1108",
+                "upstream_stream_id": 101,
+                "is_duplicate": False,
+                "canonical_chno": 1108,
+              },
+            }
+          ],
+        }
+      ),
+      encoding="utf-8",
+    )
+
+    creds_path = tmp_path / "credentials.yaml"
+    creds_path.write_text(
+      f"""\
+accounts:
+  alice:
+    email: "alice@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    xtream_username: "xt_alice"
+    xtream_password: "xt_alice_pw"
+    upstream_username: "up_alice"
+    upstream_password: "up_alice_pw"
+    pipeline: true
+  bob:
+    email: "bob@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    xtream_username: "xt_bob"
+    xtream_password: "xt_bob_pw"
+    upstream_username: "up_bob"
+    upstream_password: "up_bob_pw"
+    pipeline: false
+  carol:
+    email: "carol@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    xtream_username: "xt_carol"
+    xtream_password: "xt_carol_pw"
+    upstream_username: "up_carol"
+    upstream_password: "up_carol_pw"
+    pipeline: false
+  dave:
+    email: "dave@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    xtream_username: "xt_dave"
+    xtream_password: "xt_dave_pw"
+    upstream_username: "up_dave"
+    upstream_password: "wrong_pw"
+    pipeline: false
+""",
+      encoding="utf-8",
+    )
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+      f"""\
+credentials_file: "{creds_path}"
+paths:
+  cache_dir: "{cache_dir}"
+  state_dir: "{state_dir}"
+  xtream_output_dir: "{xt_dir}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+upstream_xtream:
+  server_url: "{upstream.base_url}"
+web_server:
+  enabled: true
+  host: "127.0.0.1"
+  port: 0
+xtream_server:
+  enabled: true
+  host: "127.0.0.1"
+  port: 0
+""",
+      encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    srv = UnifiedServeServer.from_config(cfg)
+    await srv.start()
+    base = f"http://127.0.0.1:{srv.bound_port}"
+
+    async with TestHttpClient(base_url=base, timeout=5.0) as client:
+      # Xtream `/player_api.php` & `/panel_api.php` per-account forwarding
+      r_alice = await client.get(
+        "/player_api.php",
+        params={"username": "xt_alice", "password": "xt_alice_pw"},
+      )
+      assert r_alice.status_code == 200
+      u_alice = r_alice.json()["user_info"]
+      assert u_alice["status"] == "Active"
+      assert u_alice["exp_date"] == "1798066800"
+      assert u_alice["max_connections"] == "2"
+
+      r_bob = await client.get(
+        "/panel_api.php",
+        params={"username": "xt_bob", "password": "xt_bob_pw"},
+      )
+      assert r_bob.status_code == 200
+      u_bob = r_bob.json()["user_info"]
+      assert u_bob["status"] == "Expired"
+      assert u_bob["exp_date"] == "1801000000"
+      assert u_bob["max_connections"] == "1"
+
+      r_carol = await client.get(
+        "/player_api.php",
+        params={"username": "xt_carol", "password": "xt_carol_pw"},
+      )
+      assert r_carol.status_code == 200
+      u_carol = r_carol.json()["user_info"]
+      assert u_carol["status"] == "Active"
+      assert u_carol["exp_date"] is None
+      assert u_carol["max_connections"] == "3"
+
+      # Failed upstream auth on sibling `dave` must NOT bleed `up_alice`
+      r_dave = await client.get(
+        "/player_api.php",
+        params={"username": "xt_dave", "password": "xt_dave_pw"},
+      )
+      assert r_dave.status_code == 200
+      u_dave = r_dave.json()["user_info"]
+      assert u_dave["exp_date"] is None
+      assert u_dave["max_connections"] == "1"
+
+      # List actions must NOT trigger any upstream handshake
+      before_handshakes = len(upstream.player_api_requests_by_user)
+      r_streams = await client.get(
+        "/player_api.php",
+        params={
+          "username": "xt_alice",
+          "password": "xt_alice_pw",
+          "action": "get_live_streams",
+        },
+      )
+      assert r_streams.status_code == 200
+      assert len(upstream.player_api_requests_by_user) == before_handshakes
+
+      # Web Guide `/api/account` for alice & `?refresh=1`
+      login_alice = await client.post(
+        "/api/auth/login",
+        json={"email": "alice@example.com", "password": TEST_WEB_PASSWORD},
+      )
+      assert login_alice.status_code == 200
+      acct_alice_r = await client.get("/api/account")
+      assert acct_alice_r.status_code == 200
+      acct_alice = acct_alice_r.json()
+      validate_typed_dict_payload(acct_alice, AccountInfoResponseDict)
+      assert acct_alice["upstream_subscription"] == {
+        "status": "Active",
+        "exp_date": "1798066800",
+        "is_trial": False,
+        "active_connections": 0,
+        "max_connections": 2,
+        "releasing": False,
+      }
+      raw_acct_text = acct_alice_r.text
+      for secret_val in (
+        "up_alice",
+        "up_alice_pw",
+        "up_bob_pw",
+        "wrong_pw",
+        upstream.base_url,
+      ):
+        assert secret_val not in raw_acct_text
+
+      # Upstream changes `exp_date`; `/api/account` is cached until ?refresh=1
+      upstream.exp_date_by_user["up_alice"] = "1810000000"
+      cached_r = await client.get("/api/account")
+      assert (
+        cached_r.json()["upstream_subscription"]["exp_date"] == "1798066800"
+      )
+      refreshed_r = await client.get("/api/account", params={"refresh": "1"})
+      assert (
+        refreshed_r.json()["upstream_subscription"]["exp_date"] == "1810000000"
+      )
+
+      # Sign in as bob and verify per-account Expired subscription in Web Guide
+      await client.post("/api/auth/logout")
+      login_bob = await client.post(
+        "/api/auth/login",
+        json={"email": "bob@example.com", "password": TEST_WEB_PASSWORD},
+      )
+      assert login_bob.status_code == 200
+      acct_bob_r = await client.get("/api/account")
+      assert acct_bob_r.status_code == 200
+      assert acct_bob_r.json()["upstream_subscription"]["status"] == "Expired"
+      assert (
+        acct_bob_r.json()["upstream_subscription"]["exp_date"] == "1801000000"
+      )
+
+      # Stop upstream & invalidate cache via `reload_from_disk()`:
+      await upstream.stop()
+      upstream_stopped = True
+      await srv.reload_from_disk()
+
+      # `alice` Xtream API falls back to matching snapshot; `dave` stays `None`
+      fb_alice = await client.get(
+        "/player_api.php",
+        params={"username": "xt_alice", "password": "xt_alice_pw"},
+      )
+      assert fb_alice.json()["user_info"]["exp_date"] == "1798066800"
+      fb_dave = await client.get(
+        "/player_api.php",
+        params={"username": "xt_dave", "password": "xt_dave_pw"},
+      )
+      assert fb_dave.json()["user_info"]["exp_date"] is None
+
+      # Web `/api/account` degrades gracefully to `None` when upstream is down
+      bob_down = await client.get("/api/account")
+      assert bob_down.status_code == 200
+      validate_typed_dict_payload(bob_down.json(), AccountInfoResponseDict)
+      assert bob_down.json()["upstream_subscription"] is None
+  finally:
+    if srv is not None:
+      await srv.stop()
+    if not upstream_stopped:
+      await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_account_api_include_subscription_cooldown_and_ext_sanitization(
+  tmp_path: Path,
+) -> None:
+  """Verify `?include_subscription=0`, cooldown, isolation, & ext fallback."""
+  upstream = FakeXtreamServer(
+    username="up_alice",
+    password="up_alice_pw",
+    extra_accounts={"up_bob": "up_bob_pw"},
+    exp_date_by_user={"up_alice": "1798066800", "up_bob": "1801000000"},
+    max_connections=2,
+  )
+  await upstream.start()
+  srv: UnifiedServeServer | None = None
+  try:
+    xtream_dir = tmp_path / "output" / "xtream"
+    xtream_dir.mkdir(parents=True)
+    # Force empty snapshot `account_username` to verify multi-account isolation.
+    playlist_file = xtream_dir / "bellhop_xtream_playlist.json"
+    playlist_file.write_text(
+      json.dumps(
+        {
+          "user_info": {
+            "username": "",
+            "status": "Active",
+            "exp_date": "1999999999",
+            "is_trial": "0",
+            "active_cons": "0",
+            "max_connections": "5",
+            "allowed_output_formats": ["ts", "m3u8"],
+          },
+          "lineup_info": {
+            "lineup_id": "CAN-0000001-X",
+            "provider": "Sample Fiber TV",
+            "market": "Montréal, QC",
+            "timezone": "America/Toronto",
+            "all_category_id": "1",
+          },
+          "live_categories": [{"category_id": "1", "category_name": "All"}],
+          "live_streams": [
+            {
+              "num": 1,
+              "name": "RDS HD",
+              "stream_id": 1,
+              "epg_channel_id": "10108",
+              "category_id": "1",
+              "category_ids": [1],
+              "guide": {
+                "channel_number": "1",
+                "upstream_stream_id": 101,
+                "is_duplicate": False,
+                "canonical_chno": 1,
+              },
+            }
+          ],
+        }
+      ),
+      encoding="utf-8",
+    )
+
+    # Unit check `_snapshot_matches_account` with empty snapshot username.
+    alice_acct = make_test_account(
+      account_id="alice",
+      xtream_username="xt_alice",
+      xtream_password="xt_alice_pw",
+      upstream_username="up_alice",
+      upstream_password="up_alice_pw",
+    )
+    bob_acct = make_test_account(
+      account_id="bob",
+      xtream_username="xt_bob",
+      xtream_password="xt_bob_pw",
+      upstream_username="up_bob",
+      upstream_password="up_bob_pw",
+    )
+    empty_snap = XtreamExportSnapshot(account_username="")
+    assert (
+      XtreamPassthroughServer._snapshot_matches_account(
+        empty_snap, alice_acct, (alice_acct,)
+      )
+      is True
+    )
+    assert (
+      XtreamPassthroughServer._snapshot_matches_account(
+        empty_snap, bob_acct, (alice_acct, bob_acct)
+      )
+      is False
+    )
+
+    creds_path = tmp_path / "credentials.yaml"
+    creds_path.write_text(
+      json.dumps(
+        {
+          "accounts": {
+            "alice": {
+              "email": "alice@example.com",
+              "web_password_hash": TEST_PASSWORD_HASH,
+              "xtream_username": "xt_alice",
+              "xtream_password": "xt_alice_pw",
+              "upstream_username": "up_alice",
+              "upstream_password": "up_alice_pw",
+              "pipeline": True,
+            },
+            "bob": {
+              "email": "bob@example.com",
+              "web_password_hash": TEST_PASSWORD_HASH,
+              "xtream_username": "xt_bob",
+              "xtream_password": "xt_bob_pw",
+              "upstream_username": "up_bob",
+              "upstream_password": "up_bob_pw",
+            },
+          }
+        }
+      ),
+      encoding="utf-8",
+    )
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+      json.dumps(
+        {
+          "credentials_file": str(creds_path),
+          "paths": {
+            "cache_dir": str(tmp_path / "cache"),
+            "state_dir": str(tmp_path / "state"),
+            "log_dir": str(tmp_path / "logs"),
+            "mapping_path": str(tmp_path / "state" / "channel_mapping.json"),
+            "report_path": str(tmp_path / "output" / "lineup_report.json"),
+            "xtream_output_dir": str(tmp_path / "output" / "xtream"),
+          },
+          "web_server": {"host": "127.0.0.1", "port": 0},
+          "xtream_server": {"enabled": True, "host": None, "port": None},
+          "upstream_xtream": {
+            "server_url": upstream.base_url,
+            "stream_format": "ts",
+          },
+          "pipeline": {
+            "lineup": {
+              "lineup_id": "CAN-0000001-X",
+              "postal_code": "H3B1A1",
+            }
+          },
+        }
+      ),
+      encoding="utf-8",
+    )
+
+    cfg = load_config(cfg_path)
+    clock = [1000.0]
+    srv = UnifiedServeServer.from_config(cfg)
+    await srv.start()
+    assert srv.web_app is not None
+    srv.web_app._clock = lambda: clock[0]
+
+    base = f"http://127.0.0.1:{srv.bound_port}"
+    async with TestHttpClient(base_url=base, timeout=5.0) as client:
+      login_r = await client.post(
+        "/api/auth/login",
+        json={"email": "alice@example.com", "password": TEST_WEB_PASSWORD},
+      )
+      assert login_r.status_code == 200
+
+      # 1. `?include_subscription=0` skips upstream subscription lookup.
+      avail_r = await client.get(
+        "/api/account", params={"include_subscription": "0"}
+      )
+      assert avail_r.status_code == 200
+      assert avail_r.json()["upstream_subscription"] is None
+      assert len(upstream.player_api_requests_by_user) == 0
+
+      # 2. `?refresh=1` hits upstream once; repeat inside 5s skips upstream.
+      r1 = await client.get("/api/account", params={"refresh": "1"})
+      assert r1.status_code == 200
+      assert r1.json()["upstream_subscription"]["exp_date"] == "1798066800"
+      assert len(upstream.player_api_requests_by_user) == 1
+
+      upstream.exp_date_by_user["up_alice"] = "1820000000"
+      clock[0] = 1002.0
+      r2 = await client.get("/api/account", params={"refresh": "1"})
+      assert r2.status_code == 200
+      assert r2.json()["upstream_subscription"]["exp_date"] == "1798066800"
+      assert len(upstream.player_api_requests_by_user) == 1
+
+      # 3. After 5s cooldown elapses, `?refresh=1` hits upstream again.
+      clock[0] = 1006.0
+      r3 = await client.get("/api/account", params={"refresh": "1"})
+      assert r3.status_code == 200
+      assert r3.json()["upstream_subscription"]["exp_date"] == "1820000000"
+      assert len(upstream.player_api_requests_by_user) == 2
+
+      # 4. `/live/...` ext handling: unknown alnum ext falls back to `.ts`,
+      # non-alphanumeric injection ext returns 404.
+      async with TestHttpClient(
+        base_url=base, timeout=5.0, follow_redirects=False
+      ) as noredir_client:
+        red_long = await noredir_client.get(
+          "/live/xt_alice/xt_alice_pw/1.veryverylongext"
+        )
+        assert red_long.status_code == 302
+        assert red_long.headers["Location"].endswith(".ts")
+
+        red_bad = await noredir_client.get(
+          "/live/xt_alice/xt_alice_pw/1.ts;evil"
+        )
+        assert red_bad.status_code == 404
+  finally:
+    if srv is not None:
+      await srv.stop()
+    await upstream.stop()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Callable, Mapping, MutableMapping
 from io import StringIO
@@ -58,6 +59,7 @@ from bellhop.config.model import (
   ServeWebConfig,
   ServeXtreamConfig,
   StateConfig,
+  ValidationAgePolicy,
   ValidationConfig,
   XtreamConfig,
 )
@@ -367,6 +369,76 @@ def _parse_optional_include_file(
   return Path(cleaned) if cleaned else None
 
 
+def _parse_positive_int(raw_val: object, *, path: str) -> int:
+  if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+    raise ValueError(f"`{path}` must be an integer >= 1, got {raw_val!r}.")
+  if raw_val < 1:
+    raise ValueError(f"`{path}` must be >= 1, got {raw_val!r}.")
+  return int(raw_val)
+
+
+def _parse_validation_age_policy(
+  val_raw: Mapping[str, Any],
+  key: str,
+  *,
+  default_min: float,
+  default_max: float | None,
+) -> ValidationAgePolicy:
+  raw_policy = val_raw.get(key)
+  if raw_policy is None:
+    policy_map: Mapping[str, Any] = {}
+  elif isinstance(raw_policy, Mapping):
+    policy_map = raw_policy
+  else:
+    raise ValueError(f"`pipeline.validation.{key}` must be a YAML mapping.")
+
+  min_path = f"pipeline.validation.{key}.min_age_hours"
+  if "min_age_hours" not in policy_map:
+    min_age = float(default_min)
+  else:
+    raw_min = policy_map["min_age_hours"]
+    if raw_min is None:
+      raise ValueError(
+        f"`{min_path}` cannot be null; use `max_age_hours: null` to disable "
+        "revalidation."
+      )
+    if isinstance(raw_min, bool) or not isinstance(raw_min, (int, float)):
+      raise ValueError(
+        f"`{min_path}` must be a finite number >= 0, got {raw_min!r}."
+      )
+    min_age = float(raw_min)
+    if not math.isfinite(min_age) or min_age < 0.0:
+      raise ValueError(
+        f"`{min_path}` must be a finite number >= 0, got {raw_min!r}."
+      )
+
+  max_path = f"pipeline.validation.{key}.max_age_hours"
+  if "max_age_hours" not in policy_map:
+    max_age = default_max
+  else:
+    raw_max = policy_map["max_age_hours"]
+    if raw_max is None:
+      max_age = None
+    elif isinstance(raw_max, bool) or not isinstance(raw_max, (int, float)):
+      raise ValueError(
+        f"`{max_path}` must be a number >= 0 or null (infinity), got "
+        f"{raw_max!r}."
+      )
+    else:
+      max_f = float(raw_max)
+      if math.isnan(max_f) or max_f < 0.0:
+        raise ValueError(
+          f"`{max_path}` must be >= 0 or null (infinity), got {raw_max!r}."
+        )
+      max_age = None if math.isinf(max_f) else max_f
+
+  if max_age is not None and min_age > max_age:
+    raise ValueError(
+      f"`{min_path}` ({min_age:g}) cannot exceed `{max_path}` ({max_age:g})."
+    )
+  return ValidationAgePolicy(min_age_hours=min_age, max_age_hours=max_age)
+
+
 def _build_xtream_and_validation_cfg(
   paths_raw: Mapping[str, Any],
   xt_raw: Mapping[str, Any],
@@ -400,24 +472,29 @@ def _build_xtream_and_validation_cfg(
       xt_raw, "overrides_file", section="upstream_xtream"
     ),
   )
+
+  if "enabled" in val_raw and not isinstance(val_raw["enabled"], bool):
+    raise ValueError("`pipeline.validation.enabled` must be a boolean.")
+  enabled_val = bool(val_raw.get("enabled", True))
+  max_tuner_count = (
+    _parse_positive_int(
+      val_raw["max_tuner_count"],
+      path="pipeline.validation.max_tuner_count",
+    )
+    if "max_tuner_count" in val_raw
+    else 1
+  )
+  unchanged_policy = _parse_validation_age_policy(
+    val_raw, "unchanged", default_min=18.0, default_max=42.0
+  )
+  failed_policy = _parse_validation_age_policy(
+    val_raw, "failed", default_min=1.0, default_max=6.0
+  )
   validation = ValidationConfig(
-    enabled=bool(val_raw.get("enabled", False)),
-    only_changed=bool(val_raw.get("only_changed", True)),
-    concurrency=max(1, int(val_raw.get("concurrency", 2))),
-    ignore_account_limit=bool(val_raw.get("ignore_account_limit", False)),
-    inter_probe_delay_sec=max(
-      0.0, float(val_raw.get("inter_probe_delay_sec", 0.35))
-    ),
-    http_timeout_sec=float(val_raw.get("http_timeout_sec", 8.0)),
-    min_bytes_to_read=max(512, int(val_raw.get("min_bytes_to_read", 8192))),
-    use_ffprobe=bool(val_raw.get("use_ffprobe", True)),
-    ffprobe_timeout_sec=float(val_raw.get("ffprobe_timeout_sec", 12.0)),
-    detect_black_screen=bool(val_raw.get("detect_black_screen", True)),
-    black_sample_sec=max(0.5, float(val_raw.get("black_sample_sec", 1.5))),
-    check_audio_language=bool(val_raw.get("check_audio_language", True)),
-    max_candidates_per_channel=max(
-      1, int(val_raw.get("max_candidates_per_channel", 5))
-    ),
+    enabled=enabled_val,
+    max_tuner_count=max_tuner_count,
+    unchanged=unchanged_policy,
+    failed=failed_policy,
   )
   return cache_dir_path, xtream, validation
 
@@ -426,6 +503,7 @@ def _leaf_schema(*keys: str) -> dict[str, None]:
   return dict.fromkeys(keys, None)
 
 
+_VALIDATION_AGE_SCHEMA = _leaf_schema("min_age_hours", "max_age_hours")
 _SD_SCHEMA = _leaf_schema(
   "username", "password", "auto_add_lineup", "overrides_file"
 )
@@ -484,21 +562,12 @@ _CONFIG_SCHEMA: dict[str, Any] = {
     "default_lineup": None,
     "lineup_refresh_days": None,
     "schedules_direct": _SD_SCHEMA,
-    "validation": _leaf_schema(
-      "enabled",
-      "only_changed",
-      "concurrency",
-      "ignore_account_limit",
-      "inter_probe_delay_sec",
-      "http_timeout_sec",
-      "min_bytes_to_read",
-      "use_ffprobe",
-      "ffprobe_timeout_sec",
-      "detect_black_screen",
-      "black_sample_sec",
-      "check_audio_language",
-      "max_candidates_per_channel",
-    ),
+    "validation": {
+      "enabled": None,
+      "max_tuner_count": None,
+      "unchanged": _VALIDATION_AGE_SCHEMA,
+      "failed": _VALIDATION_AGE_SCHEMA,
+    },
     "logos": _leaf_schema(
       "enabled",
       "refresh_days",
@@ -1019,6 +1088,14 @@ def build_config_from_raw_dict(
   shared_refresh_days = (
     float(shared_refresh_raw) if shared_refresh_raw is not None else None
   )
+  if (
+    "validation" in pipe_raw
+    and pipe_raw["validation"] is not None
+    and not isinstance(pipe_raw["validation"], Mapping)
+  ):
+    raise ValueError(
+      "`pipeline.validation` section in config.yaml must be a mapping."
+    )
   val_raw = _subdict(pipe_raw, "validation")
   epg_raw = _subdict(pipe_raw, "epg")
 

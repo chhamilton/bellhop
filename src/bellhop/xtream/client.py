@@ -4,19 +4,42 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import aiohttp
 
 from bellhop.common.accounts import UserAccount
-from bellhop.common.http_utils import redact_url_secrets
+from bellhop.common.accounts import (
+  normalize_exp_date as normalize_exp_date,
+)
+from bellhop.common.http_utils import (
+  ClientSessionFactory,
+  default_session_factory,
+  extract_explicit_private_origins,
+  open_upstream_url,
+  redact_url_secrets,
+)
 from bellhop.common.text_utils import opt_int
+from bellhop.common.tuner_usage import UpstreamTunerFetcher, UpstreamTunerInfo
 from bellhop.config import AppConfig, XtreamConfig
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_USER_AGENT = "Bellhop/0.1 (VLC/3.0.20 LibVLC/3.0.20)"
+DEFAULT_ACCOUNT_INFO_TIMEOUT_SEC = 10.0
+
+_QUERY_USER_RE = re.compile(r"([?&]username=)[^&\s'\"\\]+", re.IGNORECASE)
+
+
+def _redact_xtream_error(exc: Exception, *, secret: str) -> str:
+  text = redact_url_secrets(str(exc), secret=secret)
+  return _QUERY_USER_RE.sub(r"\1***", text)
 
 
 @dataclass(slots=True)
@@ -60,7 +83,7 @@ class XtreamAccountInfo:
     return cls(
       username=str(user.get("username", "")),
       status=str(user.get("status", "Unknown")),
-      exp_date=str(user["exp_date"]) if user.get("exp_date") else None,
+      exp_date=normalize_exp_date(user.get("exp_date")),
       is_trial=str(user.get("is_trial", "0")) == "1",
       active_connections=0 if active_cons is None else active_cons,
       max_connections=max(1, 1 if max_cons is None else max_cons),
@@ -71,6 +94,126 @@ class XtreamAccountInfo:
       else None,
       timezone=str(server["timezone"]) if server.get("timezone") else None,
     )
+
+  @classmethod
+  def from_dict(cls, acc_d: Mapping[str, Any]) -> XtreamAccountInfo:
+    """Parse an `XtreamAccountInfo` from a cached catalog snapshot dict."""
+    raw_port = acc_d.get("server_port")
+    raw_tz = acc_d.get("timezone")
+    return cls(
+      username=str(acc_d.get("username", "local_json")),
+      status=str(acc_d.get("status", "Active")),
+      exp_date=normalize_exp_date(acc_d.get("exp_date")),
+      is_trial=bool(acc_d.get("is_trial", False)),
+      active_connections=int(acc_d.get("active_connections", 0)),
+      max_connections=max(1, int(acc_d.get("max_connections", 1))),
+      allowed_output_formats=list(
+        acc_d.get("allowed_output_formats") or ["ts", "m3u8"]
+      ),
+      server_protocol=str(acc_d.get("server_protocol", "http")),
+      server_port=str(raw_port) if raw_port is not None else None,
+      timezone=str(raw_tz) if raw_tz is not None else None,
+    )
+
+  @classmethod
+  def from_catalog_payload(
+    cls, data: Mapping[str, Any]
+  ) -> XtreamAccountInfo | None:
+    """Parse an `XtreamAccountInfo` from any persisted catalog dict shape."""
+    if "user_info" in data or "server_info" in data:
+      return cls.from_api_payload(data)
+    acc_payload = data.get("account_payload")
+    if isinstance(acc_payload, Mapping):
+      return cls.from_api_payload(acc_payload)
+    acc_raw = data.get("account")
+    if isinstance(acc_raw, Mapping):
+      return cls.from_dict(acc_raw)
+    return None
+
+
+def account_info_to_upstream_tuner(
+  info: XtreamAccountInfo,
+  *,
+  fetched_at: float,
+) -> UpstreamTunerInfo:
+  """Convert `XtreamAccountInfo` into a secret-free `UpstreamTunerInfo`."""
+  return UpstreamTunerInfo(
+    status=info.status or "Active",
+    exp_date=info.exp_date,
+    is_trial=info.is_trial,
+    active_connections=max(0, int(info.active_connections)),
+    max_connections=max(1, int(info.max_connections)),
+    allowed_output_formats=tuple(info.allowed_output_formats) or ("ts", "m3u8"),
+    fetched_at=fetched_at,
+  )
+
+
+def upstream_tuner_to_account_info(
+  username: str,
+  info: UpstreamTunerInfo,
+  *,
+  active_connections: int | None = None,
+) -> XtreamAccountInfo:
+  """Convert cached `UpstreamTunerInfo` back to `XtreamAccountInfo`."""
+  active = (
+    info.active_connections
+    if active_connections is None
+    else active_connections
+  )
+  return XtreamAccountInfo(
+    username=username,
+    status=info.status,
+    exp_date=info.exp_date,
+    is_trial=info.is_trial,
+    active_connections=max(0, int(active)),
+    max_connections=max(1, int(info.max_connections)),
+    allowed_output_formats=list(info.allowed_output_formats),
+  )
+
+
+def make_upstream_tuner_fetcher(
+  *,
+  timeout_sec: float = DEFAULT_ACCOUNT_INFO_TIMEOUT_SEC,
+  session_factory: ClientSessionFactory | None = None,
+  warn_on_error: bool = False,
+) -> UpstreamTunerFetcher:
+  """Create an async `UpstreamTunerFetcher` backed by `player_api.php`."""
+
+  async def _fetch(
+    server_url: str, account: UserAccount
+  ) -> UpstreamTunerInfo | None:
+    if (
+      not server_url
+      or not account.upstream_username
+      or not account.upstream_password
+    ):
+      return None
+    try:
+      info = await fetch_upstream_account_info_by_url(
+        server_url,
+        account.upstream_username,
+        account.upstream_password,
+        timeout_sec=timeout_sec,
+        session_factory=session_factory,
+      )
+    except XtreamError as exc:
+      msg = redact_url_secrets(str(exc), secret=account.upstream_password)
+      if warn_on_error:
+        logger.warning(
+          "Upstream Xtream status lookup failed for account %s: %s",
+          account.account_id,
+          msg,
+        )
+      else:
+        logger.debug(
+          "Upstream Xtream account lookup failed for account %s: %s",
+          account.account_id,
+          msg,
+        )
+      return None
+    return account_info_to_upstream_tuner(info, fetched_at=0.0)
+
+  return _fetch
 
 
 @dataclass(slots=True)
@@ -158,20 +301,27 @@ async def _negotiate_xtream_handshake(
   candidates: Sequence[str],
   base_params: Mapping[str, str],
   xt: XtreamConfig,
+  *,
+  mutate_server_url: bool = True,
 ) -> tuple[str, dict[str, Any]]:
   """Authenticate with candidate Xtream URLs; return `(base_url, payload)`."""
   base_url = candidates[0]
   account_payload: Any = None
   last_exc: Exception | None = None
+  allowed_origins = extract_explicit_private_origins(candidates)
+  query = urlencode(base_params)
   for cand_base in candidates:
     try:
-      async with client.get(
-        f"{cand_base}/player_api.php", params=base_params
+      async with open_upstream_url(
+        client,
+        f"{cand_base}/player_api.php?{query}",
+        allowed_private_origins=allowed_origins,
       ) as resp:
         resp.raise_for_status()
         account_payload = await resp.json(content_type=None)
         base_url = str(resp.url.origin())
-        xt.server_url = base_url
+        if mutate_server_url:
+          xt.server_url = base_url
         break
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
       last_exc = exc
@@ -183,7 +333,7 @@ async def _negotiate_xtream_handshake(
       ) from last_exc
     raise XtreamError(
       f"Network error contacting Xtream server {xt.server_url}: "
-      f"{redact_url_secrets(str(last_exc))}"
+      f"{_redact_xtream_error(last_exc or Exception('unknown'), secret=base_params.get('password', ''))}"
     ) from last_exc
 
   if not isinstance(account_payload, dict):
@@ -217,23 +367,49 @@ async def fetch_xtream_account_info(
       "in config.yaml and an account in credentials.yaml."
     )
 
-  candidates = _candidate_base_urls(xt.server_url)
-  base_params = {
-    "username": acct.upstream_username,
-    "password": acct.upstream_password,
-  }
+  return await fetch_upstream_account_info_by_url(
+    xt.server_url,
+    acct.upstream_username,
+    acct.upstream_password,
+    timeout_sec=min(xt.request_timeout_sec, 15.0),
+    client=client,
+  )
 
+
+async def fetch_upstream_account_info_by_url(
+  server_url: str,
+  username: str,
+  password: str,
+  *,
+  timeout_sec: float = DEFAULT_ACCOUNT_INFO_TIMEOUT_SEC,
+  client: aiohttp.ClientSession | None = None,
+  session_factory: ClientSessionFactory | None = None,
+) -> XtreamAccountInfo:
+  """Fetch upstream `player_api.php` account info using explicit credentials."""
+  cleaned_url = server_url.strip()
+  if not cleaned_url or not username or not password:
+    raise XtreamError("Missing upstream Xtream server URL or credentials.")
+
+  local_xt = XtreamConfig(
+    server_url=cleaned_url, request_timeout_sec=timeout_sec
+  )
+  candidates = _candidate_base_urls(cleaned_url)
+  base_params = {"username": username, "password": password}
   owns_client = client is None
   if owns_client:
-    client = aiohttp.ClientSession(
-      timeout=aiohttp.ClientTimeout(total=min(xt.request_timeout_sec, 15.0)),
+    factory = session_factory or default_session_factory
+    client = factory(
+      timeout=aiohttp.ClientTimeout(
+        total=timeout_sec,
+        connect=min(3.0, timeout_sec),
+      ),
       headers={"User-Agent": DEFAULT_USER_AGENT},
     )
 
   assert client is not None
   try:
     _base_url, account_payload = await _negotiate_xtream_handshake(
-      client, candidates, base_params, xt
+      client, candidates, base_params, local_xt, mutate_server_url=False
     )
     return XtreamAccountInfo.from_api_payload(account_payload)
   finally:
@@ -272,7 +448,7 @@ async def fetch_xtream_catalog(
 
   owns_client = client is None
   if owns_client:
-    client = aiohttp.ClientSession(
+    client = default_session_factory(
       timeout=aiohttp.ClientTimeout(total=xt.request_timeout_sec),
       headers={"User-Agent": DEFAULT_USER_AGENT},
     )
@@ -283,6 +459,7 @@ async def fetch_xtream_catalog(
       client, candidates, base_params, xt
     )
     api_url = f"{base_url}/player_api.php"
+    allowed_origins = extract_explicit_private_origins([*candidates, base_url])
 
     account_info = XtreamAccountInfo.from_api_payload(account_payload)
     account_inactive = account_info.status.strip().lower() not in {
@@ -292,9 +469,9 @@ async def fetch_xtream_catalog(
     }
 
     # 2. Fetch live categories.
-    async with client.get(
-      api_url,
-      params={**base_params, "action": "get_live_categories"},
+    cat_q = urlencode({**base_params, "action": "get_live_categories"})
+    async with open_upstream_url(
+      client, f"{api_url}?{cat_q}", allowed_private_origins=allowed_origins
     ) as cat_resp:
       cat_resp.raise_for_status()
       cat_raw = await cat_resp.json(content_type=None)
@@ -307,9 +484,9 @@ async def fetch_xtream_catalog(
           ).strip()
 
     # 3. Fetch live streams.
-    async with client.get(
-      api_url,
-      params={**base_params, "action": "get_live_streams"},
+    streams_q = urlencode({**base_params, "action": "get_live_streams"})
+    async with open_upstream_url(
+      client, f"{api_url}?{streams_q}", allowed_private_origins=allowed_origins
     ) as streams_resp:
       streams_resp.raise_for_status()
       streams_raw = await streams_resp.json(content_type=None)
@@ -348,12 +525,12 @@ async def fetch_xtream_catalog(
   except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
     raise XtreamError(
       f"Network error contacting Xtream server {base_url}: "
-      f"{redact_url_secrets(str(exc))}"
+      f"{_redact_xtream_error(exc, secret=acct.upstream_password)}"
     ) from exc
   except ValueError as exc:
     raise XtreamError(
       f"Invalid JSON returned by Xtream server {base_url}: "
-      f"{redact_url_secrets(str(exc))}"
+      f"{_redact_xtream_error(exc, secret=acct.upstream_password)}"
     ) from exc
   finally:
     if owns_client:
@@ -373,26 +550,9 @@ def load_catalog_from_data(
   if isinstance(data, list):
     raw_streams = data
   elif isinstance(data, dict):
-    if "user_info" in data or "server_info" in data:
-      account = XtreamAccountInfo.from_api_payload(data)
-    elif isinstance(data.get("account_payload"), dict):
-      account = XtreamAccountInfo.from_api_payload(data["account_payload"])
-    elif isinstance(data.get("account"), dict):
-      acc_d = data["account"]
-      account = XtreamAccountInfo(
-        username=str(acc_d.get("username", "local_json")),
-        status=str(acc_d.get("status", "Active")),
-        exp_date=acc_d.get("exp_date"),
-        is_trial=bool(acc_d.get("is_trial", False)),
-        active_connections=int(acc_d.get("active_connections", 0)),
-        max_connections=max(1, int(acc_d.get("max_connections", 1))),
-        allowed_output_formats=list(
-          acc_d.get("allowed_output_formats") or ["ts", "m3u8"]
-        ),
-        server_protocol=str(acc_d.get("server_protocol", "http")),
-        server_port=acc_d.get("server_port"),
-        timezone=acc_d.get("timezone"),
-      )
+    parsed_acct = XtreamAccountInfo.from_catalog_payload(data)
+    if parsed_acct is not None:
+      account = parsed_acct
 
     raw_cats = data.get("live_categories") or data.get("categories") or {}
     if isinstance(raw_cats, dict) and isinstance(raw_cats.get("live"), list):

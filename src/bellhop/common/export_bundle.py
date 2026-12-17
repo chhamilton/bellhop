@@ -17,11 +17,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
+from bellhop.common.accounts import normalize_exp_date
+from bellhop.common.api_contracts import MissingChannelDict
 from bellhop.common.dial import (
   default_channel_number,
   dial_sort_key,
   resolve_channel_id,
 )
+from bellhop.common.text_utils import opt_int
 
 BUNDLE_FILENAMES: tuple[str, ...] = ("bellhop_xtream_playlist.json",)
 
@@ -336,6 +339,28 @@ def _build_stream_record(
   )
 
 
+@dataclass(slots=True)
+class ExportMissingChannelRecord:
+  """Unavailable lineup channel parsed from a Phase (5) export bundle."""
+
+  chno: int
+  channel_number: str
+  name: str
+  callsign: str | None
+  status: str
+  reason: str = ""
+
+  def to_dict(self) -> MissingChannelDict:
+    return {
+      "chno": self.chno,
+      "channel_number": default_channel_number(self.chno, self.channel_number),
+      "name": self.name,
+      "callsign": self.callsign,
+      "status": self.status,
+      "reason": self.reason,
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class LineupBundleSpec:
   """Descriptor binding a configured lineup key to its export directory."""
@@ -345,6 +370,43 @@ class LineupBundleSpec:
   lineup_id: str
   xtream_dir: Path
   is_default: bool = False
+
+
+def _parse_raw_missing_channels(
+  raw_missing: Sequence[Any],
+) -> list[ExportMissingChannelRecord]:
+  records: list[ExportMissingChannelRecord] = []
+  seen_chnos: set[int] = set()
+  for raw_item in raw_missing:
+    item = as_str_dict(raw_item)
+    if not item:
+      continue
+    chno = opt_int(item.get("chno")) or 0
+    if chno <= 0 or chno in seen_chnos:
+      continue
+    seen_chnos.add(chno)
+    raw_label = item.get("channel_number")
+    channel_number = default_channel_number(
+      chno, str(raw_label) if raw_label is not None else None
+    )
+    cs_raw = item.get("callsign")
+    callsign = str(cs_raw).strip() if cs_raw else None
+    status = str(item.get("status") or "unmatched").strip().lower()
+    if not status:
+      status = "unmatched"
+    records.append(
+      ExportMissingChannelRecord(
+        chno=chno,
+        channel_number=channel_number,
+        name=str(item.get("name") or f"Channel {chno}").strip()
+        or f"Channel {chno}",
+        callsign=callsign or None,
+        status=status,
+        reason=str(item.get("reason") or "").strip(),
+      )
+    )
+  records.sort(key=lambda r: dial_sort_key(r.chno, r.channel_number))
+  return records
 
 
 @dataclass(slots=True)
@@ -361,10 +423,14 @@ class ExportBundleData:
   allowed_output_formats: tuple[str, ...] = ("m3u8", "ts")
   exp_date: str | None = None
   is_trial: str = "0"
+  account_username: str = ""
   xmltv_url: str = ""
   all_category_id: str = ""
   categories: list[ExportCategoryRecord] = field(default_factory=list)
   streams: list[ExportStreamRecord] = field(default_factory=list)
+  missing_channels: list[ExportMissingChannelRecord] = field(
+    default_factory=list
+  )
   loaded_at: float = 0.0
 
 
@@ -520,6 +586,7 @@ class ExportBundleReader:
     ).strip()
     raw_categories = list(bundle.get("live_categories") or [])
     raw_streams = list(bundle.get("live_streams") or [])
+    raw_missing = list(bundle.get("missing_channels") or ())
     resolved_xmltv_url = bundle_xmltv_url or fallback_xmltv_url.strip()
     return cls._normalize_parsed_bundle(
       lineup_info=lineup_info,
@@ -527,6 +594,7 @@ class ExportBundleReader:
       user_info=user_info,
       raw_categories=raw_categories,
       raw_streams=raw_streams,
+      raw_missing=raw_missing,
       resolved_xmltv_url=resolved_xmltv_url,
     )
 
@@ -538,9 +606,11 @@ class ExportBundleReader:
     user_info: Mapping[str, Any],
     raw_categories: Sequence[Any],
     raw_streams: Sequence[Any],
+    raw_missing: Sequence[Any] = (),
     resolved_xmltv_url: str,
   ) -> ExportBundleData:
     now = time.time()
+    missing_channels = _parse_raw_missing_channels(raw_missing)
 
     if not raw_streams:
       return ExportBundleData(
@@ -551,6 +621,7 @@ class ExportBundleReader:
         postal_prefix=str(lineup_info.get("postal_prefix") or ""),
         timezone=str(server_info.get("timezone") or "UTC"),
         xmltv_url=resolved_xmltv_url,
+        missing_channels=missing_channels,
         loaded_at=now,
       )
 
@@ -668,7 +739,6 @@ class ExportBundleReader:
       if isinstance(raw_fmts, list) and raw_fmts
       else ("m3u8", "ts")
     )
-    exp_raw = user_info.get("exp_date")
     resolved_all_cat_id = explicit_all_cat_id or inferred_all_cat_id
 
     return ExportBundleData(
@@ -680,12 +750,14 @@ class ExportBundleReader:
       timezone=str(server_info.get("timezone") or "UTC"),
       max_connections=str(user_info.get("max_connections") or "1"),
       allowed_output_formats=allowed_formats,
-      exp_date=str(exp_raw) if exp_raw is not None else None,
+      exp_date=normalize_exp_date(user_info.get("exp_date")),
       is_trial=str(user_info.get("is_trial") or "0"),
+      account_username=str(user_info.get("username") or "").strip(),
       xmltv_url=resolved_xmltv_url,
       all_category_id=resolved_all_cat_id,
       categories=categories,
       streams=streams,
+      missing_channels=missing_channels,
       loaded_at=now,
     )
 

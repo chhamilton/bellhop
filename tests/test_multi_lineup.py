@@ -1645,7 +1645,7 @@ def test_multi_lineup_independent_matching_and_consensus_overlap(
   cfg = AppConfig(
     project_root=tmp_path,
     state=StateConfig(state_dir=tmp_path / "state"),
-    validation=ValidationConfig(max_candidates_per_channel=5),
+    validation=ValidationConfig(),
     lineup=LineupConfig(lineup_id="LU-US"),
   )
   matcher = _multi_lineup_test_matcher(tmp_path, "iptv_cons")
@@ -1892,10 +1892,7 @@ def test_multi_lineup_preserves_audio_language_mismatch_fallback(
   cfg = AppConfig(
     project_root=tmp_path,
     state=StateConfig(state_dir=tmp_path / "state"),
-    validation=ValidationConfig(
-      max_candidates_per_channel=5,
-      check_audio_language=True,
-    ),
+    validation=ValidationConfig(),
     lineup=LineupConfig(lineup_id="LU-QC"),
   )
   matcher = _multi_lineup_test_matcher(tmp_path, "iptv_aud")

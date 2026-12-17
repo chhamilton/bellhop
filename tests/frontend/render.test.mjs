@@ -687,3 +687,88 @@ test("renderPlayerGuideListHtml renders clickable schedule buttons with NOW pill
   assert.equal(titleEl.textContent, "CBC News");
   assert.ok(bodyEl.innerHTML.includes("Live Broadcast"));
 });
+
+test("renderCardHtml and renderTimelineViewDom render greyed-out non-interactive missing channels with reason chips", () => {
+  const missingFailed = {
+    chno: 334,
+    channel_number: "334",
+    name: "Adult Swim",
+    callsign: "ADSM",
+    status: "failed_validation",
+    reason: "Stream validation failed: HTTP 503",
+  };
+  const missingExcluded = {
+    chno: 550,
+    channel_number: "550",
+    name: "Stingray Jazz",
+    callsign: null,
+    status: "excluded",
+    reason: "Audio channel excluded by configuration",
+  };
+
+  const cardFailed = renderCardHtml(missingFailed, "UTC");
+  assert.ok(cardFailed.includes('class="channel-card is-missing"'));
+  assert.ok(cardFailed.includes('data-missing-chno="334"'));
+  assert.ok(!cardFailed.includes('aria-disabled="true"'));
+  assert.ok(cardFailed.includes('aria-label="Adult Swim — Failed Validation"'));
+  assert.ok(!cardFailed.includes("data-chno="));
+  assert.ok(!cardFailed.includes('tabindex="0"'));
+  assert.ok(!cardFailed.includes("play-hint"));
+  assert.ok(cardFailed.includes('class="missing-chip is-failed-validation"'));
+  assert.ok(cardFailed.includes(">Failed Validation</span>"));
+  assert.ok(cardFailed.includes("Stream validation failed: HTTP 503"));
+
+  const cardExcl = renderCardHtml(missingExcluded, "UTC");
+  assert.ok(cardExcl.includes('class="missing-chip is-excluded"'));
+  assert.ok(cardExcl.includes(">Excluded</span>"));
+
+  const doc = new FakeDocument();
+  const elTimelineView = doc.createElement("div");
+  const elTimelineHeader = doc.createElement("div");
+  const elTimelineBody = doc.createElement("div");
+  doc.body.appendChild(elTimelineView);
+  elTimelineView.appendChild(elTimelineHeader);
+  elTimelineView.appendChild(elTimelineBody);
+
+  withGlobals(
+    doc,
+    {
+      getComputedStyle: () => ({
+        getPropertyValue: () => "255px",
+      }),
+    },
+    () => {
+      renderTimelineViewDom({
+        elTimelineView,
+        elTimelineHeader,
+        elTimelineBody,
+        groups: [
+          {
+            category_id: "all",
+            category_name: "",
+            channels: [makeChannel({ chno: 108, channel_number: "108" }), missingFailed],
+          },
+        ],
+        timezone: "UTC",
+        timelineOffsetSec: 0,
+        nowSec: 1_764_001_200,
+        hideCategoryHeaders: true,
+        showCategoryChip: true,
+      });
+
+      const missingRows = elTimelineBody.querySelectorAll(".tl-row.is-missing");
+      assert.equal(missingRows.length, 1);
+      const missingCell = missingRows[0].querySelector(".tl-ch-cell.is-missing");
+      assert.ok(missingCell);
+      assert.equal(missingCell.dataset.chno, undefined);
+      assert.equal(missingCell.getAttribute("aria-disabled"), null);
+      assert.equal(missingCell.getAttribute("tabindex"), null);
+      const chip = missingRows[0].querySelector(".missing-chip.is-failed-validation");
+      assert.ok(chip);
+      assert.equal(chip.textContent, "Failed Validation");
+      const emptyHint = missingRows[0].querySelector(".tl-empty-hint.is-missing");
+      assert.ok(emptyHint);
+      assert.equal(emptyHint.textContent, "Stream validation failed: HTTP 503");
+    },
+  );
+});
