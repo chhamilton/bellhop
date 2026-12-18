@@ -129,7 +129,7 @@ def test_validation_config_defaults_templates_and_strict_diagnostics(
   assert default_cfg.enabled is True
   assert default_cfg.max_tuner_count == 1
   assert default_cfg.unchanged == ValidationAgePolicy(18.0, 42.0)
-  assert default_cfg.failed == ValidationAgePolicy(1.0, 6.0)
+  assert default_cfg.failed == ValidationAgePolicy(1.0, 22.0)
 
   creds_path = tmp_path / "credentials.yaml"
   _write_dummy_creds(creds_path)
@@ -155,7 +155,7 @@ def test_validation_config_defaults_templates_and_strict_diagnostics(
     assert loaded_tpl.validation.enabled is True
     assert loaded_tpl.validation.max_tuner_count == 1
     assert loaded_tpl.validation.unchanged == ValidationAgePolicy(18.0, 42.0)
-    assert loaded_tpl.validation.failed == ValidationAgePolicy(1.0, 6.0)
+    assert loaded_tpl.validation.failed == ValidationAgePolicy(1.0, 22.0)
 
   # YAML null and .inf normalize max_age_hours to None (never revalidate).
   inf_cfg_path = _write_cfg_with_validation(
@@ -467,6 +467,25 @@ def test_failed_policy_edge_cases_and_dst_transitions() -> None:
     ts_map,
     min_age_hours=1.0,
     max_age_hours=6.0,
+    now=t_next.timestamp(),
+    schedule_window=_win(t_next),
+  ) == ({10}, set())
+
+  # Daily 1h/22h default keeps same-day failed probes idle until next run.
+  daily_map = {10: t0.timestamp()}
+  for hours_later in (7, 18):
+    t_mid = t0 + timedelta(hours=hours_later)
+    assert select_due_revalidation_ids(
+      daily_map,
+      min_age_hours=1.0,
+      max_age_hours=22.0,
+      now=t_mid.timestamp(),
+      schedule_window=_win(t_mid),
+    ) == (set(), set())
+  assert select_due_revalidation_ids(
+    daily_map,
+    min_age_hours=1.0,
+    max_age_hours=22.0,
     now=t_next.timestamp(),
     schedule_window=_win(t_next),
   ) == ({10}, set())

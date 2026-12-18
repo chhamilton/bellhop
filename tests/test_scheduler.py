@@ -1879,7 +1879,7 @@ def test_probing_health_embedded_fallback_and_lineup_health_excludes_excluded(
                 "ok": False,
                 "stream_fingerprint": fp,
                 "checked_at": datetime.fromtimestamp(
-                  now_ts - 36000.0, tz=timezone.utc
+                  now_ts - 90000.0, tz=timezone.utc
                 ).isoformat(),
               },
             },

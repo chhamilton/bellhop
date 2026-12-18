@@ -94,7 +94,7 @@ class ValidationConfig:
   )
   failed: ValidationAgePolicy = field(
     default_factory=lambda: ValidationAgePolicy(
-      min_age_hours=1.0, max_age_hours=6.0
+      min_age_hours=1.0, max_age_hours=22.0
     )
   )
 
