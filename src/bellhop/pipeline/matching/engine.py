@@ -25,6 +25,7 @@ from bellhop.pipeline.matching.languages import (
 from bellhop.pipeline.matching.models import (
   ALNUM_STRIP_RE,
   ALWAYS_NON_CALLSIGN_WORDS,
+  CALLSIGN_SUFFIX_RE,
   FAST_NETWORKS,
   FAST_URL_DOMAINS,
   NON_CALLSIGN_WORDS,
@@ -75,8 +76,10 @@ _BROADCAST_NETWORK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
   (re.compile(r"(?i)\bnoovo\b"), "Noovo.ca"),
 )
 
-_CALLSIGN_US_RE = re.compile(r"\b([KW][A-Z]{2,3})(?:-(TV|DT\d*|CD|LP|LD))?\b")
-_CALLSIGN_CA_RE = re.compile(r"\b(C[FHIJKTV][A-Z]{2})(?:-(TV|DT\d*))?\b")
+_CALLSIGN_US_RE = re.compile(
+  r"\b([KW][A-Z]{2,3})(?:-(TV|DT\d*|CD|LP|LD))?\b(?!\+)"
+)
+_CALLSIGN_CA_RE = re.compile(r"\b(C[FHIJKTV][A-Z]{2})(?:-(TV|DT\d*))?\b(?!\+)")
 _FOX_LOCAL_FAST_CID_RE = re.compile(r"^FOX\d+Local[A-Za-z]+\.us$")
 _OTA_FEED_ID_RE = re.compile(r"^[CWK][A-Z]{2,4}(?:DT\d*|TV|CD|LP|LD|HD|SD)?$")
 _SPINOFF_MODIFIER_RE = re.compile(
@@ -87,9 +90,26 @@ _BRACKET_CITY_RE = re.compile(r"\[([^\]]+)\]")
 _PARENS_OR_BRACKETS_RE = re.compile(r"\([^)]*\)|\[[^\]]*\]")
 _CHANNEL_NUM_RE = re.compile(r"\b\d{1,3}\b")
 _OTA_NOISE_TOKENS_RE = re.compile(
-  r"(?i)\b(?:East|West|Central|Mountain|Pacific|Network|TV|DT|D|HD|SD)\b"
+  r"(?i)\b(?:East|West|Central|Mountain|Pacific|Network|TV|DT|D|4K|UHD|HD|SD)\b"
 )
 _SEP_CHARS_RE = re.compile(r"[-/,.:]+")
+_CONJ_AMP_RE = re.compile(r"\s+&\s+")
+_CONJ_PLUS_RE = re.compile(r"\s+\+\s+(?!\d)")
+_GLOBAL_BAND1_LEVELS: tuple[str, ...] = (
+  "L0_exact_primary",
+  "L1_exact_alt",
+  "L2_folded_primary",
+  "L2_folded_alt",
+)
+_OVERSEAS_EDITION_SUFFIXES: tuple[str, ...] = (
+  "global",
+  "international",
+  "internacional",
+  "world",
+  "north america",
+  "canada",
+  "usa",
+)
 _B3_DIR_ECHO_RE = re.compile(
   r"(?i)(?:\s*\((?:East|West|Central|Mountain|Pacific|CA|US|USA|FR|UK|"
   r"EN|French|English)\)|\s+(?:East|West|Central|Mountain|Pacific|24/7|"
@@ -334,13 +354,16 @@ class ThreeBandMatcher:
       status_group = self._status_group_of(ch)
       if status_group == ChannelStatusGroup.CLOSED:
         continue
-      ch_langs = self._lang_registry.channel_languages(
+      ch_langs, is_latin_fb = self._lang_registry.resolve_channel_languages(
         ch, self.feeds_by_ch.get(ch.id, [])
       )
+      max_trail = 1 if is_latin_fb else 2
       for lang_code in ch_langs:
         prof = self._lang_registry.profiles[lang_code]
         for nm in (ch.name, *ch.alt_names):
-          for kind, variant in prof.strip_variants(nm):
+          for kind, variant in prof.strip_variants(
+            nm, max_trail_iters=max_trail
+          ):
             fn = folded_norm(variant)
             if fn:
               self._sym_idx[(status_group, lang_code, kind)][fn].add(ch.id)
@@ -572,7 +595,12 @@ class ThreeBandMatcher:
       cmap: dict[str, set[str]] = collections.defaultdict(set)
       for f in self.feeds_by_ch.get(cid, []):
         for tok in (f.id, f.name, *f.alt_names):
-          for key_str in callsign_keys(tok, min_norm_len=4, min_stem_len=4):
+          for key_str in callsign_keys(
+            tok,
+            min_norm_len=4,
+            min_stem_len=4,
+            allow_us_3letter_stem=True,
+          ):
             cmap[key_str].add(f.id)
       self._feed_callsigns[cid] = cmap
       for f in self.feeds_by_ch.get(cid, []):
@@ -611,7 +639,12 @@ class ThreeBandMatcher:
         resolved_fid = (
           f_ov if (f_ov and (tgt_cid, f_ov) in self.feeds_by_key) else f.id
         )
-        for key_str in callsign_keys(fid_norm, min_norm_len=1, min_stem_len=4):
+        for key_str in callsign_keys(
+          fid_norm,
+          min_norm_len=1,
+          min_stem_len=4,
+          allow_us_3letter_stem=True,
+        ):
           self._global_feed_callsigns[key_str].add((tgt_cid, resolved_fid))
 
   def _tier_feeds_for_channel(
@@ -746,7 +779,12 @@ class ThreeBandMatcher:
       cs_keys = {
         k
         for chint in parsed.callsign_hints
-        for k in callsign_keys(chint, min_norm_len=3, min_stem_len=4)
+        for k in callsign_keys(
+          chint,
+          min_norm_len=3,
+          min_stem_len=4,
+          allow_us_3letter_stem=True,
+        )
       }
       if cs_keys:
         cs_hits = [
@@ -754,7 +792,12 @@ class ThreeBandMatcher:
           for f in eligible
           if any(
             k in cs_keys
-            for k in callsign_keys(f.id, min_norm_len=1, min_stem_len=4)
+            for k in callsign_keys(
+              f.id,
+              min_norm_len=1,
+              min_stem_len=4,
+              allow_us_3letter_stem=True,
+            )
           )
         ]
         if len(cs_hits) == 1:
@@ -764,7 +807,9 @@ class ThreeBandMatcher:
 
     if parsed.direction_tags:
       dir_primary = {d.casefold() for d in parsed.direction_tags}
-      dir_fallback = {"west"} if "pacific" in dir_primary else set()
+      dir_fallback = (
+        {"west"} if ({"pacific", "mountain"} & dir_primary) else set()
+      )
       for dirs in (dir_primary, dir_fallback):
         if dirs:
           dfid = self._pick_direction_feed(
@@ -1185,7 +1230,30 @@ class ThreeBandMatcher:
           return cf_hit
     return None
 
+  @staticmethod
+  def _conjunction_alt_title(title: str) -> str | None:
+    if _CONJ_AMP_RE.search(title):
+      alt = _CONJ_AMP_RE.sub(" + ", title)
+      return alt if alt != title else None
+    if _CONJ_PLUS_RE.search(title):
+      alt = _CONJ_PLUS_RE.sub(" & ", title)
+      return alt if alt != title else None
+    return None
+
   def _run_band1_title(
+    self,
+    title: str,
+    parsed: MatchQuery,
+  ) -> MatchResult | None:
+    hit = self._run_band1_title_once(title, parsed)
+    if hit is not None:
+      return hit
+    conj_alt = self._conjunction_alt_title(title)
+    if conj_alt is not None:
+      return self._run_band1_title_once(conj_alt, parsed)
+    return None
+
+  def _run_band1_title_once(
     self,
     title: str,
     parsed: MatchQuery,
@@ -1260,7 +1328,12 @@ class ThreeBandMatcher:
 
     callsigns: list[str] = []
     for raw_hint in parsed.callsign_hints:
-      for cand in callsign_keys(raw_hint, min_norm_len=1, min_stem_len=4):
+      for cand in callsign_keys(
+        raw_hint,
+        min_norm_len=1,
+        min_stem_len=4,
+        allow_us_3letter_stem=True,
+      ):
         if cand not in callsigns:
           callsigns.append(cand)
 
@@ -1347,24 +1420,50 @@ class ThreeBandMatcher:
       "L2_folded_primary",
       "L2_folded_alt",
     )
+
+    def _probe_callsign_levels(
+      cand: str,
+      tier: BindingHint,
+      status_group: ChannelStatusGroup,
+      levels: tuple[str, ...],
+    ) -> MatchResult | None:
+      c_ex = cand.casefold()
+      c_fl = folded_norm(cand)
+      for lvl in levels:
+        q = c_ex if lvl.startswith(("L0", "L1")) else c_fl
+        hits = self._narrow_domestic(
+          self._lookup_level(q, status_group, lvl, tier), tier
+        )
+        if len(hits) == 1:
+          return self._build_match_result(
+            hits[0],
+            tier,
+            parsed,
+            band="Band2",
+            step=f"standalone_callsign_{cand}",
+          )
+      return None
+
+    primary_cs_levels = ("L0_exact_primary", "L2_folded_primary")
+    suffix_cands = [
+      f"{call}{sfx}"
+      for call in callsigns
+      if len(call) >= 4 and not CALLSIGN_SUFFIX_RE.search(call)
+      for sfx in ("-dt", "-tv")
+    ]
+
     for tier in parsed.preferences:
       for status_group in self._ACTIVE_STATUS_GROUPS:
         for call in callsigns:
-          c_ex = call.casefold()
-          c_fl = folded_norm(call)
-          for lvl in cs_levels:
-            q = c_ex if lvl.startswith(("L0", "L1")) else c_fl
-            hits = self._narrow_domestic(
-              self._lookup_level(q, status_group, lvl, tier), tier
-            )
-            if len(hits) == 1:
-              return self._build_match_result(
-                hits[0],
-                tier,
-                parsed,
-                band="Band2",
-                step=f"standalone_callsign_{call}",
-              )
+          hit = _probe_callsign_levels(call, tier, status_group, cs_levels)
+          if hit is not None:
+            return hit
+        for cand in suffix_cands:
+          hit = _probe_callsign_levels(
+            cand, tier, status_group, primary_cs_levels
+          )
+          if hit is not None:
+            return hit
 
       if not allow_global_feed_callsigns:
         continue
@@ -1527,6 +1626,8 @@ class ThreeBandMatcher:
     self,
     title: str,
     lang_codes: tuple[str, ...],
+    *,
+    max_trail_iters: int = 2,
   ) -> list[tuple[int, str, str]]:
     out: list[tuple[int, str, str]] = []
     seen: set[str] = {folded_norm(title)}
@@ -1554,7 +1655,7 @@ class ThreeBandMatcher:
       if prof is None:
         continue
       s2 = s1
-      for nxt in prof.iter_trail_media_strips(s1):
+      for nxt in prof.iter_trail_media_strips(s1, max_iters=max_trail_iters):
         s2 = emit(2, "B3_2_media_suffix", nxt)
 
       bases = (s1, s2) if s2 != s1 else (s1,)
@@ -1608,28 +1709,40 @@ class ThreeBandMatcher:
     if not lossy_tiers:
       return None
 
-    tier_langs = [
-      (tier, self._lang_registry.active_languages_for_tier(tier))
-      for _t_idx, tier in lossy_tiers
-    ]
-    all_same_langs = len({langs for _, langs in tier_langs}) == 1
+    for title_idx, title_src in enumerate(
+      (parsed.raw_title, *parsed.fallback_titles)
+    ):
+      is_fb = title_idx > 0
+      tier_specs: list[tuple[BindingHint, tuple[str, ...], int]] = []
+      for _t_idx, tier in lossy_tiers:
+        langs, is_latin_fb = self._lang_registry.resolve_languages_for_tier(
+          tier, title_src
+        )
+        max_trail = 1 if (is_latin_fb or is_fb) else 2
+        tier_specs.append((tier, langs, max_trail))
 
-    for title_src in (parsed.raw_title, *parsed.fallback_titles):
-      cands_by_langs: dict[tuple[str, ...], list[tuple[int, str, str]]] = {}
-      for _, langs in tier_langs:
-        if langs not in cands_by_langs:
-          cands_by_langs[langs] = self._band3_candidates(title_src, langs)
+      all_same_specs = len({(langs, mt) for _, langs, mt in tier_specs}) == 1
+      cands_by_key: dict[
+        tuple[tuple[str, ...], int], list[tuple[int, str, str]]
+      ] = {}
+      for _, langs, mt in tier_specs:
+        ckey = (langs, mt)
+        if ckey not in cands_by_key:
+          cands_by_key[ckey] = self._band3_candidates(
+            title_src, langs, max_trail_iters=mt
+          )
 
-      if all_same_langs:
-        for _step_num, step_name, cand in cands_by_langs[tier_langs[0][1]]:
-          for tier, _ in tier_langs:
+      if all_same_specs:
+        first_key = (tier_specs[0][1], tier_specs[0][2])
+        for _step_num, step_name, cand in cands_by_key[first_key]:
+          for tier, _, _ in tier_specs:
             hit = self._match_band3_candidate(cand, step_name, tier, parsed)
             if hit is not None:
               return hit
       else:
         for step_target in (1, 2):
-          for tier, langs in tier_langs:
-            for step_num, step_name, cand in cands_by_langs[langs]:
+          for tier, langs, mt in tier_specs:
+            for step_num, step_name, cand in cands_by_key[(langs, mt)]:
               if step_num == step_target:
                 hit = self._match_band3_candidate(cand, step_name, tier, parsed)
                 if hit is not None:
@@ -1698,7 +1811,10 @@ class ThreeBandMatcher:
     is_fast_cat = bool(
       parsed.preferences and parsed.preferences[0].fast is True
     )
-    for title_src in (parsed.raw_title, *parsed.fallback_titles):
+    for title_idx, title_src in enumerate(
+      (parsed.raw_title, *parsed.fallback_titles)
+    ):
+      is_fb = title_idx > 0
       for kind in self._sym_kinds:
         tiers_here = [
           t
@@ -1706,11 +1822,19 @@ class ThreeBandMatcher:
           if not (is_fast_cat and kind != "lead_article" and t.fast is not True)
         ]
         for tier in tiers_here:
-          for lang_code in self._lang_registry.active_languages_for_tier(tier):
+          langs, is_latin_fb = self._lang_registry.resolve_languages_for_tier(
+            tier, title_src
+          )
+          max_trail = 1 if (is_latin_fb or is_fb) else 2
+          for lang_code in langs:
             prof = self._lang_registry.profiles.get(lang_code)
             if prof is None:
               continue
-            for q in prof.query_stripped_variants(title_src, kind):
+            for q in prof.query_stripped_variants(
+              title_src, kind, max_trail_iters=max_trail
+            ):
+              if is_latin_fb and is_fb and len(q.split()) < 2:
+                continue
               for status_group in self._ACTIVE_STATUS_GROUPS:
                 raw_cids = self._sym_idx[(status_group, lang_code, kind)].get(q)
                 if not raw_cids:
@@ -1728,6 +1852,121 @@ class ThreeBandMatcher:
                   )
                 if len(hits) > 1:
                   break
+    return None
+
+  def _has_overseas_edition(self, q_fl: str) -> bool:
+    for suf in _OVERSEAS_EDITION_SUFFIXES:
+      cand = f"{q_fl} {suf}"
+      if cand in self._idx[(ChannelStatusGroup.ACTIVE, "L2_folded_primary")]:
+        return True
+      if cand in self._idx[(ChannelStatusGroup.ACTIVE, "L2_folded_alt")]:
+        return True
+    return False
+
+  def _run_global_unambiguous_band1(
+    self, parsed: MatchQuery
+  ) -> MatchResult | None:
+    p0_lang = parsed.preferences[0].lang if parsed.preferences else None
+    enforce_non_eng = bool(
+      parsed.primary_has_lang and p0_lang is not None and p0_lang != "eng"
+    )
+    if enforce_non_eng:
+      pref_langs = tuple(
+        dict.fromkeys(
+          t.lang
+          for t in parsed.preferences
+          if t.lang is not None and t.lang != "eng"
+        )
+      )
+      if not pref_langs:
+        return None
+      tiers = [
+        BindingHint(
+          country=None,
+          region=None,
+          subdivision=None,
+          lang=lg,
+          fast=False,
+        )
+        for lg in pref_langs
+      ]
+    else:
+      tiers = [
+        BindingHint(
+          country=None,
+          region=None,
+          subdivision=None,
+          lang=None,
+          fast=False,
+        )
+      ]
+    pref_countries = frozenset(
+      t.country for t in parsed.preferences if t.country is not None
+    )
+
+    for title_idx, title in enumerate(
+      (parsed.raw_title, *parsed.fallback_titles)
+    ):
+      is_fallback = title_idx > 0
+      q_ex = exact_norm(title)
+      q_fl = folded_norm(title)
+      if is_fallback:
+        if len(q_fl.split()) < 2 or len(q_fl) < 4:
+          continue
+      else:
+        if len(q_fl) < 2:
+          continue
+        if len(q_fl) < 4 and not any(ch.isdigit() for ch in q_fl):
+          continue
+
+      levels: tuple[str, ...] = (
+        _GLOBAL_BAND1_LEVELS if len(q_fl) >= 4 else _GLOBAL_BAND1_LEVELS[:2]
+      )
+      level_queries = {
+        "L0_exact_primary": q_ex,
+        "L1_exact_alt": q_ex,
+        "L2_folded_primary": q_fl,
+        "L2_folded_alt": q_fl,
+      }
+
+      for tier in tiers:
+        abstain_title = False
+        for lvl in levels:
+          if len(q_fl) <= 3 and self._idx[(ChannelStatusGroup.CLOSED, lvl)].get(
+            level_queries[lvl]
+          ):
+            continue
+          union: dict[
+            str, tuple[tuple[str, str | None, str], ChannelStatusGroup]
+          ] = {}
+          for status_group in self._ACTIVE_STATUS_GROUPS:
+            for hit in self._lookup_level(
+              level_queries[lvl], status_group, lvl, tier
+            ):
+              if hit[0] not in union:
+                union[hit[0]] = (hit, status_group)
+          if len(union) == 1:
+            hit, matched_sg = next(iter(union.values()))
+            tgt_cid = hit[0]
+            tgt_ch = self.channels.get(tgt_cid)
+            if (
+              tgt_ch is not None
+              and tgt_ch.country not in pref_countries
+              and self._has_overseas_edition(q_fl)
+            ):
+              abstain_title = True
+              break
+            return self._build_match_result(
+              hit,
+              tier,
+              parsed,
+              band="Band1",
+              step=f"global:{lvl}_{matched_sg.value}",
+            )
+          if len(union) > 1:
+            break
+        if abstain_title:
+          break
     return None
 
   def match(
@@ -1772,6 +2011,11 @@ class ThreeBandMatcher:
     r3 = self._run_band3(parsed)
     if r3 is not None:
       return r3
+
+    if parsed.allow_global_unambiguous:
+      r_global = self._run_global_unambiguous_band1(parsed)
+      if r_global is not None:
+        return r_global
 
     return MatchResult(status="unmatched")
 

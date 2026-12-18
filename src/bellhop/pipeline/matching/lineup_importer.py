@@ -250,35 +250,67 @@ _NON_LINEAR_NAME_RE = re.compile(
 )
 
 _OTA_CALLSIGN_RE = re.compile(
-  r"^([KW][A-Z]{3}|C[BFHIJKTV][A-Z]{2,3})(?:(DT\d*|TV|HD|SD|CD|LP|LD))?$"
+  r"^([KW][A-Z]{2,3}|C[BFHIJKTV][A-Z]{2,3})"
+  r"(?:(DT\d*|TV|HD|SD|CD|LP|LD|CAB))?$"
 )
 _TECH_NAME_RE = re.compile(r"(?i)\b(4K|UHD|FHD|HDTV|HD|SD)\b")
+_GLUED_RES_NUM_RE = re.compile(r"(?i)\b(HD|SD)(\d+)\b")
 _DIR_NAME_RE = re.compile(
   r"(?i)\b(East|West|Pacific|Atlantic|Mountain|Central|National)\b"
 )
+_TZ_ABBREV_TO_DIRECTION: dict[str, str] = {
+  "ET": "East",
+  "EST": "East",
+  "EDT": "East",
+  "PT": "Pacific",
+  "PST": "Pacific",
+  "PDT": "Pacific",
+  "MT": "Mountain",
+  "MST": "Mountain",
+  "MDT": "Mountain",
+  "CT": "Central",
+  "CST": "Central",
+  "CDT": "Central",
+  "AT": "Atlantic",
+  "AST": "Atlantic",
+  "ADT": "Atlantic",
+}
+_TZ_ABBREV_RE = re.compile(
+  r"\b(EST|EDT|CST|CDT|MST|MDT|PST|PDT|AST|ADT|ET|CT|MT|PT)\b(?!\s*&)"
+)
+_UHD_TOKEN_RE = re.compile(r"(?i)\b(?:4K|UHD)\b")
 _BOILERPLATE_RE = re.compile(
   r"(?i)(?:\s*-\s*out\s+of\s+market.*$|\s+blackout\b.*$"
   r"|\bout\s+of\s+market(?:\s+feed)?\b|\bouter\s+market(?:\s+feed)?\b"
   r"|\bblackout\b|\bb/o\b|\(non-[a-z]+\s+feed\)|\[charter\]"
   r"|\((?:hd|sd)\s+feed\)|\bsatellite\s+feed\b"
   r"|\b(?:hd|sd|us|canadian)\s+feed\b|\(pacific\s+[a-z]\s+feed\)"
-  r"|\binc\.?\b|\b(?:4K|UHD|FHD|HDTV|HD|SD)\b)"
+  r"|\binc\.?\b|\b(?:FHD|HDTV|HD|SD)\b)"
 )
 _TRAIL_FALLBACK_SUFFIX_RE = re.compile(
   r"(?i)(?:\s+(?:Canada|Canadian|USA|U\.S\.|US|North\s+America|"
-  r"East|West|Pacific|Atlantic|Mountain|Central|National|Alt|Stream|Feed))+\s*$"
+  r"East|West|Pacific|Atlantic|Mountain|Central|National|Alt|Stream|Feed|"
+  r"Delayed|"
+  r"(?-i:EST|EDT|CST|CDT|MST|MDT|PST|PDT|AST|ADT|ET|CT|MT|PT)))+\s*$"
+)
+_STANDALONE_LANG_MOD_RE = re.compile(
+  r"(?i)\s+(?:English|French|Fran[cç]ais|Spanish|Espa[nñ]ol)(?=\s*\()"
 )
 _PAREN_NOISE_RE = re.compile(
   r"(?i)^(?:east|west|pacific|atlantic|mountain|central|national|"
+  r"est|edt|cst|cdt|mst|mdt|pst|pdt|ast|adt|et|ct|mt|pt|delayed|"
   r"us|usa|ca|canada|uk|fr|en|french|english|spanish|north\s+america|"
   r"hd|sd|feed|hd\s+feed|sd\s+feed|us\s+feed|canadian\s+feed|"
   r"pacific\s+[a-z]\s+feed|alternate)$"
 )
 _PAREN_RE = re.compile(r"\(([^()]+)\)")
+_PAREN_LEAD_WS_RE = re.compile(r"\(\s+")
+_PAREN_TRAIL_WS_RE = re.compile(r"\s+\)")
 
 
 def _clean_spaces(text: str) -> str:
-  return clean_empty_brackets(text).strip(" -:./")
+  tight = _PAREN_TRAIL_WS_RE.sub(")", _PAREN_LEAD_WS_RE.sub("(", text))
+  return clean_empty_brackets(tight).strip(" -:./")
 
 
 def parse_sd_bcp47_tag(raw_tag: object) -> tuple[str | None, str | None]:
@@ -485,6 +517,10 @@ class SdLineupImporter:
       norm = "HD" if tok.upper() == "HDTV" else tok.upper()
       if norm not in tech:
         tech.append(norm)
+    for tok, _num in _GLUED_RES_NUM_RE.findall(name):
+      norm = tok.upper()
+      if norm not in tech:
+        tech.append(norm)
     if not tech and cs_alnum:
       if cs_alnum.endswith(("HDTV", "HD")):
         tech.append("HD")
@@ -496,6 +532,10 @@ class SdLineupImporter:
       norm = tok.capitalize()
       if norm not in directions:
         directions.append(norm)
+    for tok in _TZ_ABBREV_RE.findall(name):
+      tz_dir = _TZ_ABBREV_TO_DIRECTION.get(tok.upper())
+      if tz_dir and tz_dir not in directions:
+        directions.append(tz_dir)
     return tuple(tech), tuple(directions)
 
   def _build_titles(
@@ -507,6 +547,7 @@ class SdLineupImporter:
     include_callsign_fallback: bool,
   ) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
     work = _BOILERPLATE_RE.sub(" ", name)
+    work = _GLUED_RES_NUM_RE.sub(r"\2", work)
     work = re.sub(r"(?i)\bctv\s+two\b", "CTV 2", work)
     if re.match(r"(?i)^directv\s+\S+", work):
       cand = re.sub(r"(?i)^directv\s+", "", work).strip()
@@ -528,6 +569,9 @@ class SdLineupImporter:
       fallbacks.append(cleaned)
 
     outside_parens = _clean_spaces(_PAREN_RE.sub(" ", raw_title))
+    if _UHD_TOKEN_RE.search(raw_title):
+      add_fb(_UHD_TOKEN_RE.sub(" ", raw_title))
+      add_fb(_UHD_TOKEN_RE.sub(" ", outside_parens))
     add_fb(outside_parens)
 
     for inner in _PAREN_RE.findall(raw_title):
@@ -557,6 +601,7 @@ class SdLineupImporter:
         )
       )
       add_fb(_TRAIL_FALLBACK_SUFFIX_RE.sub("", base))
+      add_fb(_STANDALONE_LANG_MOD_RE.sub("", base))
 
     callsign_fallbacks: list[str] = []
     seen_cs: set[str] = set(seen_fb)
@@ -645,11 +690,12 @@ class SdLineupImporter:
     if m_ota:
       stem, suf = m_ota.group(1), m_ota.group(2)
       has_bc_city = bool(str(bc_dict.get("city") or "").strip())
+      is_3letter_us = len(stem) == 3 and stem[0] in ("K", "W")
       if (
         suf
         or affiliate_cid is not None
         or has_bc_city
-        or stem not in NON_CALLSIGN_WORDS
+        or (not is_3letter_us and stem not in NON_CALLSIGN_WORDS)
       ):
         callsign_hints = (cs_alnum, stem) if cs_alnum != stem else (cs_alnum,)
 
@@ -700,4 +746,5 @@ class SdLineupImporter:
       callsign_hints=callsign_hints,
       default_direction=self.default_direction,
       callsign_fallbacks=callsign_fallbacks,
+      allow_global_unambiguous=True,
     )

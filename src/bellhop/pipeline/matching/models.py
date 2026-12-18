@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
   from bellhop.pipeline.matching.taxonomy import IptvOrgTaxonomy
 
-MATCHER_ALGO_VERSION = 2
+MATCHER_ALGO_VERSION = 3
 
 DiagnosticKind = Literal["zero_hit", "over_match"]
 
@@ -126,7 +126,8 @@ ALWAYS_NON_CALLSIGN_WORDS: frozenset[str] = frozenset(
 )
 
 ALNUM_STRIP_RE = re.compile(r"[^A-Z0-9]+")
-CALLSIGN_SUFFIX_RE = re.compile(r"(?:DT\d*|TV|CD|LP|LD|HD|SD)$")
+CALLSIGN_SUFFIX_RE = re.compile(r"(?:DT\d*|TV|CD|LP|LD|HD|SD|CAB)$")
+_LEGACY_US_3LETTER_CALLSIGN_RE = re.compile(r"^[KW][A-Z]{2}$")
 _FOLD_PLUS_RE = re.compile(r"(?<=\S)\+|\+(?!\s*\d)")
 _FOLD_PUNCT_RE = re.compile(r"[-'’“”\".,/:;()\[\]|!¡?]+")
 _EMPTY_BRACKETS_RE = re.compile(r"\(\s*\)|\[\s*\]")
@@ -142,6 +143,7 @@ def callsign_keys(
   *,
   min_norm_len: int = 1,
   min_stem_len: int = 4,
+  allow_us_3letter_stem: bool = False,
 ) -> list[str]:
   """Return normalized callsign key and stripped station stem when valid."""
   norm = ALNUM_STRIP_RE.sub("", raw.upper())
@@ -149,7 +151,12 @@ def callsign_keys(
     return []
   keys = [norm]
   stem = CALLSIGN_SUFFIX_RE.sub("", norm)
-  if len(stem) >= min_stem_len and stem != norm:
+  if stem != norm and (
+    len(stem) >= min_stem_len
+    or (
+      allow_us_3letter_stem and bool(_LEGACY_US_3LETTER_CALLSIGN_RE.match(stem))
+    )
+  ):
     keys.append(stem)
   return keys
 
@@ -409,6 +416,7 @@ class MatchQuery:
   callsign_hints: tuple[str, ...] = ()
   default_direction: str | None = None
   callsign_fallbacks: tuple[str, ...] = ()
+  allow_global_unambiguous: bool = False
 
 
 @dataclass(frozen=True, slots=True)

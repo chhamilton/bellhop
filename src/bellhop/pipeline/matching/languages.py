@@ -32,6 +32,10 @@ _VALID_LANG_KEYS = frozenset(
 )
 
 
+def _has_ascii_latin(text: str) -> bool:
+  return any(c.isascii() and c.isalpha() for c in text)
+
+
 def default_languages_data_dir() -> Path:
   """Return the packaged YAML language-stripping config directory."""
   return Path(__file__).resolve().parents[2] / "data" / "languages"
@@ -120,7 +124,9 @@ class LanguageStripProfile:
       out.append(cur)
     return out
 
-  def strip_variants(self, name: str) -> list[tuple[str, str]]:
+  def strip_variants(
+    self, name: str, *, max_trail_iters: int = 2
+  ) -> list[tuple[str, str]]:
     """Return ordered `(kind, variant)` stripped forms for Band 3 indexing."""
     stripped = name.strip()
     out: list[tuple[str, str]] = []
@@ -137,16 +143,22 @@ class LanguageStripProfile:
       lead_forms.append(val)
       _emit(kind, val)
 
-    for val in self.iter_trail_media_strips(stripped):
+    for val in self.iter_trail_media_strips(
+      stripped, max_iters=max_trail_iters
+    ):
       _emit("trail_media", val)
 
     for lead_base in lead_forms:
-      for val in self.iter_trail_media_strips(lead_base):
+      for val in self.iter_trail_media_strips(
+        lead_base, max_iters=max_trail_iters
+      ):
         _emit("both_lead_trail", val)
 
     return out
 
-  def query_stripped_variants(self, title: str, kind: str) -> list[str]:
+  def query_stripped_variants(
+    self, title: str, kind: str, *, max_trail_iters: int = 2
+  ) -> list[str]:
     """Return unique folded title forms for symmetric Band 3 probing."""
     stripped = title.strip()
     out: list[str] = []
@@ -162,7 +174,9 @@ class LanguageStripProfile:
     for _, val in self.iter_lead_strips(stripped):
       _add(val)
     if kind == "trail_media":
-      for val in self.iter_trail_media_strips(stripped):
+      for val in self.iter_trail_media_strips(
+        stripped, max_iters=max_trail_iters
+      ):
         _add(val)
     return out
 
@@ -279,3 +293,31 @@ class LanguageStripRegistry:
     if langs:
       return tuple(sorted(langs, key=lambda c: (0 if c == "eng" else 1, c)))
     return self._by_country.get(ch.country, ())
+
+  def resolve_languages_for_tier(
+    self,
+    tier: BindingHint,
+    sample_title: str = "",
+  ) -> tuple[tuple[str, ...], bool]:
+    """Return `(languages, is_latin_fallback)` for `tier`."""
+    direct = self.active_languages_for_tier(tier)
+    if direct:
+      return (direct, False)
+    if "eng" in self.profiles and _has_ascii_latin(sample_title):
+      return (("eng",), True)
+    return ((), False)
+
+  def resolve_channel_languages(
+    self,
+    ch: ChannelInfo,
+    feeds: list[FeedInfo],
+  ) -> tuple[tuple[str, ...], bool]:
+    """Return `(languages, is_latin_fallback)` for an `iptv-org` channel."""
+    direct = self.channel_languages(ch, feeds)
+    if direct:
+      return (direct, False)
+    if "eng" in self.profiles and any(
+      _has_ascii_latin(nm) for nm in (ch.name, *ch.alt_names)
+    ):
+      return (("eng",), True)
+    return ((), False)
