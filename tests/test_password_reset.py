@@ -34,7 +34,7 @@ from bellhop.common.http_utils import (
 from bellhop.common.mailer import SentEmailResult
 from bellhop.config import ConfigManager, load_config
 from bellhop.serve import UnifiedServeServer
-from bellhop.web import server as web_server_mod
+from bellhop.web import auth_routes as web_auth_routes_mod
 from bellhop.web.auth import (
   GENERIC_PASSWORD_RESET_MESSAGE,
   PASSWORD_RESET_TTL_SEC,
@@ -571,7 +571,7 @@ async def test_host_header_and_xfh_poisoning_immunity(
       transport = _FakeTransport()
 
     monkeypatch.setattr(
-      web_server_mod, "detect_device_ip", lambda: "192.168.50.10"
+      web_auth_routes_mod, "detect_device_ip", lambda: "192.168.50.10"
     )
     fallback_origin = web_app._resolve_reset_base_url(
       cast(web.Request, _FakeReq())

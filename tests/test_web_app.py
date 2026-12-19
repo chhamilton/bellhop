@@ -2896,7 +2896,7 @@ async def test_web_app_hls_segment_errors_and_ssrf_block(
   tmp_path: Path,
 ) -> None:
   """Cover HLS segment errors, timeouts, SSRF blocks, & OSError claims."""
-  import bellhop.web.server as web_server_mod
+  import bellhop.web.relay as web_relay_mod
 
   xt_dir = tmp_path / "xtream"
   xt_dir.mkdir(parents=True)
@@ -2985,7 +2985,7 @@ async def test_web_app_hls_segment_errors_and_ssrf_block(
     runner, port = await start_site(app.build_app(), "127.0.0.1", 0)
     try:
       with unittest.mock.patch.object(
-        web_server_mod, "open_upstream_url", side_effect=_open_upstream_wrapper
+        web_relay_mod, "open_upstream_url", side_effect=_open_upstream_wrapper
       ):
         async with new_test_session(f"http://127.0.0.1:{port}") as client:
           await client.post(
@@ -3379,7 +3379,7 @@ async def test_failover_account_errors_hls_edge_isolation_budget_501_and_shutdow
     LineupBundleSpec,
     MultiExportBundleReader,
   )
-  from bellhop.web import server as web_server_mod
+  from bellhop.web import relay as web_relay_mod
 
   ts_bytes = (bytes([0x47, 0x40, 0x00, 0x10]) + b"\xaa" * 184) * 6
   root = tmp_path / "output" / "xtream"
@@ -3696,13 +3696,13 @@ async def test_failover_account_errors_hls_edge_isolation_budget_501_and_shutdow
 
         # 7. PLAYBACK_FAILOVER_TIME_BUDGET_SEC stops probing extra candidates.
         failover_calls.clear()
-        orig_budget = web_server_mod.PLAYBACK_FAILOVER_TIME_BUDGET_SEC
-        web_server_mod.PLAYBACK_FAILOVER_TIME_BUDGET_SEC = 0.0
+        orig_budget = web_relay_mod.PLAYBACK_FAILOVER_TIME_BUDGET_SEC
+        web_relay_mod.PLAYBACK_FAILOVER_TIME_BUDGET_SEC = 0.0
         try:
           async with c.get("/api/stream/501001.ts?lineup=lineup_a") as r_bud:
             assert r_bud.status == 502
         finally:
-          web_server_mod.PLAYBACK_FAILOVER_TIME_BUDGET_SEC = orig_budget
+          web_relay_mod.PLAYBACK_FAILOVER_TIME_BUDGET_SEC = orig_budget
         # Deferred until batch exhausts remaining candidates.
         assert failover_calls == []
         assert app._failover_batch_failed_sids[
@@ -4064,3 +4064,57 @@ async def test_audit_elevation_epg_cooldown_cross_lineup_chno_and_hls_account_er
   finally:
     await runner.cleanup()
     await app.shutdown()
+
+
+def test_web_server_module_split_is_acyclic() -> None:
+  """Verify acyclic imports and re-exports across split web modules."""
+  import ast
+
+  import bellhop.web.server as server_mod
+
+  web_dir = Path(__file__).resolve().parents[1] / "src" / "bellhop" / "web"
+
+  def _imported_web_siblings(module_stem: str) -> set[str]:
+    path = web_dir / f"{module_stem}.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    siblings: set[str] = set()
+    for node in ast.walk(tree):
+      if isinstance(node, ast.ImportFrom) and node.module:
+        if node.module.startswith("bellhop.web."):
+          siblings.add(node.module.split(".")[2])
+      elif isinstance(node, ast.Import):
+        for alias in node.names:
+          if alias.name.startswith("bellhop.web."):
+            siblings.add(alias.name.split(".")[2])
+    return siblings
+
+  assert not (
+    _imported_web_siblings("http_helpers")
+    & {"server", "admin", "auth_routes", "relay"}
+  )
+  for sibling in ("admin", "auth_routes", "relay"):
+    forbidden = {"server", "admin", "auth_routes", "relay"}
+    assert not (_imported_web_siblings(sibling) & forbidden), (
+      f"{sibling}.py must not import {forbidden}"
+    )
+
+  for sym in (
+    "ActiveTunerSession",
+    "TunerActiveInfoDict",
+    "TunerSessionManager",
+    "WebGuideApp",
+    "detect_device_ip",
+    "rewrite_hls_manifest",
+    "MANUAL_REFRESH_COOLDOWN_SEC",
+    "EPG_MANUAL_REFRESH_COOLDOWN_SEC",
+    "RESET_REQUEST_IP_MAX",
+    "RESET_REQUEST_IP_WINDOW_SEC",
+    "RESET_ACCOUNT_COOLDOWN_SEC",
+    "RESET_ACCOUNT_WINDOW_MAX",
+    "RESET_ACCOUNT_WINDOW_SEC",
+    "HLS_TUNER_CLAIM_TTL_SEC",
+    "PLAYBACK_FAILOVER_MAX_CANDIDATES",
+    "PLAYBACK_FAILOVER_TIME_BUDGET_SEC",
+    "PLAYBACK_OFFLINE_WAIT_TIMEOUT_SEC",
+  ):
+    assert hasattr(server_mod, sym), f"Missing re-export {sym}"
