@@ -851,11 +851,15 @@ accounts:
     serve_proc.send_signal(signal.SIGTERM)
     exit_code = await asyncio.to_thread(serve_proc.wait, 10)
     assert exit_code == 0, f"Expected clean SIGTERM exit 0, got {exit_code}"
-    serve_proc = None
   finally:
-    if serve_proc is not None and serve_proc.poll() is None:
-      serve_proc.terminate()
-      serve_proc.wait(timeout=5)
+    if serve_proc is not None:
+      if serve_proc.poll() is None:
+        serve_proc.terminate()
+        serve_proc.wait(timeout=5)
+      if serve_proc.stdout is not None:
+        serve_proc.stdout.close()
+      if serve_proc.stderr is not None:
+        serve_proc.stderr.close()
     await fake_xtream.stop()
 
 

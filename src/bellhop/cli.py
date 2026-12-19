@@ -184,6 +184,45 @@ def _add_run_execution_args(parser: argparse.ArgumentParser) -> None:
     action="store_true",
     help="In `match` phase, ignore existing channel_mapping.json and rebuild from scratch.",
   )
+  parser.add_argument(
+    "--reprobe-channel",
+    default=None,
+    metavar="CHANNEL_ID",
+    help=(
+      "Probe all candidate streams for one channel (ignoring age caps) and "
+      "refresh exports without overwriting last_run.json."
+    ),
+  )
+  parser.add_argument(
+    "--reprobe-failed",
+    action="store_true",
+    help=(
+      "Probe all candidate streams for currently failed channels (ignoring "
+      "age caps) and fast-export updated bundles."
+    ),
+  )
+  parser.add_argument(
+    "--failover-channel",
+    default=None,
+    help=argparse.SUPPRESS,
+  )
+  parser.add_argument(
+    "--failed-sids",
+    default="",
+    help=argparse.SUPPRESS,
+  )
+  parser.add_argument(
+    "--active-sid",
+    type=int,
+    default=None,
+    help=argparse.SUPPRESS,
+  )
+  parser.add_argument(
+    "--result-json",
+    type=Path,
+    default=None,
+    help=argparse.SUPPRESS,
+  )
   _add_verbosity_args(
     parser,
     quiet_help="Quiet output (suppress summary panels; ideal for unattended scheduled runs).",
@@ -319,9 +358,158 @@ async def _execute_cli_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_sid_csv(raw: str) -> tuple[int, ...]:
+  sids: list[int] = []
+  for tok in str(raw or "").split(","):
+    cleaned = tok.strip()
+    if not cleaned:
+      continue
+    if not cleaned.isdigit():
+      raise PipelineConfigError(f"Invalid stream ID in --failed-sids: {tok!r}.")
+    sid = int(cleaned)
+    if sid > 0 and sid not in sids:
+      sids.append(sid)
+  return tuple(sids)
+
+
+def _parse_targeted_cli_args(
+  args: argparse.Namespace,
+) -> tuple[
+  str | None, str | None, bool, tuple[int, ...], int | None, Path | None
+]:
+  """Validate targeted CLI flags and reject blank or orphaned arguments."""
+  reprobe_cid: str | None = None
+  if args.reprobe_channel is not None:
+    cleaned = args.reprobe_channel.strip()
+    if not cleaned:
+      raise PipelineConfigError(
+        "`--reprobe-channel` requires a non-empty channel ID."
+      )
+    reprobe_cid = cleaned
+
+  failover_cid: str | None = None
+  if args.failover_channel is not None:
+    cleaned = args.failover_channel.strip()
+    if not cleaned:
+      raise PipelineConfigError(
+        "`--failover-channel` requires a non-empty channel ID."
+      )
+    failover_cid = cleaned
+
+  reprobe_failed = bool(args.reprobe_failed)
+  if (args.failed_sids or args.active_sid is not None) and not failover_cid:
+    raise PipelineConfigError(
+      "`--failed-sids` and `--active-sid` require `--failover-channel`."
+    )
+  if args.active_sid is not None and args.active_sid <= 0:
+    raise PipelineConfigError("`--active-sid` must be a positive integer.")
+  if args.result_json is not None and not (reprobe_cid or failover_cid):
+    raise PipelineConfigError(
+      "`--result-json` requires `--reprobe-channel` or `--failover-channel`."
+    )
+
+  exclusive_flags = sum(
+    bool(flag)
+    for flag in (
+      reprobe_cid,
+      failover_cid,
+      reprobe_failed,
+      args.reset_mapping,
+      args.reprobe_all,
+    )
+  )
+  if (reprobe_cid or failover_cid or reprobe_failed) and exclusive_flags > 1:
+    raise PipelineConfigError(
+      "Cannot combine --reprobe-channel, --reprobe-failed, or "
+      "--failover-channel with --reset-mapping, --reprobe-all, or each other."
+    )
+  if (reprobe_cid or failover_cid or reprobe_failed) and (
+    args.phases
+    or args.skip_phases
+    or args.force_refresh is not None
+    or args.validate
+  ):
+    raise PipelineConfigError(
+      "Cannot combine --reprobe-channel, --reprobe-failed, or "
+      "--failover-channel with --phase, --skip, --force-refresh, or "
+      "--validate."
+    )
+
+  failed_sids = _parse_sid_csv(args.failed_sids) if failover_cid else ()
+  return (
+    reprobe_cid,
+    failover_cid,
+    reprobe_failed,
+    failed_sids,
+    args.active_sid,
+    args.result_json,
+  )
+
+
 async def _execute_cli_run(args: argparse.Namespace) -> int:
   cfg = load_config(args.config)
   with _configure_cli_logging(cfg, args):
+    (
+      reprobe_cid,
+      failover_cid,
+      reprobe_failed,
+      failed_sids,
+      active_sid,
+      result_json_path,
+    ) = _parse_targeted_cli_args(args)
+
+    if reprobe_failed:
+      opts = PipelineRunOptions(
+        dry_run=bool(args.dry_run),
+        reprobe_failed=True,
+      )
+      runner = PipelineRunner(cfg)
+      with _CliPipelineProgress(console, enabled=not args.quiet) as progress:
+        res = await runner.run(opts, on_progress=progress.callback)
+      if not args.quiet:
+        suffix = (
+          f" [{res.validation_skipped_reason}]"
+          if res.validation_skipped_reason
+          else ""
+        )
+        console.print(
+          f"Rescanned failed channels in {res.duration_sec:.2f}s "
+          f"(probed={res.validation_probed_streams}/{res.validation_due_streams}, "
+          f"ok={res.validation_probed_ok}, "
+          f"failed={res.validation_probed_failed}){suffix}."
+        )
+      return 0
+
+    if reprobe_cid or failover_cid:
+      opts = PipelineRunOptions(
+        dry_run=bool(args.dry_run),
+        failover_channel_id=failover_cid,
+        failover_failed_sids=failed_sids,
+        failover_active_sid=active_sid,
+        reprobe_channel_id=reprobe_cid,
+        result_json_path=result_json_path,
+      )
+      runner = PipelineRunner(cfg)
+      res = await runner.run(opts)
+      if not args.quiet:
+        label = (
+          f"Rescanned channel {reprobe_cid}"
+          if reprobe_cid
+          else f"Applied failover for {failover_cid}"
+        )
+        suffix = (
+          f" [{res.validation_skipped_reason}]"
+          if res.validation_skipped_reason
+          else ""
+        )
+        console.print(
+          f"{label} in {res.duration_sec:.2f}s "
+          f"(probed={res.validation_probed_streams}, "
+          f"ok={res.validation_probed_ok}, "
+          f"failed={res.validation_probed_failed}){suffix}."
+        )
+      return 0
+
     phases = parse_phase_tokens(args.phases)
     skip_phases = parse_phase_tokens(args.skip_phases)
     refresh_targets = parse_refresh_targets(args.force_refresh)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import sqlite3
 import time
@@ -516,7 +517,7 @@ async def test_sd_epg_priority_xmltv_backfill_md5_cache_and_serve_xmltv(
     assert king_progs[0].title == "Seahawks Pre-Game: 49ers vs. Seahawks"
     assert king_progs[0].sub_title == "49ers vs. Seahawks"
     assert king_progs[0].is_live_airing is True
-    with sqlite3.connect(refresher.db.db_path) as raw_conn:
+    with contextlib.closing(sqlite3.connect(refresher.db.db_path)) as raw_conn:
       raw_king = raw_conn.execute(
         "SELECT title FROM guide_airings WHERE channel_id = ? LIMIT 1",
         (cid_by_chno[1285],),

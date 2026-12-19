@@ -144,11 +144,13 @@ _MULTI_SPACE_RE = re.compile(r"\s+")
 # XML 1.0 forbids C0 controls other than TAB (0x09), LF (0x0A), and CR (0x0D).
 _XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
-OFFLINE_STREAM_MARKERS: tuple[str, ...] = (
+CHANNEL_OFFLINE_STREAM_MARKERS: tuple[str, ...] = (
   "/black.ts",
   "/offline.ts",
   "/dummy.ts",
   "/unavailable.ts",
+)
+ACCOUNT_ERROR_STREAM_MARKERS: tuple[str, ...] = (
   "/expired.ts",
   "/banned.ts",
   "/limit.ts",
@@ -178,10 +180,35 @@ def callsign_stem(callsign: str | None) -> str:
   return stemmed if len(stemmed) >= 3 else up
 
 
-def is_offline_placeholder_url(url: str) -> bool:
-  """Return `True` if `url` path matches a known panel offline loop TS."""
+def is_channel_offline_placeholder_url(url: str) -> bool:
+  """Return `True` if `url` path indicates a channel-level offline loop TS."""
   path_lower = (url or "").split("?", 1)[0].lower()
-  return any(marker in path_lower for marker in OFFLINE_STREAM_MARKERS)
+  return any(marker in path_lower for marker in CHANNEL_OFFLINE_STREAM_MARKERS)
+
+
+def is_account_error_placeholder_url(url: str) -> bool:
+  """Return `True` if `url` path indicates an account/connection error TS."""
+  path_lower = (url or "").split("?", 1)[0].lower()
+  return any(marker in path_lower for marker in ACCOUNT_ERROR_STREAM_MARKERS)
+
+
+def has_channel_offline_marker(text: str) -> bool:
+  """Return `True` if manifest text references a channel-offline TS marker."""
+  low = (text or "").lower()
+  return any(marker in low for marker in CHANNEL_OFFLINE_STREAM_MARKERS)
+
+
+def has_account_error_marker(text: str) -> bool:
+  """Return `True` if manifest text references an account-error TS marker."""
+  low = (text or "").lower()
+  return any(marker in low for marker in ACCOUNT_ERROR_STREAM_MARKERS)
+
+
+def is_offline_placeholder_url(url: str) -> bool:
+  """Return `True` if `url` path matches a known panel offline/error TS."""
+  return is_channel_offline_placeholder_url(
+    url
+  ) or is_account_error_placeholder_url(url)
 
 
 def sanitize_single_line_text(value: str) -> str:

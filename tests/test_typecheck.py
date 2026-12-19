@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.metadata
+import ipaddress
 import json
 import os
 import re
@@ -22,8 +23,10 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import pytest
+import yaml
 
 from bellhop import __version__, _resolve_version
 from bellhop.common.api_contracts import render_typescript_api_contracts
@@ -174,8 +177,8 @@ def test_frontend_unit_tests_pass() -> None:
     str(p.relative_to(REPO_ROOT))
     for p in (REPO_ROOT / "tests" / "frontend").glob("*.test.mjs")
   )
-  assert len(frontend_tests) >= 7, (
-    f"Expected >= 7 frontend test suites, found: {frontend_tests}"
+  assert len(frontend_tests) >= 8, (
+    f"Expected >= 8 frontend test suites, found: {frontend_tests}"
   )
 
   res = subprocess.run(
@@ -309,59 +312,96 @@ def test_no_personal_setup_identifiers_in_tracked_files() -> None:
     ".woff",
     ".woff2",
   }
-  user_handle = "ch" + "hamilton"
-  local_user = "c" + "hamilton"
+  generic_skip = {
+    "bellhop",
+    "admin",
+    "password",
+    "changeme",
+    "default",
+    "localhost",
+    "127.0.0.1",
+  }
   forbidden_patterns: list[tuple[str, re.Pattern[str]]] = [
-    ("personal host", re.compile("smooth" + "road", re.IGNORECASE)),
-    ("local home path", re.compile("/home/" + user_handle, re.IGNORECASE)),
     (
-      "local system home path",
-      re.compile("/home/" + local_user, re.IGNORECASE),
-    ),
-    ("personal user token", re.compile(user_handle, re.IGNORECASE)),
-    (
-      "local username token",
-      re.compile(r"\b" + local_user + r"\b", re.IGNORECASE),
-    ),
-    (
-      "personal upstream user",
-      re.compile(r"\ba4c192" + r"27ede6\b", re.IGNORECASE),
-    ),
-    (
-      "personal provider token",
-      re.compile("strong" + "8k", re.IGNORECASE),
-    ),
-    (
-      "personal tvguide ids",
-      re.compile(r"\b(?:910000" + r"0607|916606" + r"0733)\b"),
-    ),
-    (
-      "personal gracenote ids",
+      "local home path",
       re.compile(
-        r"\b(?:000"
-        + r"4980|000"
-        + r"5993|000"
-        + r"4590|QC"
-        + r"67412|DITV"
-        + r"523)\b"
+        r"(?:/home/(?!bellhop\b)[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+)"
       ),
-    ),
-    ("personal postal fsa", re.compile(r"\b(?:H" + r"2Y|05" + r"401\b)")),
-    ("personal lineup key", re.compile("videotron_" + "helix", re.IGNORECASE)),
-    (
-      "personal timezone",
-      re.compile(re.escape("America/" + "Mont" + "real")),
     ),
     (
       "assistant brand token",
       re.compile("Anti" + "gravity", re.IGNORECASE),
     ),
     ("legacy synth epg domain", re.compile(r"\bbell\.\d+\.ca\b")),
-    (
-      "personal run metrics",
-      re.compile(r"(?:\b16,?622\b|\b16,?600\b|349\s*/\s*355)"),
-    ),
   ]
+
+  def _add_token(
+    label: str, raw: object, *, min_len: int = 6, word_bound: bool = False
+  ) -> None:
+    tok = str(raw or "").strip()
+    if len(tok) < min_len or tok.lower() in generic_skip:
+      return
+    escaped = re.escape(tok)
+    expr = rf"\b{escaped}\b" if word_bound else escaped
+    forbidden_patterns.append((label, re.compile(expr, re.IGNORECASE)))
+
+  for env_user in (os.environ.get("USER", ""), Path.home().name):
+    _add_token("local_user", env_user, min_len=4, word_bound=True)
+
+  creds_path = REPO_ROOT / "credentials.yaml"
+  if creds_path.is_file():
+    creds_raw = yaml.safe_load(creds_path.read_text(encoding="utf-8")) or {}
+    if isinstance(creds_raw, dict):
+      accts_raw = creds_raw.get("accounts")
+      if isinstance(accts_raw, dict):
+        for acct in accts_raw.values():
+          if not isinstance(acct, dict):
+            continue
+          for key in ("email", "upstream_username", "upstream_password"):
+            _add_token(f"cred.{key}", acct.get(key))
+          email_val = str(acct.get("email") or "").strip()
+          if "@" in email_val:
+            _add_token("cred.email_local", email_val.split("@", 1)[0])
+      sd_raw = creds_raw.get("schedules_direct")
+      if isinstance(sd_raw, dict):
+        for key in ("username", "password"):
+          _add_token(f"sd.{key}", sd_raw.get(key))
+
+  cfg_path = REPO_ROOT / "config.yaml"
+  if cfg_path.is_file():
+    cfg_raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    if isinstance(cfg_raw, dict):
+      pipe_raw = cfg_raw.get("pipeline")
+      if isinstance(pipe_raw, dict):
+        lineups_raw = pipe_raw.get("lineups")
+        if isinstance(lineups_raw, dict):
+          for lk, lv in lineups_raw.items():
+            _add_token("cfg.lineup_key", lk, word_bound=True)
+            if isinstance(lv, dict):
+              _add_token("cfg.lineup_id", lv.get("lineup_id"))
+        xt_raw = pipe_raw.get("upstream_xtream")
+        if isinstance(xt_raw, dict):
+          host = urlparse(str(xt_raw.get("server_url") or "")).hostname or ""
+          _add_token("cfg.xtream_host", host)
+      ws_raw = cfg_raw.get("web_server")
+      if isinstance(ws_raw, dict):
+        for base_url in ws_raw.get("public_base_urls") or ():
+          host = urlparse(str(base_url or "")).hostname or ""
+          _add_token("cfg.public_host", host)
+
+  ip_url_re = re.compile(r"https?://(\d{1,3}(?:\.\d{1,3}){3})")
+  allowed_ip_nets = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+    ipaddress.ip_network("0.0.0.0/8"),
+  )
 
   leaks: list[str] = []
   for raw_rel in ls.stdout.split(b"\x00"):
@@ -372,11 +412,22 @@ def test_no_personal_setup_identifiers_in_tracked_files() -> None:
     if not path.is_file() or path.suffix.lower() in binary_suffixes:
       continue
     text = path.read_text(encoding="utf-8", errors="ignore")
+    lines = text.splitlines()
     for label, pattern in forbidden_patterns:
-      for lineno, line in enumerate(text.splitlines(), start=1):
+      for lineno, line in enumerate(lines, start=1):
         if not pattern.search(line):
           continue
         leaks.append(f"{rel}:{lineno} [{label}]")
+    if not rel.startswith("third_party/iptv_org/"):
+      for lineno, line in enumerate(lines, start=1):
+        for match in ip_url_re.finditer(line):
+          raw_ip = match.group(1)
+          try:
+            addr = ipaddress.ip_address(raw_ip)
+          except ValueError:
+            continue
+          if not any(addr in net for net in allowed_ip_nets):
+            leaks.append(f"{rel}:{lineno} [public ipv4 url: {raw_ip}]")
 
   assert leaks == [], (
     f"Personal setup identifiers found in tracked files: {leaks}"

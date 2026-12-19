@@ -354,12 +354,18 @@ class LogoCacheService:
     *,
     force_refresh: bool = False,
     dry_run: bool = False,
+    allow_network: bool = True,
     prune: bool = True,
     allow_private_origins: Collection[tuple[str, int]] = (),
     schedule_window: ScheduleWindow | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
   ) -> tuple[dict[str, StationLogoPair], LogoSyncStats]:
-    """Download/reuse station logos by tier and return `(pairs, stats)`."""
+    """Download/reuse station logos by tier and return `(pairs, stats)`.
+
+    When `allow_network=False`, cached assets are reused and missing monochrome
+    variants are synthesized locally without HTTP fetches or creating an empty
+    index file on disk.
+    """
     filtered_candidates = filter_generic_upstream_candidates(station_candidates)
     stats = LogoSyncStats(stations_total=len(filtered_candidates))
     if not self.config.enabled:
@@ -421,7 +427,7 @@ class LogoCacheService:
               continue
           stage_to_fetch.append(url)
 
-        if dry_run or not stage_to_fetch:
+        if dry_run or not allow_network or not stage_to_fetch:
           return
 
         any_fetched = True
@@ -524,7 +530,7 @@ class LogoCacheService:
         any_fetched
         or stats.pruned_files
         or len(entries) != entries_before
-        or not self.index_path.is_file()
+        or (allow_network and not self.index_path.is_file())
       ):
         self._save_index(entries)
 

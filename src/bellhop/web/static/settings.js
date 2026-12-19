@@ -3,14 +3,13 @@
  * Admin Operations & Server Logs controller (`admin.ts`).
  */
 import { createAdminPanelController, normalizeLogStream, } from "./admin.js";
-import { createAdaptivePoller, escapeHtml } from "./guide_logic.js";
-import { createClipboardCopyHelper, replaceHtmlPreservingFocus, restoreFocus, } from "./render.js";
+import { createAdaptivePoller, errorMessage, escapeHtml, } from "./guide_logic.js";
+import { createClipboardCopyHelper, handleTablistKeydown, replaceHtmlPreservingFocus, restoreFocus, } from "./render.js";
 export const SETTINGS_REFRESH_INTERVAL_MS = 30_000;
 export const SETTINGS_RELEASING_REFRESH_INTERVAL_MS = 4_000;
 const MAX_PASSWORD_CHARS = 256;
 const MAX_PASSWORD_BYTES = 1024;
 const MAX_VALID_EPOCH_SEC = 8_640_000_000_000;
-const errorMessage = (err) => err instanceof Error ? err.message : String(err);
 /** Format upstream provider expiry timestamp into relative status + severity. */
 export const formatSubscriptionExpiry = (expDate, nowMs = Date.now()) => {
     const cleaned = (expDate || "").trim();
@@ -55,18 +54,38 @@ export const formatSubscriptionExpiry = (expDate, nowMs = Date.now()) => {
 const defaultConfirmRegenerate = () => window.confirm("Regenerate both your Bellhop Xtream username and password? " +
     "Any external IPTV players using the old credentials must be updated.");
 export const createSettingsController = (deps) => {
-    const { elPlayerOverlay, elSettingsBtn, elSettingsOverlay, elSettingsBackdrop, elSettingsCloseBtn, elSettingsEmailBadge, elSettingsTabs = null, elSettingsBody, elSettingsStatus, elSettingsReloadBtn, logViewer = {}, redirectToLogin, confirmRegenerate = defaultConfirmRegenerate, pollIntervalMs = SETTINGS_REFRESH_INTERVAL_MS, releasingPollIntervalMs = SETTINGS_RELEASING_REFRESH_INTERVAL_MS, adminPollIntervalMs, adminActivePollIntervalMs, } = deps;
+    const { elPlayerOverlay, elSettingsBtn, elSettingsOverlay, elSettingsBackdrop, elSettingsCloseBtn, elSettingsEmailBadge, elSettingsTabs = null, elSettingsBody, elSettingsStatus, elSettingsReloadBtn, logViewer = {}, redirectToLogin, confirmRegenerate = defaultConfirmRegenerate, onAdminChange, pollIntervalMs = SETTINGS_REFRESH_INTERVAL_MS, releasingPollIntervalMs = SETTINGS_RELEASING_REFRESH_INTERVAL_MS, adminPollIntervalMs, adminActivePollIntervalMs, } = deps;
     let lastFocusedBeforeSettings = null;
     let revealPassword = false;
     let activeTab = "stream";
     let tabSwitchSeq = 0;
     let isAdmin = false;
+    const setAdmin = (next) => {
+        const normalized = Boolean(next);
+        if (isAdmin === normalized)
+            return;
+        isAdmin = normalized;
+        onAdminChange?.(isAdmin);
+    };
     let lastAccountInfo = null;
     let visibilityListenerAttached = false;
     let backgroundRefreshInFlight = false;
     let accountRequestSeq = 0;
-    let activeReloadSeq = 0;
+    let openSeq = 0;
+    let reloadBusyCount = 0;
     let mutationInFlight = false;
+    const beginReloadBusy = () => {
+        reloadBusyCount += 1;
+        if (elSettingsReloadBtn) {
+            elSettingsReloadBtn.disabled = true;
+        }
+    };
+    const endReloadBusy = () => {
+        reloadBusyCount = Math.max(0, reloadBusyCount - 1);
+        if (reloadBusyCount === 0 && elSettingsReloadBtn) {
+            elSettingsReloadBtn.disabled = false;
+        }
+    };
     const clipboard = createClipboardCopyHelper();
     const visibleTabs = () => isAdmin ? ["stream", "password", "admin"] : ["stream", "password"];
     const normalizeTab = (tab) => {
@@ -188,7 +207,7 @@ export const createSettingsController = (deps) => {
         onAdminDemoted: () => {
             if (!isAdmin)
                 return;
-            isAdmin = false;
+            setAdmin(false);
             admin.reset();
             syncTabDom();
             syncSubscriptionPolling();
@@ -201,6 +220,8 @@ export const createSettingsController = (deps) => {
         },
         onSyncVisibilityListener: syncVisibilityListener,
         getFallbackFocusEl: () => elSettingsCloseBtn,
+        beginReloadBusy,
+        endReloadBusy,
         adminPollIntervalMs,
         adminActivePollIntervalMs,
     });
@@ -329,7 +350,7 @@ export const createSettingsController = (deps) => {
     };
     const applyAccountMeta = (info) => {
         lastAccountInfo = info;
-        isAdmin = Boolean(info.is_admin);
+        setAdmin(Boolean(info.is_admin));
         activeTab = normalizeTab(activeTab);
         if (!isAdmin) {
             admin.reset();
@@ -497,9 +518,8 @@ export const createSettingsController = (deps) => {
     };
     const loadAccountIntoDrawer = async (forceRefresh = false) => {
         const reqSeq = ++accountRequestSeq;
-        const reloadSeq = forceRefresh ? ++activeReloadSeq : 0;
-        if (forceRefresh && elSettingsReloadBtn) {
-            elSettingsReloadBtn.disabled = true;
+        if (forceRefresh) {
+            beginReloadBusy();
         }
         if (activeTab === "stream" || !lastAccountInfo) {
             setSettingsStatus("Loading account details…");
@@ -541,10 +561,8 @@ export const createSettingsController = (deps) => {
             }
         }
         finally {
-            if (forceRefresh &&
-                reloadSeq === activeReloadSeq &&
-                elSettingsReloadBtn) {
-                elSettingsReloadBtn.disabled = false;
+            if (forceRefresh) {
+                endReloadBusy();
             }
         }
     };
@@ -606,6 +624,7 @@ export const createSettingsController = (deps) => {
         if (elSettingsOverlay.hidden) {
             lastFocusedBeforeSettings = document.activeElement;
         }
+        const myOpenSeq = ++openSeq;
         const requestedTab = initialTab;
         const seqAtOpen = tabSwitchSeq;
         activeTab = normalizeTab(initialTab);
@@ -613,7 +632,7 @@ export const createSettingsController = (deps) => {
         elSettingsOverlay.hidden = false;
         elSettingsCloseBtn?.focus();
         await loadAccountIntoDrawer();
-        if (!isDrawerOpen())
+        if (myOpenSeq !== openSeq || !isDrawerOpen())
             return;
         // Only apply deferred cold-open `admin` routing if the user didn't pick
         // another tab while `/api/account` was in flight.
@@ -627,10 +646,13 @@ export const createSettingsController = (deps) => {
         if (activeTab === "admin" && isAdmin && !admin.isLoading()) {
             await admin.loadAdminStatus(false);
         }
+        if (myOpenSeq !== openSeq || !isDrawerOpen())
+            return;
         syncSubscriptionPolling();
         admin.syncAdminPolling();
     };
     const closeSettingsDrawer = () => {
+        openSeq += 1;
         admin.closeLogViewerModal(false);
         if (!elSettingsOverlay)
             return;
@@ -648,7 +670,7 @@ export const createSettingsController = (deps) => {
             if (!resp.ok)
                 return;
             const data = (await resp.json());
-            isAdmin = Boolean(data.is_admin);
+            setAdmin(Boolean(data.is_admin));
             syncTabDom();
             if (elSettingsEmailBadge && data.email) {
                 elSettingsEmailBadge.textContent = data.email;
@@ -673,10 +695,10 @@ export const createSettingsController = (deps) => {
         }
     };
     const handleRegenerateCredentials = async (btn) => {
-        if (!confirmRegenerate())
+        if (mutationInFlight || !confirmRegenerate())
             return;
         mutationInFlight = true;
-        accountRequestSeq += 1;
+        const reqSeq = ++accountRequestSeq;
         btn.disabled = true;
         setSettingsStatus("Regenerating stream credentials…");
         try {
@@ -686,6 +708,8 @@ export const createSettingsController = (deps) => {
             if (handleUnauthorizedResponse(resp))
                 return;
             const data = (await resp.json().catch(() => ({})));
+            if (reqSeq !== accountRequestSeq || !isDrawerOpen())
+                return;
             if (!resp.ok || !data.xtream_username) {
                 setSettingsStatus(data.error || `Regeneration failed (HTTP ${resp.status})`, "error");
                 return;
@@ -694,6 +718,8 @@ export const createSettingsController = (deps) => {
             setSettingsStatus("New Bellhop Xtream credentials saved. Update your external IPTV players.", "ok");
         }
         catch (err) {
+            if (reqSeq !== accountRequestSeq || !isDrawerOpen())
+                return;
             setSettingsStatus(`Network error regenerating credentials: ${errorMessage(err)}`, "error");
         }
         finally {
@@ -702,12 +728,16 @@ export const createSettingsController = (deps) => {
         }
     };
     const postAccountSelectUpdate = async (selectEl, { prevValue, endpoint, payloadKey, pendingMsg, errPrefix, serializeValue, formatSuccessMsg, }) => {
+        if (mutationInFlight) {
+            selectEl.value = prevValue;
+            return;
+        }
         const nextValue = selectEl.value.trim();
         const wireVal = serializeValue
             ? serializeValue(nextValue)
             : nextValue || null;
         mutationInFlight = true;
-        accountRequestSeq += 1;
+        const reqSeq = ++accountRequestSeq;
         selectEl.disabled = true;
         setSettingsStatus(pendingMsg);
         try {
@@ -719,6 +749,8 @@ export const createSettingsController = (deps) => {
             if (handleUnauthorizedResponse(resp))
                 return;
             const data = (await resp.json().catch(() => ({})));
+            if (reqSeq !== accountRequestSeq || !isDrawerOpen())
+                return;
             if (!resp.ok || !data.xtream_username) {
                 selectEl.value = prevValue;
                 setSettingsStatus(data.error || `${errPrefix} (HTTP ${resp.status})`, "error");
@@ -729,6 +761,8 @@ export const createSettingsController = (deps) => {
             setSettingsStatus(formatSuccessMsg(fullData, nextValue), "ok");
         }
         catch (err) {
+            if (reqSeq !== accountRequestSeq || !isDrawerOpen())
+                return;
             selectEl.value = prevValue;
             setSettingsStatus(`${errPrefix}: ${errorMessage(err)}`, "error");
         }
@@ -887,31 +921,13 @@ export const createSettingsController = (deps) => {
             }
         });
         elSettingsTabs.addEventListener("keydown", (e) => {
-            if (e.key !== "ArrowRight" &&
-                e.key !== "ArrowLeft" &&
-                e.key !== "Home" &&
-                e.key !== "End") {
-                return;
-            }
-            const tabs = visibleTabs();
-            if (tabs.length === 0)
-                return;
-            e.preventDefault();
-            if (e.key === "Home") {
-                setActiveTab(tabs[0], { focusTab: true });
-            }
-            else if (e.key === "End") {
-                setActiveTab(tabs[tabs.length - 1], { focusTab: true });
-            }
-            else {
-                const curIdx = tabs.indexOf(activeTab);
-                const delta = e.key === "ArrowRight" ? 1 : -1;
-                const nextIdx = ((curIdx >= 0 ? curIdx : 0) + delta + tabs.length) % tabs.length;
-                const targetTab = tabs[nextIdx];
-                if (targetTab) {
+            handleTablistKeydown(e, {
+                items: visibleTabs(),
+                activeItem: activeTab,
+                onSelect: (targetTab) => {
                     setActiveTab(targetTab, { focusTab: true });
-                }
-            }
+                },
+            });
         });
     }
     if (elSettingsBody) {
@@ -923,6 +939,12 @@ export const createSettingsController = (deps) => {
             if (btn.id === "admin-force-sync-btn") {
                 if (!btn.disabled) {
                     void admin.handleForceSyncNow(btn);
+                }
+                return;
+            }
+            if (btn.id === "admin-rescan-failed-btn") {
+                if (!btn.disabled) {
+                    void admin.handleRescanFailed(btn);
                 }
                 return;
             }
@@ -985,6 +1007,7 @@ export const createSettingsController = (deps) => {
         closeSettingsDrawer,
         checkSettingsAvailability,
         setActiveTab,
+        isAdmin: () => isAdmin,
         openLogViewerModal: admin.openLogViewerModal,
         closeLogViewerModal: () => admin.closeLogViewerModal(true),
         isLogViewerOpen: admin.isLogViewerOpen,

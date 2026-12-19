@@ -466,38 +466,39 @@ class ServeIpcServer:
   async def _handle_client(
     self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
   ) -> None:
-    resp: dict[str, Any]
     try:
-      raw_line = await asyncio.wait_for(
-        reader.readline(), timeout=self._timeout_sec
-      )
-      if not raw_line:
-        return
-      if len(raw_line) > MAX_IPC_LINE_BYTES or not raw_line.endswith(b"\n"):
-        resp = {"ok": False, "error": "Request line too large or incomplete."}
-      else:
-        parsed = json.loads(raw_line.decode("utf-8"))
-        if not isinstance(parsed, dict):
-          resp = {"ok": False, "error": "Expected JSON object."}
-        elif parsed.get("op") == "ping":
-          resp = {"ok": True, "op": "ping", "pid": os.getpid()}
+      resp: dict[str, Any]
+      try:
+        raw_line = await asyncio.wait_for(
+          reader.readline(), timeout=self._timeout_sec
+        )
+        if not raw_line:
+          return
+        if len(raw_line) > MAX_IPC_LINE_BYTES or not raw_line.endswith(b"\n"):
+          resp = {"ok": False, "error": "Request line too large or incomplete."}
         else:
-          resp = await self._handler(parsed)
-    except asyncio.CancelledError:
-      raise
-    except (TimeoutError, ValueError, OSError) as exc:
-      resp = {"ok": False, "error": str(exc)}
-    except Exception as exc:
-      logger.warning("IPC handler error on %s: %s", self.socket_path, exc)
-      resp = {"ok": False, "error": str(exc)}
+          parsed = json.loads(raw_line.decode("utf-8"))
+          if not isinstance(parsed, dict):
+            resp = {"ok": False, "error": "Expected JSON object."}
+          elif parsed.get("op") == "ping":
+            resp = {"ok": True, "op": "ping", "pid": os.getpid()}
+          else:
+            resp = await self._handler(parsed)
+      except asyncio.CancelledError:
+        raise
+      except (TimeoutError, ValueError, OSError) as exc:
+        resp = {"ok": False, "error": str(exc)}
+      except Exception as exc:
+        logger.warning("IPC handler error on %s: %s", self.socket_path, exc)
+        resp = {"ok": False, "error": str(exc)}
 
-    try:
-      writer.write(
-        (json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8")
-      )
-      await asyncio.wait_for(writer.drain(), timeout=self._timeout_sec)
-    except (OSError, TimeoutError, asyncio.CancelledError):
-      pass
+      try:
+        writer.write(
+          (json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8")
+        )
+        await asyncio.wait_for(writer.drain(), timeout=self._timeout_sec)
+      except (OSError, TimeoutError, asyncio.CancelledError):
+        pass
     finally:
       writer.close()
       with contextlib.suppress(OSError, asyncio.CancelledError):

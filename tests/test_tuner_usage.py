@@ -2784,21 +2784,21 @@ async def test_validator_skips_preemption_for_deterministic_failures_and_retries
       url="http://up.example/live/u/p/101.ts",
       ok=False,
       http_status=200,
-      error="Redirected to static offline placeholder (http://185.202.100.52/video/black.ts)",
+      error="Redirected to static offline placeholder (http://198.51.100.52/video/black.ts)",
     ),
     102: ProbeResult(
       stream_id=102,
       url="http://up.example/live/u/p/102.ts",
       ok=False,
       http_status=200,
-      error="Redirected to static offline placeholder (http://185.202.100.52/video/black.ts)",
+      error="Redirected to static offline placeholder (http://198.51.100.52/video/black.ts)",
     ),
     103: ProbeResult(
       stream_id=103,
       url="http://up.example/live/u/p/103.ts",
       ok=False,
       http_status=200,
-      error="Redirected to static offline placeholder (http://185.202.100.52/video/black.ts)",
+      error="Redirected to static offline placeholder (http://198.51.100.52/video/black.ts)",
     ),
     104: ProbeResult(
       stream_id=104,
@@ -3078,6 +3078,46 @@ async def test_validator_preemption_local_cancel_and_epoch_coalescing(
   assert (sr1, sr2) == ("scaled_down", "scaled_down")
   assert val_scale._max_active_probes == 1
   assert coa_calls == 1
+
+  # Pending teardown slot on N=2 is subtracted from _baseline_external so the
+  # next probe slot check does not double-count releasing local traffic.
+  td_info = UpstreamTunerInfo(active_connections=0, max_connections=2)
+
+  async def _td_fetcher(_s: str, _a: UserAccount) -> UpstreamTunerInfo:
+    return td_info
+
+  tracker_td = TunerUsageTracker(
+    tmp_path / "tuner_td.json", upstream_fetcher=_td_fetcher
+  )
+  td_acct = cfg.pipeline_account
+  assert td_acct is not None
+  await tracker_td.get_usage(
+    cfg.xtream.server_url, td_acct, purpose="status", force_refresh=True
+  )
+  tracker_td.record_web_relay(
+    cfg.xtream.server_url, td_acct, session_token="tok-td"
+  )
+  td_info = UpstreamTunerInfo(active_connections=1, max_connections=2)
+  await tracker_td.get_usage(
+    cfg.xtream.server_url, td_acct, purpose="status", force_refresh=True
+  )
+  tracker_td.release_web_relay(
+    cfg.xtream.server_url, td_acct, session_token="tok-td"
+  )
+  val_td = StreamValidator(
+    cfg,
+    tuner_usage=tracker_td,
+    tuner_server_url=cfg.xtream.server_url,
+    initial_concurrency=2,
+    preemption_settle_sec=0.0,
+    preemption_retry_delays_sec=(),
+    sleep_fn=_scale_sleep,
+  )
+  val_td._seen_redirect_keys = set()
+  td_out = await val_td._check_remote_preemption({401}, probe_budget=1)
+  assert td_out == "false_alarm"
+  assert val_td._baseline_external == 0
+  await tracker_td.close()
 
 
 @pytest.mark.asyncio

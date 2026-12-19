@@ -72,7 +72,14 @@ interface MpegtsPlayer {
   play(): Promise<void> | void;
   pause(): void;
   destroy(): void;
-  on(event: string, listener: (errType: string, errDetail: string) => void): void;
+  on(
+    event: string,
+    listener: (
+      errType: string,
+      errDetail: string,
+      errInfo?: { code?: number; msg?: string },
+    ) => void,
+  ): void;
 }
 
 interface MpegtsStatic {
@@ -103,6 +110,7 @@ interface MpegtsStatic {
 interface HlsErrorData {
   fatal?: boolean;
   details?: string;
+  response?: { code?: number; text?: string };
 }
 
 interface HlsInstance {

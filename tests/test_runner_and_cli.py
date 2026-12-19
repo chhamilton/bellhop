@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -1598,3 +1599,1278 @@ pipeline:
   finally:
     if not stopped:
       await upstream.stop()
+
+
+@pytest.mark.asyncio
+async def test_targeted_failover_reprobe_and_cli_mutual_exclusion(
+  tmp_path: Path,
+) -> None:
+  """Cover failover/reprobe modes, last_run preservation, and CLI flags."""
+  import aiohttp
+
+  from bellhop.cli import _execute_cli_run, build_parser
+  from bellhop.pipeline.mapping_state import (
+    CandidateRecord,
+    ChannelMappingSlot,
+    MappingDocument,
+    load_mapping_document,
+    load_stream_probe_cache,
+    save_mapping_document,
+    save_stream_probe_cache,
+  )
+  from bellhop.pipeline.models import ProbeResult, XtreamStream
+  from bellhop.pipeline.validator import StreamValidator
+  from tests.conftest import TEST_PASSWORD_HASH
+
+  state_dir = tmp_path / "state"
+  xt_dir = tmp_path / "output" / "xtream"
+  state_dir.mkdir(parents=True)
+  xt_dir.mkdir(parents=True)
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  alice:
+    email: "alice@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u"
+    upstream_password: "p"
+    pipeline: true
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_path}"
+paths:
+  state_dir: "{state_dir}"
+  cache_dir: "{tmp_path / "cache"}"
+  report_path: "{tmp_path / "output" / "report.json"}"
+  xtream_output_dir: "{xt_dir}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+  validation:
+    enabled: false
+  logos:
+    enabled: false
+  epg:
+    verify: false
+""",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path)
+  sentinel_last_run = {"status": "ok", "trigger": "scheduled", "marker": "keep"}
+  cfg.last_run_path().write_text(
+    json.dumps(sentinel_last_run), encoding="utf-8"
+  )
+
+  # Seed mapping with 1 station (100 primary valid, 101 backup invalid).
+  cand100 = CandidateRecord(
+    stream_id=100,
+    name="EXCH Primary",
+    category_name="CA",
+    direct_source="http://panel.example/100.ts",
+    url_fingerprint="http://panel.example/100.ts",
+    quality_tier="hd",
+    score=100.0,
+    validation_status="valid",
+  )
+  cand101 = CandidateRecord(
+    stream_id=101,
+    name="EXCH Backup",
+    category_name="CA",
+    direct_source="http://panel.example/101.ts",
+    url_fingerprint="http://panel.example/101.ts",
+    quality_tier="hd",
+    score=90.0,
+    validation_status="invalid",
+  )
+  slot = ChannelMappingSlot(
+    chno=501,
+    name="Example Channel",
+    group="General",
+    language="en",
+    gracenote_station_id="500001",
+    preferred_stream_id=100,
+    preferred_source="validated",
+    change_status="unchanged",
+    candidates=[cand100, cand101],
+  )
+  doc = MappingDocument(
+    lineup_id="CAN-0000001-X",
+    channels={slot.channel_id: slot},
+  )
+  doc.last_summary.unchanged_slots = 1
+  save_mapping_document(doc, cfg.mapping_path_for())
+  probes_path = cfg.resolve_path(cfg.stream_probes_path())
+  save_stream_probe_cache(
+    {
+      100: ProbeResult(
+        stream_id=100,
+        url="http://panel.example/100.ts",
+        ok=True,
+        stream_fingerprint=cand100.stream_fingerprint(),
+        checked_at="2026-12-18T00:00:00+00:00",
+      ),
+      101: ProbeResult(
+        stream_id=101,
+        url="http://panel.example/101.ts",
+        ok=False,
+        error="HTTP 503",
+        stream_fingerprint=cand101.stream_fingerprint(),
+        checked_at="2026-12-18T00:00:00+00:00",
+      ),
+    },
+    probes_path,
+  )
+
+  # 1. Failover promotes live backup 101, clears stale ok=False on 101,
+  #    marks 100 failed, and leaves state/last_run.json untouched.
+  fo_json = tmp_path / "fo.json"
+  await PipelineRunner(cfg).run(
+    PipelineRunOptions(
+      failover_channel_id=slot.channel_id,
+      failover_failed_sids=(100,),
+      failover_active_sid=101,
+      result_json_path=fo_json,
+      notify_serve=False,
+    )
+  )
+  fo_data = json.loads(fo_json.read_text(encoding="utf-8"))
+  assert fo_data["ok"] is True
+  assert fo_data["previous_stream_id"] == 100
+  assert fo_data["selected_stream_id"] == 101
+  assert fo_data["channel_offline"] is False
+  assert fo_data["changed"] is True
+  updated_doc = load_mapping_document(cfg.mapping_path_for())
+  updated_slot = updated_doc.channels[slot.channel_id]
+  assert updated_slot.preferred_stream_id == 101
+  assert updated_doc.last_summary.unchanged_slots == 1
+  updated_probes = load_stream_probe_cache(probes_path)
+  assert updated_probes[100].ok is False
+  assert "offline placeholder" in (updated_probes[100].error or "").lower()
+  assert 101 not in updated_probes
+  assert (
+    json.loads(cfg.last_run_path().read_text(encoding="utf-8"))
+    == sentinel_last_run
+  )
+
+  # 2. All-offline failover demotes slot to None & reports channel_offline=True.
+  fo_off_json = tmp_path / "fo_off.json"
+  await PipelineRunner(cfg).run(
+    PipelineRunOptions(
+      failover_channel_id=slot.channel_id,
+      failover_failed_sids=(101,),
+      result_json_path=fo_off_json,
+      notify_serve=False,
+    )
+  )
+  fo_off = json.loads(fo_off_json.read_text(encoding="utf-8"))
+  assert fo_off["channel_offline"] is True
+  assert fo_off["selected_stream_id"] is None
+
+  # 3. Single-channel rescan ignores min/max age and probes both 100 and 101.
+  probed_seen: list[int] = []
+
+  class _RescanValidator(StreamValidator):
+    async def probe_stream(
+      self,
+      stream: XtreamStream,
+      client: aiohttp.ClientSession,
+      *,
+      allow_audio_only: bool = False,
+    ) -> ProbeResult:
+      _ = client, allow_audio_only
+      probed_seen.append(stream.stream_id)
+      ok = stream.stream_id == 101
+      pr = ProbeResult(
+        stream_id=stream.stream_id,
+        url=stream.direct_source,
+        ok=ok,
+        error=None if ok else "HTTP 503",
+        audio_languages=["en"] if ok else [],
+      )
+      self._probe_cache[stream.stream_id] = pr
+      return pr
+
+  rescan_json = tmp_path / "rescan.json"
+  await PipelineRunner(cfg, validator=_RescanValidator(cfg)).run(
+    PipelineRunOptions(
+      reprobe_channel_id=slot.channel_id,
+      result_json_path=rescan_json,
+      notify_serve=False,
+    )
+  )
+  assert sorted(probed_seen) == [100, 101]
+  rescan_data = json.loads(rescan_json.read_text(encoding="utf-8"))
+  assert rescan_data["ok"] is True
+  assert rescan_data["status"] == "active"
+  assert rescan_data["probed_streams"] == 2
+  assert rescan_data["probed_ok"] == 1
+  assert rescan_data["probed_failed"] == 1
+  assert rescan_data["selected_stream_id"] == 101
+  assert (
+    json.loads(cfg.last_run_path().read_text(encoding="utf-8"))
+    == sentinel_last_run
+  )
+
+  # 4. CLI mutual exclusion rejects invalid flag combinations.
+  parser = build_parser()
+  for bad_argv in (
+    [
+      "run",
+      "-c",
+      str(cfg_path),
+      "--reprobe-channel",
+      "500001",
+      "--reprobe-all",
+    ],
+    [
+      "run",
+      "-c",
+      str(cfg_path),
+      "--reprobe-channel",
+      "500001",
+      "--failover-channel",
+      "500001",
+    ],
+    [
+      "run",
+      "-c",
+      str(cfg_path),
+      "--failover-channel",
+      "500001",
+      "--reset-mapping",
+    ],
+    [
+      "run",
+      "-c",
+      str(cfg_path),
+      "--failover-channel",
+      "500001",
+      "--failed-sids",
+      "abc",
+    ],
+    [
+      "run",
+      "-c",
+      str(cfg_path),
+      "--reprobe-channel",
+      "500001",
+      "--phase",
+      "export",
+    ],
+    [
+      "run",
+      "-c",
+      str(cfg_path),
+      "--reprobe-channel",
+      "500001",
+      "--skip",
+      "validate",
+    ],
+    [
+      "run",
+      "-c",
+      str(cfg_path),
+      "--failover-channel",
+      "500001",
+      "--force-refresh",
+    ],
+    [
+      "run",
+      "-c",
+      str(cfg_path),
+      "--failover-channel",
+      "500001",
+      "--validate",
+    ],
+  ):
+    with pytest.raises(PipelineConfigError):
+      await _execute_cli_run(parser.parse_args(bad_argv))
+
+
+@pytest.mark.asyncio
+async def test_targeted_fast_export_logos_dry_run_preflight_and_edge_cases(
+  tmp_path: Path,
+) -> None:
+  """Cover targeted fast-export logo preservation, dry-run, teardown & busy."""
+  import io
+  import time
+
+  import aiohttp
+  from PIL import Image
+
+  from bellhop.common.tuner_usage import TunerUsageTracker, UpstreamTunerInfo
+  from bellhop.logos import LogoCacheService, LogoCandidate, LogoSyncConfig
+  from bellhop.logos.inspect import normalize_and_inspect_image
+  from bellhop.logos.models import CachedAssetEntry
+  from bellhop.pipeline.lineup_loader import CableLineup, RawSdLineup
+  from bellhop.pipeline.lineup_retriever import (
+    GracenoteLineupId,
+    save_projected_lineup_to_snapshot,
+    snapshot_path_for,
+  )
+  from bellhop.pipeline.mapping_state import (
+    CandidateRecord,
+    ChannelMappingSlot,
+    MappingDocument,
+    save_mapping_document,
+    save_stream_probe_cache,
+    sync_slots_for_streams,
+  )
+  from bellhop.pipeline.models import LineupChannel, ProbeResult, XtreamStream
+  from bellhop.pipeline.validator import StreamValidator
+
+  # 1. LogoCacheService with allow_network=False preserves synthesized variant
+  #    while performing zero network fetches.
+  logo_dir = tmp_path / "logo_unit"
+  white_buf = io.BytesIO()
+  white_img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+  for x in range(8, 24):
+    for y in range(8, 24):
+      white_img.putpixel((x, y), (255, 255, 255, 255))
+  white_img.save(white_buf, format="PNG")
+  white_png = white_buf.getvalue()
+  norm_png, metrics = normalize_and_inspect_image(white_png, max_dim=512)
+  logo_url = "https://logos.example/white.png"
+  logo_svc = LogoCacheService(
+    logo_dir,
+    config=LogoSyncConfig(enabled=True, refresh_days=30.0),
+  )
+  entries = logo_svc._load_index()
+  asset_hash = logo_svc._store_asset_bytes(norm_png)
+  entries[logo_url] = CachedAssetEntry(
+    url=logo_url,
+    status="ok",
+    asset_hash=asset_hash,
+    metrics=metrics,
+    fetched_at=time.time(),
+  )
+  logo_svc._save_index(entries)
+
+  def _no_network(
+    *,
+    timeout: aiohttp.ClientTimeout,
+    headers: object = None,
+  ) -> aiohttp.ClientSession:
+    _ = timeout, headers
+    raise AssertionError(
+      "network must not be accessed when allow_network=False"
+    )
+
+  offline_svc = LogoCacheService(
+    logo_dir,
+    config=LogoSyncConfig(enabled=True, refresh_days=30.0),
+    session_factory=_no_network,
+  )
+  pairs, lstats = await offline_svc.sync_stations(
+    {
+      "500001": [
+        LogoCandidate(
+          url=logo_url,
+          source="sd",
+          sd_category="white",
+          width_hint=32,
+          height_hint=32,
+        )
+      ]
+    },
+    dry_run=False,
+    allow_network=False,
+    prune=False,
+  )
+  assert lstats.synthesized_variants == 1
+  assert pairs["500001"].dark_url.startswith("/logos/")
+  assert pairs["500001"].light_url.startswith("/logos/")
+  assert pairs["500001"].dark_url != pairs["500001"].light_url
+
+  # 2. Runner setup with cached v2 projected lineup snapshot for fast export.
+  state_dir = tmp_path / "state"
+  cache_dir = tmp_path / "cache"
+  xt_dir = tmp_path / "output" / "xtream"
+  state_dir.mkdir(parents=True)
+  cache_dir.mkdir(parents=True)
+  xt_dir.mkdir(parents=True)
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  alice:
+    email: "alice@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u"
+    upstream_password: "p"
+    pipeline: true
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_path}"
+paths:
+  state_dir: "{state_dir}"
+  cache_dir: "{cache_dir}"
+  report_path: "{tmp_path / "output" / "report.json"}"
+  xtream_output_dir: "{xt_dir}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+  validation:
+    enabled: false
+  logos:
+    enabled: false
+  epg:
+    verify: false
+""",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path)
+  runner = PipelineRunner(cfg)
+
+  # Missing mapping file -> not_found JSON.
+  missing_json = tmp_path / "missing.json"
+  miss_res = await runner.run(
+    PipelineRunOptions(
+      reprobe_channel_id="500001",
+      result_json_path=missing_json,
+      notify_serve=False,
+    )
+  )
+  assert miss_res.executed_phases == []
+  assert (
+    json.loads(missing_json.read_text(encoding="utf-8"))["status"]
+    == "not_found"
+  )
+
+  # Seed v2 projected lineup snapshot.
+  ch = LineupChannel(
+    chno=501,
+    name="Example Channel",
+    group="General",
+    language="en",
+    gracenote_station_id="500001",
+    callsign="EXCH",
+  )
+  proj = CableLineup(
+    provider="Test",
+    market="Test",
+    postal_prefix="A1A",
+    lineup_id="CAN-0000001-X",
+    channels=[ch],
+  )
+  raw_sd = RawSdLineup(
+    lineup_id="CAN-0000001-X",
+    provider="Test",
+    market="Test",
+    postal_prefix="A1A",
+    retrieved_at="2026-12-18T00:00:00+00:00",
+    raw_payload={
+      "metadata": {"lineup": "CAN-0000001-X"},
+      "map": [{"stationID": "500001", "channel": "501"}],
+      "stations": [
+        {"stationID": "500001", "name": "Example Channel", "callsign": "EXCH"}
+      ],
+    },
+  )
+  save_projected_lineup_to_snapshot(
+    snapshot_path_for(state_dir, GracenoteLineupId.parse("CAN-0000001-X")),
+    raw_sd,
+    proj,
+    "digest-1",
+    saved_timestamp=time.time(),
+  )
+
+  # Seed mapping with one station having candidates + one with zero candidates.
+  c1 = CandidateRecord(
+    stream_id=100,
+    name="EXCH Primary",
+    category_name="CA",
+    direct_source="http://panel.example/100.ts",
+    url_fingerprint="http://panel.example/100.ts",
+    quality_tier="hd",
+    score=100.0,
+    validation_status="valid",
+  )
+  c2 = CandidateRecord(
+    stream_id=101,
+    name="EXCH Backup",
+    category_name="CA",
+    direct_source="http://panel.example/101.ts",
+    url_fingerprint="http://panel.example/101.ts",
+    quality_tier="hd",
+    score=90.0,
+    validation_status="valid",
+  )
+  slot = ChannelMappingSlot(
+    chno=501,
+    name="Example Channel",
+    group="General",
+    language="en",
+    gracenote_station_id="500001",
+    preferred_stream_id=100,
+    preferred_source="validated",
+    change_status="unchanged",
+    candidates=[c1, c2],
+  )
+  empty_slot = ChannelMappingSlot(
+    chno=502,
+    name="Empty Channel",
+    group="General",
+    language="en",
+    gracenote_station_id="500002",
+    preferred_stream_id=None,
+    preferred_source="unmatched",
+    change_status="unmatched",
+    candidates=[],
+  )
+  doc = MappingDocument(
+    lineup_id="CAN-0000001-X",
+    channels={slot.channel_id: slot, empty_slot.channel_id: empty_slot},
+  )
+  save_mapping_document(doc, cfg.mapping_path_for())
+  save_stream_probe_cache({}, cfg.resolve_path(cfg.stream_probes_path()))
+
+  # Unknown channel_id -> not_found.
+  unk_json = tmp_path / "unk.json"
+  await runner.run(
+    PipelineRunOptions(
+      reprobe_channel_id="999999",
+      result_json_path=unk_json,
+      notify_serve=False,
+    )
+  )
+  assert (
+    json.loads(unk_json.read_text(encoding="utf-8"))["status"] == "not_found"
+  )
+
+  # Empty candidates -> unchanged.
+  empty_json = tmp_path / "empty.json"
+  await runner.run(
+    PipelineRunOptions(
+      reprobe_channel_id="500002",
+      result_json_path=empty_json,
+      notify_serve=False,
+    )
+  )
+  assert (
+    json.loads(empty_json.read_text(encoding="utf-8"))["status"] == "unchanged"
+  )
+
+  # Fallback validity change detected by sync_slots_for_streams.
+  changed_cids = sync_slots_for_streams(
+    doc,
+    [proj],
+    {
+      101: ProbeResult(
+        stream_id=101,
+        url=c2.direct_source,
+        ok=False,
+        error="HTTP 503",
+        stream_fingerprint=c2.stream_fingerprint(),
+      )
+    },
+    target_sids={101},
+    newly_probed_sids={101},
+  )
+  assert slot.channel_id in changed_cids
+
+  # Reprobe --dry-run executes zero probes and writes nothing.
+  probed_dry: list[int] = []
+
+  class _FailIfProbedValidator(StreamValidator):
+    async def probe_stream(
+      self,
+      stream: XtreamStream,
+      client: aiohttp.ClientSession,
+      *,
+      allow_audio_only: bool = False,
+    ) -> ProbeResult:
+      _ = client, allow_audio_only
+      probed_dry.append(stream.stream_id)
+      raise AssertionError("dry-run must not probe streams")
+
+  dry_json = tmp_path / "dry.json"
+  dry_res = await PipelineRunner(
+    cfg, validator=_FailIfProbedValidator(cfg)
+  ).run(
+    PipelineRunOptions(
+      reprobe_channel_id="500001",
+      dry_run=True,
+      result_json_path=dry_json,
+      notify_serve=False,
+    )
+  )
+  assert probed_dry == []
+  assert dry_res.mapping_saved is False
+  assert (
+    json.loads(dry_json.read_text(encoding="utf-8"))["status"] == "unchanged"
+  )
+
+  # 3. _preflight_validation_tuner teardown-wait polling + N=2 baseline math.
+  calls = 0
+
+  async def _releasing_fetcher(_srv: str, _acct: object) -> UpstreamTunerInfo:
+    nonlocal calls
+    calls += 1
+    # 1: baseline 0; 2: settled 1; 3: preflight still 1; 4: cleared 0.
+    active = 1 if calls in {2, 3} else 0
+    return UpstreamTunerInfo(
+      status="Active",
+      exp_date="4102444800",
+      is_trial=False,
+      active_connections=active,
+      max_connections=1,
+      fetched_at=time.time(),
+    )
+
+  tracker = TunerUsageTracker(
+    tmp_path / "tuner_teardown.json", upstream_fetcher=_releasing_fetcher
+  )
+  try:
+    pipe_acct = cfg.pipeline_account
+    assert pipe_acct is not None
+    # Transition 0 -> 1 -> release so claim settles & sets pending teardown.
+    await tracker.get_usage(
+      "http://panel.example", pipe_acct, purpose="status", force_refresh=True
+    )
+    tracker.record_web_relay(
+      "http://panel.example", pipe_acct, session_token="c1"
+    )
+    await tracker.get_usage(
+      "http://panel.example", pipe_acct, purpose="status", force_refresh=True
+    )
+    tracker.release_web_relay(
+      "http://panel.example", pipe_acct, session_token="c1"
+    )
+    now_clock = [0.0]
+    sleeps: list[float] = []
+
+    async def _fake_sleep(sec: float) -> None:
+      sleeps.append(sec)
+      now_clock[0] += sec
+
+    val_sess = await runner._preflight_validation_tuner(
+      account=None,
+      tuner_server_url="http://panel.example",
+      live_xtream=True,
+      active_tracker=tracker,
+      wait_for_teardown=True,
+      teardown_wait_sec=10.0,
+      sleep_fn=_fake_sleep,
+      clock_fn=lambda: now_clock[0],
+    )
+    assert val_sess.skip_reason is None
+    assert val_sess.account_inactive is False
+    assert val_sess.allowed_concurrency == 1
+    assert len(sleeps) == 1
+  finally:
+    await tracker.close()
+
+  # N=2 account with upstream_external_active=1 and pending_teardown_slots=1 ->
+  # baseline_external must subtract pending_teardown_slots (0, not 1).
+  n2_calls = 0
+
+  async def _n2_fetcher(_srv: str, _acct: object) -> UpstreamTunerInfo:
+    nonlocal n2_calls
+    n2_calls += 1
+    return UpstreamTunerInfo(
+      status="Active",
+      exp_date="4102444800",
+      is_trial=False,
+      active_connections=0 if n2_calls == 1 else 1,
+      max_connections=2,
+      fetched_at=time.time(),
+    )
+
+  n2_tracker = TunerUsageTracker(
+    tmp_path / "tuner_n2.json", upstream_fetcher=_n2_fetcher
+  )
+  try:
+    await n2_tracker.get_usage(
+      "http://panel.example", pipe_acct, purpose="status", force_refresh=True
+    )
+    n2_tracker.record_web_relay(
+      "http://panel.example", pipe_acct, session_token="c2"
+    )
+    await n2_tracker.get_usage(
+      "http://panel.example", pipe_acct, purpose="status", force_refresh=True
+    )
+    n2_tracker.release_web_relay(
+      "http://panel.example", pipe_acct, session_token="c2"
+    )
+    val_sess2 = await runner._preflight_validation_tuner(
+      account=None,
+      tuner_server_url="http://panel.example",
+      live_xtream=True,
+      active_tracker=n2_tracker,
+      wait_for_teardown=False,
+    )
+    assert val_sess2.skip_reason is None
+    assert val_sess2.allowed_concurrency == 1
+    assert val_sess2.baseline_external == 0
+  finally:
+    await n2_tracker.close()
+
+  # 4. Mid-run aborted_by_tuner_busy: 0 probes -> busy; partial -> early stop.
+  class _BusyValidator(StreamValidator):
+    def __init__(self, partial: bool) -> None:
+      super().__init__(cfg)
+      self._partial = partial
+
+    async def validate_streams(
+      self, tasks: object, **_kwargs: object
+    ) -> dict[int, ProbeResult]:
+      _ = tasks
+      self.preempted_reason = "viewer took tuner"
+      if not self._partial:
+        return {}
+      return {
+        100: ProbeResult(
+          stream_id=100,
+          url="http://panel.example/100.ts",
+          ok=False,
+          error="HTTP 503",
+          stream_fingerprint=c1.stream_fingerprint(),
+        )
+      }
+
+  busy0_json = tmp_path / "busy0.json"
+  busy0_res = await PipelineRunner(cfg, validator=_BusyValidator(False)).run(
+    PipelineRunOptions(
+      reprobe_channel_id="500001",
+      result_json_path=busy0_json,
+      notify_serve=False,
+    )
+  )
+  assert busy0_res.mapping_saved is False
+  assert busy0_res.executed_phases == []
+  assert json.loads(busy0_json.read_text(encoding="utf-8"))["status"] == "busy"
+
+  part_json = tmp_path / "partial.json"
+  part_res = await PipelineRunner(cfg, validator=_BusyValidator(True)).run(
+    PipelineRunOptions(
+      reprobe_channel_id="500001",
+      result_json_path=part_json,
+      notify_serve=False,
+    )
+  )
+  part_data = json.loads(part_json.read_text(encoding="utf-8"))
+  assert part_res.mapping_saved is True
+  assert "validate" in part_res.executed_phases
+  assert "stopped early" in part_data["message"]
+  assert (xt_dir / "bellhop_xtream_playlist.json").is_file()
+
+
+@pytest.mark.asyncio
+async def test_reprobe_failed_plan_runner_last_run_and_cli(
+  tmp_path: Path,
+) -> None:
+  """Cover build_failed_channels_validation_plan, reprobe_failed & CLI."""
+  import os
+  import time
+
+  import aiohttp
+
+  from bellhop.cli import _execute_cli_run, build_parser
+  from bellhop.common.ipc import BELLHOP_RUN_TRIGGER_ENV
+  from bellhop.pipeline.lineup_loader import CableLineup, RawSdLineup
+  from bellhop.pipeline.lineup_retriever import (
+    GracenoteLineupId,
+    save_projected_lineup_to_snapshot,
+    snapshot_path_for,
+  )
+  from bellhop.pipeline.mapping_state import (
+    CandidateRecord,
+    ChannelMappingSlot,
+    MappingDocument,
+    build_failed_channels_validation_plan,
+    load_mapping_document,
+    save_mapping_document,
+    save_stream_probe_cache,
+  )
+  from bellhop.pipeline.models import LineupChannel, ProbeResult, XtreamStream
+  from bellhop.pipeline.validator import StreamValidator
+
+  # 1. Pure plan builder: only failed stations, deduplicated SIDs, AND audio.
+  shared_cand = CandidateRecord(
+    stream_id=300,
+    name="Shared Stream",
+    category_name="CA",
+    direct_source="http://panel.example/300.ts",
+    url_fingerprint="http://panel.example/300.ts",
+    quality_tier="hd",
+    score=90.0,
+    validation_status="invalid",
+  )
+  audio_only_cand = CandidateRecord(
+    stream_id=301,
+    name="Music Stream",
+    category_name="Music",
+    direct_source="http://panel.example/301.ts",
+    url_fingerprint="http://panel.example/301.ts",
+    quality_tier="sd",
+    score=80.0,
+    validation_status="invalid",
+  )
+  healthy_cand = CandidateRecord(
+    stream_id=302,
+    name="Active Stream",
+    category_name="CA",
+    direct_source="http://panel.example/302.ts",
+    url_fingerprint="http://panel.example/302.ts",
+    quality_tier="hd",
+    score=100.0,
+    validation_status="valid",
+  )
+  plan_doc = MappingDocument(
+    lineup_id="CAN-0000001-X",
+    channels={
+      "600001": ChannelMappingSlot(
+        chno=601,
+        name="Active TV",
+        group="General",
+        language="en",
+        gracenote_station_id="600001",
+        preferred_stream_id=302,
+        preferred_source="validated",
+        change_status="unchanged",
+        candidates=[healthy_cand, shared_cand],
+      ),
+      "600002": ChannelMappingSlot(
+        chno=602,
+        name="Failed TV",
+        group="General",
+        language="en",
+        gracenote_station_id="600002",
+        preferred_stream_id=None,
+        preferred_source="unmatched",
+        change_status="unmatched",
+        candidates=[shared_cand],
+      ),
+      "600003": ChannelMappingSlot(
+        chno=603,
+        name="Failed Music",
+        group="Audio - Music",
+        language="en",
+        gracenote_station_id="600003",
+        preferred_stream_id=None,
+        preferred_source="unmatched",
+        change_status="unmatched",
+        candidates=[audio_only_cand, shared_cand],
+      ),
+    },
+  )
+  plan = build_failed_channels_validation_plan(plan_doc)
+  assert plan.due_failed_sids == {300, 301}
+  assert plan.new_or_changed_sids == set()
+  assert plan.due_unchanged_sids == set()
+  task_by_sid = {t.stream.stream_id: t for t in plan.tasks}
+  # 300 is shared with non-audio TV slot 600001 -> allow_audio_only is False.
+  assert task_by_sid[300].allow_audio_only is False
+  assert task_by_sid[301].allow_audio_only is True
+  # Affected includes active slot 600001 because it shares stream 300.
+  assert plan.affected_channel_ids == {"600001", "600002", "600003"}
+
+  # 2. Setup runner config + credentials.
+  state_dir = tmp_path / "state"
+  cache_dir = tmp_path / "cache"
+  xt_dir = tmp_path / "output" / "xtream"
+  state_dir.mkdir(parents=True)
+  cache_dir.mkdir(parents=True)
+  xt_dir.mkdir(parents=True)
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  alice:
+    email: "alice@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u"
+    upstream_password: "p"
+    pipeline: true
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_path}"
+paths:
+  state_dir: "{state_dir}"
+  cache_dir: "{cache_dir}"
+  report_path: "{tmp_path / "output" / "report.json"}"
+  xtream_output_dir: "{xt_dir}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+  validation:
+    enabled: false
+  logos:
+    enabled: false
+  epg:
+    verify: false
+""",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path)
+
+  # Missing mapping file -> skipped_reason recorded, zero probes.
+  miss_res = await PipelineRunner(cfg).run(
+    PipelineRunOptions(reprobe_failed=True, notify_serve=False)
+  )
+  assert miss_res.executed_phases == []
+  assert "not found" in (miss_res.validation_skipped_reason or "").lower()
+
+  # Seed snapshot & mapping with 0 failed channels.
+  ch_tv = LineupChannel(
+    chno=602,
+    name="Failed TV",
+    group="General",
+    language="en",
+    gracenote_station_id="600002",
+    callsign="FTV",
+  )
+  proj = CableLineup(
+    provider="Test",
+    market="Test",
+    postal_prefix="A1A",
+    lineup_id="CAN-0000001-X",
+    channels=[ch_tv],
+  )
+  raw_sd = RawSdLineup(
+    lineup_id="CAN-0000001-X",
+    provider="Test",
+    market="Test",
+    postal_prefix="A1A",
+    retrieved_at="2026-12-18T00:00:00+00:00",
+    raw_payload={
+      "metadata": {"lineup": "CAN-0000001-X"},
+      "map": [{"stationID": "600002", "channel": "602"}],
+      "stations": [
+        {"stationID": "600002", "name": "Failed TV", "callsign": "FTV"}
+      ],
+    },
+  )
+  save_projected_lineup_to_snapshot(
+    snapshot_path_for(state_dir, GracenoteLineupId.parse("CAN-0000001-X")),
+    raw_sd,
+    proj,
+    "digest-rf",
+    saved_timestamp=time.time(),
+  )
+  ok_doc = MappingDocument(
+    lineup_id="CAN-0000001-X",
+    channels={
+      "600002": ChannelMappingSlot(
+        chno=602,
+        name="Failed TV",
+        group="General",
+        language="en",
+        gracenote_station_id="600002",
+        preferred_stream_id=302,
+        preferred_source="validated",
+        change_status="unchanged",
+        candidates=[healthy_cand],
+      )
+    },
+  )
+  save_mapping_document(ok_doc, cfg.mapping_path_for())
+  zero_res = await PipelineRunner(cfg).run(
+    PipelineRunOptions(reprobe_failed=True, notify_serve=False)
+  )
+  assert zero_res.validation_due_streams == 0
+  assert zero_res.executed_phases == []
+
+  # Seed failed mapping with candidate 300.
+  fail_doc = MappingDocument(
+    lineup_id="CAN-0000001-X",
+    channels={
+      "600002": ChannelMappingSlot(
+        chno=602,
+        name="Failed TV",
+        group="General",
+        language="en",
+        gracenote_station_id="600002",
+        preferred_stream_id=None,
+        preferred_source="unmatched",
+        change_status="unmatched",
+        candidates=[shared_cand],
+      )
+    },
+  )
+  save_mapping_document(fail_doc, cfg.mapping_path_for())
+  save_stream_probe_cache({}, cfg.resolve_path(cfg.stream_probes_path()))
+
+  # Dry-run executes zero probes.
+  dry_res = await PipelineRunner(cfg).run(
+    PipelineRunOptions(reprobe_failed=True, dry_run=True, notify_serve=False)
+  )
+  assert dry_res.validation_due_streams == 1
+  assert dry_res.validation_probed_streams == 0
+  assert dry_res.executed_phases == []
+
+  # Live rescan recovers failed channel, fast-exports, & writes last_run.json.
+  probed_sids: list[int] = []
+
+  class _RecoverValidator(StreamValidator):
+    async def probe_stream(
+      self,
+      stream: XtreamStream,
+      client: aiohttp.ClientSession,
+      *,
+      allow_audio_only: bool = False,
+    ) -> ProbeResult:
+      _ = client, allow_audio_only
+      probed_sids.append(stream.stream_id)
+      pr = ProbeResult(
+        stream_id=stream.stream_id,
+        url=stream.direct_source,
+        ok=True,
+        audio_languages=["en"],
+        stream_fingerprint=shared_cand.stream_fingerprint(),
+      )
+      self._probe_cache[stream.stream_id] = pr
+      return pr
+
+  prev_env = os.environ.get(BELLHOP_RUN_TRIGGER_ENV)
+  os.environ[BELLHOP_RUN_TRIGGER_ENV] = "rescan_failed"
+  try:
+    rec_res = await PipelineRunner(cfg, validator=_RecoverValidator(cfg)).run(
+      PipelineRunOptions(reprobe_failed=True, notify_serve=False)
+    )
+  finally:
+    if prev_env is None:
+      os.environ.pop(BELLHOP_RUN_TRIGGER_ENV, None)
+    else:
+      os.environ[BELLHOP_RUN_TRIGGER_ENV] = prev_env
+
+  assert probed_sids == [300]
+  assert rec_res.validation_probed_streams == 1
+  assert rec_res.validation_probed_ok == 1
+  assert rec_res.validation_probed_failed == 0
+  assert rec_res.executed_phases == ["validate", "export"]
+  assert (xt_dir / "bellhop_xtream_playlist.json").is_file()
+  reloaded = load_mapping_document(cfg.mapping_path_for())
+  assert reloaded.channels["600002"].preferred_stream_id == 300
+  last_run = json.loads(cfg.last_run_path().read_text(encoding="utf-8"))
+  assert last_run["trigger"] == "rescan_failed"
+  assert last_run["status"] == "ok"
+  assert last_run["probed_ok"] == 1
+  assert last_run["new_channels"] == 0
+  assert last_run["changed_channels"] == 0
+  assert last_run["unchanged_channels"] == 0
+  assert last_run["removed_channels"] == 0
+
+  # No-op --reprobe-failed (0 failed channels) preserves prior last_run.json.
+  prior_last_run = cfg.last_run_path().read_text(encoding="utf-8")
+  noop_res = await PipelineRunner(cfg, validator=_RecoverValidator(cfg)).run(
+    PipelineRunOptions(reprobe_failed=True, notify_serve=False)
+  )
+  assert noop_res.validation_would_probe_slots == 0
+  assert cfg.last_run_path().read_text(encoding="utf-8") == prior_last_run
+
+  # Mid-run preemption records validation_skipped_reason cleanly.
+  save_mapping_document(fail_doc, cfg.mapping_path_for())
+
+  class _PreemptValidator(StreamValidator):
+    async def validate_streams(
+      self, tasks: object, **_kwargs: object
+    ) -> dict[int, ProbeResult]:
+      _ = tasks
+      self.preempted_reason = "viewer tuned"
+      return {}
+
+  pre_res = await PipelineRunner(cfg, validator=_PreemptValidator(cfg)).run(
+    PipelineRunOptions(reprobe_failed=True, notify_serve=False)
+  )
+  assert pre_res.validation_probed_streams == 0
+  assert pre_res.validation_skipped_reason == "viewer tuned"
+
+  # Unhandled exception writes canonical executed_phases=[] in last_run.json.
+  boom_runner = PipelineRunner(cfg)
+
+  async def _boom(*_a: object, **_k: object) -> object:
+    raise RuntimeError("rescan boom")
+
+  with pytest.MonkeyPatch.context() as mp:
+    mp.setattr(boom_runner, "_run_failed_channels_rescan", _boom)
+    with pytest.raises(RuntimeError, match="rescan boom"):
+      await boom_runner.run(
+        PipelineRunOptions(reprobe_failed=True, notify_serve=False)
+      )
+  err_last = json.loads(cfg.last_run_path().read_text(encoding="utf-8"))
+  assert err_last["status"] == "error"
+  assert err_last["executed_phases"] == []
+
+  # Lock contention exits 3 without clobbering last_run.json.
+  from bellhop.common.ipc import PipelineLock
+
+  before_lock_last = cfg.last_run_path().read_text(encoding="utf-8")
+  with PipelineLock(cfg.pipeline_lock_path(), metadata={"phases": ["export"]}):
+    assert (
+      await asyncio.to_thread(
+        cli_main, ["run", "-c", str(cfg_path), "--reprobe-failed"]
+      )
+      == 3
+    )
+  assert cfg.last_run_path().read_text(encoding="utf-8") == before_lock_last
+
+  # CLI mutual exclusions, blank IDs, and orphaned flags for targeted modes.
+  parser = build_parser()
+  for bad_argv in (
+    ["run", "-c", str(cfg_path), "--reprobe-failed", "--reprobe-all"],
+    ["run", "-c", str(cfg_path), "--reprobe-failed", "--reprobe-channel", "1"],
+    ["run", "-c", str(cfg_path), "--reprobe-failed", "--phase", "export"],
+    ["run", "-c", str(cfg_path), "--reprobe-failed", "--force-refresh"],
+    ["run", "-c", str(cfg_path), "--reprobe-failed", "--validate"],
+    ["run", "-c", str(cfg_path), "--reprobe-channel", "   "],
+    ["run", "-c", str(cfg_path), "--failover-channel", ""],
+    ["run", "-c", str(cfg_path), "--failed-sids", "101"],
+    ["run", "-c", str(cfg_path), "--active-sid", "101"],
+    [
+      "run",
+      "-c",
+      str(cfg_path),
+      "--failover-channel",
+      "1",
+      "--active-sid",
+      "0",
+    ],
+    ["run", "-c", str(cfg_path), "--reprobe-failed", "--result-json", "/tmp/x"],
+  ):
+    with pytest.raises(PipelineConfigError):
+      await _execute_cli_run(parser.parse_args(bad_argv))
+
+  # CLI --reprobe-failed --dry-run succeeds cleanly.
+  rc = await _execute_cli_run(
+    parser.parse_args(["run", "-c", str(cfg_path), "--reprobe-failed", "-n"])
+  )
+  assert rc == 0
+
+
+@pytest.mark.asyncio
+async def test_single_channel_rescan_audio_and_logic_retry_and_updated_at(
+  tmp_path: Path,
+) -> None:
+  """Verify cross-slot audio-only AND, rolled-back retry, & updated_at bump."""
+  from bellhop.pipeline.mapping_state import (
+    CandidateRecord,
+    ChannelMappingSlot,
+    MappingDocument,
+    build_single_channel_validation_plan,
+    load_mapping_document,
+    save_mapping_document,
+  )
+  from bellhop.pipeline.models import ProbeResult
+  from bellhop.pipeline.validator import StreamValidator
+
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    "accounts:\n"
+    "  primary:\n"
+    "    email: 'admin@example.com'\n"
+    "    web_password: 'pw_example_value'\n"
+    "    upstream_username: 'u1'\n"
+    "    upstream_password: 'p1'\n"
+    "    pipeline: true\n",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f'credentials_file: "{creds_path}"\n'
+    f'paths:\n  state_dir: "{tmp_path / "state"}"\n'
+    f'  cache_dir: "{tmp_path / "cache"}"\n'
+    "pipeline:\n"
+    "  lineup:\n"
+    "    lineup_id: 'CAN-0000001-X'\n"
+    "upstream_xtream:\n"
+    "  server_url: 'http://up.example'\n",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path, persist_credential_updates=False)
+  shared_cand = CandidateRecord(
+    stream_id=701,
+    name="Shared Stream",
+    category_name="English - Music",
+    direct_source="http://up.example/live/u1/p1/701.ts",
+    score=100.0,
+    reasons=["exact"],
+  )
+  doc = MappingDocument(
+    lineup_id="CAN-0000001-X",
+    updated_at="2020-01-01T00:00:00+00:00",
+    channels={
+      "1": ChannelMappingSlot(
+        channel_id="1",
+        channel_number="1",
+        name="Audio Slot",
+        group="English - Music",
+        candidates=[shared_cand],
+      ),
+      "2": ChannelMappingSlot(
+        channel_id="2",
+        channel_number="2",
+        name="Video Slot",
+        group="English - Entertainment",
+        candidates=[shared_cand],
+      ),
+    },
+  )
+  plan = build_single_channel_validation_plan(doc, doc.channels["1"])
+  assert len(plan.tasks) == 1
+  assert plan.tasks[0].allow_audio_only is False
+
+  save_mapping_document(doc, cfg.mapping_path_for())
+  attempts = 0
+
+  class _RetryOnceValidator(StreamValidator):
+    async def validate_streams(
+      self, tasks: object, **_kwargs: object
+    ) -> dict[int, ProbeResult]:
+      nonlocal attempts
+      _ = tasks
+      attempts += 1
+      if attempts == 1:
+        self.rolled_back_sids.add(701)
+        return {
+          701: ProbeResult(
+            stream_id=701,
+            url="http://up.example/live/u1/p1/701.ts",
+            ok=False,
+            error="transient",
+          )
+        }
+      return {
+        701: ProbeResult(
+          stream_id=701,
+          url="http://up.example/live/u1/p1/701.ts",
+          ok=True,
+          audio_languages=["en"],
+          stream_fingerprint=shared_cand.stream_fingerprint(),
+        )
+      }
+
+  result_path = tmp_path / "cache" / "rescan_result.json"
+  await PipelineRunner(cfg, validator=_RetryOnceValidator(cfg)).run(
+    PipelineRunOptions(
+      reprobe_channel_id="1",
+      result_json_path=result_path,
+      notify_serve=False,
+    )
+  )
+  assert attempts == 2
+  payload = json.loads(result_path.read_text(encoding="utf-8"))
+  assert payload["ok"] is True
+  assert payload["probed_ok"] == 1
+  updated_doc = load_mapping_document(cfg.mapping_path_for())
+  assert updated_doc.updated_at != "2020-01-01T00:00:00+00:00"
+  # Plaintext upstream password is redacted inside probe.url on save
+  # (direct_source intentionally stays unmasked in state/channel_mapping.json).
+  saved_probe = updated_doc.channels["1"].candidates[0].probe
+  assert saved_probe is not None
+  assert "/live/u1/p1/" not in saved_probe.url
+  assert "***" in saved_probe.url

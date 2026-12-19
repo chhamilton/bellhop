@@ -349,9 +349,11 @@ class ExportMissingChannelRecord:
   callsign: str | None
   status: str
   reason: str = ""
+  channel_id: str = ""
 
   def to_dict(self) -> MissingChannelDict:
     return {
+      "channel_id": self.channel_id,
       "chno": self.chno,
       "channel_number": default_channel_number(self.chno, self.channel_number),
       "name": self.name,
@@ -403,6 +405,7 @@ def _parse_raw_missing_channels(
         callsign=callsign or None,
         status=status,
         reason=str(item.get("reason") or "").strip(),
+        channel_id=str(item.get("channel_id") or "").strip(),
       )
     )
   records.sort(key=lambda r: dial_sort_key(r.chno, r.channel_number))
@@ -986,11 +989,6 @@ class CachedBundleStore(Generic[TSnap]):
     assert self._bundle_reader is not None
     return self.default_key_name, self._bundle_reader
 
-  def watched_files(self) -> list[Path]:
-    """Return watched paths of the primary reader."""
-    _key, reader = self.reader_for(None)
-    return reader.watched_files()
-
   def cached_snapshots(self) -> dict[str, TSnap] | None:
     """Return an instant copy of in-memory snapshots if populated."""
     with self._cache_lock:
@@ -1060,14 +1058,15 @@ class CachedBundleStore(Generic[TSnap]):
       ):
         return prev_entry[1]
 
-      _, bundle_data = reader.read_cached(
+      read_sig, bundle_data = reader.read_cached(
         force_reload=force_reload,
         fallback_xmltv_url=fb_override,
       )
       snap = self._build_snapshot(bundle_data)
+      updated_cache_key = (read_sig, eff_fb)
       with self._cache_lock:
         prev_after = self._snapshots.get(key)
-        self._snapshots[key] = (cache_key, snap)
+        self._snapshots[key] = (updated_cache_key, snap)
       if prev_after is not None and self._on_reload is not None:
         self._on_reload(key, reader, prev_after[1], snap)
       return snap

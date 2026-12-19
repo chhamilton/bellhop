@@ -11,6 +11,7 @@ import pytest
 from bellhop.common.api_contracts import (
   API_CONTRACT_TYPES,
   AccountInfoResponseDict,
+  AdminChannelRescanResponseDict,
   AdminLogResponseDict,
   AdminStatusResponseDict,
   AdminSyncTriggerResponseDict,
@@ -19,6 +20,7 @@ from bellhop.common.api_contracts import (
   ForgotPasswordResponseDict,
   HealthApiResponseDict,
   LineupApiResponseDict,
+  MissingChannelDict,
   PasswordChangeResponseDict,
   PlayerUrlsDict,
   ResetPasswordResponseDict,
@@ -558,3 +560,71 @@ xtream_server:
       validate_typed_dict_payload(reset_r.json(), ResetPasswordResponseDict)
   finally:
     await srv_reset.stop()
+
+
+def test_missing_channel_optional_id_and_rescan_response_contracts() -> None:
+  """Validate optional `channel_id` on MissingChannel and rescan payload."""
+  validate_typed_dict_payload(
+    {
+      "chno": 501,
+      "channel_number": "501",
+      "name": "Example Channel",
+      "callsign": "EXCH",
+      "status": "failed_validation",
+      "reason": "Offline placeholder stream",
+    },
+    MissingChannelDict,
+  )
+  validate_typed_dict_payload(
+    {
+      "channel_id": "500001",
+      "chno": 501,
+      "channel_number": "501",
+      "name": "Example Channel",
+      "callsign": "EXCH",
+      "status": "failed_validation",
+      "reason": "Offline placeholder stream",
+    },
+    MissingChannelDict,
+  )
+  validate_typed_dict_payload(
+    {
+      "ok": True,
+      "channel_id": "500001",
+      "started": True,
+      "status": "active",
+      "probed_streams": 2,
+      "probed_ok": 1,
+      "probed_failed": 1,
+      "previous_stream_id": 100,
+      "selected_stream_id": 101,
+      "changed": True,
+      "message": "Rescanned Example Channel",
+    },
+    AdminChannelRescanResponseDict,
+  )
+  validate_typed_dict_payload(
+    {
+      "ok": True,
+      "started": True,
+      "message": "Rescanning 2 failed channels (3 streams) in background.",
+    },
+    AdminSyncTriggerResponseDict,
+  )
+  with pytest.raises(AssertionError, match="probed_streams"):
+    validate_typed_dict_payload(
+      {
+        "ok": True,
+        "channel_id": "500001",
+        "started": True,
+        "status": "active",
+        "probed_streams": "2",
+        "probed_ok": 1,
+        "probed_failed": 1,
+        "previous_stream_id": None,
+        "selected_stream_id": 101,
+        "changed": True,
+        "message": "bad type",
+      },
+      AdminChannelRescanResponseDict,
+    )

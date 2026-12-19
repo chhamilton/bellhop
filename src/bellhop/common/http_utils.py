@@ -233,13 +233,19 @@ def validate_upstream_url(
     raise UpstreamTargetBlockedError(
       "Blocked upstream URL containing control characters"
     )
-  url = upstream_url(cleaned)
-  if url.scheme not in ("http", "https") or not url.host:
+  try:
+    url = upstream_url(cleaned)
+    scheme = url.scheme
+    raw_host = url.host
+    raw_port = url.port
+  except ValueError as exc:
+    raise UpstreamTargetBlockedError("Blocked malformed upstream URL") from exc
+  if scheme not in ("http", "https") or not raw_host:
     raise UpstreamTargetBlockedError(
-      f"Blocked non-HTTP(S) upstream URL scheme: {url.scheme or '(none)'}"
+      f"Blocked non-HTTP(S) upstream URL scheme: {scheme or '(none)'}"
     )
-  host_low = _normalize_upstream_host(url.host)
-  eff_port = url.port or (443 if url.scheme == "https" else 80)
+  host_low = _normalize_upstream_host(raw_host)
+  eff_port = raw_port or (443 if scheme == "https" else 80)
   if not host_low or "%" in host_low:
     raise UpstreamTargetBlockedError(
       "Blocked invalid or empty upstream hostname"

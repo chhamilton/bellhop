@@ -1047,3 +1047,31 @@ pipeline:
     assert '<icon src="/logos/light22222222222.png"/>' in xml_light
   finally:
     db.close()
+
+
+def test_validation_failed_max_age_default_is_22_hours(tmp_path: Path) -> None:
+  """Omitting `pipeline.validation.failed.max_age_hours` defaults to 22.0."""
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    "accounts:\n"
+    "  primary:\n"
+    "    email: 'admin@example.com'\n"
+    "    web_password: 'pw_example_value'\n"
+    "    upstream_username: 'u1'\n"
+    "    upstream_password: 'p1'\n"
+    "    pipeline: true\n",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f'credentials_file: "{creds_path}"\n'
+    "pipeline:\n"
+    "  lineup:\n"
+    "    lineup_id: 'CAN-0000001-X'\n"
+    "  validation:\n"
+    "    enabled: true\n",
+    encoding="utf-8",
+  )
+  cfg = load_config(cfg_path, persist_credential_updates=False)
+  assert cfg.validation.failed.min_age_hours == 1.0
+  assert cfg.validation.failed.max_age_hours == 22.0

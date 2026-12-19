@@ -293,6 +293,10 @@ class TunerSessionManager:
   ) -> tuple[ActiveTunerSession | None, bool]:
     """Acquire or renew an HLS lease without preempting a newer viewer."""
     eff_cid = channel_id or f"ch-{chno}"
+    if tune_token:
+      exp = self._preempted_hls_tunes.get((client_id, eff_cid, tune_token))
+      if exp is not None and exp > self._clock():
+        return None, False
     self._wait_ticket += 1
     my_ticket = self._wait_ticket
     async with self._lock:
@@ -332,6 +336,19 @@ class TunerSessionManager:
       if session is None:
         return None, False
       return session, True
+
+  def active_session_id(
+    self, *, mode: str | None = None, channel_id: str | None = None
+  ) -> str:
+    """Return active session ID matching optional mode/channel, or `''`."""
+    s = self._active
+    if s is None or s.is_expired(self._clock()):
+      return ""
+    if mode is not None and s.mode != mode:
+      return ""
+    if channel_id is not None and s.channel_id != channel_id:
+      return ""
+    return str(s.session_id)
 
   def touch_hls_lease(
     self,
@@ -376,6 +393,9 @@ class TunerSessionManager:
       self._active = None
       return False
     if prev.lease_expires_at is not None and now >= prev.lease_expires_at:
+      prev.cancel_event.set()
+      if prev.task is not None and not prev.task.done():
+        prev.task.cancel()
       prev.closed_event.set()
       self._active = None
       return False

@@ -1521,6 +1521,105 @@ class ValidationPlan:
     )
 
 
+def _compute_audio_only_by_sid(
+  doc: MappingDocument,
+  ordered_cids: Sequence[str] | None = None,
+) -> dict[int, bool]:
+  """Return `True` for stream IDs referenced solely by audio slots."""
+  cids = doc.ordered_channel_ids() if ordered_cids is None else ordered_cids
+  audio_only_by_sid: dict[int, bool] = {}
+  for cid in cids:
+    slot = doc.channels[cid]
+    slot_audio_only = is_audio_group(slot.group)
+    for cand in slot.candidates:
+      sid = cand.stream_id
+      if sid <= 0:
+        continue
+      if sid not in audio_only_by_sid:
+        audio_only_by_sid[sid] = slot_audio_only
+      else:
+        audio_only_by_sid[sid] = audio_only_by_sid[sid] and slot_audio_only
+  return audio_only_by_sid
+
+
+def build_single_channel_validation_plan(
+  doc: MappingDocument,
+  slot: ChannelMappingSlot,
+) -> ValidationPlan:
+  """Build a validation plan for one channel preserving cross-slot rules."""
+  audio_only_by_sid = _compute_audio_only_by_sid(doc)
+  tasks: list[StreamProbeTask] = []
+  due_sids: set[int] = set()
+  for cand in slot.candidates:
+    sid = cand.stream_id
+    if sid <= 0 or sid in due_sids:
+      continue
+    due_sids.add(sid)
+    tasks.append(
+      StreamProbeTask(
+        stream=cand.to_xtream_stream(),
+        stream_fingerprint=cand.stream_fingerprint(),
+        allow_audio_only=audio_only_by_sid.get(sid, False),
+      )
+    )
+  affected_channel_ids = (
+    {
+      cid
+      for cid, sl in doc.channels.items()
+      if any(c.stream_id in due_sids for c in sl.candidates)
+    }
+    if due_sids
+    else set()
+  )
+  return ValidationPlan(
+    tasks=tasks,
+    new_or_changed_sids=set(),
+    due_unchanged_sids=set(),
+    due_failed_sids=due_sids,
+    affected_channel_ids=affected_channel_ids,
+  )
+
+
+def build_failed_channels_validation_plan(
+  doc: MappingDocument,
+) -> ValidationPlan:
+  """Build a validation plan covering all currently failed stations."""
+  ordered_cids = doc.ordered_channel_ids()
+  audio_only_by_sid = _compute_audio_only_by_sid(doc, ordered_cids)
+
+  tasks: list[StreamProbeTask] = []
+  due_failed_sids: set[int] = set()
+  for cid in ordered_cids:
+    slot = doc.channels[cid]
+    if slot.preferred_stream_id is not None or not slot.candidates:
+      continue
+    for cand in slot.candidates:
+      sid = cand.stream_id
+      if sid <= 0 or sid in due_failed_sids:
+        continue
+      due_failed_sids.add(sid)
+      tasks.append(
+        StreamProbeTask(
+          stream=cand.to_xtream_stream(),
+          stream_fingerprint=cand.stream_fingerprint(),
+          allow_audio_only=audio_only_by_sid.get(sid, False),
+        )
+      )
+
+  affected_channel_ids = {
+    cid
+    for cid in ordered_cids
+    if any(c.stream_id in due_failed_sids for c in doc.channels[cid].candidates)
+  }
+  return ValidationPlan(
+    tasks=tasks,
+    new_or_changed_sids=set(),
+    due_unchanged_sids=set(),
+    due_failed_sids=due_failed_sids,
+    affected_channel_ids=affected_channel_ids,
+  )
+
+
 def build_validation_plan(
   doc: MappingDocument,
   shared_probes: Mapping[int, ProbeResult],
@@ -1538,20 +1637,16 @@ def build_validation_plan(
     else schedule_window
   )
 
+  ordered_cids = doc.ordered_channel_ids()
   ordered_cands: dict[int, CandidateRecord] = {}
-  audio_only_by_sid: dict[int, bool] = {}
+  audio_only_by_sid = _compute_audio_only_by_sid(doc, ordered_cids)
   fallback_probes: dict[int, ProbeResult] = {}
 
-  for cid in doc.ordered_channel_ids():
+  for cid in ordered_cids:
     slot = doc.channels[cid]
-    slot_audio_only = is_audio_group(slot.group)
     for cand in slot.candidates:
       sid = cand.stream_id
       ordered_cands.setdefault(sid, cand)
-      if sid not in audio_only_by_sid:
-        audio_only_by_sid[sid] = slot_audio_only
-      else:
-        audio_only_by_sid[sid] = audio_only_by_sid[sid] and slot_audio_only
       if cand.probe is not None and sid not in fallback_probes:
         fallback_probes[sid] = strip_slot_language_mismatch(cand.probe)
 
@@ -1829,22 +1924,33 @@ def _reconcile_summary_after_validation(
   summary.replaced_invalid_slots += broken_in_phase4
 
 
-def sync_mapping_from_probes(
+def _sync_slots_internal(
   doc: MappingDocument,
   lineup: CableLineup | Sequence[CableLineup],
   probes: Mapping[int, ProbeResult],
   *,
-  newly_probed_sids: Collection[int] = (),
-  check_audio_language: bool = True,
-) -> None:
-  """Sync all `MappingDocument` slots in memory from known stream probes."""
+  target_sids: Collection[int] | None,
+  newly_probed_sids: Collection[int],
+  check_audio_language: bool,
+) -> set[str]:
+  if target_sids is not None and not target_sids:
+    return set()
+  sid_set = set(target_sids) if target_sids is not None else None
   lineups_seq = [lineup] if isinstance(lineup, CableLineup) else list(lineup)
   chan_by_id = {
     ch.channel_id: ch for ch in merge_lineups_unique_channels(lineups_seq)
   }
   newly_probed_set = set(newly_probed_sids)
+  changed_cids: set[str] = set()
   for cid in doc.ordered_channel_ids():
     slot = doc.channels[cid]
+    if sid_set is not None and not any(
+      c.stream_id in sid_set for c in slot.candidates
+    ):
+      continue
+    prev_pref = slot.preferred_stream_id
+    prev_source = slot.preferred_source
+    prev_cands = [(c.stream_id, c.validation_status) for c in slot.candidates]
     ch = chan_by_id.get(cid)
     is_4k_slot = bool(ch.is_4k) if ch is not None else False
     _sync_single_slot_from_probes(
@@ -1854,6 +1960,57 @@ def sync_mapping_from_probes(
       newly_probed_set=newly_probed_set,
       check_audio_language=check_audio_language,
     )
+    if (
+      slot.preferred_stream_id != prev_pref
+      or slot.preferred_source != prev_source
+      or [(c.stream_id, c.validation_status) for c in slot.candidates]
+      != prev_cands
+    ):
+      changed_cids.add(cid)
+  return changed_cids
+
+
+def sync_mapping_from_probes(
+  doc: MappingDocument,
+  lineup: CableLineup | Sequence[CableLineup],
+  probes: Mapping[int, ProbeResult],
+  *,
+  newly_probed_sids: Collection[int] = (),
+  check_audio_language: bool = True,
+) -> None:
+  """Sync all `MappingDocument` slots in memory from known stream probes."""
+  _sync_slots_internal(
+    doc,
+    lineup,
+    probes,
+    target_sids=None,
+    newly_probed_sids=newly_probed_sids,
+    check_audio_language=check_audio_language,
+  )
+
+
+def sync_slots_for_streams(
+  doc: MappingDocument,
+  lineup: CableLineup | Sequence[CableLineup],
+  probes: Mapping[int, ProbeResult],
+  *,
+  target_sids: Collection[int],
+  newly_probed_sids: Collection[int] = (),
+  check_audio_language: bool = True,
+) -> set[str]:
+  """Re-sync slots referencing any stream ID in `target_sids`.
+
+  Does not mutate `doc.last_summary`, making it safe for targeted inline
+  failover and single-channel rescan operations.
+  """
+  return _sync_slots_internal(
+    doc,
+    lineup,
+    probes,
+    target_sids=target_sids,
+    newly_probed_sids=newly_probed_sids,
+    check_audio_language=check_audio_language,
+  )
 
 
 def _mapped_from_slot(
@@ -1889,6 +2046,7 @@ async def validate_mapping_candidates(
   account: XtreamAccountInfo | None = None,
   *,
   shared_probes: dict[int, ProbeResult] | None = None,
+  plan: ValidationPlan | None = None,
   reprobe_all: bool = False,
   now: float | None = None,
   schedule_window: ScheduleWindow | None = None,
@@ -1899,6 +2057,7 @@ async def validate_mapping_candidates(
   probes_checkpoint_path: Path | None = None,
   redact_secret: str = "",
   checkpoint_interval: int = 20,
+  targeted_slots_only: bool = False,
 ) -> int:
   """Phase (4): Validate due candidate streams in `doc` via `StreamValidator`.
 
@@ -1918,14 +2077,15 @@ async def validate_mapping_candidates(
     if sid not in prior_probes:
       prior_probes[sid] = strip_slot_language_mismatch(pr)
 
-  plan = build_validation_plan(
-    doc,
-    prior_probes,
-    config,
-    now=now,
-    schedule_window=schedule_window,
-    reprobe_all=reprobe_all,
-  )
+  if plan is None:
+    plan = build_validation_plan(
+      doc,
+      prior_probes,
+      config,
+      now=now,
+      schedule_window=schedule_window,
+      reprobe_all=reprobe_all,
+    )
   check_audio = getattr(
     active_validator, "_check_audio_language", DEFAULT_CHECK_AUDIO_LANGUAGE
   )
@@ -1935,16 +2095,17 @@ async def validate_mapping_candidates(
   pre_val_status = {cid: sl.change_status for cid, sl in doc.channels.items()}
 
   if not plan.tasks:
-    sync_mapping_from_probes(
-      doc,
-      lineups_seq,
-      prior_probes,
-      check_audio_language=check_audio,
-    )
-    _reconcile_summary_after_validation(doc, pre_val_pref, pre_val_status)
-    doc.updated_at = datetime.now(timezone.utc).isoformat()
-    if checkpoint_path is not None:
-      save_mapping_document(doc, checkpoint_path, redact_secret=redact_secret)
+    if not targeted_slots_only:
+      sync_mapping_from_probes(
+        doc,
+        lineups_seq,
+        prior_probes,
+        check_audio_language=check_audio,
+      )
+      _reconcile_summary_after_validation(doc, pre_val_pref, pre_val_status)
+      doc.updated_at = datetime.now(timezone.utc).isoformat()
+      if checkpoint_path is not None:
+        save_mapping_document(doc, checkpoint_path, redact_secret=redact_secret)
     if on_progress is not None:
       on_progress(
         PipelineProgressEvent(
@@ -2107,13 +2268,23 @@ async def validate_mapping_candidates(
 
     if checkpoint_interval > 0 and done_count % checkpoint_interval == 0:
       current_probes = _build_merged_snapshot(completed_sids)
-      sync_mapping_from_probes(
-        doc,
-        lineups_seq,
-        current_probes,
-        newly_probed_sids=completed_sids,
-        check_audio_language=check_audio,
-      )
+      if targeted_slots_only:
+        sync_slots_for_streams(
+          doc,
+          lineups_seq,
+          current_probes,
+          target_sids=completed_sids,
+          newly_probed_sids=completed_sids,
+          check_audio_language=check_audio,
+        )
+      else:
+        sync_mapping_from_probes(
+          doc,
+          lineups_seq,
+          current_probes,
+          newly_probed_sids=completed_sids,
+          check_audio_language=check_audio,
+        )
       doc.updated_at = datetime.now(timezone.utc).isoformat()
       if checkpoint_path is not None:
         save_mapping_document(doc, checkpoint_path, redact_secret=redact_secret)
@@ -2162,17 +2333,27 @@ async def validate_mapping_candidates(
       doc.channels[cid] = ChannelMappingSlot.from_dict(orig_slot.to_dict())
 
   merged_probes = _build_merged_snapshot(newly_probed)
-  sync_mapping_from_probes(
-    doc,
-    lineups_seq,
-    merged_probes,
-    newly_probed_sids=newly_probed,
-    check_audio_language=check_audio,
-  )
-  _reconcile_summary_after_validation(doc, pre_val_pref, pre_val_status)
+  if targeted_slots_only:
+    if newly_probed:
+      sync_slots_for_streams(
+        doc,
+        lineups_seq,
+        merged_probes,
+        target_sids=newly_probed,
+        newly_probed_sids=newly_probed,
+        check_audio_language=check_audio,
+      )
+  else:
+    sync_mapping_from_probes(
+      doc,
+      lineups_seq,
+      merged_probes,
+      newly_probed_sids=newly_probed,
+      check_audio_language=check_audio,
+    )
+    _reconcile_summary_after_validation(doc, pre_val_pref, pre_val_status)
   if shared_probes is not None:
-    for sid in newly_probed:
-      shared_probes[sid] = merged_probes[sid]
+    shared_probes.update(merged_probes)
 
   if (
     active_validator.aborted_by_tuner_busy
@@ -2190,17 +2371,18 @@ async def validate_mapping_candidates(
       )
     )
 
-  doc.updated_at = datetime.now(timezone.utc).isoformat()
-  if checkpoint_path is not None:
-    save_mapping_document(doc, checkpoint_path, redact_secret=redact_secret)
-  if probes_checkpoint_path is not None and (
-    merged_probes or probes_checkpoint_path.exists()
-  ):
-    save_stream_probe_cache(
-      merged_probes,
-      probes_checkpoint_path,
-      redact_secret=redact_secret,
-    )
+  if not targeted_slots_only or newly_probed:
+    doc.updated_at = datetime.now(timezone.utc).isoformat()
+    if checkpoint_path is not None:
+      save_mapping_document(doc, checkpoint_path, redact_secret=redact_secret)
+    if probes_checkpoint_path is not None and (
+      merged_probes or probes_checkpoint_path.exists()
+    ):
+      save_stream_probe_cache(
+        merged_probes,
+        probes_checkpoint_path,
+        redact_secret=redact_secret,
+      )
   return len(newly_probed)
 
 

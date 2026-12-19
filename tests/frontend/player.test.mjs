@@ -179,6 +179,7 @@ function createPlayerDom() {
       syncUrlFromState = () => {},
       syncModeButtons = () => {},
       elSettingsOverlay = null,
+      onChannelTakenOffline,
     }) {
       return createPlayerController({
         pageClientId,
@@ -188,6 +189,7 @@ function createPlayerDom() {
         requireEl: (id) => buttons.get(id),
         syncUrlFromState,
         syncModeButtons,
+        onChannelTakenOffline,
       });
     },
   };
@@ -1054,6 +1056,274 @@ test("createPlayerController renders shared program details and supports clickab
       assert.equal(createdMpegtsUrls.length, 2);
 
       await ctrl.closeOverlay();
+    },
+  );
+});
+
+test("createPlayerController transitions smoothly to offline state on 410 in MPEG-TS and HLS", async () => {
+  const dom = createPlayerDom();
+  const elCloseOfflineBtn = makeEl("close-offline-btn");
+  elCloseOfflineBtn.hidden = true;
+  const elModeTs = makeEl("mode-ts");
+  const elModeHls = makeEl("mode-hls");
+  const state = {
+    channels: [
+      makePlayerChannel({ chno: 501, name: "Example Channel", epg_id: "EXCH.ca" }),
+    ],
+    filteredChannels: [],
+    activeChannel: null,
+    streamMode: "mpegts",
+    timezone: "UTC",
+  };
+  let mpegtsErrHandler = null;
+  let hlsErrHandler = null;
+  let offlineCallbackChannels = [];
+  let syncUrlCalls = 0;
+
+  await withPlayerGlobals(
+    {
+      window: {
+        location: { origin: "http://bellhop.local:8080" },
+        mpegts: {
+          Events: { ERROR: "error" },
+          isSupported: () => true,
+          createPlayer() {
+            return {
+              attachMediaElement() {},
+              on(ev, fn) {
+                if (ev === "error") mpegtsErrHandler = fn;
+              },
+              load() {},
+              play: () => Promise.resolve(),
+              pause() {},
+              unload() {},
+              detachMediaElement() {},
+              destroy() {},
+            };
+          },
+        },
+        Hls: class FakeHls {
+          static Events = { MANIFEST_PARSED: "parsed", ERROR: "error" };
+          static isSupported() {
+            return true;
+          }
+          loadSource() {}
+          attachMedia() {}
+          destroy() {}
+          on(ev, fn) {
+            if (ev === "error") hlsErrHandler = fn;
+          }
+        },
+      },
+      document: {
+        activeElement: null,
+        fullscreenElement: null,
+        pictureInPictureElement: null,
+        body: { style: { overflow: "" } },
+        getElementById: (id) => (id === "close-offline-btn" ? elCloseOfflineBtn : null),
+        querySelectorAll: (sel) => (sel === "[data-mode]" ? [elModeTs, elModeHls] : []),
+      },
+      fetch: () => Promise.resolve({ ok: true, status: 200, json: async () => ({}) }),
+    },
+    async () => {
+      const offlineCtrl = dom.createController({
+        pageClientId: "tab-offline",
+        state,
+        syncUrlFromState: () => {
+          syncUrlCalls += 1;
+        },
+        onChannelTakenOffline: (ch) => {
+          offlineCallbackChannels.push(ch.chno);
+        },
+      });
+
+      offlineCtrl.openChannelOverlay(501);
+      assert.equal(offlineCtrl.isActiveChannelOffline(), false);
+      mpegtsErrHandler("NetworkError", "HttpStatusCodeInvalid", { code: 410, msg: "Gone" });
+
+      assert.equal(offlineCtrl.isActiveChannelOffline(), true);
+      assert.equal(dom.els.elOverlay.hidden, false);
+      assert.equal(dom.els.elPlayerLivePill.textContent, "OFFLINE");
+      assert.equal(dom.els.elErrorBox.hidden, false);
+      assert.equal(dom.buttons.get("retry-stream-btn").hidden, true);
+      assert.equal(dom.buttons.get("switch-mode-btn").hidden, true);
+      assert.equal(elCloseOfflineBtn.hidden, false);
+      assert.equal(elModeTs.disabled, true);
+      assert.equal(elModeHls.disabled, true);
+      assert.deepEqual(offlineCallbackChannels, [501]);
+      assert.ok(syncUrlCalls >= 2);
+
+      // Reopen in HLS mode and verify HLS 410 response triggers same offline transition.
+      state.streamMode = "hls";
+      offlineCtrl.openChannelOverlay(501);
+      assert.equal(offlineCtrl.isActiveChannelOffline(), false);
+      assert.equal(elModeTs.disabled, false);
+      assert.equal(elCloseOfflineBtn.hidden, true);
+      hlsErrHandler("hlsError", { fatal: true, response: { code: 410, text: "Gone" } });
+      assert.equal(offlineCtrl.isActiveChannelOffline(), true);
+      assert.equal(dom.els.elPlayerLivePill.textContent, "OFFLINE");
+      assert.deepEqual(offlineCallbackChannels, [501, 501]);
+
+      // Clicking Back to Guide closes overlay and resets offline flag.
+      await elCloseOfflineBtn.dispatch("click");
+      assert.equal(dom.els.elOverlay.hidden, true);
+      assert.equal(offlineCtrl.isActiveChannelOffline(), false);
+    },
+  );
+});
+
+test("createPlayerController guards offline controls, handles 502 copy, steps neighbors, and avoids duplicate release", async () => {
+  const dom = createPlayerDom();
+  const elCloseOfflineBtn = makeEl("close-offline-btn");
+  elCloseOfflineBtn.hidden = true;
+  const elRefreshFallback = makeEl("refresh-btn");
+  elRefreshFallback.isConnected = true;
+  elRefreshFallback.getAttribute = () => null;
+  elRefreshFallback.closest = () => null;
+  let fallbackFocused = 0;
+  elRefreshFallback.focus = () => {
+    fallbackFocused += 1;
+  };
+  const elModeTs = makeEl("mode-ts");
+  const elModeHls = makeEl("mode-hls");
+  const ch10 = makePlayerChannel({ chno: 10, name: "Ten" });
+  const ch20 = makePlayerChannel({ chno: 20, name: "Twenty" });
+  const ch30 = makePlayerChannel({ chno: 30, name: "Thirty" });
+  const state = {
+    channels: [ch10, ch20, ch30],
+    filteredChannels: [ch10, ch20, ch30],
+    activeChannel: null,
+    streamMode: "mpegts",
+    timezone: "UTC",
+  };
+  let mpegtsErrHandler = null;
+  let hlsErrHandler = null;
+  const releaseCalls = [];
+  let fullscreenCalls = 0;
+  dom.els.elVideo.requestFullscreen = () => {
+    fullscreenCalls += 1;
+    return Promise.resolve();
+  };
+
+  await withPlayerGlobals(
+    {
+      window: {
+        location: { origin: "http://bellhop.local:8080" },
+        mpegts: {
+          Events: { ERROR: "error" },
+          isSupported: () => true,
+          createPlayer() {
+            return {
+              attachMediaElement() {},
+              on(ev, fn) {
+                if (ev === "error") mpegtsErrHandler = fn;
+              },
+              load() {},
+              play: () => Promise.resolve(),
+              pause() {},
+              unload() {},
+              detachMediaElement() {},
+              destroy() {},
+            };
+          },
+        },
+        Hls: class FakeHls {
+          static Events = { MANIFEST_PARSED: "parsed", ERROR: "error" };
+          static isSupported() {
+            return true;
+          }
+          loadSource() {}
+          attachMedia() {}
+          destroy() {}
+          on(ev, fn) {
+            if (ev === "error") hlsErrHandler = fn;
+          }
+        },
+      },
+      document: {
+        activeElement: null,
+        fullscreenElement: null,
+        pictureInPictureElement: null,
+        body: { style: { overflow: "" } },
+        getElementById: (id) => {
+          if (id === "close-offline-btn") return elCloseOfflineBtn;
+          if (id === "refresh-btn") return elRefreshFallback;
+          return null;
+        },
+        querySelectorAll: (sel) => (sel === "[data-mode]" ? [elModeTs, elModeHls] : []),
+      },
+      fetch: (url) => {
+        if (String(url).startsWith("/api/tuner/release")) {
+          releaseCalls.push(String(url));
+        }
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+      },
+    },
+    async () => {
+      const ctrl = dom.createController({
+        pageClientId: "tab-guards",
+        state,
+      });
+
+      // 502 error message in MPEG-TS and HLS.
+      ctrl.openChannelOverlay(20);
+      mpegtsErrHandler("NetworkError", "HttpStatusCodeInvalid", { code: 502 });
+      assert.ok(dom.els.elErrorText.textContent.includes("Retry"));
+      assert.ok(dom.els.elErrorText.textContent.includes("HLS"));
+
+      state.streamMode = "hls";
+      ctrl.openChannelOverlay(20);
+      hlsErrHandler("hlsError", { fatal: true, response: { code: 502 } });
+      assert.ok(dom.els.elErrorText.textContent.includes("MPEG-TS"));
+
+      // Transition to offline: disables fullscreen/pip/mode & blocks late playing/error/fullscreen/dblclick.
+      ctrl.markActiveChannelOffline("Channel gone");
+      assert.equal(releaseCalls.length, 1);
+      assert.equal(dom.buttons.get("fullscreen-btn").disabled, true);
+      assert.equal(dom.buttons.get("pip-btn").disabled, true);
+
+      dom.els.elVideo.dispatch("playing");
+      assert.equal(dom.els.elPlayerLivePill.textContent, "OFFLINE");
+      mpegtsErrHandler("NetworkError", "late", { code: 500 });
+      assert.equal(dom.els.elPlayerLivePill.textContent, "OFFLINE");
+      await ctrl.toggleFullscreen();
+      dom.els.elPlayerStage.dispatch("dblclick");
+      assert.equal(fullscreenCalls, 0);
+
+      // stepChannel skips offline channel 20 even while still in pool.
+      ctrl.stepChannel(1);
+      assert.equal(state.activeChannel?.chno, 30);
+
+      // Mark 20 offline after it is removed from pool -> nearest neighbor with wraparound.
+      state.activeChannel = ch20;
+      state.channels = [ch10, ch30];
+      state.filteredChannels = [ch10, ch30];
+      ctrl.markActiveChannelOffline("Removed");
+      ctrl.stepChannel(-1);
+      assert.equal(state.activeChannel?.chno, 10);
+
+      // Closing offline overlay skips duplicate release beacon & focuses fallback control.
+      const releasesBeforeClose = releaseCalls.length;
+      ctrl.markActiveChannelOffline("Closing offline");
+      assert.equal(releaseCalls.length, releasesBeforeClose + 1);
+      await ctrl.closeOverlay();
+      assert.equal(releaseCalls.length, releasesBeforeClose + 1);
+      assert.ok(fallbackFocused >= 1);
+
+      // Subchannel neighbor stepping follows dial order when active channel is removed.
+      const ch2_2 = makePlayerChannel({ chno: 1000202, channel_number: "2.2", name: "Two Two" });
+      const ch5 = makePlayerChannel({ chno: 5, channel_number: "5", name: "Five" });
+      const ch7_1 = makePlayerChannel({ chno: 1000701, channel_number: "7.1", name: "Seven One" });
+      state.activeChannel = ch2_2;
+      state.channels = [ch5, ch7_1];
+      state.filteredChannels = [ch5, ch7_1];
+      ctrl.markActiveChannelOffline("Subchannel removed");
+      ctrl.stepChannel(1);
+      assert.equal(state.activeChannel?.channel_number, "5");
+      state.activeChannel = ch2_2;
+      ctrl.markActiveChannelOffline("Subchannel removed");
+      ctrl.stepChannel(-1);
+      assert.equal(state.activeChannel?.channel_number, "7.1");
     },
   );
 });

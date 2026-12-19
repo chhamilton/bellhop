@@ -236,8 +236,9 @@
           <div id="video-status-text" aria-live="polite">Tuning live stream…</div>
         </div>
         <div id="video-error" class="video-overlay-msg error" hidden>
-          <p id="video-error-text">Stream error</p>
+          <p id="video-error-text" role="alert">Stream error</p>
           <div class="error-actions">
+            <button id="close-offline-btn" class="action-btn primary-btn" type="button" aria-describedby="video-error-text" hidden>Back to Guide</button>
             <button id="retry-stream-btn" class="action-btn">Retry Stream</button>
             <button id="switch-mode-btn" class="action-btn">Try Alternate Mode (HLS/TS)</button>
           </div>

@@ -12,6 +12,7 @@ import {
   renderCardsSectionsHtml,
   renderCategoriesHtml,
   renderLogoHtml,
+  renderMissingCardHtml,
   renderPlayerGuideListHtml,
   renderProgramChannelIdentHtml,
   renderProgramDetailBodyHtml,
@@ -768,7 +769,118 @@ test("renderCardHtml and renderTimelineViewDom render greyed-out non-interactive
       assert.equal(chip.textContent, "Failed Validation");
       const emptyHint = missingRows[0].querySelector(".tl-empty-hint.is-missing");
       assert.ok(emptyHint);
-      assert.equal(emptyHint.textContent, "Stream validation failed: HTTP 503");
+      const reasonEl = emptyHint.querySelector(".tl-missing-reason");
+      assert.ok(reasonEl);
+      assert.equal(reasonEl.textContent, "Stream validation failed: HTTP 503");
     },
   );
+});
+
+test("missing channel Rescan button renders only for admin failed_validation rows with channel_id", () => {
+  const failedWithCid = {
+    channel_id: "500001",
+    chno: 501,
+    channel_number: "501",
+    name: "Example Channel",
+    callsign: "EXCH",
+    status: "failed_validation",
+    reason: "Stream validation failed: Offline placeholder stream",
+  };
+  const unmatchedWithCid = {
+    ...failedWithCid,
+    channel_id: "200001",
+    status: "unmatched",
+    reason: "No match in iptv-org database",
+  };
+  const failedNoCid = {
+    ...failedWithCid,
+    channel_id: "",
+  };
+
+  assert.ok(!renderMissingCardHtml(failedWithCid, { isAdmin: false }).includes("missing-rescan-btn"));
+  assert.ok(!renderMissingCardHtml(unmatchedWithCid, { isAdmin: true }).includes("missing-rescan-btn"));
+  assert.ok(!renderMissingCardHtml(failedNoCid, { isAdmin: true }).includes("missing-rescan-btn"));
+
+  const adminCardHtml = renderMissingCardHtml(failedWithCid, { isAdmin: true });
+  assert.ok(adminCardHtml.includes('class="missing-rescan-btn"'));
+  assert.ok(adminCardHtml.includes('data-rescan-channel-id="500001"'));
+  assert.ok(adminCardHtml.includes(">Rescan</button>"));
+
+  const busyCardHtml = renderMissingCardHtml(failedWithCid, {
+    isAdmin: true,
+    rescanningChannelId: "500001",
+  });
+  assert.ok(busyCardHtml.includes(" disabled"));
+  assert.ok(busyCardHtml.includes(">Rescanning…</button>"));
+
+  const doc = new FakeDocument();
+  const elTimelineView = doc.createElement("div");
+  const elTimelineHeader = doc.createElement("div");
+  const elTimelineBody = doc.createElement("div");
+  elTimelineView.appendChild(elTimelineHeader);
+  elTimelineView.appendChild(elTimelineBody);
+  withGlobals(
+    doc,
+    { getComputedStyle: () => ({ getPropertyValue: () => "255px" }) },
+    () => {
+      renderTimelineViewDom({
+        elTimelineView,
+        elTimelineHeader,
+        elTimelineBody,
+        groups: [
+          {
+            category_id: "all",
+            category_name: "",
+            channels: [failedWithCid, unmatchedWithCid],
+          },
+        ],
+        timezone: "UTC",
+        timelineOffsetSec: 0,
+        nowSec: 1_764_001_200,
+        hideCategoryHeaders: true,
+        isAdmin: true,
+      });
+      const btns = elTimelineBody.querySelectorAll(".missing-rescan-btn");
+      assert.equal(btns.length, 1);
+      assert.equal(btns[0].dataset.rescanChannelId, "500001");
+      assert.equal(btns[0].getAttribute("aria-label"), "Rescan 501 Example Channel");
+      const emptyHint = elTimelineBody.querySelector(".tl-empty-hint.is-missing");
+      assert.ok(emptyHint);
+      assert.ok(emptyHint.querySelector(".missing-rescan-btn"));
+      assert.ok(emptyHint.querySelector(".tl-missing-reason"));
+    },
+  );
+
+  // Sibling button disabled while another channel is rescanning; feedback badges render.
+  const otherFailed = {
+    ...failedWithCid,
+    channel_id: "500002",
+    chno: 502,
+    channel_number: "502",
+    name: "Second Channel",
+  };
+  const siblingHtml = renderMissingCardHtml(otherFailed, {
+    isAdmin: true,
+    rescanningChannelId: "500001",
+    rescanFeedback: {
+      channelId: "500002",
+      kind: "error",
+      text: "Tuner busy",
+    },
+  });
+  assert.ok(siblingHtml.includes(" disabled"));
+  assert.ok(siblingHtml.includes(">Rescan</button>"));
+  assert.ok(siblingHtml.includes("missing-rescan-status is-error"));
+  assert.ok(siblingHtml.includes("Tuner busy"));
+
+  const okFeedbackHtml = renderMissingCardHtml(otherFailed, {
+    isAdmin: true,
+    rescanFeedback: {
+      channelId: "500002",
+      kind: "ok",
+      text: "No change",
+    },
+  });
+  assert.ok(okFeedbackHtml.includes("missing-rescan-status is-ok"));
+  assert.ok(okFeedbackHtml.includes("No change"));
 });

@@ -8,12 +8,15 @@
  *   {
  *     "version": 1,
  *     "ui": {
- *       "theme": "dark"
+ *       "theme": "dark",
+ *       "viewMode": "cards",
+ *       "lineup": "default",
+ *       "sidebarCollapsed": false
  *     }
  *   }
  *
- * Loaded synchronously in `<head>` on both `/login` and `/` so the saved theme
- * applies before first paint with zero flash.
+ * Loaded synchronously in `<head>` on `/`, `/login`, and `/reset-password` so
+ * the saved theme applies before first paint with zero flash.
  */
 (() => {
     "use strict";

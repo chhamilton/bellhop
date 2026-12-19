@@ -466,6 +466,7 @@ def _collect_missing_channels(
         callsign=ch.callsign,
         status=status,
         reason=reason,
+        channel_id=ch.channel_id,
       )
     )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Mapping, Sequence
@@ -20,6 +21,8 @@ from bellhop.pipeline.providers import (
   LineupProvider,
   SchedulesDirectLineupProvider,
 )
+
+logger = logging.getLogger(__name__)
 
 LINEUP_SNAPSHOT_SCHEMA_VERSION = 2
 
@@ -288,6 +291,61 @@ def save_projected_lineup_to_snapshot(
   )
 
 
+def load_cached_raw_lineup(
+  config: AppConfig,
+  *,
+  parsed_id: GracenoteLineupId | None = None,
+  snap_path: Path | None = None,
+) -> LineupRetrievalResult | None:
+  """Load a cached v2 raw lineup snapshot from disk with zero network I/O."""
+  eff_snap: Path | None = snap_path
+  try:
+    eff_id = (
+      parsed_id
+      if parsed_id is not None
+      else GracenoteLineupId.parse(config.lineup.lineup_id)
+    )
+    if eff_snap is None:
+      state_dir = config.resolve_path(config.state.state_dir)
+      eff_snap = snapshot_path_for(state_dir, eff_id)
+    raw = _read_v2_snapshot(eff_snap)
+    if raw is None:
+      return None
+    saved_ts = float(raw.get("saved_timestamp", eff_snap.stat().st_mtime))
+    age_sec = max(0.0, time.time() - saved_ts)
+    previous_raw = RawSdLineup.from_dict(raw["raw_sd"])
+    cached_diff = LineupDiff.from_dict(raw.get("last_diff"))
+    cached_proj = (
+      CableLineup.from_dict(raw["lineup"])
+      if isinstance(raw.get("lineup"), Mapping)
+      else None
+    )
+    proj_digest = str(raw.get("projection_digest") or "")
+    return LineupRetrievalResult(
+      lineup_id=eff_id,
+      raw_lineup=previous_raw,
+      from_cache=True,
+      age_days=round(age_sec / 86400.0, 2),
+      diff=cached_diff,
+      snapshot_path=eff_snap,
+      lineup=cached_proj,
+      projection_digest=proj_digest,
+      saved_timestamp=saved_ts,
+    )
+  except (
+    LineupRetrieverError,
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+  ) as exc:
+    if eff_snap is not None and eff_snap.is_file():
+      logger.warning(
+        "Failed to load cached lineup snapshot %s: %s", eff_snap, exc
+      )
+    return None
+
+
 async def retrieve_raw_lineup(
   config: AppConfig,
   *,
@@ -306,48 +364,24 @@ async def retrieve_raw_lineup(
   snap_path = snapshot_path_for(state_dir, parsed_id)
   refresh_sec = max(0.0, config.lineup.refresh_days) * 86400.0
 
-  previous_raw: RawSdLineup | None = None
-  cached_diff = LineupDiff()
-
-  raw = _read_v2_snapshot(snap_path)
-  if raw is not None:
-    try:
-      saved_ts = float(raw.get("saved_timestamp", snap_path.stat().st_mtime))
-      check_now = time.time()
-      age_sec = max(0.0, check_now - saved_ts)
-      previous_raw = RawSdLineup.from_dict(raw["raw_sd"])
-      cached_diff = LineupDiff.from_dict(raw.get("last_diff"))
-      cached_proj = (
-        CableLineup.from_dict(raw["lineup"])
-        if isinstance(raw.get("lineup"), Mapping)
-        else None
+  cached = load_cached_raw_lineup(
+    config, parsed_id=parsed_id, snap_path=snap_path
+  )
+  previous_raw: RawSdLineup | None = cached.raw_lineup if cached else None
+  if cached is not None:
+    check_now = time.time()
+    sched_win = config.schedule_window(now=check_now)
+    if (
+      not force_refresh
+      and refresh_sec > 0
+      and is_cache_fresh(
+        cached.saved_timestamp,
+        refresh_sec,
+        now=check_now,
+        schedule_window=sched_win,
       )
-      proj_digest = str(raw.get("projection_digest") or "")
-
-      sched_win = config.schedule_window(now=check_now)
-      if (
-        not force_refresh
-        and refresh_sec > 0
-        and is_cache_fresh(
-          saved_ts,
-          refresh_sec,
-          now=check_now,
-          schedule_window=sched_win,
-        )
-      ):
-        return LineupRetrievalResult(
-          lineup_id=parsed_id,
-          raw_lineup=previous_raw,
-          from_cache=True,
-          age_days=round(age_sec / 86400.0, 2),
-          diff=cached_diff,
-          snapshot_path=snap_path,
-          lineup=cached_proj,
-          projection_digest=proj_digest,
-          saved_timestamp=saved_ts,
-        )
-    except (OSError, ValueError, KeyError, TypeError):
-      previous_raw = None
+    ):
+      return cached
 
   try:
     fresh_raw = await active_provider.fetch_raw_lineup(

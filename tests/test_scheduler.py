@@ -1107,7 +1107,7 @@ schedule:
         "102": {
           "stream_id": 102,
           "ok": False,
-          "checked_at": (day1_mid - timedelta(hours=7)).isoformat(),
+          "checked_at": (day1_mid - timedelta(hours=23)).isoformat(),
           "stream_fingerprint": fp2,
         },
       },
@@ -1837,8 +1837,6 @@ def test_probing_health_embedded_fallback_and_lineup_health_excludes_excluded(
   tmp_path: Path,
 ) -> None:
   """Verify embedded probe fallback, malformed skips, & excluded filter."""
-  from bellhop.scheduler import _read_admin_lineup_health
-
   creds_path = tmp_path / "credentials.yaml"
   _write_creds(creds_path)
   cfg_path = _write_cfg(
@@ -1916,7 +1914,7 @@ def test_probing_health_embedded_fallback_and_lineup_health_excludes_excluded(
       ],
     },
   )
-  rows = _read_admin_lineup_health(cfg)
+  rows = inspect_admin_pipeline_status(cfg).lineups
   assert len(rows) == 1
   assert rows[0]["active_channels"] == 1
   assert rows[0]["unmatched"] == 1
@@ -2339,3 +2337,389 @@ pipeline:
   assert dedup_feed_key(
     tvg_id="CBFT.ca", iptv_feed_id="HD", is_4k=True
   ) != dedup_feed_key(tvg_id="CBFT.ca", iptv_feed_id="HD", is_4k=False)
+
+
+@pytest.mark.asyncio
+async def test_scheduler_targeted_failover_and_rescan_subprocesses(
+  tmp_path: Path,
+) -> None:
+  """Cover trigger_playback_failover & trigger_channel_rescan guards."""
+  import json
+
+  creds_path = tmp_path / "credentials.yaml"
+  secret_pw = "targeted_secret_pw"
+  creds_path.write_text(
+    f"""\
+accounts:
+  ops:
+    email: "ops@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u_ops"
+    upstream_password: "{secret_pw}"
+    pipeline: true
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_path}"
+paths:
+  cache_dir: "{tmp_path / "cache"}"
+  state_dir: "{tmp_path / "state"}"
+  log_dir: "{tmp_path / "logs"}"
+  mapping_path: "{tmp_path / "state" / "channel_mapping.json"}"
+  report_path: "{tmp_path / "output" / "lineup_report.json"}"
+  xtream_output_dir: "{tmp_path / "output" / "xtream"}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+    refresh_days: 7.0
+""",
+    encoding="utf-8",
+  )
+  mgr = ConfigManager(cfg_path)
+  cfg = mgr.get()
+  captured: list[list[str]] = []
+  tmp_paths: list[Path] = []
+  next_payload: dict[str, object] = {}
+  next_rc = 0
+  next_err = ""
+
+  async def _fake_runner(cmd: Sequence[str], _cwd: Path) -> tuple[int, str]:
+    argv = list(cmd)
+    captured.append(argv)
+    if "--result-json" in argv:
+      rp = Path(argv[argv.index("--result-json") + 1])
+      tmp_paths.append(rp)
+      if next_rc == 0 and next_payload:
+        rp.write_text(json.dumps(next_payload), encoding="utf-8")
+    return next_rc, next_err
+
+  sched = PipelineScheduler(mgr, command_runner=_fake_runner)
+
+  # Invalid channel identifiers & empty failed SIDs fail fast without running.
+  assert await sched.trigger_playback_failover("-bad", (101,)) == (False, False)
+  assert await sched.trigger_playback_failover(".", (101,)) == (False, False)
+  assert await sched.trigger_playback_failover("..", (101,)) == (False, False)
+  assert await sched.trigger_playback_failover("sd:100", ()) == (False, False)
+  assert await sched.trigger_playback_failover("100", ()) == (False, False)
+  bad_res = await sched.trigger_channel_rescan("../etc/passwd")
+  assert bad_res["status"] == "error" and bad_res["ok"] is False
+  assert captured == []
+
+  # Failover subprocess passes flags, parses result JSON, & cleans temp file.
+  next_payload = {
+    "ok": True,
+    "channel_id": "500001",
+    "previous_stream_id": 100,
+    "selected_stream_id": None,
+    "channel_offline": True,
+    "changed": True,
+  }
+  ok, offline = await sched.trigger_playback_failover(
+    "500001", (100, 100, 0), active_sid=101
+  )
+  assert (ok, offline) == (True, True)
+  assert "--failover-channel" in captured[-1]
+  assert "500001" in captured[-1]
+  assert "--failed-sids" in captured[-1]
+  assert captured[-1][captured[-1].index("--failed-sids") + 1] == "100"
+  assert captured[-1][captured[-1].index("--active-sid") + 1] == "101"
+  assert tmp_paths[-1].parent == cfg.resolve_path(cfg.cache_dir)
+  assert not tmp_paths[-1].exists()
+
+  # Rescan subprocess returns structured response & cleans temp file.
+  next_payload = {
+    "ok": True,
+    "channel_id": "500001",
+    "started": True,
+    "status": "active",
+    "probed_streams": 2,
+    "probed_ok": 1,
+    "probed_failed": 1,
+    "previous_stream_id": None,
+    "selected_stream_id": 202,
+    "changed": True,
+    "message": "Rescanned EXCH",
+  }
+  res = await sched.trigger_channel_rescan("500001")
+  assert res["ok"] is True
+  assert res["status"] == "active"
+  assert res["probed_streams"] == 2
+  assert res["selected_stream_id"] == 202
+  assert "--reprobe-channel" in captured[-1]
+  assert tmp_paths[-1].parent == cfg.resolve_path(cfg.cache_dir)
+  assert not tmp_paths[-1].exists()
+
+  # Subprocess error scrubs secrets.
+  next_rc = 1
+  next_err = f"boom http://panel/{secret_pw}/stream"
+  err_res = await sched.trigger_channel_rescan("500001")
+  assert err_res["status"] == "error"
+  assert secret_pw not in err_res["message"]
+
+  # Busy lock rejects both failover and rescan without invoking subprocess.
+  before_count = len(captured)
+  with PipelineLock(cfg.pipeline_lock_path(), metadata={"phases": ["export"]}):
+    assert await sched.trigger_playback_failover("500001", (100,)) == (
+      False,
+      False,
+    )
+    busy_res = await sched.trigger_channel_rescan("500001")
+    assert busy_res["status"] == "busy"
+    assert busy_res["ok"] is False
+  assert len(captured) == before_count
+
+  # EXIT_PIPELINE_LOCK_BUSY & non-zero failover exit code.
+  next_rc = EXIT_PIPELINE_LOCK_BUSY
+  next_err = "busy"
+  assert await sched.trigger_playback_failover("500001", (100,)) == (
+    False,
+    False,
+  )
+  lock_res = await sched.trigger_channel_rescan("500001")
+  assert lock_res["status"] == "busy"
+  assert lock_res["ok"] is False
+
+  next_rc = 1
+  next_err = f"failover boom http://panel/{secret_pw}/live"
+  assert await sched.trigger_playback_failover("500001", (100,)) == (
+    False,
+    False,
+  )
+
+  # Missing or corrupt result JSON handled gracefully.
+  next_rc = 0
+  next_err = ""
+  next_payload = {}
+  assert await sched.trigger_playback_failover("500001", (100,)) == (
+    False,
+    False,
+  )
+  miss_res = await sched.trigger_channel_rescan("500001")
+  assert miss_res["status"] == "error"
+
+  async def _corrupt_runner(cmd: Sequence[str], _cwd: Path) -> tuple[int, str]:
+    argv = list(cmd)
+    if "--result-json" in argv:
+      Path(argv[argv.index("--result-json") + 1]).write_text(
+        "{not-json", encoding="utf-8"
+      )
+    return 0, ""
+
+  corrupt_sched = PipelineScheduler(mgr, command_runner=_corrupt_runner)
+  assert await corrupt_sched.trigger_playback_failover("500001", (100,)) == (
+    False,
+    False,
+  )
+  assert (await corrupt_sched.trigger_channel_rescan("500001"))[
+    "status"
+  ] == "error"
+
+  # Malformed previous_stream_id / selected_stream_id normalized via opt_int.
+  next_payload = {
+    "ok": True,
+    "channel_id": "500001",
+    "started": True,
+    "status": "active",
+    "probed_streams": 1,
+    "probed_ok": 1,
+    "probed_failed": 0,
+    "previous_stream_id": "bad-id",
+    "selected_stream_id": "42",
+    "changed": True,
+    "message": "Normalized",
+  }
+  norm_res = await sched.trigger_channel_rescan("500001")
+  assert norm_res["previous_stream_id"] is None
+  assert norm_res["selected_stream_id"] == 42
+
+  # Runner exception scrubs secrets.
+  async def _raising_runner(cmd: Sequence[str], _cwd: Path) -> tuple[int, str]:
+    _ = cmd
+    raise RuntimeError(f"boom http://panel/{secret_pw}/stream")
+
+  raising_sched = PipelineScheduler(mgr, command_runner=_raising_runner)
+  exc_res = await raising_sched.trigger_channel_rescan("500001")
+  assert exc_res["status"] == "error"
+  assert secret_pw not in exc_res["message"]
+
+  # stop() rejects subsequent targeted triggers without invoking subprocess.
+  await sched.stop()
+  stopped_before = len(captured)
+  assert await sched.trigger_playback_failover("500001", (100,)) == (
+    False,
+    False,
+  )
+  stopped_res = await sched.trigger_channel_rescan("500001")
+  assert stopped_res["status"] == "busy"
+  assert len(captured) == stopped_before
+
+
+@pytest.mark.asyncio
+async def test_scheduler_trigger_failed_rescan(tmp_path: Path) -> None:
+  """Cover trigger_failed_rescan empty, busy, stop, and before_start hooks."""
+  import json
+
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    f"""\
+accounts:
+  ops:
+    email: "ops@example.com"
+    web_password_hash: "{TEST_PASSWORD_HASH}"
+    upstream_username: "u_ops"
+    upstream_password: "pw"
+    pipeline: true
+""",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  mpath = tmp_path / "state" / "channel_mapping.json"
+  cfg_path.write_text(
+    f"""\
+credentials_file: "{creds_path}"
+paths:
+  cache_dir: "{tmp_path / "cache"}"
+  state_dir: "{tmp_path / "state"}"
+  log_dir: "{tmp_path / "logs"}"
+  mapping_path: "{mpath}"
+  report_path: "{tmp_path / "output" / "lineup_report.json"}"
+  xtream_output_dir: "{tmp_path / "output" / "xtream"}"
+pipeline:
+  lineup:
+    lineup_id: "CAN-0000001-X"
+    refresh_days: 7.0
+""",
+    encoding="utf-8",
+  )
+  mgr = ConfigManager(cfg_path)
+  cfg = mgr.get()
+  mpath.parent.mkdir(parents=True, exist_ok=True)
+  captured: list[list[str]] = []
+  before_calls: list[str] = []
+
+  async def _fake_runner(cmd: Sequence[str], _cwd: Path) -> tuple[int, str]:
+    captured.append(list(cmd))
+    return 0, ""
+
+  async def _before_start() -> None:
+    before_calls.append("released")
+
+  sched = PipelineScheduler(mgr, command_runner=_fake_runner)
+
+  # 1. No mapping / 0 failed channels -> returns False without before_start.
+  ok_empty, msg_empty = await sched.trigger_failed_rescan(_before_start)
+  assert ok_empty is False
+  assert "no currently failed" in msg_empty.lower()
+  assert before_calls == []
+  assert captured == []
+
+  # 2. Seed 2 failed channels sharing stream 501 (+ unique 502) and 1 active.
+  mpath.write_text(
+    json.dumps(
+      {
+        "schema_version": 2,
+        "lineup_id": "CAN-0000001-X",
+        "channels": {
+          "700001": {
+            "preferred_stream_id": 500,
+            "candidates": [{"stream_id": 500}],
+          },
+          "700002": {
+            "preferred_stream_id": None,
+            "candidates": [{"stream_id": 501}, {"stream_id": 502}],
+          },
+          "700003": {
+            "preferred_stream_id": None,
+            "candidates": [{"stream_id": 501}],
+          },
+          "700004": {"preferred_stream_id": None, "candidates": []},
+        },
+      }
+    ),
+    encoding="utf-8",
+  )
+  ok_go, msg_go = await sched.trigger_failed_rescan(_before_start)
+  assert ok_go is True
+  assert "2 failed channels" in msg_go
+  assert "2 streams" in msg_go
+  assert before_calls == ["released"]
+  assert sched._manual_task is not None
+  await sched._manual_task
+  assert "--reprobe-failed" in captured[-1]
+
+  # 3. Busy lock rejects without calling before_start.
+  before_calls.clear()
+  with PipelineLock(cfg.pipeline_lock_path(), metadata={"phases": ["export"]}):
+    ok_busy, _msg_busy = await sched.trigger_failed_rescan(_before_start)
+    assert ok_busy is False
+  assert before_calls == []
+
+  # 4. stop() rejects subsequent trigger_failed_rescan calls.
+  await sched.stop()
+  ok_stop, _msg_stop = await sched.trigger_failed_rescan(_before_start)
+  assert ok_stop is False
+  assert before_calls == []
+
+
+@pytest.mark.asyncio
+async def test_trigger_channel_rescan_before_start_and_cancel_cleanup(
+  tmp_path: Path,
+) -> None:
+  """`before_start` skips on busy/lock; cancelling cleans temp result JSON."""
+  creds_path = tmp_path / "credentials.yaml"
+  _write_creds(creds_path)
+  cfg_path = _write_cfg(tmp_path, creds_path=creds_path)
+  cfg = load_config(cfg_path)
+  started = asyncio.Event()
+  gate = asyncio.Event()
+  seen_tmp: list[Path] = []
+  before_calls: list[str] = []
+
+  async def _before_start() -> None:
+    before_calls.append("released")
+
+  async def _blocking_runner(cmd: Sequence[str], _cwd: Path) -> tuple[int, str]:
+    idx = cmd.index("--result-json")
+    tmp_p = Path(cmd[idx + 1])
+    seen_tmp.append(tmp_p)
+    started.set()
+    await gate.wait()
+    write_private_json(
+      tmp_p,
+      {
+        "ok": True,
+        "channel_id": "500001",
+        "started": True,
+        "status": "active",
+      },
+    )
+    return 0, ""
+
+  sched = PipelineScheduler(
+    ConfigManager(cfg_path), command_runner=_blocking_runner
+  )
+  with PipelineLock(cfg.pipeline_lock_path(), metadata={"phases": ["export"]}):
+    locked_res = await sched.trigger_channel_rescan(
+      "500001", before_start=_before_start
+    )
+    assert locked_res["status"] == "busy"
+  assert before_calls == []
+
+  task = asyncio.create_task(
+    sched.trigger_channel_rescan("500001", before_start=_before_start)
+  )
+  await asyncio.wait_for(started.wait(), timeout=2.0)
+  assert before_calls == ["released"]
+  busy_res = await sched.trigger_channel_rescan(
+    "500001", before_start=_before_start
+  )
+  assert busy_res["status"] == "busy"
+  assert before_calls == ["released"]
+  task.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await task
+  assert len(seen_tmp) == 1
+  assert not seen_tmp[0].exists()

@@ -111,6 +111,8 @@ function buildAppHarness({
   const pipBtn = reg("button", "pip-btn");
   const retryStreamBtn = reg("button", "retry-stream-btn");
   const switchModeBtn = reg("button", "switch-mode-btn");
+  const closeOfflineBtn = reg("button", "close-offline-btn");
+  closeOfflineBtn.hidden = true;
   const modeTsBtn = reg("button", "mode-ts-btn", { "data-mode": "mpegts" });
   const modeHlsBtn = reg("button", "mode-hls-btn", { "data-mode": "hls" });
 
@@ -125,6 +127,7 @@ function buildAppHarness({
     pipBtn,
     retryStreamBtn,
     switchModeBtn,
+    closeOfflineBtn,
     modeTsBtn,
     modeHlsBtn,
     unmuteBtn,
@@ -856,7 +859,7 @@ test("app.js redirects to /login on 401 lineup responses and unauthenticated aut
   });
 });
 
-test("app.js switches lineups via topbar dropdown, resets group to all, persists in settings, and displays subchannels", async () => {
+test("app.js switches lineups via sidebar dropdown, resets group to distinct, persists in settings, and displays subchannels", async () => {
   const nowSec = Math.floor(Date.now() / 1000);
   const fetchedUrls = [];
   const harness = buildAppHarness({
@@ -2553,4 +2556,303 @@ test("app.js opens admin Server Logs modal, traps focus on Tab, and closes overl
       handle.destroy();
     }
   });
+});
+
+test("app.js handles admin missing-channel Rescan click and offline active-channel removal on reload", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const initialPayload = sampleLineupPayload(nowSec);
+  initialPayload.missing_channels = [
+    {
+      channel_id: "500001",
+      chno: 501,
+      channel_number: "501",
+      name: "Example Channel",
+      callsign: "EXCH",
+      status: "failed_validation",
+      reason: "Stream validation failed: Offline placeholder stream",
+    },
+  ];
+  let currentPayload = initialPayload;
+  const rescanCalls = [];
+
+  const harness = buildAppHarness({
+    fetchImpl: async (url, init = {}) => {
+      if (url === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => ({ auth_required: true, authenticated: true, email: "admin@example.com" }) };
+      }
+      if (url === "/api/account?include_subscription=0") {
+        return { ok: true, status: 200, json: async () => ({ is_admin: true, email: "admin@example.com" }) };
+      }
+      if (url.startsWith("/api/admin/rescan/")) {
+        rescanCalls.push({ url, method: init.method || "GET", body: init.body });
+        return { ok: true, status: 200, json: async () => ({ ok: true, status: "active" }) };
+      }
+      if (url.startsWith("/api/lineup")) {
+        return { ok: true, status: 200, json: async () => currentPayload };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  await harness.runWithGlobals(async () => {
+    const handle = initGuideApp();
+    try {
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      // Open Show Missing to reveal the admin Rescan button.
+      await harness.els.showMissingBtn.dispatch("click");
+      const rescanBtn = harness.els.cardsView.querySelector(".missing-rescan-btn");
+      assert.ok(rescanBtn);
+      assert.equal(rescanBtn.dataset.rescanChannelId, "500001");
+
+      await harness.els.cardsView.dispatch("click", { target: rescanBtn });
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(rescanCalls.length, 1);
+      assert.equal(rescanCalls[0].url, "/api/admin/rescan/500001");
+      assert.equal(rescanCalls[0].method, "POST");
+      assert.equal(harness.els.overlay.hidden, true);
+
+      // Open playable channel 1101, then reload lineup without 1101 -> overlay stays open in OFFLINE state.
+      const card1101 = harness.els.cardsView.querySelector('.channel-card[data-chno="1101"]');
+      await harness.els.cardsView.dispatch("click", { target: card1101 });
+      assert.equal(harness.els.overlay.hidden, false);
+
+      const without1101 = sampleLineupPayload(nowSec);
+      without1101.channels = without1101.channels.filter((c) => c.chno !== 1101);
+      currentPayload = without1101;
+      await harness.els.refreshBtn.dispatch("click");
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      assert.equal(harness.els.overlay.hidden, false);
+      assert.equal(harness.doc.getElementById("player-live-pill").textContent, "OFFLINE");
+    } finally {
+      handle.destroy();
+    }
+  });
+});
+
+test("app.js handles Timeline Rescan, error feedback, failed reload unstick, early onAdminChange, and popstate scrub", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const payload = sampleLineupPayload(nowSec);
+  payload.missing_channels = [
+    {
+      channel_id: "500001",
+      chno: 501,
+      channel_number: "501",
+      name: "Example Channel",
+      callsign: "EXCH",
+      status: "failed_validation",
+      reason: "Offline placeholder",
+    },
+  ];
+  let failLineup = false;
+  let resolveLineupGate = null;
+  let rescanResp = {
+    ok: false,
+    status: 409,
+    json: async () => ({ ok: false, status: "busy", message: "Tuner busy right now" }),
+  };
+
+  const harness = buildAppHarness({
+    search: "?view=timeline&cat=all&missing=1",
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => ({ auth_required: true, authenticated: true, email: "admin@example.com" }) };
+      }
+      if (url === "/api/account?include_subscription=0") {
+        return { ok: true, status: 200, json: async () => ({ is_admin: true, email: "admin@example.com" }) };
+      }
+      if (url.startsWith("/api/admin/rescan/")) {
+        return rescanResp;
+      }
+      if (url.startsWith("/api/lineup")) {
+        if (resolveLineupGate) {
+          await resolveLineupGate;
+          resolveLineupGate = null;
+        }
+        if (failLineup) {
+          return { ok: false, status: 500, json: async () => ({}) };
+        }
+        return { ok: true, status: 200, json: async () => payload };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  await harness.runWithGlobals(async () => {
+    let releaseLineup;
+    resolveLineupGate = new Promise((r) => {
+      releaseLineup = r;
+    });
+    const handle = initGuideApp();
+    try {
+      // onAdminChange fires before loadLineup resolves: must NOT flash #empty-state.
+      await flushMicrotasks();
+      assert.equal(harness.els.emptyState.hidden, true);
+
+      releaseLineup();
+      await flushMicrotasks();
+      await flushMicrotasks();
+
+      // Timeline Rescan click -> 409 feedback shown inline.
+      const tlBtn = harness.els.timelineBody.querySelector(".missing-rescan-btn");
+      assert.ok(tlBtn);
+      await harness.els.timelineBody.dispatch("click", { target: tlBtn });
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.ok(harness.els.timelineBody.innerHTML.includes("Tuner busy right now"));
+
+      // 503 feedback + failed reload unsticks Rescan button (not left as Rescanning…).
+      rescanResp = {
+        ok: false,
+        status: 503,
+        json: async () => ({ ok: false, status: "error", message: "Upstream error" }),
+      };
+      failLineup = true;
+      const tlBtn2 = harness.els.timelineBody.querySelector(".missing-rescan-btn");
+      await harness.els.timelineBody.dispatch("click", { target: tlBtn2 });
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.ok(harness.els.timelineBody.innerHTML.includes("Upstream error"));
+      assert.ok(!harness.els.timelineBody.innerHTML.includes("Rescanning…"));
+
+      // 200 failed_validation shows server message.
+      failLineup = false;
+      rescanResp = {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          status: "failed_validation",
+          message: "Still offline after probe",
+        }),
+      };
+      const tlBtn3 = harness.els.timelineBody.querySelector(".missing-rescan-btn");
+      await harness.els.timelineBody.dispatch("click", { target: tlBtn3 });
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.ok(harness.els.timelineBody.innerHTML.includes("Still offline after probe"));
+
+      // popstate to a missing/nonexistent ?ch= scrubs ch from URL cleanly.
+      harness.win.location.search = "?view=grid&cat=all&ch=9999";
+      await harness.win.dispatch("popstate", { state: { viewMode: "grid" } });
+      assert.ok(!harness.win.location.search.includes("ch=9999"));
+      assert.equal(harness.els.overlay.hidden, true);
+    } finally {
+      handle.destroy();
+    }
+  });
+});
+
+test("handleMissingRescan reads payload.error on 403/400, skips reload on 401, restores focus, and 30s tick rolls timeline window", async () => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  let lineupCalls = 0;
+  let rescanResp = {
+    ok: false,
+    status: 400,
+    json: async () => ({ error: "Invalid channel identifier." }),
+  };
+  let origNow = Date.now;
+  const baseMs = nowSec * 1000;
+  Date.now = () => baseMs;
+  const harness = buildAppHarness({
+    search: "?cat=all&missing=1",
+    fetchImpl: async (url) => {
+      if (url === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => ({ auth_required: true, authenticated: true }) };
+      }
+      if (url === "/api/account?include_subscription=0") {
+        return { ok: true, status: 200, json: async () => ({ email: "admin@example.com", is_admin: true }) };
+      }
+      if (String(url).startsWith("/api/lineup")) {
+        lineupCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            server_timestamp: nowSec,
+            lineup_updated_at: 100,
+            categories: [{ category_id: "1", category_name: "News" }],
+            channels: [
+              {
+                chno: 5,
+                channel_id: "5",
+                name: "Five",
+                callsign: "FIVE",
+                category_id: "1",
+                category_name: "News",
+                now_playing: {
+                  title: "Long Show",
+                  start_timestamp: nowSec - 1800,
+                  stop_timestamp: nowSec + 5400,
+                  progress_pct: 25,
+                },
+                schedule: [],
+              },
+            ],
+            missing_channels: [
+              {
+                chno: 9,
+                name: "Dead Nine",
+                channel_id: "9",
+                status: "failed_validation",
+                reason: "dead",
+              },
+            ],
+          }),
+        };
+      }
+      if (String(url).startsWith("/api/admin/rescan/")) {
+        return rescanResp;
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+  try {
+    await harness.runWithGlobals(async () => {
+      const handle = initGuideApp();
+      try {
+        await flushMicrotasks();
+        await flushMicrotasks();
+        // 400 with {"error": ...} surfaces server error message.
+        const btn = harness.els.cardsView.querySelector(".missing-rescan-btn");
+        btn.focus();
+        await harness.els.cardsView.dispatch("click", { target: btn });
+        await flushMicrotasks();
+        await flushMicrotasks();
+        assert.ok(harness.els.cardsView.innerHTML.includes("Invalid channel identifier."));
+        // Focus returns to re-enabled rescan button.
+        assert.equal(harness.doc.activeElement?.dataset?.rescanChannelId, "9");
+
+        // 401 redirects to /login and skips loadLineup().
+        const lineupBefore401 = lineupCalls;
+        rescanResp = { ok: false, status: 401, json: async () => ({}) };
+        const btn2 = harness.els.cardsView.querySelector(".missing-rescan-btn");
+        await harness.els.cardsView.dispatch("click", { target: btn2 });
+        await flushMicrotasks();
+        await flushMicrotasks();
+        assert.equal(lineupCalls, lineupBefore401);
+        assert.ok(harness.locationsReplaced.some((u) => u.includes("/login")));
+
+        // 30s tick re-renders timeline when half-hour windowStart advances.
+        const gridBtn = harness.doc.querySelector('[data-view="grid"]');
+        gridBtn.dispatch("click");
+        const beforeHeader = harness.els.timelineHeader.innerHTML;
+        Date.now = () => baseMs + 1800 * 1000;
+        const tickEntry = [...harness.intervals.values()].find(
+          (i) => i.ms === 30000,
+        );
+        assert.ok(tickEntry);
+        tickEntry.fn();
+        assert.notEqual(harness.els.timelineHeader.innerHTML, beforeHeader);
+      } finally {
+        handle.destroy();
+      }
+    });
+  } finally {
+    Date.now = origNow;
+  }
 });

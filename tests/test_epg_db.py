@@ -1029,7 +1029,7 @@ def test_epg_db_promotes_sports_matchup_titles_at_read_and_export(
   )
 
   # Raw SQLite row retains unmutated title and sub_title
-  with sqlite3.connect(db_path) as raw_conn:
+  with contextlib.closing(sqlite3.connect(db_path)) as raw_conn:
     raw_titles = [
       row[0]
       for row in raw_conn.execute(

@@ -89,6 +89,8 @@ _AUDIT_VERBOSITY_LEVELS: dict[str, int] = {
 }
 _SENSITIVE_AUDIT_OK_EVENTS: frozenset[str] = frozenset(
   {
+    "admin_channel_rescan",
+    "admin_rescan_failed_triggered",
     "admin_sync_triggered",
     "password_changed",
     "password_reset",

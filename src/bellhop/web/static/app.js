@@ -5,10 +5,10 @@
  * Timeline views, in-place 30s live progress updates, keyboard navigation,
  * the single-tuner video player (`player.ts`), and Settings (`settings.ts`).
  */
-import { DEFAULT_UPDATE_CHECK_INTERVAL_MS, buildUrlQueryString, computeCategorySummaries, createLineupUpdatePoller, escapeHtml, groupChannelsByCategory, matchesCategory, matchesMissingSearch, matchesSecondaryFilters, mergeFullLineupEntries, parseUrlState, refreshScheduleWindows, resolveBrowserTimezone, resolveDisplayTimezone, resolveSelectedCategory, } from "./guide_logic.js";
-import { createPlayerController } from "./player.js";
-import { readTimelineStickyColWidthPx, renderCardsSectionsHtml, renderCategoriesHtml, renderProgramChannelIdentHtml, renderProgramDetailInto, renderTimelineViewDom, restoreFocus, syncRenderedLogoThemes, trapFocusInContainer, updateLiveProgressInPlace, } from "./render.js";
-import { createSettingsController } from "./settings.js";
+import { DEFAULT_UPDATE_CHECK_INTERVAL_MS, buildUrlQueryString, computeCategorySummaries, computeTimelineGeometry, createLineupUpdatePoller, errorMessage, escapeHtml, groupChannelsByCategory, matchesCategory, matchesMissingSearch, matchesSecondaryFilters, mergeFullLineupEntries, parseUrlState, refreshScheduleWindows, resolveBrowserTimezone, resolveDisplayTimezone, resolveSelectedCategory, } from "./guide_logic.js";
+import { createPlayerController, } from "./player.js";
+import { escapeCssAttrValue, readTimelineStickyColWidthPx, renderCardsSectionsHtml, renderCategoriesHtml, renderProgramChannelIdentHtml, renderProgramDetailInto, renderTimelineViewDom, restoreFocus, syncRenderedLogoThemes, trapFocusInContainer, updateLiveProgressInPlace, } from "./render.js";
+import { createSettingsController, } from "./settings.js";
 const PAGE_CLIENT_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 class ProgramModalController {
     deps;
@@ -71,7 +71,7 @@ class ProgramModalController {
         this.activeDetail = null;
         if (restore) {
             const fallbackEl = prevChno !== undefined
-                ? this.deps.elTimelineBody.querySelector(`.tl-ch-cell[data-chno="${prevChno}"]`)
+                ? this.deps.elTimelineBody.querySelector(`.tl-ch-cell[data-chno="${escapeCssAttrValue(String(prevChno))}"]`)
                 : null;
             restoreFocus(this.lastFocused, fallbackEl);
         }
@@ -116,6 +116,16 @@ export const initGuideApp = () => {
         epgStatus: null,
         epgPollTimer: null,
     };
+    let rescanningChannelId = null;
+    let rescanFeedback = null;
+    let pendingRescanFocus = null;
+    let lastTimelineWindowStart = null;
+    let epgPollInFlight = false;
+    let epgRefreshInFlight = false;
+    let destroyed = false;
+    let playerRef = null;
+    let settingsRef = null;
+    const isAdmin = () => settingsRef?.isAdmin() ?? false;
     const requireEl = (id) => {
         const el = document.getElementById(id);
         if (!el) {
@@ -123,7 +133,6 @@ export const initGuideApp = () => {
         }
         return el;
     };
-    const errorMessage = (err) => err instanceof Error ? err.message : String(err);
     // Core Guide DOM
     const elWorkspace = document.getElementById("workspace");
     const elSidebar = document.getElementById("category-sidebar");
@@ -239,7 +248,9 @@ export const initGuideApp = () => {
             viewMode: state.viewMode,
             timelineOffsetSec: state.timelineOffsetSec,
             streamMode: state.streamMode,
-            activeChannel: state.activeChannel,
+            activeChannel: playerRef?.isActiveChannelOffline()
+                ? null
+                : state.activeChannel,
         });
         const targetUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}`;
         const currentUrl = `${window.location.pathname}${window.location.search}`;
@@ -303,6 +314,8 @@ export const initGuideApp = () => {
         ]
         : groupChannelsByCategory(state.filteredChannels, state.categories);
     const renderTimeline = (entries = resolveDisplayedEntries().displayEntries) => {
+        const nowSec = Math.floor(Date.now() / 1000);
+        lastTimelineWindowStart = computeTimelineGeometry(nowSec, state.timelineOffsetSec).windowStart;
         lastTimelineStickyWidthPx = readTimelineStickyColWidthPx();
         const flatView = isFlatCategoryView();
         const groups = buildDisplayedGroups(entries);
@@ -313,9 +326,12 @@ export const initGuideApp = () => {
             groups,
             timezone: state.timezone,
             timelineOffsetSec: state.timelineOffsetSec,
-            nowSec: Math.floor(Date.now() / 1000),
+            nowSec,
             hideCategoryHeaders: flatView,
             showCategoryChip: flatView,
+            isAdmin: isAdmin(),
+            rescanningChannelId,
+            rescanFeedback,
         });
     };
     // Responsive collapsible sidebar (desktop push + mobile overlay drawer).
@@ -393,11 +409,15 @@ export const initGuideApp = () => {
     const applyFiltersAndRender = () => {
         const nowSec = Math.floor(Date.now() / 1000);
         refreshScheduleWindows(state.channels, nowSec);
-        // Preserve focused channel item across full re-renders when possible.
+        // Preserve focused channel or rescan button across full re-renders.
         const activeEl = document.activeElement;
-        const focusedChno = activeEl &&
-            (elCardsView.contains(activeEl) || elTimelineBody.contains(activeEl))
-            ? activeEl.closest("[data-chno]")?.dataset["chno"] || null
+        const inGuide = Boolean(activeEl &&
+            (elCardsView.contains(activeEl) || elTimelineBody.contains(activeEl)));
+        const focusedChno = inGuide
+            ? activeEl?.closest("[data-chno]")?.dataset["chno"] || null
+            : null;
+        const focusedRescanCid = inGuide
+            ? activeEl?.closest(".missing-rescan-btn")?.dataset["rescanChannelId"] || null
             : null;
         const categoryChannels = state.channels.filter((ch) => matchesCategory(ch, state.selectedCategory));
         state.filteredChannels = categoryChannels.filter((ch) => matchesSecondaryFilters(ch, state.searchQuery));
@@ -432,17 +452,50 @@ export const initGuideApp = () => {
         elEmptyState.hidden = !isEmpty;
         const isTimeline = state.viewMode === "grid";
         elGuideMain.classList.toggle("is-timeline", isTimeline && !isEmpty);
+        const restoreRescanFocus = (container) => {
+            if (rescanningChannelId)
+                return;
+            const targetCid = focusedRescanCid || pendingRescanFocus?.channelId || "";
+            if (!targetCid)
+                return;
+            const escapedCid = escapeCssAttrValue(targetCid);
+            const btn = container.querySelector(`.missing-rescan-btn[data-rescan-channel-id="${escapedCid}"]`);
+            if (btn) {
+                btn.focus();
+                pendingRescanFocus = null;
+                return;
+            }
+            if (pendingRescanFocus) {
+                const promotedChno = state.channels.find((c) => c.channel_id === targetCid)?.chno ??
+                    pendingRescanFocus.chno;
+                if (promotedChno !== null) {
+                    const sel = isTimeline
+                        ? `.tl-ch-cell[data-chno="${escapeCssAttrValue(String(promotedChno))}"]`
+                        : `.channel-card[data-chno="${escapeCssAttrValue(String(promotedChno))}"]`;
+                    container.querySelector(sel)?.focus();
+                }
+                pendingRescanFocus = null;
+            }
+        };
         if (!isTimeline) {
             elCardsView.hidden = isEmpty;
             elTimelineView.hidden = true;
             if (!isEmpty) {
                 const flatView = isFlatCategoryView();
                 const cardGroups = buildDisplayedGroups(displayEntries);
-                elCardsView.innerHTML = renderCardsSectionsHtml(cardGroups, state.timezone, undefined, { hideHeaders: flatView });
+                elCardsView.innerHTML = renderCardsSectionsHtml(cardGroups, state.timezone, undefined, {
+                    hideHeaders: flatView,
+                    isAdmin: isAdmin(),
+                    rescanningChannelId,
+                    rescanFeedback,
+                });
                 if (focusedChno) {
                     elCardsView
-                        .querySelector(`.channel-card[data-chno="${focusedChno}"]`)
+                        .querySelector(`.channel-card[data-chno="${escapeCssAttrValue(focusedChno)}"]`)
                         ?.focus();
+                }
+                else {
+                    restoreRescanFocus(elCardsView);
                 }
             }
         }
@@ -453,8 +506,11 @@ export const initGuideApp = () => {
                 renderTimeline(displayEntries);
                 if (focusedChno) {
                     elTimelineBody
-                        .querySelector(`.tl-ch-cell[data-chno="${focusedChno}"]`)
+                        .querySelector(`.tl-ch-cell[data-chno="${escapeCssAttrValue(focusedChno)}"]`)
                         ?.focus();
+                }
+                else {
+                    restoreRescanFocus(elTimelineBody);
                 }
             }
         }
@@ -496,7 +552,11 @@ export const initGuideApp = () => {
         syncUrlFromState,
         syncModeButtons,
         withLineupQuery,
+        onChannelTakenOffline: () => {
+            void loadLineup();
+        },
     });
+    playerRef = player;
     const elSettingsEmailBadge = document.getElementById("settings-email-badge");
     const elLogViewerOverlay = document.getElementById("log-viewer-overlay");
     const settings = createSettingsController({
@@ -528,7 +588,13 @@ export const initGuideApp = () => {
             elLogViewerRefreshBtn: document.getElementById("log-viewer-refresh-btn"),
         },
         redirectToLogin,
+        onAdminChange: () => {
+            if (state.lineupMeta !== null) {
+                applyFiltersAndRender();
+            }
+        },
     });
+    settingsRef = settings;
     const syncLineupSwitcher = () => {
         if (!elLineupSwitcherWrap || !elLineupSelect)
             return;
@@ -543,14 +609,29 @@ export const initGuideApp = () => {
         elLineupSwitcherWrap.hidden = false;
     };
     const scheduleEpgCompletionPoll = () => {
-        if (state.epgPollTimer !== null)
+        if (state.epgPollTimer !== null || destroyed)
             return;
         state.epgPollTimer = window.setInterval(async () => {
+            if (destroyed || epgPollInFlight)
+                return;
+            epgPollInFlight = true;
             try {
                 const resp = await fetch(withLineupQuery("/api/health"));
+                if (destroyed)
+                    return;
+                if (resp.status === 401) {
+                    if (state.epgPollTimer !== null) {
+                        window.clearInterval(state.epgPollTimer);
+                        state.epgPollTimer = null;
+                    }
+                    redirectToLogin();
+                    return;
+                }
                 if (!resp.ok)
                     return;
                 const health = (await resp.json());
+                if (destroyed)
+                    return;
                 state.epgStatus = health.epg_status || null;
                 if (!state.epgStatus || !state.epgStatus.refreshing) {
                     if (state.epgPollTimer !== null) {
@@ -562,6 +643,9 @@ export const initGuideApp = () => {
             }
             catch {
                 // Retry on next tick.
+            }
+            finally {
+                epgPollInFlight = false;
             }
         }, 2500);
     };
@@ -592,16 +676,16 @@ export const initGuideApp = () => {
         try {
             const resp = await fetch(withLineupQuery("/api/lineup"));
             if (reqSeq !== lineupLoadSeq)
-                return;
+                return false;
             if (resp.status === 401) {
                 redirectToLogin();
-                return;
+                return false;
             }
             if (!resp.ok)
                 throw new Error(`HTTP ${resp.status}`);
             const data = (await resp.json());
             if (reqSeq !== lineupLoadSeq)
-                return;
+                return false;
             state.availableLineups = Array.isArray(data.available_lineups)
                 ? data.available_lineups
                 : [];
@@ -640,8 +724,12 @@ export const initGuideApp = () => {
                     state.channels.find((c) => prevId && c.channel_id
                         ? c.channel_id === prevId
                         : c.chno === activeChno);
-                if (refreshedCh)
+                if (refreshedCh) {
                     state.activeChannel = refreshedCh;
+                }
+                else if (!player.isActiveChannelOffline()) {
+                    player.markActiveChannelOffline();
+                }
             }
             const providerLabel = state.lineupMeta.provider || "Bellhop";
             const marketLabel = state.lineupMeta.market || "";
@@ -675,14 +763,16 @@ export const initGuideApp = () => {
                 window.clearInterval(state.epgPollTimer);
                 state.epgPollTimer = null;
             }
+            return true;
         }
         catch (err) {
             if (reqSeq !== lineupLoadSeq)
-                return;
+                return false;
             elChannelCounter.textContent = `Error loading lineup: ${errorMessage(err)}`;
+            return false;
         }
         finally {
-            if (reqSeq === lineupLoadSeq) {
+            if (reqSeq === lineupLoadSeq && !epgRefreshInFlight) {
                 elRefreshBtn.disabled = false;
             }
         }
@@ -691,9 +781,13 @@ export const initGuideApp = () => {
         programModal.close({ restore: false });
         if (!elOverlay.hidden) {
             state.activeChannel = null;
-            void player.closeOverlay({ updateUrl: false });
+            void player.closeOverlay({
+                updateUrl: false,
+                restoreFocusOnClose: false,
+            });
         }
         state.activeLineup = nextKey;
+        rescanFeedback = null;
         if (parsed) {
             state.selectedCategory = parsed.selectedCategory;
             state.showMissing = parsed.showMissing;
@@ -718,8 +812,10 @@ export const initGuideApp = () => {
         void loadLineup();
     };
     const triggerEpgRefresh = async () => {
+        if (epgRefreshInFlight)
+            return;
+        epgRefreshInFlight = true;
         const labelSpan = elRefreshBtn.querySelector("span");
-        const origLabel = labelSpan?.textContent || "Refresh EPG";
         elRefreshBtn.disabled = true;
         if (labelSpan)
             labelSpan.textContent = "Updating…";
@@ -730,10 +826,13 @@ export const initGuideApp = () => {
             // Still reload lineup below even if remote refresh fails.
         }
         finally {
+            epgRefreshInFlight = false;
             if (labelSpan)
-                labelSpan.textContent = origLabel;
+                labelSpan.textContent = "Refresh EPG";
         }
-        await loadLineup();
+        if (!destroyed) {
+            await loadLineup();
+        }
     };
     if (elSidebarToggleBtn) {
         elSidebarToggleBtn.addEventListener("click", () => {
@@ -793,6 +892,7 @@ export const initGuideApp = () => {
         if (!cat)
             return;
         state.selectedCategory = cat;
+        rescanFeedback = null;
         if (cat !== "all") {
             state.showMissing = false;
             syncControlsFromState();
@@ -813,6 +913,7 @@ export const initGuideApp = () => {
             }
             else {
                 state.showMissing = false;
+                rescanFeedback = null;
             }
             syncControlsFromState();
             syncUrlFromState();
@@ -836,6 +937,7 @@ export const initGuideApp = () => {
         state.showMissing = false;
         state.searchRaw = "";
         state.searchQuery = "";
+        rescanFeedback = null;
         syncControlsFromState();
         syncUrlFromState();
         applyFiltersAndRender();
@@ -865,7 +967,116 @@ export const initGuideApp = () => {
             window.location.replace("/login");
         });
     }
+    const handleMissingRescan = async (channelId) => {
+        const cleaned = channelId.trim();
+        if (!isAdmin() || !cleaned || rescanningChannelId)
+            return;
+        const activeEl = document.activeElement;
+        const focusedBtn = activeEl?.closest(".missing-rescan-btn");
+        if (focusedBtn?.dataset["rescanChannelId"] === cleaned) {
+            const missingCh = state.missingChannels.find((m) => (m.channel_id || "").trim() === cleaned);
+            pendingRescanFocus = {
+                channelId: cleaned,
+                chno: missingCh ? missingCh.chno : null,
+            };
+        }
+        rescanFeedback = null;
+        rescanningChannelId = cleaned;
+        applyFiltersAndRender();
+        let didRedirect = false;
+        try {
+            const resp = await fetch(`/api/admin/rescan/${encodeURIComponent(cleaned)}`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: "{}",
+            });
+            if (destroyed)
+                return;
+            if (resp.status === 401) {
+                didRedirect = true;
+                pendingRescanFocus = null;
+                redirectToLogin();
+                return;
+            }
+            let payload = null;
+            try {
+                payload = (await resp.json());
+            }
+            catch {
+                payload = null;
+            }
+            if (destroyed)
+                return;
+            const serverMsg = typeof payload?.message === "string" && payload.message.trim()
+                ? payload.message.trim()
+                : typeof payload?.error === "string"
+                    ? payload.error.trim()
+                    : "";
+            if (resp.status === 403) {
+                rescanFeedback = {
+                    channelId: cleaned,
+                    kind: "error",
+                    text: serverMsg || "Admin access required.",
+                };
+                void settings.checkSettingsAvailability();
+            }
+            else if (!resp.ok) {
+                rescanFeedback = {
+                    channelId: cleaned,
+                    kind: "error",
+                    text: serverMsg || `Rescan failed (HTTP ${resp.status}).`,
+                };
+            }
+            else if (payload?.status === "active") {
+                rescanFeedback = null;
+            }
+            else {
+                const isFailure = payload?.status === "failed_validation" ||
+                    payload?.status === "busy" ||
+                    payload?.ok === false;
+                rescanFeedback = {
+                    channelId: cleaned,
+                    kind: isFailure ? "error" : "ok",
+                    text: serverMsg || "No working stream found.",
+                };
+            }
+        }
+        catch (err) {
+            if (destroyed)
+                return;
+            rescanFeedback = {
+                channelId: cleaned,
+                kind: "error",
+                text: errorMessage(err) || "Rescan request failed.",
+            };
+        }
+        finally {
+            rescanningChannelId = null;
+            if (!didRedirect && !destroyed) {
+                const reloaded = await loadLineup();
+                if (!reloaded && !destroyed) {
+                    applyFiltersAndRender();
+                }
+            }
+        }
+    };
+    const maybeHandleMissingRescanClick = (e) => {
+        const el = e.target;
+        const rescanBtn = el
+            ? el.closest(".missing-rescan-btn")
+            : null;
+        if (!rescanBtn)
+            return false;
+        e.preventDefault();
+        e.stopPropagation();
+        const cid = rescanBtn.dataset["rescanChannelId"] || "";
+        if (cid)
+            void handleMissingRescan(cid);
+        return true;
+    };
     const handleChannelClick = (e) => {
+        if (maybeHandleMissingRescanClick(e))
+            return;
         const el = e.target;
         const target = el ? el.closest("[data-chno]") : null;
         if (target) {
@@ -904,6 +1115,8 @@ export const initGuideApp = () => {
         return false;
     };
     elTimelineBody.addEventListener("click", (e) => {
+        if (maybeHandleMissingRescanClick(e))
+            return;
         const el = e.target;
         const item = el ? el.closest(".tl-prog, .tl-ch-cell") : null;
         if (item) {
@@ -997,9 +1210,17 @@ export const initGuideApp = () => {
         syncControlsFromState();
         applyFiltersAndRender();
         if (targetChno !== null) {
-            programModal.close({ restore: false });
-            if (!state.activeChannel || state.activeChannel.chno !== targetChno) {
-                player.openChannelOverlay(targetChno, { updateUrl: false });
+            const targetExists = state.channels.some((c) => c.chno === targetChno);
+            const targetIsOffline = player.isActiveChannelOffline() &&
+                state.activeChannel?.chno === targetChno;
+            if (!targetExists || targetIsOffline) {
+                syncUrlFromState({ replace: true });
+            }
+            else {
+                programModal.close({ restore: false });
+                if (!state.activeChannel || state.activeChannel.chno !== targetChno) {
+                    player.openChannelOverlay(targetChno, { updateUrl: false });
+                }
             }
         }
         else if (state.activeChannel) {
@@ -1095,21 +1316,29 @@ export const initGuideApp = () => {
     };
     window.addEventListener("keydown", onWindowKeydown);
     const onPageHide = () => {
-        if (state.activeChannel) {
+        if (state.activeChannel && !player.isActiveChannelOffline()) {
             navigator.sendBeacon(`/api/tuner/release?client=${encodeURIComponent(PAGE_CLIENT_ID)}`);
         }
     };
     window.addEventListener("pagehide", onPageHide);
-    // 30s tick: update clock + progress bars in place (only full re-render on show boundary).
+    // 30s tick: update clock + progress bars in place (re-render on boundary or
+    // timeline half-hour window rollover).
     const tickTimerId = window.setInterval(() => {
         updateClock();
         if (state.channels.length === 0)
             return;
         const nowSec = Math.floor(Date.now() / 1000);
         const boundaryCrossed = refreshScheduleWindows(state.channels, nowSec);
+        const timelineWindowRolled = state.viewMode === "grid" &&
+            computeTimelineGeometry(nowSec, state.timelineOffsetSec).windowStart !==
+                lastTimelineWindowStart;
         if (boundaryCrossed) {
             applyFiltersAndRender();
             player.refreshActiveOverlayEpg();
+        }
+        else if (timelineWindowRolled) {
+            renderTimeline();
+            player.tickOverlayEpg(nowSec);
         }
         else {
             updateLiveProgressInPlace({
@@ -1149,7 +1378,11 @@ export const initGuideApp = () => {
                 }
             }
         },
-        onUpdateDetected: async () => {
+        onUpdateDetected: async (health) => {
+            if (typeof health.lineup_updated_at === "number" &&
+                health.lineup_updated_at !== state.lineupUpdatedAt) {
+                rescanFeedback = null;
+            }
             await loadLineup();
         },
     });
@@ -1210,9 +1443,9 @@ export const initGuideApp = () => {
             }
         }
     }) ?? null;
-    if (window.BellhopSettings && elThemeToggleBtn) {
-        window.BellhopSettings.bindThemeToggle(elThemeToggleBtn);
-    }
+    const unsubThemeToggle = window.BellhopSettings && elThemeToggleBtn
+        ? window.BellhopSettings.bindThemeToggle(elThemeToggleBtn)
+        : null;
     state.pendingChannel = readStateFromUrl();
     try {
         if (!window.history.state) {
@@ -1229,7 +1462,10 @@ export const initGuideApp = () => {
     void settings.checkSettingsAvailability();
     void loadLineup();
     const destroy = () => {
+        destroyed = true;
         unsubThemeLogos?.();
+        unsubThemeToggle?.();
+        player.destroyActivePlayers(false);
         settings.destroy();
         window.clearInterval(tickTimerId);
         if (resizeTimerId !== null) {

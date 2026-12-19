@@ -7,13 +7,23 @@ import contextlib
 import logging
 import os
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import (
+  AsyncIterator,
+  Awaitable,
+  Callable,
+  Iterable,
+  Mapping,
+  Sequence,
+)
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from bellhop.common.api_contracts import EpgStatusDict
+from bellhop.common.api_contracts import (
+  AdminChannelRescanResponseDict,
+  EpgStatusDict,
+)
 from bellhop.common.file_utils import write_private_json
 from bellhop.common.http_utils import (
   ClientSessionFactory,
@@ -53,11 +63,15 @@ from bellhop.pipeline.lineup_loader import CableLineup
 from bellhop.pipeline.lineup_retriever import (
   LineupRetrievalResult,
   build_default_provider,
+  load_cached_raw_lineup,
   retrieve_raw_lineup,
   save_projected_lineup_to_snapshot,
 )
 from bellhop.pipeline.mapping_state import (
+  ChannelMappingSlot,
   MappingDocument,
+  build_failed_channels_validation_plan,
+  build_single_channel_validation_plan,
   build_validation_plan,
   collect_slot_validation_history,
   extract_probes_from_mapping,
@@ -68,6 +82,7 @@ from bellhop.pipeline.mapping_state import (
   save_mapping_document,
   save_stream_probe_cache,
   sync_mapping_from_probes,
+  sync_slots_for_streams,
   validate_mapping_candidates,
 )
 from bellhop.pipeline.matching import (
@@ -235,6 +250,12 @@ class PipelineRunOptions:
   validate: bool = False
   acquire_lock: bool = True
   notify_serve: bool = True
+  failover_channel_id: str | None = None
+  failover_failed_sids: tuple[int, ...] = ()
+  failover_active_sid: int | None = None
+  reprobe_channel_id: str | None = None
+  reprobe_failed: bool = False
+  result_json_path: Path | None = None
 
 
 @dataclass(slots=True)
@@ -289,6 +310,74 @@ class PipelineRunResult:
   ipc_reload_ack: IpcReloadAck | None = None
 
 
+_TEARDOWN_WAIT_SEC = 12.0
+_TEARDOWN_POLL_INITIAL_SEC = 0.5
+_TEARDOWN_POLL_STEP_SEC = 0.5
+_TEARDOWN_POLL_MAX_SEC = 2.0
+
+
+@dataclass(slots=True)
+class _ValidationSession:
+  """Resolved tuner preflight state for live validation and rescan runs."""
+
+  account: XtreamAccountInfo | None
+  allowed_concurrency: int | None
+  baseline_external: int
+  redirect_keys: set[tuple[str, float]]
+  skip_reason: str | None
+  account_inactive: bool
+  active_tracker: TunerUsageTracker | None
+  live_xtream: bool
+  tuner_url: str
+
+  def build_validator(
+    self,
+    config: AppConfig,
+    custom_validator: StreamValidator | None = None,
+  ) -> StreamValidator:
+    if custom_validator is not None:
+      return custom_validator
+    return StreamValidator(
+      config,
+      self.account,
+      tuner_usage=self.active_tracker if self.live_xtream else None,
+      tuner_server_url=self.tuner_url,
+      initial_concurrency=self.allowed_concurrency,
+      baseline_external=self.baseline_external,
+      initial_redirect_keys=self.redirect_keys,
+    )
+
+
+@dataclass(slots=True)
+class _CachedTargetedLineups:
+  """Cached projected lineups shared across targeted failover/rescan runs."""
+
+  active_keys: list[str]
+  raw_results: dict[str, LineupRetrievalResult]
+  items: dict[str, LineupRunItem]
+  all_lineups: list[CableLineup]
+  side_a_cache: SideACacheDocument | None
+  matcher: ThreeBandMatcher | None
+
+
+def _count_probe_deltas(
+  due_sids: Iterable[int],
+  prev_probes: Mapping[int, ProbeResult],
+  shared_probes: Mapping[int, ProbeResult],
+) -> tuple[int, int]:
+  """Count newly written `(ok, failed)` probe results across `due_sids`."""
+  probed_ok = 0
+  probed_failed = 0
+  for sid in due_sids:
+    probe_res = shared_probes.get(sid)
+    if probe_res is not None and prev_probes.get(sid) is not probe_res:
+      if probe_res.ok:
+        probed_ok += 1
+      else:
+        probed_failed += 1
+  return probed_ok, probed_failed
+
+
 def _lineup_mapping_summary(
   lineup: CableLineup,
   mappings: list[MappedChannel],
@@ -308,7 +397,11 @@ def _lineup_mapping_summary(
   }
   for ch in lineup.channels:
     slot = global_doc.channels.get(ch.channel_id)
-    if slot is not None and slot.change_status in status_counts:
+    if slot is None:
+      continue
+    if slot.change_status == "upgraded_pending_validation":
+      status_counts["upgraded"] += 1
+    elif slot.change_status in status_counts:
       status_counts[slot.change_status] += 1
   reduction_pct = (
     round((1.0 - len(unique_cand_ids) / raw_catalog_streams) * 100.0, 2)
@@ -390,6 +483,72 @@ def _project_and_filter_lineup(
     projected,
     excluded_channels=lu_cfg.lineup.excluded_channels,
     exclude_audio=lu_cfg.lineup.exclude_audio,
+  )
+
+
+def _write_targeted_result_json(
+  path: Path | None, payload: Mapping[str, Any]
+) -> None:
+  if path is None:
+    return
+  write_private_json(path, dict(payload))
+
+
+def _find_mapping_slot(
+  doc: MappingDocument, identifier: str
+) -> ChannelMappingSlot | None:
+  cleaned = identifier.strip()
+  if not cleaned:
+    return None
+  direct = doc.channels.get(cleaned)
+  if direct is not None:
+    return direct
+  for slot in doc.channels.values():
+    if slot.gracenote_station_id and slot.gracenote_station_id == cleaned:
+      return slot
+  if cleaned.isdigit():
+    target_chno = int(cleaned)
+    for slot in doc.channels.values():
+      if slot.chno == target_chno:
+        return slot
+  return None
+
+
+def _make_targeted_run_result(
+  *,
+  started_iso: str,
+  t0: float,
+  dry_run: bool,
+  phases: list[str],
+  mapping_doc: MappingDocument | None = None,
+  mapping_path: Path | None = None,
+  mapping_saved: bool = False,
+  probed: int = 0,
+  probed_ok: int = 0,
+  probed_failed: int = 0,
+  due_streams: int = 0,
+  would_probe_slots: int = 0,
+  skipped_reason: str | None = None,
+  ipc_reload_ack: IpcReloadAck | None = None,
+) -> PipelineRunResult:
+  return PipelineRunResult(
+    started_at=started_iso,
+    finished_at=datetime.now(timezone.utc).isoformat(),
+    duration_sec=time.perf_counter() - t0,
+    dry_run=dry_run,
+    executed_phases=phases,
+    skipped_phases=[p for p in ALL_PHASES if p not in phases],
+    mapping_doc=mapping_doc,
+    mapping_path=mapping_path,
+    mapping_saved=mapping_saved,
+    validation_probed_streams=probed,
+    validation_probed_ok=probed_ok,
+    validation_probed_failed=probed_failed,
+    validation_would_probe_slots=would_probe_slots,
+    validation_due_streams=due_streams,
+    validation_skipped_reason=skipped_reason,
+    config_warnings=(),
+    ipc_reload_ack=ipc_reload_ack,
   )
 
 
@@ -476,11 +635,6 @@ def _extract_channel_deltas(
   )
 
 
-def _collect_config_secrets(config: AppConfig) -> tuple[str, ...]:
-  """Collect non-empty upstream & SD secrets for error/log scrubbing."""
-  return config.pipeline_secrets()
-
-
 def _build_last_run_payload(
   config: AppConfig,
   *,
@@ -491,12 +645,16 @@ def _build_last_run_payload(
   executed_phases: Sequence[str] = (),
   skipped_phases: Sequence[str] = (),
   error: str | None = None,
+  include_channel_deltas: bool = True,
 ) -> dict[str, Any]:
   trigger = os.environ.get(BELLHOP_RUN_TRIGGER_ENV, "").strip().lower() or "cli"
   if result is not None:
-    new_ch, changed_ch, unchanged_ch, removed_ch = _extract_channel_deltas(
-      result.mapping_doc
-    )
+    if include_channel_deltas:
+      new_ch, changed_ch, unchanged_ch, removed_ch = _extract_channel_deltas(
+        result.mapping_doc
+      )
+    else:
+      new_ch = changed_ch = unchanged_ch = removed_ch = 0
     return build_last_run_record(
       status="ok",
       trigger=trigger,
@@ -516,7 +674,7 @@ def _build_last_run_payload(
       validation_skipped_reason=result.validation_skipped_reason,
     )
   safe_err = (
-    redact_url_secrets(error, secrets=_collect_config_secrets(config))[:300]
+    redact_url_secrets(error, secrets=config.pipeline_secrets())[:300]
     if error
     else None
   )
@@ -792,6 +950,7 @@ class PipelineRunner:
     side_a_doc: SideACacheDocument | None,
     force_refresh: bool,
     dry_run: bool,
+    allow_network: bool = True,
     prune: bool = False,
     on_progress: PipelineProgressCallback | None = None,
   ) -> tuple[LogoSyncStats | None, LogoCacheService | None]:
@@ -855,6 +1014,7 @@ class PipelineRunner:
       station_candidates,
       force_refresh=force_refresh,
       dry_run=dry_run,
+      allow_network=allow_network,
       prune=prune,
       allow_private_origins=extract_explicit_private_origins(
         [self.config.xtream.server_url]
@@ -1095,7 +1255,11 @@ class PipelineRunner:
 
       saved_flag = False
       if not opts.dry_run:
-        save_mapping_document(global_doc, global_mpath)
+        save_mapping_document(
+          global_doc,
+          global_mpath,
+          redact_secret=_probe_redact_secret(self.config),
+        )
         saved_flag = True
         if global_doc.last_summary.url_invalidated_streams > 0:
           save_stream_probe_cache(
@@ -1173,17 +1337,24 @@ class PipelineRunner:
     tuner_server_url: str,
     live_xtream: bool,
     active_tracker: TunerUsageTracker | None,
-  ) -> tuple[
-    XtreamAccountInfo | None,
-    int | None,
-    int,
-    set[tuple[str, float]],
-    str | None,
-    bool,
-  ]:
+    wait_for_teardown: bool = False,
+    teardown_wait_sec: float = _TEARDOWN_WAIT_SEC,
+    sleep_fn: Callable[[float], Awaitable[object]] = asyncio.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+  ) -> _ValidationSession:
     if not live_xtream:
       reason = _inactive_account_reason(account.status) if account else None
-      return account, None, 0, set(), reason, reason is not None
+      return _ValidationSession(
+        account=account,
+        allowed_concurrency=None,
+        baseline_external=0,
+        redirect_keys=set(),
+        skip_reason=reason,
+        account_inactive=reason is not None,
+        active_tracker=active_tracker,
+        live_xtream=False,
+        tuner_url=tuner_server_url,
+      )
 
     assert active_tracker is not None
     pipe_acct = self.config.pipeline_account
@@ -1192,28 +1363,75 @@ class PipelineRunner:
     usage = await active_tracker.get_usage(
       tuner_server_url, pipe_acct, purpose="validation_preflight"
     )
+    if (
+      wait_for_teardown
+      and usage.free_slots <= 0
+      and usage.is_releasing
+      and not usage.upstream_error
+    ):
+      deadline = clock_fn() + max(0.0, teardown_wait_sec)
+      delay = _TEARDOWN_POLL_INITIAL_SEC
+      while (
+        usage.free_slots <= 0
+        and usage.is_releasing
+        and not usage.upstream_error
+      ):
+        remaining = deadline - clock_fn()
+        if remaining <= 0.0:
+          break
+        await sleep_fn(min(delay, remaining))
+        delay = min(delay + _TEARDOWN_POLL_STEP_SEC, _TEARDOWN_POLL_MAX_SEC)
+        usage = await active_tracker.get_usage(
+          tuner_server_url,
+          pipe_acct,
+          purpose="validation_preflight",
+          force_refresh=True,
+        )
+
     if usage.upstream is not None and not usage.upstream_error:
       inactive = _inactive_account_reason(usage.upstream.status)
       if inactive is not None:
-        return account, None, 0, set(), inactive, True
+        return _ValidationSession(
+          account=account,
+          allowed_concurrency=None,
+          baseline_external=0,
+          redirect_keys=set(),
+          skip_reason=inactive,
+          account_inactive=True,
+          active_tracker=active_tracker,
+          live_xtream=True,
+          tuner_url=tuner_server_url,
+        )
     if usage.free_slots <= 0:
-      return (
-        account,
-        None,
-        0,
-        set(),
-        f"Upstream tuner busy ({usage.effective_active}/{usage.max_connections} active); "
-        "deferring validation",
-        False,
+      return _ValidationSession(
+        account=account,
+        allowed_concurrency=None,
+        baseline_external=0,
+        redirect_keys=set(),
+        skip_reason=(
+          f"Upstream tuner busy "
+          f"({usage.effective_active}/{usage.max_connections} active); "
+          "deferring validation"
+        ),
+        account_inactive=False,
+        active_tracker=active_tracker,
+        live_xtream=True,
+        tuner_url=tuner_server_url,
       )
     if usage.upstream is None or usage.upstream_error:
-      return (
-        account,
-        None,
-        0,
-        set(),
-        "Upstream Xtream account status unavailable (tuner availability unknown)",
-        False,
+      return _ValidationSession(
+        account=account,
+        allowed_concurrency=None,
+        baseline_external=0,
+        redirect_keys=set(),
+        skip_reason=(
+          "Upstream Xtream account status unavailable "
+          "(tuner availability unknown)"
+        ),
+        account_inactive=False,
+        active_tracker=active_tracker,
+        live_xtream=True,
+        tuner_url=tuner_server_url,
       )
     resolved = upstream_tuner_to_account_info(
       pipe_acct.upstream_username,
@@ -1224,14 +1442,64 @@ class PipelineRunner:
       effective_concurrency(self.config, resolved), usage.free_slots
     )
     redirect_keys = {(c.claim_id, c.created_at) for c in usage.redirect_claims}
-    return (
-      resolved,
-      allowed_concurrency,
-      usage.upstream_external_active,
-      redirect_keys,
-      None,
-      False,
+    # Subtract pending_teardown_slots so free_slots_for_validator does not
+    # double-count releasing local connections on N > 1 accounts.
+    baseline_external = max(
+      0, usage.upstream_external_active - usage.pending_teardown_slots
     )
+    return _ValidationSession(
+      account=resolved,
+      allowed_concurrency=allowed_concurrency,
+      baseline_external=baseline_external,
+      redirect_keys=redirect_keys,
+      skip_reason=None,
+      account_inactive=False,
+      active_tracker=active_tracker,
+      live_xtream=True,
+      tuner_url=tuner_server_url,
+    )
+
+  @contextlib.asynccontextmanager
+  async def _open_validation_session(
+    self,
+    *,
+    account: XtreamAccountInfo | None,
+    tuner_server_url: str,
+    wait_for_teardown: bool = False,
+  ) -> AsyncIterator[_ValidationSession]:
+    xt = self.config.xtream
+    pipe_acct = self.config.pipeline_account
+    tuner_url = tuner_server_url.strip()
+    live_xtream = bool(
+      self._custom_validator is None
+      and xt.seed_json is None
+      and tuner_url
+      and pipe_acct is not None
+      and pipe_acct.upstream_username
+      and pipe_acct.upstream_password
+    )
+    local_tracker: TunerUsageTracker | None = None
+    active_tracker: TunerUsageTracker | None = self._tuner_usage
+    try:
+      if live_xtream and active_tracker is None:
+        local_tracker = TunerUsageTracker(
+          self.config.tuner_usage_path(),
+          upstream_fetcher=make_upstream_tuner_fetcher(
+            timeout_sec=min(xt.request_timeout_sec, 15.0), warn_on_error=True
+          ),
+          auto_reconcile=False,
+        )
+        active_tracker = local_tracker
+      yield await self._preflight_validation_tuner(
+        account=account,
+        tuner_server_url=tuner_url,
+        live_xtream=live_xtream,
+        active_tracker=active_tracker,
+        wait_for_teardown=wait_for_teardown,
+      )
+    finally:
+      if local_tracker is not None:
+        await local_tracker.close()
 
   async def _run_phase_validate(
     self,
@@ -1291,7 +1559,11 @@ class PipelineRunner:
         merged_known,
         check_audio_language=check_audio,
       )
-      save_mapping_document(global_doc, global_mpath)
+      save_mapping_document(
+        global_doc,
+        global_mpath,
+        redact_secret=_probe_redact_secret(self.config),
+      )
       for key in lineup_keys:
         items[key].mapping_saved = True
       _emit_progress(
@@ -1316,72 +1588,32 @@ class PipelineRunner:
       )
 
     account = catalog_res.catalog.account if catalog_res else None
-    xt = self.config.xtream
-    pipe_acct = self.config.pipeline_account
-    tuner_url = (configured_server_url or xt.server_url).strip()
-    live_xtream = bool(
-      self._custom_validator is None
-      and xt.seed_json is None
-      and tuner_url
-      and pipe_acct is not None
-      and pipe_acct.upstream_username
-      and pipe_acct.upstream_password
-    )
-
-    local_tracker: TunerUsageTracker | None = None
-    active_tracker: TunerUsageTracker | None = self._tuner_usage
-    try:
-      if live_xtream and active_tracker is None:
-        local_tracker = TunerUsageTracker(
-          self.config.tuner_usage_path(),
-          upstream_fetcher=make_upstream_tuner_fetcher(
-            timeout_sec=min(xt.request_timeout_sec, 15.0), warn_on_error=True
-          ),
-          auto_reconcile=False,
-        )
-        active_tracker = local_tracker
-
-      (
-        account,
-        allowed_concurrency,
-        baseline_external,
-        redirect_keys,
-        skip_reason,
-        account_inactive,
-      ) = await self._preflight_validation_tuner(
-        account=account,
-        tuner_server_url=tuner_url,
-        live_xtream=live_xtream,
-        active_tracker=active_tracker,
-      )
-      if skip_reason is not None:
+    tuner_url = (configured_server_url or self.config.xtream.server_url).strip()
+    async with self._open_validation_session(
+      account=account,
+      tuner_server_url=tuner_url,
+    ) as val_session:
+      if val_session.skip_reason is not None:
         logger.warning(
           "Skipping stream validation (%d streams due across %d channels): %s",
           due_streams,
           would_probe_slots,
-          skip_reason,
+          val_session.skip_reason,
         )
         out_act, out_skip = _mark_skipped()
         return _ValidatePhaseOutcome(
           0,
           would_probe_slots,
           due_streams,
-          skip_reason,
-          account_inactive,
+          val_session.skip_reason,
+          val_session.account_inactive,
           out_act,
           out_skip,
         )
 
-      active_validator = self._custom_validator or StreamValidator(
-        self.config,
-        account,
-        tuner_usage=active_tracker if live_xtream else None,
-        tuner_server_url=tuner_url,
-        initial_concurrency=allowed_concurrency,
-        baseline_external=baseline_external,
-        initial_redirect_keys=redirect_keys,
+      active_validator = val_session.build_validator(
+        self.config, self._custom_validator
       )
-
       redact_sec = _probe_redact_secret(self.config)
       # Keep strong refs so address reuse never hides overwritten probes.
       prev_probes = dict(shared_probes)
@@ -1393,13 +1625,13 @@ class PipelineRunner:
         len(plan.new_or_changed_sids),
         len(plan.due_unchanged_sids),
         len(plan.due_failed_sids),
-        allowed_concurrency,
+        active_validator.concurrency,
       )
       probed_unique = await validate_mapping_candidates(
         global_doc,
         all_lineups,
         self.config,
-        account=account,
+        account=val_session.account,
         shared_probes=shared_probes,
         reprobe_all=opts.reprobe_all,
         now=now_ts,
@@ -1411,27 +1643,11 @@ class PipelineRunner:
         probes_checkpoint_path=probes_path,
         redact_secret=redact_sec,
       )
-      probed_ok = 0
-      probed_failed = 0
-      for sid in plan.due_sids:
-        probe_res = shared_probes.get(sid)
-        if probe_res is not None and prev_probes.get(sid) is not probe_res:
-          if probe_res.ok:
-            probed_ok += 1
-          else:
-            probed_failed += 1
+      probed_ok, probed_failed = _count_probe_deltas(
+        plan.due_sids, prev_probes, shared_probes
+      )
       for key in lineup_keys:
         items[key].mapping_saved = True
-      if (
-        shared_probes
-        or self.config.is_multi_lineup_layout
-        or probes_path.exists()
-      ):
-        save_stream_probe_cache(
-          shared_probes,
-          probes_path,
-          redact_secret=redact_sec,
-        )
 
       preempted_reason: str | None = None
       out_active = active_phases
@@ -1472,9 +1688,6 @@ class PipelineRunner:
         probed_ok=probed_ok,
         probed_failed=probed_failed,
       )
-    finally:
-      if local_tracker is not None:
-        await local_tracker.close()
 
   async def _sync_sqlite_epg_for_staged_exports(
     self,
@@ -1499,6 +1712,116 @@ class PipelineRunner:
       )
     finally:
       await refresher.stop()
+
+  async def _stage_and_commit_bundles(
+    self,
+    lineup_keys: Sequence[str],
+    items: Mapping[str, LineupRunItem],
+    *,
+    account: XtreamAccountInfo | None,
+    raw_fallback: int,
+    dropped_station_ids: frozenset[str],
+    active_phases: Sequence[str],
+    verify_epg_first: bool,
+    will_sync_epg: bool = False,
+    default_key: str = "",
+    explicit_epg: bool = False,
+    export_total: int = 0,
+    notify_serve: bool = True,
+    on_progress: PipelineProgressCallback | None = None,
+  ) -> tuple[EpgStatusDict | None, IpcReloadAck | None]:
+    epg_sync_status: EpgStatusDict | None = None
+    staged_exports: dict[str, StagedXtreamExport] = {}
+    try:
+      for idx, key in enumerate(lineup_keys):
+        lu_cfg = self.config.for_lineup(key)
+        item = items[key]
+        _emit_progress(
+          on_progress,
+          stage="export",
+          message="Exporting bundles & EPG",
+          completed=idx,
+          total=export_total,
+          detail=item.label or key,
+        )
+        assert item.lineup is not None
+        assert item.mapping_doc is not None
+        any_validated = any(
+          sl.preferred_source == "validated"
+          for sl in item.mapping_doc.channels.values()
+        )
+        raw_total = (
+          raw_fallback or item.mapping_doc.last_summary.raw_catalog_streams
+        )
+        lu_summary = _lineup_mapping_summary(
+          item.lineup,
+          item.mappings,
+          item.mapping_doc,
+          raw_catalog_streams=raw_total,
+        )
+        item.report_path = write_report(
+          item.lineup,
+          item.mappings,
+          lu_cfg,
+          total_catalog_streams=raw_total,
+          validation_skipped=(
+            "validate" not in active_phases and not any_validated
+          ),
+          mapping_summary=lu_summary,
+        )
+        staged = await stage_xtream_playlist_and_guide(
+          item.lineup,
+          item.mappings,
+          lu_cfg,
+          account=account,
+          verify_epg=(verify_epg_first and idx == 0),
+          excluded_channels=item.excluded_channels,
+          dropped_station_ids=dropped_station_ids,
+          failed_reasons=_collect_failed_validation_reasons(item),
+        )
+        staged_exports[key] = staged
+        item.xtream_result = staged.result
+
+      if will_sync_epg:
+        _emit_progress(
+          on_progress,
+          stage="export",
+          message="Exporting bundles & EPG",
+          completed=len(lineup_keys),
+          total=export_total,
+          detail="syncing SQLite EPG cache",
+        )
+        epg_sync_status = await self._sync_sqlite_epg_for_staged_exports(
+          staged_exports,
+          default_key=default_key,
+          explicit_epg=explicit_epg,
+        )
+
+      for staged in staged_exports.values():
+        staged.commit()
+
+      if self.config.is_multi_lineup_layout:
+        base_xtream_dir = self.config.resolve_path(
+          self.config.output.xtream_dir
+        )
+        with contextlib.suppress(OSError):
+          (base_xtream_dir / "bellhop_xtream_playlist.json").unlink(
+            missing_ok=True
+          )
+    except BaseException:
+      for staged in staged_exports.values():
+        staged.cleanup()
+      raise
+
+    ipc_reload_ack: IpcReloadAck | None = None
+    if notify_serve:
+      ipc_reload_ack = await notify_serve_reload(
+        self.config.serve_socket_path(),
+        source="pipeline",
+        phases=list(active_phases),
+        lineups=list(lineup_keys),
+      )
+    return epg_sync_status, ipc_reload_ack
 
   async def _run_phase_export(
     self,
@@ -1550,7 +1873,6 @@ class PipelineRunner:
       explicit_epg or (self.config.epg.verify and has_sd_epg)
     )
     export_total = len(lineup_keys) + (1 if will_sync_epg else 0)
-    epg_sync_status: EpgStatusDict | None = None
     sa_entries: Mapping[str, SideACacheEntry]
     if side_a_obj is not None:
       sa_entries = side_a_obj.entries
@@ -1562,98 +1884,21 @@ class PipelineRunner:
     dropped_station_ids = frozenset(
       sid for sid, entry in sa_entries.items() if entry.status == "dropped"
     )
-
-    staged_exports: dict[str, StagedXtreamExport] = {}
-    try:
-      for idx, key in enumerate(lineup_keys):
-        lu_cfg = self.config.for_lineup(key)
-        item = items[key]
-        _emit_progress(
-          on_progress,
-          stage="export",
-          message="Exporting bundles & EPG",
-          completed=idx,
-          total=export_total,
-          detail=item.label or key,
-        )
-        assert item.lineup is not None
-        assert item.mapping_doc is not None
-        any_validated = any(
-          sl.preferred_source == "validated"
-          for sl in item.mapping_doc.channels.values()
-        )
-        raw_total = (
-          raw_fallback or item.mapping_doc.last_summary.raw_catalog_streams
-        )
-        lu_summary = _lineup_mapping_summary(
-          item.lineup,
-          item.mappings,
-          item.mapping_doc,
-          raw_catalog_streams=raw_total,
-        )
-        item.report_path = write_report(
-          item.lineup,
-          item.mappings,
-          lu_cfg,
-          total_catalog_streams=raw_total,
-          validation_skipped=(
-            "validate" not in active_phases and not any_validated
-          ),
-          mapping_summary=lu_summary,
-        )
-        staged = await stage_xtream_playlist_and_guide(
-          item.lineup,
-          item.mappings,
-          lu_cfg,
-          account=account,
-          verify_epg=(should_verify_epg and idx == 0),
-          excluded_channels=item.excluded_channels,
-          dropped_station_ids=dropped_station_ids,
-          failed_reasons=_collect_failed_validation_reasons(item),
-        )
-        staged_exports[key] = staged
-        item.xtream_result = staged.result
-
-      if will_sync_epg:
-        _emit_progress(
-          on_progress,
-          stage="export",
-          message="Exporting bundles & EPG",
-          completed=len(lineup_keys),
-          total=export_total,
-          detail="syncing SQLite EPG cache",
-        )
-        epg_sync_status = await self._sync_sqlite_epg_for_staged_exports(
-          staged_exports,
-          default_key=default_key,
-          explicit_epg=explicit_epg,
-        )
-
-      # Instant atomic switchover across all staged lineup bundles
-      for staged in staged_exports.values():
-        staged.commit()
-
-      if self.config.is_multi_lineup_layout:
-        base_xtream_dir = self.config.resolve_path(
-          self.config.output.xtream_dir
-        )
-        with contextlib.suppress(OSError):
-          (base_xtream_dir / "bellhop_xtream_playlist.json").unlink(
-            missing_ok=True
-          )
-    except BaseException:
-      for staged in staged_exports.values():
-        staged.cleanup()
-      raise
-
-    ipc_reload_ack: IpcReloadAck | None = None
-    if opts.notify_serve:
-      ipc_reload_ack = await notify_serve_reload(
-        self.config.serve_socket_path(),
-        source="pipeline",
-        phases=active_phases,
-        lineups=lineup_keys,
-      )
+    epg_sync_status, ipc_reload_ack = await self._stage_and_commit_bundles(
+      lineup_keys,
+      items,
+      account=account,
+      raw_fallback=raw_fallback,
+      dropped_station_ids=dropped_station_ids,
+      active_phases=active_phases,
+      verify_epg_first=should_verify_epg,
+      will_sync_epg=will_sync_epg,
+      default_key=default_key,
+      explicit_epg=explicit_epg,
+      export_total=export_total,
+      notify_serve=opts.notify_serve,
+      on_progress=on_progress,
+    )
 
     if active_logo_svc is not None and logo_sync_stats is not None:
       logo_sync_stats.pruned_files = await asyncio.to_thread(
@@ -1682,6 +1927,801 @@ class PipelineRunner:
     )
     return logo_sync_stats, epg_sync_status, ipc_reload_ack
 
+  def _load_cached_lineups_for_targeted(
+    self,
+    global_doc: MappingDocument,
+    global_mpath: Path,
+  ) -> _CachedTargetedLineups:
+    lineup_keys = list(self.config.lineups.keys()) or ["default"]
+    raw_results: dict[str, LineupRetrievalResult] = {}
+    items: dict[str, LineupRunItem] = {}
+    all_lineups: list[CableLineup] = []
+    side_a_cache = load_side_a_cache(
+      self.config.resolve_path(self.config.side_a_cache_path())
+    )
+    matcher: ThreeBandMatcher | None = None
+    active_keys: list[str] = []
+    for key in lineup_keys:
+      lu_cfg = self.config.for_lineup(key)
+      lu_res = load_cached_raw_lineup(lu_cfg)
+      if lu_res is None:
+        logger.warning(
+          "Cached lineup snapshot missing or invalid for %r; skipping fast export.",
+          key,
+        )
+        continue
+      if lu_res.lineup is None:
+        if side_a_cache is None:
+          logger.warning(
+            "Side A cache missing; cannot project cached lineup %r.", key
+          )
+          continue
+        if matcher is None:
+          matcher = ThreeBandMatcher.from_store(self._iptv_org_store)
+        projected = project_raw_sd_lineup(
+          lu_res.raw_lineup, side_a=side_a_cache, matcher=matcher
+        )
+        lu_res.lineup = projected
+      filtered, excluded_items = partition_lineup_filters(
+        lu_res.lineup,
+        excluded_channels=lu_cfg.lineup.excluded_channels,
+        exclude_audio=lu_cfg.lineup.exclude_audio,
+      )
+      lu_res.lineup = filtered
+      raw_results[key] = lu_res
+      item = LineupRunItem(
+        key=key,
+        label=self.config.lineups[key].label
+        if key in self.config.lineups
+        else "",
+        lineup_result=lu_res,
+        lineup=filtered,
+        mapping_doc=global_doc,
+        mapping_path=global_mpath,
+        mapping_saved=True,
+        mappings=[],
+        excluded_channels=excluded_items,
+      )
+      items[key] = item
+      all_lineups.append(filtered)
+      active_keys.append(key)
+    return _CachedTargetedLineups(
+      active_keys=active_keys,
+      raw_results=raw_results,
+      items=items,
+      all_lineups=all_lineups,
+      side_a_cache=side_a_cache,
+      matcher=matcher,
+    )
+
+  async def _fast_export_from_mapping(
+    self,
+    global_doc: MappingDocument,
+    global_mpath: Path,
+    *,
+    notify_serve: bool,
+    cached_lineups: _CachedTargetedLineups | None = None,
+    active_phases: Sequence[str] = ("export",),
+  ) -> tuple[bool, IpcReloadAck | None]:
+    if cached_lineups is None:
+      cached_lineups = self._load_cached_lineups_for_targeted(
+        global_doc, global_mpath
+      )
+    if not cached_lineups.active_keys:
+      return False, None
+
+    for key in cached_lineups.active_keys:
+      item = cached_lineups.items[key]
+      assert item.lineup is not None
+      item.mappings = mapping_document_to_mapped_channels(
+        global_doc, item.lineup
+      )
+
+    await self._sync_and_apply_logos(
+      cached_lineups.active_keys,
+      cached_lineups.raw_results,
+      cached_lineups.items,
+      matcher=cached_lineups.matcher,
+      side_a_doc=cached_lineups.side_a_cache,
+      force_refresh=False,
+      dry_run=False,
+      allow_network=False,
+      prune=False,
+    )
+    account = load_cached_catalog_account(self.config)
+    sa_entries = (
+      cached_lineups.side_a_cache.entries
+      if cached_lineups.side_a_cache is not None
+      else {}
+    )
+    dropped_station_ids = frozenset(
+      sid for sid, entry in sa_entries.items() if entry.status == "dropped"
+    )
+    _epg_status, ipc_ack = await self._stage_and_commit_bundles(
+      cached_lineups.active_keys,
+      cached_lineups.items,
+      account=account,
+      raw_fallback=global_doc.last_summary.raw_catalog_streams,
+      dropped_station_ids=dropped_station_ids,
+      active_phases=list(active_phases),
+      verify_epg_first=False,
+      notify_serve=notify_serve,
+    )
+    return True, ipc_ack
+
+  async def _run_playback_failover(
+    self, opts: PipelineRunOptions
+  ) -> PipelineRunResult:
+    t0 = time.perf_counter()
+    started_iso = datetime.now(timezone.utc).isoformat()
+    cid = (opts.failover_channel_id or "").strip()
+    global_mpath = self.config.mapping_path_for()
+    probes_path = self.config.resolve_path(self.config.stream_probes_path())
+
+    if not global_mpath.is_file():
+      _write_targeted_result_json(
+        opts.result_json_path,
+        {
+          "ok": False,
+          "channel_id": cid,
+          "previous_stream_id": None,
+          "selected_stream_id": None,
+          "channel_offline": False,
+          "changed": False,
+        },
+      )
+      return _make_targeted_run_result(
+        started_iso=started_iso, t0=t0, dry_run=opts.dry_run, phases=[]
+      )
+
+    global_doc = load_mapping_document(
+      global_mpath, lineup_id=self.config.lineup.lineup_id
+    )
+    slot = _find_mapping_slot(global_doc, cid)
+    if slot is None:
+      _write_targeted_result_json(
+        opts.result_json_path,
+        {
+          "ok": False,
+          "channel_id": cid,
+          "previous_stream_id": None,
+          "selected_stream_id": None,
+          "channel_offline": False,
+          "changed": False,
+        },
+      )
+      return _make_targeted_run_result(
+        started_iso=started_iso,
+        t0=t0,
+        dry_run=opts.dry_run,
+        phases=[],
+        mapping_doc=global_doc,
+        mapping_path=global_mpath,
+      )
+
+    shared_probes = load_stream_probe_cache(probes_path)
+    prev_sid = slot.preferred_stream_id
+    now_iso = datetime.now(timezone.utc).isoformat()
+    failed_set = {sid for sid in opts.failover_failed_sids if sid > 0}
+    touched_sids: set[int] = set()
+    cleared_active_fp = ""
+
+    for cand in slot.candidates:
+      if cand.stream_id in failed_set:
+        fp = cand.stream_fingerprint()
+        shared_probes[cand.stream_id] = ProbeResult(
+          stream_id=cand.stream_id,
+          url=cand.direct_source or "",
+          ok=False,
+          error="Offline placeholder (black.ts observed during playback)",
+          stream_fingerprint=fp,
+          checked_at=now_iso,
+        )
+        touched_sids.add(cand.stream_id)
+
+    active_sid = (
+      opts.failover_active_sid
+      if (opts.failover_active_sid and opts.failover_active_sid > 0)
+      else None
+    )
+    if active_sid is not None and active_sid not in failed_set:
+      existing_pr = shared_probes.get(active_sid)
+      active_cand = next(
+        (c for c in slot.candidates if c.stream_id == active_sid), None
+      )
+      if (existing_pr is not None and not existing_pr.ok) or (
+        active_cand is not None
+        and (
+          active_cand.validation_status == "invalid"
+          or (active_cand.probe is not None and not active_cand.probe.ok)
+        )
+      ):
+        if active_cand is not None:
+          cleared_active_fp = active_cand.stream_fingerprint()
+        elif existing_pr is not None:
+          cleared_active_fp = existing_pr.stream_fingerprint
+        shared_probes.pop(active_sid, None)
+        touched_sids.add(active_sid)
+
+      if cleared_active_fp:
+        for other_slot in global_doc.channels.values():
+          for cand in other_slot.candidates:
+            if (
+              cand.stream_id == active_sid
+              and cand.stream_fingerprint() == cleared_active_fp
+            ):
+              cand.probe = None
+              cand.validation_status = "unvalidated"
+
+    cached_lineups = self._load_cached_lineups_for_targeted(
+      global_doc, global_mpath
+    )
+    check_audio = getattr(self._custom_validator, "_check_audio_language", True)
+    changed_cids = sync_slots_for_streams(
+      global_doc,
+      cached_lineups.all_lineups,
+      shared_probes,
+      target_sids=touched_sids,
+      check_audio_language=check_audio,
+    )
+
+    if active_sid is not None and active_sid not in failed_set:
+      promoted = next(
+        (c for c in slot.candidates if c.stream_id == active_sid), None
+      )
+      if (
+        promoted is not None
+        and promoted.validation_status != "invalid"
+        and slot.preferred_stream_id != active_sid
+      ):
+        slot.preferred_stream_id = active_sid
+        slot.preferred_source = (
+          "validated"
+          if promoted.probe is not None and promoted.probe.ok
+          else "matched"
+        )
+        if slot.change_status == "unmatched":
+          slot.change_status = "replaced_invalid"
+        slot.change_detail = (
+          f"Promoted live backup stream #{active_sid} ({promoted.name})"
+        )
+        changed_cids.add(slot.channel_id)
+
+    any_changed = bool(changed_cids) or bool(cleared_active_fp)
+    should_persist = bool(not opts.dry_run and (touched_sids or any_changed))
+    exported = False
+    ipc_ack: IpcReloadAck | None = None
+    if should_persist:
+      redact_sec = _probe_redact_secret(self.config)
+      global_doc.updated_at = datetime.now(timezone.utc).isoformat()
+      save_stream_probe_cache(
+        shared_probes, probes_path, redact_secret=redact_sec
+      )
+      save_mapping_document(global_doc, global_mpath, redact_secret=redact_sec)
+      if any_changed or slot.preferred_stream_id is None:
+        exported, ipc_ack = await self._fast_export_from_mapping(
+          global_doc,
+          global_mpath,
+          notify_serve=opts.notify_serve,
+          cached_lineups=cached_lineups,
+        )
+
+    channel_offline = slot.preferred_stream_id is None
+    _write_targeted_result_json(
+      opts.result_json_path,
+      {
+        "ok": True,
+        "channel_id": slot.channel_id,
+        "previous_stream_id": prev_sid,
+        "selected_stream_id": slot.preferred_stream_id,
+        "channel_offline": channel_offline,
+        "changed": any_changed,
+      },
+    )
+    logger.info(
+      "Inline playback failover for %s: failed=%s active=%s "
+      "(prev=%s -> selected=%s, offline=%s, updated_slots=%d).",
+      slot.channel_id,
+      sorted(failed_set),
+      active_sid,
+      prev_sid,
+      slot.preferred_stream_id,
+      channel_offline,
+      len(changed_cids),
+    )
+    return _make_targeted_run_result(
+      started_iso=started_iso,
+      t0=t0,
+      dry_run=opts.dry_run,
+      phases=["export"] if exported else [],
+      mapping_doc=global_doc,
+      mapping_path=global_mpath,
+      mapping_saved=should_persist,
+      ipc_reload_ack=ipc_ack,
+    )
+
+  async def _run_single_channel_rescan(
+    self, opts: PipelineRunOptions
+  ) -> PipelineRunResult:
+    t0 = time.perf_counter()
+    started_iso = datetime.now(timezone.utc).isoformat()
+    req_cid = (opts.reprobe_channel_id or "").strip()
+    global_mpath = self.config.mapping_path_for()
+    probes_path = self.config.resolve_path(self.config.stream_probes_path())
+
+    def _emit_rescan_payload(
+      *,
+      ok: bool,
+      channel_id: str,
+      started: bool,
+      status: str,
+      probed_streams: int = 0,
+      probed_ok: int = 0,
+      probed_failed: int = 0,
+      previous_stream_id: int | None = None,
+      selected_stream_id: int | None = None,
+      changed: bool = False,
+      message: str,
+    ) -> None:
+      payload: AdminChannelRescanResponseDict = {
+        "ok": ok,
+        "channel_id": channel_id,
+        "started": started,
+        "status": status,
+        "probed_streams": probed_streams,
+        "probed_ok": probed_ok,
+        "probed_failed": probed_failed,
+        "previous_stream_id": previous_stream_id,
+        "selected_stream_id": selected_stream_id,
+        "changed": changed,
+        "message": message,
+      }
+      _write_targeted_result_json(opts.result_json_path, payload)
+
+    if not global_mpath.is_file():
+      _emit_rescan_payload(
+        ok=False,
+        channel_id=req_cid,
+        started=False,
+        status="not_found",
+        message="Channel mapping state file not found.",
+      )
+      return _make_targeted_run_result(
+        started_iso=started_iso, t0=t0, dry_run=opts.dry_run, phases=[]
+      )
+
+    global_doc = load_mapping_document(
+      global_mpath, lineup_id=self.config.lineup.lineup_id
+    )
+    slot = _find_mapping_slot(global_doc, req_cid)
+    if slot is None:
+      _emit_rescan_payload(
+        ok=False,
+        channel_id=req_cid,
+        started=False,
+        status="not_found",
+        message=f"Channel {req_cid!r} was not found in mapping state.",
+      )
+      return _make_targeted_run_result(
+        started_iso=started_iso,
+        t0=t0,
+        dry_run=opts.dry_run,
+        phases=[],
+        mapping_doc=global_doc,
+        mapping_path=global_mpath,
+      )
+
+    prev_sid = slot.preferred_stream_id
+    plan = build_single_channel_validation_plan(global_doc, slot)
+    tasks = plan.tasks
+    fp_by_sid = {
+      task.stream.stream_id: task.stream_fingerprint for task in tasks
+    }
+
+    if not tasks:
+      _emit_rescan_payload(
+        ok=True,
+        channel_id=slot.channel_id,
+        started=False,
+        status="unchanged",
+        previous_stream_id=prev_sid,
+        selected_stream_id=slot.preferred_stream_id,
+        message=f"Channel {slot.name or slot.channel_id} has no candidate streams.",
+      )
+      return _make_targeted_run_result(
+        started_iso=started_iso,
+        t0=t0,
+        dry_run=opts.dry_run,
+        phases=[],
+        mapping_doc=global_doc,
+        mapping_path=global_mpath,
+      )
+
+    if opts.dry_run:
+      _emit_rescan_payload(
+        ok=True,
+        channel_id=slot.channel_id,
+        started=False,
+        status="unchanged",
+        previous_stream_id=prev_sid,
+        selected_stream_id=slot.preferred_stream_id,
+        message="Dry run: skipped live stream probing.",
+      )
+      return _make_targeted_run_result(
+        started_iso=started_iso,
+        t0=t0,
+        dry_run=True,
+        phases=[],
+        mapping_doc=global_doc,
+        mapping_path=global_mpath,
+      )
+
+    account = load_cached_catalog_account(self.config)
+    async with self._open_validation_session(
+      account=account,
+      tuner_server_url=self.config.xtream.server_url,
+      wait_for_teardown=True,
+    ) as val_session:
+      if val_session.skip_reason is not None:
+        _emit_rescan_payload(
+          ok=False,
+          channel_id=slot.channel_id,
+          started=False,
+          status="error" if val_session.account_inactive else "busy",
+          previous_stream_id=prev_sid,
+          selected_stream_id=slot.preferred_stream_id,
+          message=val_session.skip_reason,
+        )
+        return _make_targeted_run_result(
+          started_iso=started_iso,
+          t0=t0,
+          dry_run=opts.dry_run,
+          phases=[],
+          mapping_doc=global_doc,
+          mapping_path=global_mpath,
+          skipped_reason=val_session.skip_reason,
+        )
+
+      active_validator = val_session.build_validator(
+        self.config, self._custom_validator
+      )
+      probed_results = dict(await active_validator.validate_streams(tasks))
+      rolled_back = set(getattr(active_validator, "rolled_back_sids", ()))
+      if rolled_back and not active_validator.aborted_by_tuner_busy:
+        retry_tasks = [
+          t
+          for t in tasks
+          if t.stream.stream_id in rolled_back
+          and t.stream.stream_id
+          not in {k for k in probed_results if k not in rolled_back}
+        ]
+        if retry_tasks:
+          rolled_attr = getattr(active_validator, "rolled_back_sids", None)
+          if isinstance(rolled_attr, set):
+            rolled_attr.clear()
+          retry_results = await active_validator.validate_streams(retry_tasks)
+          retry_rolled = set(getattr(active_validator, "rolled_back_sids", ()))
+          probed_results.update(
+            {
+              sid: pr
+              for sid, pr in retry_results.items()
+              if sid not in retry_rolled
+            }
+          )
+          rolled_back = (rolled_back - set(retry_results)) | retry_rolled
+      shared_probes = load_stream_probe_cache(probes_path)
+      now_iso = datetime.now(timezone.utc).isoformat()
+      applied_sids: set[int] = set()
+      probed_ok = 0
+      probed_failed = 0
+      for sid, raw_pr in probed_results.items():
+        if sid in rolled_back:
+          continue
+        pr = raw_pr
+        if not pr.stream_fingerprint and sid in fp_by_sid:
+          pr = replace(pr, stream_fingerprint=fp_by_sid[sid])
+        if not pr.checked_at:
+          pr = replace(pr, checked_at=now_iso)
+        shared_probes[sid] = pr
+        applied_sids.add(sid)
+        if pr.ok:
+          probed_ok += 1
+        else:
+          probed_failed += 1
+
+      cached_lineups = self._load_cached_lineups_for_targeted(
+        global_doc, global_mpath
+      )
+      check_audio = getattr(
+        self._custom_validator, "_check_audio_language", True
+      )
+      changed_cids = sync_slots_for_streams(
+        global_doc,
+        cached_lineups.all_lineups,
+        shared_probes,
+        target_sids=applied_sids,
+        newly_probed_sids=applied_sids,
+        check_audio_language=check_audio,
+      )
+      exported = False
+      ipc_ack: IpcReloadAck | None = None
+      if applied_sids:
+        redact_sec = _probe_redact_secret(self.config)
+        global_doc.updated_at = now_iso
+        save_stream_probe_cache(
+          shared_probes, probes_path, redact_secret=redact_sec
+        )
+        save_mapping_document(
+          global_doc, global_mpath, redact_secret=redact_sec
+        )
+        if changed_cids or slot.preferred_stream_id is None:
+          exported, ipc_ack = await self._fast_export_from_mapping(
+            global_doc,
+            global_mpath,
+            notify_serve=opts.notify_serve,
+            cached_lineups=cached_lineups,
+            active_phases=("validate", "export"),
+          )
+
+      status = (
+        "active"
+        if slot.preferred_stream_id is not None
+        else "failed_validation"
+      )
+      preempted_reason: str | None = None
+      phases_run: list[str] = []
+      if not applied_sids:
+        if active_validator.aborted_by_tuner_busy:
+          preempted_reason = (
+            active_validator.preempted_reason
+            or "Upstream tuner busy; rescan deferred."
+          )
+          status = "busy"
+          msg_empty = preempted_reason
+        else:
+          status = "error"
+          msg_empty = "No candidate stream probes completed."
+          preempted_reason = msg_empty
+        _emit_rescan_payload(
+          ok=False,
+          channel_id=slot.channel_id,
+          started=False,
+          status=status,
+          previous_stream_id=prev_sid,
+          selected_stream_id=slot.preferred_stream_id,
+          message=msg_empty,
+        )
+      else:
+        phases_run.append("validate")
+        if exported:
+          phases_run.append("export")
+        ch_label = slot.name or slot.channel_id
+        preempt_note = ""
+        if active_validator.aborted_by_tuner_busy:
+          preempted_reason = (
+            active_validator.preempted_reason
+            or "Upstream tuner busy; rescan yielded early."
+          )
+          preempt_note = f" (stopped early: {preempted_reason})"
+        if status == "active":
+          msg = (
+            f"Rescanned {ch_label}: {probed_ok}/{len(applied_sids)} stream(s) "
+            f"healthy (active stream #{slot.preferred_stream_id}){preempt_note}."
+          )
+        else:
+          msg = (
+            f"Rescanned {ch_label}: {probed_ok}/{len(applied_sids)} stream(s) "
+            f"healthy; channel remains offline{preempt_note}."
+          )
+        _emit_rescan_payload(
+          ok=True,
+          channel_id=slot.channel_id,
+          started=True,
+          status=status,
+          probed_streams=len(applied_sids),
+          probed_ok=probed_ok,
+          probed_failed=probed_failed,
+          previous_stream_id=prev_sid,
+          selected_stream_id=slot.preferred_stream_id,
+          changed=bool(changed_cids),
+          message=msg,
+        )
+      logger.info(
+        "Single-channel rescan for %s: probed=%d ok=%d failed=%d "
+        "(prev=%s -> selected=%s, status=%s).",
+        slot.channel_id,
+        len(applied_sids),
+        probed_ok,
+        probed_failed,
+        prev_sid,
+        slot.preferred_stream_id,
+        status,
+      )
+      return _make_targeted_run_result(
+        started_iso=started_iso,
+        t0=t0,
+        dry_run=opts.dry_run,
+        phases=phases_run,
+        mapping_doc=global_doc,
+        mapping_path=global_mpath,
+        mapping_saved=bool(applied_sids),
+        probed=len(applied_sids),
+        probed_ok=probed_ok,
+        probed_failed=probed_failed,
+        skipped_reason=preempted_reason,
+        ipc_reload_ack=ipc_ack,
+      )
+
+  async def _run_failed_channels_rescan(
+    self,
+    opts: PipelineRunOptions,
+    *,
+    on_validation_progress: ProgressCallback | None = None,
+    on_progress: PipelineProgressCallback | None = None,
+  ) -> PipelineRunResult:
+    t0 = time.perf_counter()
+    started_iso = datetime.now(timezone.utc).isoformat()
+    global_mpath = self.config.mapping_path_for()
+    probes_path = self.config.resolve_path(self.config.stream_probes_path())
+    if not global_mpath.is_file():
+      return _make_targeted_run_result(
+        started_iso=started_iso,
+        t0=t0,
+        dry_run=opts.dry_run,
+        phases=[],
+        skipped_reason="Channel mapping state file not found.",
+      )
+
+    global_doc = load_mapping_document(
+      global_mpath, lineup_id=self.config.lineup.lineup_id
+    )
+    shared_probes = load_stream_probe_cache(probes_path)
+    plan = build_failed_channels_validation_plan(global_doc)
+    due_streams = len(plan.tasks)
+    would_probe_slots = len(plan.affected_channel_ids)
+    if opts.dry_run or not plan.tasks:
+      return _make_targeted_run_result(
+        started_iso=started_iso,
+        t0=t0,
+        dry_run=opts.dry_run,
+        phases=[],
+        mapping_doc=global_doc,
+        mapping_path=global_mpath,
+        mapping_saved=False,
+        due_streams=due_streams,
+        would_probe_slots=would_probe_slots,
+      )
+
+    account = load_cached_catalog_account(self.config)
+    async with self._open_validation_session(
+      account=account,
+      tuner_server_url=self.config.xtream.server_url,
+      wait_for_teardown=True,
+    ) as val_session:
+      if val_session.skip_reason is not None:
+        logger.warning(
+          "Skipping failed-channel rescan (%d streams across %d channels): %s",
+          due_streams,
+          would_probe_slots,
+          val_session.skip_reason,
+        )
+        return _make_targeted_run_result(
+          started_iso=started_iso,
+          t0=t0,
+          dry_run=opts.dry_run,
+          phases=[],
+          mapping_doc=global_doc,
+          mapping_path=global_mpath,
+          due_streams=due_streams,
+          would_probe_slots=would_probe_slots,
+          skipped_reason=val_session.skip_reason,
+        )
+
+      cached_lineups = self._load_cached_lineups_for_targeted(
+        global_doc, global_mpath
+      )
+      active_validator = val_session.build_validator(
+        self.config, self._custom_validator
+      )
+      redact_sec = _probe_redact_secret(self.config)
+      prev_probes = dict(shared_probes)
+      logger.info(
+        "Starting failed-channel rescan: %d streams across %d affected "
+        "channels (concurrency=%d).",
+        due_streams,
+        would_probe_slots,
+        active_validator.concurrency,
+      )
+      probed_unique = await validate_mapping_candidates(
+        global_doc,
+        cached_lineups.all_lineups,
+        self.config,
+        account=val_session.account,
+        shared_probes=shared_probes,
+        plan=plan,
+        on_channel_done=on_validation_progress,
+        on_progress=on_progress,
+        validator=active_validator,
+        checkpoint_path=global_mpath,
+        probes_checkpoint_path=probes_path,
+        redact_secret=redact_sec,
+        targeted_slots_only=True,
+      )
+      probed_ok, probed_failed = _count_probe_deltas(
+        plan.due_sids, prev_probes, shared_probes
+      )
+
+      exported = False
+      ipc_ack: IpcReloadAck | None = None
+      phases_run: list[str] = []
+      if probed_unique > 0:
+        phases_run.append("validate")
+        exported, ipc_ack = await self._fast_export_from_mapping(
+          global_doc,
+          global_mpath,
+          notify_serve=opts.notify_serve,
+          cached_lineups=cached_lineups,
+          active_phases=("validate", "export"),
+        )
+        if exported:
+          phases_run.append("export")
+
+      preempted_reason: str | None = None
+      if active_validator.aborted_by_tuner_busy:
+        preempted_reason = (
+          active_validator.preempted_reason
+          or "Upstream tuner busy; failed-channel rescan yielded cleanly."
+        )
+        logger.warning(
+          "Failed-channel rescan stopped early: probed %d/%d streams "
+          "(ok=%d, failed=%d): %s",
+          probed_unique,
+          due_streams,
+          probed_ok,
+          probed_failed,
+          preempted_reason,
+        )
+      else:
+        logger.info(
+          "Failed-channel rescan completed: probed %d/%d streams "
+          "(ok=%d, failed=%d).",
+          probed_unique,
+          due_streams,
+          probed_ok,
+          probed_failed,
+        )
+
+      return _make_targeted_run_result(
+        started_iso=started_iso,
+        t0=t0,
+        dry_run=opts.dry_run,
+        phases=phases_run,
+        mapping_doc=global_doc,
+        mapping_path=global_mpath,
+        mapping_saved=bool(probed_unique > 0),
+        probed=probed_unique,
+        probed_ok=probed_ok,
+        probed_failed=probed_failed,
+        due_streams=due_streams,
+        would_probe_slots=would_probe_slots,
+        skipped_reason=preempted_reason,
+        ipc_reload_ack=ipc_ack,
+      )
+
+  def _maybe_acquire_lock(
+    self,
+    stack: contextlib.ExitStack,
+    opts: PipelineRunOptions,
+    phases: Sequence[str],
+  ) -> None:
+    if phases and not opts.dry_run and opts.acquire_lock:
+      stack.enter_context(
+        PipelineLock(
+          self.config.pipeline_lock_path(),
+          metadata={"phases": list(phases)},
+        )
+      )
+
   async def run(
     self,
     options: PipelineRunOptions | None = None,
@@ -1690,6 +2730,69 @@ class PipelineRunner:
     on_progress: PipelineProgressCallback | None = None,
   ) -> PipelineRunResult:
     opts = options or PipelineRunOptions()
+    targeted_modes = sum(
+      bool(flag)
+      for flag in (
+        opts.failover_channel_id,
+        opts.reprobe_channel_id,
+        opts.reprobe_failed,
+      )
+    )
+    if targeted_modes > 1:
+      raise PipelineConfigError(
+        "Cannot combine failover, single-channel reprobe, and failed-channel "
+        "rescan modes."
+      )
+    if opts.failover_channel_id:
+      with contextlib.ExitStack() as stack:
+        self._maybe_acquire_lock(stack, opts, ["failover"])
+        return await self._run_playback_failover(opts)
+    if opts.reprobe_channel_id:
+      with contextlib.ExitStack() as stack:
+        self._maybe_acquire_lock(stack, opts, ["reprobe_channel"])
+        return await self._run_single_channel_rescan(opts)
+    if opts.reprobe_failed:
+      started_iso = datetime.now(timezone.utc).isoformat()
+      run_t0 = time.perf_counter()
+      persist_summary = not opts.dry_run
+      with contextlib.ExitStack() as stack:
+        self._maybe_acquire_lock(stack, opts, ["reprobe_failed"])
+        try:
+          res = await self._run_failed_channels_rescan(
+            opts,
+            on_validation_progress=on_validation_progress,
+            on_progress=on_progress,
+          )
+        except Exception as exc:
+          if persist_summary:
+            _write_last_run_summary(
+              self.config,
+              _build_last_run_payload(
+                self.config,
+                started_at=started_iso,
+                finished_at=datetime.now(timezone.utc).isoformat(),
+                duration_sec=time.perf_counter() - run_t0,
+                executed_phases=[],
+                skipped_phases=list(ALL_PHASES),
+                error=f"{type(exc).__name__}: {exc}",
+              ),
+            )
+          raise
+        is_noop = (
+          res.validation_would_probe_slots == 0
+          and res.validation_probed_streams == 0
+          and not res.executed_phases
+        )
+        if persist_summary and not is_noop:
+          _write_last_run_summary(
+            self.config,
+            _build_last_run_payload(
+              self.config, result=res, include_channel_deltas=False
+            ),
+          )
+          _log_pipeline_run_summary(res)
+        return res
+
     active_phases, skipped_phases = resolve_active_phases(
       self.config,
       include_phases=opts.phases or None,
@@ -1707,13 +2810,7 @@ class PipelineRunner:
       opts.dry_run,
     )
     with contextlib.ExitStack() as stack:
-      if active_phases and not opts.dry_run and opts.acquire_lock:
-        stack.enter_context(
-          PipelineLock(
-            self.config.pipeline_lock_path(),
-            metadata={"phases": active_phases},
-          )
-        )
+      self._maybe_acquire_lock(stack, opts, active_phases)
       try:
         res = await self._run_unlocked(
           opts,

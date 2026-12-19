@@ -1027,3 +1027,246 @@ test("Server Log Viewer handles WAI-ARIA tabs, stream races, empty/network error
     globalThis.fetch = origFetch;
   }
 });
+
+test("Admin Rescan Failed button renders state transitions and handles 202/409/403/401/network", async () => {
+  // 1. Button enabled when failed_stations > 0, disabled when 0, shows Rescanning… on reprobe_failed lock.
+  const readyHtml = renderAdminSyncHealthCard(sampleAdminPayload(), false);
+  assert.ok(readyHtml.includes('id="admin-rescan-failed-btn"'));
+  assert.ok(readyHtml.includes(">Rescan Failed</button>"));
+  assert.ok(!readyHtml.match(/id="admin-rescan-failed-btn"[^>]*disabled/));
+
+  const zeroFailedHtml = renderAdminSyncHealthCard(
+    sampleAdminPayload({
+      coverage: { ...sampleAdminPayload().coverage, failed_stations: 0 },
+    }),
+    false,
+  );
+  assert.ok(zeroFailedHtml.match(/id="admin-rescan-failed-btn"[^>]*disabled/));
+
+  const runningHtml = renderAdminSyncHealthCard(
+    sampleAdminPayload({
+      pipeline_lock: {
+        locked: true,
+        pid: 42,
+        started_at: "2026-12-18T12:00:00Z",
+        phases: ["reprobe_failed"],
+      },
+      last_run: {
+        ...sampleAdminPayload().last_run,
+        trigger: "rescan_failed",
+      },
+    }),
+    null,
+  );
+  assert.ok(runningHtml.includes(">Rescanning…</button>"));
+  assert.ok(runningHtml.includes(">Force Sync Now</button>"));
+  assert.ok(runningHtml.includes("rescan failed"));
+
+  // 2. Interactive controller tests for POST /api/admin/rescan-failed.
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origNav = globalThis.navigator;
+  const origFetch = globalThis.fetch;
+
+  const timers = installTestTimers();
+  const fx = buildAdminSettingsFixture();
+  let mode = "202";
+  let loginRedirects = 0;
+  const calls = [];
+  const adminPayload = sampleAdminPayload();
+
+  globalThis.document = fx.doc;
+  globalThis.window = timers.windowStub;
+  Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url, method: init.method || "GET" });
+    if (url.startsWith("/api/account")) {
+      return { ok: true, status: 200, json: async () => sampleAccountPayload(true) };
+    }
+    if (url.startsWith("/api/admin/status")) {
+      return { ok: true, status: 200, json: async () => adminPayload };
+    }
+    if (url === "/api/admin/rescan-failed") {
+      if (mode === "202") {
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({
+            ok: true,
+            started: true,
+            message: "Rescanning 4 failed channels in background.",
+          }),
+        };
+      }
+      if (mode === "409") {
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({
+            ok: false,
+            started: false,
+            message: "No currently failed channels to rescan.",
+          }),
+        };
+      }
+      if (mode === "403") {
+        return { ok: false, status: 403, json: async () => ({ error: "forbidden" }) };
+      }
+      if (mode === "401") {
+        return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
+      }
+      throw new Error("socket reset");
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  try {
+    const ctrl = createSettingsController({
+      ...fx,
+      redirectToLogin: () => {
+        loginRedirects += 1;
+      },
+      pollIntervalMs: 0,
+      adminPollIntervalMs: 30_000,
+      adminActivePollIntervalMs: 5_000,
+    });
+    await ctrl.openSettingsDrawer("admin");
+    await flush();
+
+    // 202 accepted updates status message and posts to /api/admin/rescan-failed.
+    const btn = fx.doc.getElementById("admin-rescan-failed-btn");
+    await fx.elSettingsBody.dispatch("click", { target: btn });
+    await flush();
+    assert.ok(calls.some((c) => c.url === "/api/admin/rescan-failed" && c.method === "POST"));
+    assert.equal(fx.elSettingsStatus.className, "settings-status is-ok");
+    assert.equal(
+      fx.elSettingsStatus.textContent,
+      "Rescanning 4 failed channels in background.",
+    );
+
+    // 409 conflict displays server message.
+    mode = "409";
+    await fx.elSettingsBody.dispatch("click", {
+      target: fx.doc.getElementById("admin-rescan-failed-btn"),
+    });
+    await flush();
+    assert.equal(fx.elSettingsStatus.className, "settings-status is-error");
+    assert.equal(
+      fx.elSettingsStatus.textContent,
+      "No currently failed channels to rescan.",
+    );
+
+    // Network error shows descriptive message.
+    mode = "net";
+    await fx.elSettingsBody.dispatch("click", {
+      target: fx.doc.getElementById("admin-rescan-failed-btn"),
+    });
+    await flush();
+    assert.ok(
+      fx.elSettingsStatus.textContent.includes(
+        "Network error starting failed-channel rescan",
+      ),
+    );
+
+    // 403 demotes admin cleanly.
+    mode = "403";
+    await fx.elSettingsBody.dispatch("click", {
+      target: fx.doc.getElementById("admin-rescan-failed-btn"),
+    });
+    await flush();
+    assert.equal(ctrl.isAdmin(), false);
+
+    // Re-open as admin and verify 401 redirects without leaking timers.
+    await ctrl.checkSettingsAvailability();
+    await ctrl.openSettingsDrawer("admin");
+    await flush();
+    mode = "401";
+    await fx.elSettingsBody.dispatch("click", {
+      target: fx.doc.getElementById("admin-rescan-failed-btn"),
+    });
+    await flush();
+    assert.equal(loginRedirects, 1);
+    assert.equal(timers.activeIntervals().length, 0);
+
+    ctrl.destroy();
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    if (origNav !== undefined) {
+      Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
+    }
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("loadLogStream demotes admin on HTTP 403 and Rescan Failed disables Force Sync while pending", async () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origFetch = globalThis.fetch;
+  const fx = buildAdminSettingsFixture();
+  const timers = installTestTimers();
+  let resolveRescan = null;
+  let logStatus = 403;
+
+  try {
+    globalThis.document = fx.doc;
+    globalThis.window = timers.windowStub;
+    globalThis.fetch = async (url) => {
+      if (String(url).startsWith("/api/account")) {
+        return { ok: true, status: 200, json: async () => sampleAccountPayload(true) };
+      }
+      if (String(url).startsWith("/api/admin/status")) {
+        return { ok: true, status: 200, json: async () => sampleAdminPayload() };
+      }
+      if (url === "/api/admin/rescan-failed") {
+        return new Promise((resolve) => {
+          resolveRescan = resolve;
+        });
+      }
+      if (String(url).startsWith("/api/admin/logs/")) {
+        return {
+          ok: logStatus === 200,
+          status: logStatus,
+          json: async () => ({ error: "Admin required." }),
+        };
+      }
+      throw new Error(`Unexpected fetch ${url}`);
+    };
+
+    const ctrl = createSettingsController({
+      ...fx,
+      redirectToLogin: () => {},
+      pollIntervalMs: 0,
+      adminPollIntervalMs: 0,
+    });
+    await ctrl.checkSettingsAvailability();
+    await ctrl.openSettingsDrawer("admin");
+    await flush();
+
+    // Deferred Rescan Failed disables both Rescan Failed and Force Sync Now.
+    const rescanBtn = fx.doc.getElementById("admin-rescan-failed-btn");
+    const syncBtn = fx.doc.getElementById("admin-force-sync-btn");
+    const p = fx.elSettingsBody.dispatch("click", { target: rescanBtn });
+    await flush();
+    assert.equal(rescanBtn.disabled, true);
+    assert.equal(syncBtn.disabled, true);
+    resolveRescan({
+      ok: true,
+      status: 202,
+      json: async () => ({ ok: true, started: true, message: "Started" }),
+    });
+    await p;
+    await flush();
+
+    // HTTP 403 on /api/admin/logs/{stream} calls onAdminDemoted() and closes modal.
+    await ctrl.openLogViewerModal("error");
+    await flush();
+    assert.equal(ctrl.isAdmin(), false);
+    assert.equal(ctrl.isLogViewerOpen(), false);
+    ctrl.destroy();
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.fetch = origFetch;
+  }
+});

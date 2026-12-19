@@ -68,7 +68,8 @@
     const passInput = document.getElementById("password");
     if (form && errEl && btn && emailInput && passInput) {
         const nextInput = form.querySelector('input[name="next"]');
-        const nextUrl = nextInput?.value || "/";
+        const rawNext = nextInput?.value || "/";
+        const nextUrl = /^\/(?!\/)/.test(rawNext) ? rawNext : "/";
         const forgotLink = document.getElementById("forgot-password-link");
         const forgotForm = document.getElementById("forgot-password-form");
         const forgotEmail = document.getElementById("forgot-email");
@@ -155,9 +156,10 @@
                     btn.textContent = "Sign In";
                     return;
                 }
-                const finalNext = !nextUrl.includes("#") && window.location.hash
+                const candidateNext = !nextUrl.includes("#") && window.location.hash
                     ? `${nextUrl}${window.location.hash}`
                     : nextUrl;
+                const finalNext = /^\/(?!\/)/.test(candidateNext) ? candidateNext : "/";
                 window.location.replace(finalNext);
             }
             catch {

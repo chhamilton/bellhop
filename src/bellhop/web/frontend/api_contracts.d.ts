@@ -81,6 +81,7 @@ interface MissingChannel {
   callsign: string | null;
   status: string;
   reason: string;
+  channel_id?: string;
 }
 
 interface EpgStatus {
@@ -332,6 +333,20 @@ interface AdminStatusResponse {
 interface AdminSyncTriggerResponse {
   ok: boolean;
   started: boolean;
+  message: string;
+}
+
+interface AdminChannelRescanResponse {
+  ok: boolean;
+  channel_id: string;
+  started: boolean;
+  status: string;
+  probed_streams: number;
+  probed_ok: number;
+  probed_failed: number;
+  previous_stream_id: number | null;
+  selected_stream_id: number | null;
+  changed: boolean;
   message: string;
 }
 

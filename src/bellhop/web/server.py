@@ -6,6 +6,7 @@ import asyncio
 import html as _html
 import json
 import logging
+import math
 import mimetypes
 import time
 from collections.abc import (
@@ -16,9 +17,10 @@ from collections.abc import (
   Mapping,
   Sequence,
 )
+from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import parse_qs, quote, urlsplit
 
 import aiohttp
@@ -38,6 +40,7 @@ from bellhop.common.accounts import (
 )
 from bellhop.common.api_contracts import (
   AccountInfoResponseDict,
+  AdminChannelRescanResponseDict,
   AdminLogResponseDict,
   AdminLogStreamInfoDict,
   AdminStatusResponseDict,
@@ -56,7 +59,12 @@ from bellhop.common.api_contracts import (
   TunerActiveInfoDict,
   UpstreamSubscriptionDict,
 )
-from bellhop.common.dial import default_channel_number, resolve_channel_id
+from bellhop.common.dial import (
+  default_channel_number,
+  resolve_channel_id,
+  validate_safe_channel_id,
+)
+from bellhop.common.export_bundle import ExportMissingChannelRecord
 from bellhop.common.http_utils import (
   DEFAULT_TRUSTED_PROXY_IPS,
   UPSTREAM_ERRORS,
@@ -96,7 +104,12 @@ from bellhop.common.logging_utils import (
   read_log_snapshot,
 )
 from bellhop.common.mailer import EmailSenderProtocol
-from bellhop.common.text_utils import is_offline_placeholder_url
+from bellhop.common.text_utils import (
+  has_account_error_marker,
+  has_channel_offline_marker,
+  is_account_error_placeholder_url,
+  is_channel_offline_placeholder_url,
+)
 from bellhop.common.tuner_usage import (
   DEFAULT_BELLHOP_CLAIM_TTL_SEC,
   TunerUsageTracker,
@@ -119,6 +132,7 @@ from bellhop.web.auth import (
 )
 from bellhop.web.store import (
   LineupGuideStore,
+  LineupSnapshot,
   ProgramItem,
   PublicChannelDict,
   WebChannel,
@@ -166,6 +180,32 @@ HLS_TUNER_CLAIM_TTL_SEC = max(
   DEFAULT_BELLHOP_CLAIM_TTL_SEC, HLS_SESSION_LEASE_SEC + 10.0
 )
 MANUAL_REFRESH_COOLDOWN_SEC = 5.0
+EPG_MANUAL_REFRESH_COOLDOWN_SEC = 30.0
+PLAYBACK_FAILOVER_MAX_CANDIDATES = 5
+PLAYBACK_FAILOVER_TIME_BUDGET_SEC = 12.0
+PLAYBACK_OFFLINE_WAIT_TIMEOUT_SEC = 5.0
+_SettingT = TypeVar("_SettingT")
+
+
+@dataclass(slots=True)
+class _FailoverLoopState:
+  last_err: str
+  black_ts_failed_sids: list[int] = field(default_factory=list)
+  saw_black_ts: bool = False
+  non_black_failed: bool = False
+  tried_count: int = 0
+
+  def record_black(self, cand_sid: int, err: str) -> None:
+    self.saw_black_ts = True
+    if cand_sid > 0 and cand_sid not in self.black_ts_failed_sids:
+      self.black_ts_failed_sids.append(cand_sid)
+    self.last_err = err
+
+  def record_non_black(self, err: str) -> None:
+    self.non_black_failed = True
+    self.last_err = err
+
+
 _REQ_SESSION_KEY: web.RequestKey[SessionInfo] = web.RequestKey(
   "bellhop_session", SessionInfo
 )
@@ -183,8 +223,8 @@ class WebGuideApp:
   Routes are registered on an `aiohttp.web.Application` via `add_routes()`
   (or `build_app()` for a standalone app). Public routes (login page, auth
   API, brand/favicon/prefs assets) bypass authentication; every other route
-  is wrapped by `_protected()`, which enforces the `bellhop_session` cookie
-  when Web Guide login is configured and slides the session expiry.
+  is wrapped by `_protected()`, which enforces the mandatory
+  `bellhop_session` cookie and slides the session expiry.
   """
 
   def __init__(
@@ -234,6 +274,23 @@ class WebGuideApp:
       Callable[[bool], Awaitable[AdminStatusResponseDict]] | None
     ) = None,
     admin_sync_trigger: Callable[[], Awaitable[tuple[bool, str]]] | None = None,
+    admin_rescan_failed_trigger: (
+      Callable[
+        [Callable[[], Awaitable[None]] | None], Awaitable[tuple[bool, str]]
+      ]
+      | None
+    ) = None,
+    playback_failover_handler: (
+      Callable[[str, tuple[int, ...], int | None], Awaitable[tuple[bool, bool]]]
+      | None
+    ) = None,
+    admin_rescan_handler: (
+      Callable[
+        [str, Callable[[], Awaitable[None]] | None],
+        Awaitable[AdminChannelRescanResponseDict],
+      ]
+      | None
+    ) = None,
     clock: Callable[[], float] = time.time,
     write_timeout_sec: float = DEFAULT_WRITE_TIMEOUT_SEC,
   ) -> None:
@@ -281,6 +338,7 @@ class WebGuideApp:
     self._active_web_accounts: dict[str, UserAccount] = {}
     self._last_claim_renew_at: dict[str, float] = {}
     self._last_manual_refresh_at: dict[str, float] = {}
+    self._last_epg_refresh_ts: float = -1e9
     self.logos_dir = logos_dir
     self._email_sender = email_sender
     self._email_sender_provider = email_sender_provider
@@ -295,6 +353,13 @@ class WebGuideApp:
     self._log_sources_provider = log_sources_provider
     self._admin_status_provider = admin_status_provider
     self._admin_sync_trigger = admin_sync_trigger
+    self._admin_rescan_failed_trigger = admin_rescan_failed_trigger
+    self._playback_failover_handler = playback_failover_handler
+    self._admin_rescan_handler = admin_rescan_handler
+    self._failover_cursor: dict[tuple[str, str, str], int] = {}
+    self._failover_batch_failed_sids: dict[tuple[str, str, str], list[int]] = {}
+    self._failover_cursor_loaded_at: dict[str, float] = {}
+    self._failover_tasks: set[asyncio.Task[object]] = set()
     self._last_admin_refresh_at: dict[str, float] = {}
     self._account_reset_sends: dict[str, list[float]] = {}
     self._inflight_reset_jtis: set[str] = set()
@@ -349,8 +414,28 @@ class WebGuideApp:
     task.add_done_callback(self._bg_tasks.discard)
     return task
 
+  def _spawn_failover_task(
+    self, awaitable: Awaitable[object]
+  ) -> asyncio.Task[object]:
+    async def _run() -> object:
+      try:
+        return await awaitable
+      except Exception as exc:
+        logger.warning("Background playback failover task failed: %s", exc)
+        return None
+
+    task = asyncio.create_task(_run())
+    self._failover_tasks.add(task)
+    task.add_done_callback(self._failover_tasks.discard)
+    return task
+
   async def shutdown(self) -> None:
     """Stop EPG refresher, drain tasks, release tuners, and close client."""
+    if self._failover_tasks:
+      pending_fo = list(self._failover_tasks)
+      for task in pending_fo:
+        task.cancel()
+      await asyncio.gather(*pending_fo, return_exceptions=True)
     await self.wait_background_tasks()
     if self.epg_refresher is not None:
       await self.epg_refresher.stop()
@@ -435,6 +520,12 @@ class WebGuideApp:
     )
     r.add_get("/api/admin/status", protect(self._handle_admin_status))
     r.add_post("/api/admin/sync", protect(self._handle_admin_sync))
+    r.add_post(
+      "/api/admin/rescan-failed", protect(self._handle_admin_rescan_failed)
+    )
+    r.add_post(
+      r"/api/admin/rescan/{channel_id}", protect(self._handle_admin_rescan)
+    )
     r.add_get(r"/api/admin/logs/{stream}", protect(self._handle_admin_log))
     r.add_get("/api/health", protect(self._handle_health))
     r.add_post("/api/epg/refresh", protect(self._handle_epg_refresh))
@@ -471,9 +562,8 @@ class WebGuideApp:
   ) -> bool:
     """Reject cross-site state-changing requests via fetch/origin headers.
 
-    Validates `Sec-Fetch-Site`, form-encoded `Content-Type`, `Origin`, and
-    `Referer` against same-origin or the configured `public_base_urls`
-    allowlist.
+    Validates `Sec-Fetch-Site`, `Origin`, and `Referer` against same-origin
+    or the configured `public_base_urls` allowlist.
     """
     sec_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
     if sec_site and sec_site not in {"same-origin", "none"}:
@@ -841,7 +931,7 @@ class WebGuideApp:
   async def _read_json_object(
     request: web.Request,
   ) -> tuple[dict[str, Any] | None, web.Response | None]:
-    if "application/json" not in request.content_type.lower():
+    if not WebGuideApp._is_json_content_type(request):
       return None, json_response(
         {"error": "Content-Type must be application/json."},
         status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
@@ -1017,7 +1107,9 @@ class WebGuideApp:
       account_id=acct.account_id,
     )
 
-    session, set_cookie = self._issue_session_cookie(request, acct)
+    session, set_cookie = self._issue_session_cookie(
+      request, acct, revoke_existing=True
+    )
     if is_json:
       return json_response(
         {
@@ -1472,9 +1564,10 @@ class WebGuideApp:
     request: web.Request,
     *,
     field: str,
-    setter: Callable[[str, str | None], UserAccount] | None,
+    setter: Callable[[str, _SettingT], UserAccount] | None,
     disabled_msg: str,
-    validate: Callable[[str], str | None],
+    validate: Callable[[str], _SettingT] | None = None,
+    parse_raw: Callable[[object], _SettingT] | None = None,
   ) -> web.StreamResponse:
     if setter is None:
       return json_response(
@@ -1485,14 +1578,18 @@ class WebGuideApp:
       return err_resp
     assert payload is not None
     raw_val = payload.get(field)
-    if raw_val is not None and not isinstance(raw_val, str):
-      return json_response(
-        {"error": f"`{field}` must be a string or null."},
-        status=HTTPStatus.BAD_REQUEST,
-      )
-    cleaned = raw_val.strip() if isinstance(raw_val, str) else ""
     try:
-      target = validate(cleaned)
+      if parse_raw is not None:
+        target = parse_raw(raw_val)
+      else:
+        assert validate is not None
+        if raw_val is not None and not isinstance(raw_val, str):
+          return json_response(
+            {"error": f"`{field}` must be a string or null."},
+            status=HTTPStatus.BAD_REQUEST,
+          )
+        cleaned = raw_val.strip() if isinstance(raw_val, str) else ""
+        target = validate(cleaned)
     except ValueError as exc:
       return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
     session, _account = self._require_request_context(request)
@@ -1535,30 +1632,13 @@ class WebGuideApp:
   async def _handle_account_channel_prefix(
     self, request: web.Request
   ) -> web.StreamResponse:
-    if self._account_prefix_setter is None:
-      return json_response(
-        {
-          "error": "Channel number prefix selection is not writable in this mode."
-        },
-        status=HTTPStatus.NOT_IMPLEMENTED,
-      )
-    payload, err_resp = await self._read_json_object(request)
-    if err_resp is not None:
-      return err_resp
-    assert payload is not None
-    raw_val = payload.get("prefix_channel_numbers")
-    try:
-      target = validate_prefix_channel_numbers(raw_val)
-    except ValueError as exc:
-      return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-    session, _account = self._require_request_context(request)
-    try:
-      updated = await asyncio.to_thread(
-        self._account_prefix_setter, session.account_id, target
-      )
-    except (ValueError, KeyError) as exc:
-      return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-    return json_response(await self._account_info_payload(request, updated))
+    return await self._handle_account_setting_update(
+      request,
+      field="prefix_channel_numbers",
+      setter=self._account_prefix_setter,
+      disabled_msg="Channel number prefix selection is not writable in this mode.",
+      parse_raw=validate_prefix_channel_numbers,
+    )
 
   @staticmethod
   def format_active_web_channel(
@@ -1689,37 +1769,63 @@ class WebGuideApp:
     )
     return json_response(self._build_fallback_admin_status(logs=logs))
 
-  async def _handle_admin_sync(
-    self, request: web.Request
-  ) -> web.StreamResponse:
-    """Trigger immediate background sync (`application/json` CSRF-guarded)."""
-    session, _account, denied = self._require_admin_request(request)
-    if denied is not None:
-      return denied
+  @staticmethod
+  def _is_json_content_type(request: web.Request) -> bool:
     ctype = (
       (request.headers.get("Content-Type") or "")
       .split(";", 1)[0]
       .strip()
       .lower()
     )
-    if ctype != "application/json":
+    return ctype == "application/json"
+
+  def _should_release_tuner_for_pipeline(self, account: UserAccount) -> bool:
+    pipe_accounts = select_pipeline_accounts(self.auth.accounts())
+    return bool(
+      pipe_accounts and pipe_accounts[0].account_id == account.account_id
+    )
+
+  async def _release_account_tuner(self, account: UserAccount) -> None:
+    if not self._should_release_tuner_for_pipeline(account):
+      return
+    tuner = self.tuner_for(account.account_id)
+    released = await tuner.release_all()
+    if released or tuner.active_info is None:
+      self._hls.clear_account(account.account_id)
+      self._release_web_claim(account)
+    if released and tuner.settle_sec > 0:
+      await asyncio.sleep(tuner.settle_sec)
+
+  async def _run_admin_background_trigger(
+    self,
+    request: web.Request,
+    *,
+    available: bool,
+    disabled_msg: str,
+    audit_event: str,
+    invoke: Callable[[UserAccount], Awaitable[tuple[bool, str]]],
+  ) -> web.StreamResponse:
+    session, account, denied = self._require_admin_request(request)
+    if denied is not None:
+      return denied
+    if not self._is_json_content_type(request):
       return json_response(
         {"error": "Expected application/json"},
         status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
       )
-    if self._admin_sync_trigger is None:
+    if not available:
       unsupported: AdminSyncTriggerResponseDict = {
         "ok": False,
         "started": False,
-        "message": "Background scheduler is not enabled in this server configuration.",
+        "message": disabled_msg,
       }
       return json_response(unsupported, status=HTTPStatus.NOT_IMPLEMENTED)
 
-    started, message = await self._admin_sync_trigger()
+    started, message = await invoke(account)
     if started:
       emit_audit_event(
         outcome="ok",
-        event="admin_sync_triggered",
+        event=audit_event,
         surface="web_admin",
         ip=self.resolve_client_ip(request),
         account_id=session.account_id,
@@ -1731,12 +1837,108 @@ class WebGuideApp:
       }
       return json_response(accepted, status=HTTPStatus.ACCEPTED)
 
-    busy: AdminSyncTriggerResponseDict = {
+    conflict: AdminSyncTriggerResponseDict = {
       "ok": False,
       "started": False,
       "message": message,
     }
-    return json_response(busy, status=HTTPStatus.CONFLICT)
+    return json_response(conflict, status=HTTPStatus.CONFLICT)
+
+  async def _handle_admin_sync(
+    self, request: web.Request
+  ) -> web.StreamResponse:
+    """Trigger immediate background sync (`application/json` CSRF-guarded)."""
+    trigger = self._admin_sync_trigger
+
+    async def _invoke(_account: UserAccount) -> tuple[bool, str]:
+      assert trigger is not None
+      return await trigger()
+
+    return await self._run_admin_background_trigger(
+      request,
+      available=trigger is not None,
+      disabled_msg="Background scheduler is not enabled in this server configuration.",
+      audit_event="admin_sync_triggered",
+      invoke=_invoke,
+    )
+
+  async def _handle_admin_rescan_failed(
+    self, request: web.Request
+  ) -> web.StreamResponse:
+    """Trigger background rescan of all failed channels (JSON CSRF-guarded)."""
+    trigger = self._admin_rescan_failed_trigger
+
+    async def _invoke(account: UserAccount) -> tuple[bool, str]:
+      assert trigger is not None
+
+      async def _release_before_start() -> None:
+        await self._release_account_tuner(account)
+
+      return await trigger(_release_before_start)
+
+    return await self._run_admin_background_trigger(
+      request,
+      available=trigger is not None,
+      disabled_msg="Failed-channel rescan is not enabled in this server configuration.",
+      audit_event="admin_rescan_failed_triggered",
+      invoke=_invoke,
+    )
+
+  async def _handle_admin_rescan(
+    self, request: web.Request
+  ) -> web.StreamResponse:
+    """Probe all candidates for one channel (JSON CSRF-guarded)."""
+    session, account, denied = self._require_admin_request(request)
+    if denied is not None:
+      return denied
+    if not self._is_json_content_type(request):
+      return json_response(
+        {"error": "Expected application/json"},
+        status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+      )
+    channel_id = validate_safe_channel_id(
+      request.match_info.get("channel_id", "")
+    )
+    if not channel_id:
+      return json_response(
+        {"error": "Invalid channel identifier."},
+        status=HTTPStatus.BAD_REQUEST,
+      )
+    if self._admin_rescan_handler is None:
+      unsupported: AdminChannelRescanResponseDict = {
+        "ok": False,
+        "channel_id": channel_id,
+        "started": False,
+        "status": "error",
+        "probed_streams": 0,
+        "probed_ok": 0,
+        "probed_failed": 0,
+        "previous_stream_id": None,
+        "selected_stream_id": None,
+        "changed": False,
+        "message": "Single-channel rescan is not enabled in this server configuration.",
+      }
+      return json_response(unsupported, status=HTTPStatus.NOT_IMPLEMENTED)
+
+    async def _release_before_start() -> None:
+      await self._release_account_tuner(account)
+
+    res = await self._admin_rescan_handler(channel_id, _release_before_start)
+    emit_audit_event(
+      outcome="ok" if res["ok"] else "fail",
+      event="admin_channel_rescan",
+      surface="web_admin",
+      ip=self.resolve_client_ip(request),
+      account_id=session.account_id,
+    )
+    status_map = {
+      "not_found": HTTPStatus.NOT_FOUND,
+      "busy": HTTPStatus.CONFLICT,
+      "error": HTTPStatus.SERVICE_UNAVAILABLE,
+    }
+    return json_response(
+      res, status=status_map.get(res["status"], HTTPStatus.OK)
+    )
 
   async def _handle_admin_log(self, request: web.Request) -> web.StreamResponse:
     """Serve bounded log tail snapshots for `error`, `audit`, or `access`."""
@@ -1847,6 +2049,20 @@ class WebGuideApp:
       return json_response(
         {"refreshed": False, "epg_status": self.epg_status()}
       )
+    now = self._clock()
+    elapsed = now - self._last_epg_refresh_ts
+    if elapsed < EPG_MANUAL_REFRESH_COOLDOWN_SEC:
+      retry_after = max(1, math.ceil(EPG_MANUAL_REFRESH_COOLDOWN_SEC - elapsed))
+      return json_response(
+        {
+          "refreshed": False,
+          "error": "EPG refresh cooldown active.",
+          "epg_status": self.epg_status(),
+        },
+        status=HTTPStatus.TOO_MANY_REQUESTS,
+        headers={"Retry-After": str(retry_after)},
+      )
+    self._last_epg_refresh_ts = now
     status = await self.epg_refresher.refresh_now(force=True, reason="manual")
     http_status = (
       HTTPStatus.OK
@@ -2155,10 +2371,11 @@ class WebGuideApp:
     except OSError as exc:
       logger.warning("Failed releasing web tuner claim: %s", exc)
 
-  def _candidate_urls_for(
+  def _candidate_entries_for(
     self, ch: WebChannel, account: UserAccount | None = None
-  ) -> list[str]:
-    urls: list[str] = []
+  ) -> list[tuple[int, str]]:
+    entries: list[tuple[int, str]] = []
+    seen_urls: set[str] = set()
     server_url, stream_format = self._upstream_settings()
     if (
       server_url
@@ -2178,18 +2395,305 @@ class WebGuideApp:
           sid,
           ext=stream_format,
         )
-        if built and built not in urls:
-          urls.append(built)
-    for u in [ch.direct_source, *ch.fallback_sources]:
-      if u and "***" not in u and u not in urls:
-        urls.append(u)
-    return urls
+        if built and built not in seen_urls:
+          seen_urls.add(built)
+          entries.append((sid, built))
+    raw_pairs: list[tuple[int, str]] = [(ch.stream_id, ch.direct_source)]
+    for idx, u in enumerate(ch.fallback_sources):
+      fb_sid = (
+        ch.fallback_stream_ids[idx] if idx < len(ch.fallback_stream_ids) else 0
+      )
+      raw_pairs.append((fb_sid, u))
+    for sid, u in raw_pairs:
+      if u and "***" not in u and u not in seen_urls:
+        seen_urls.add(u)
+        entries.append((sid if sid > 0 else 0, u))
+    return entries
+
+  def _is_cached_account_inactive(
+    self, server_url: str, account: UserAccount | None
+  ) -> bool:
+    if self._tuner_usage is None or account is None or not server_url:
+      return False
+    snap = self._tuner_usage.get_local_usage(server_url, account)
+    if snap.upstream is None:
+      return False
+    return snap.upstream.status.strip().lower() not in {
+      "active",
+      "unknown",
+      "",
+    }
+
+  def _sync_failover_cursor_snapshot(self, lkey: str, loaded_at: float) -> None:
+    prev = self._failover_cursor_loaded_at.get(lkey)
+    if prev != loaded_at:
+      self._failover_cursor_loaded_at[lkey] = loaded_at
+      if prev is not None:
+        stale = [
+          k
+          for k in (
+            *self._failover_cursor,
+            *self._failover_batch_failed_sids,
+          )
+          if k[0] == lkey
+        ]
+        for k in stale:
+          self._failover_cursor.pop(k, None)
+          self._failover_batch_failed_sids.pop(k, None)
+
+  def _merge_pending_failed_sids(
+    self,
+    cursor_key: tuple[str, str, str],
+    current_sids: Sequence[int],
+    *,
+    clear: bool,
+  ) -> list[int]:
+    prior = (
+      self._failover_batch_failed_sids.pop(cursor_key, ())
+      if clear
+      else self._failover_batch_failed_sids.get(cursor_key, ())
+    )
+    merged: list[int] = []
+    for sid in (*prior, *current_sids):
+      if sid > 0 and sid not in merged:
+        merged.append(sid)
+    if not clear:
+      if merged:
+        self._failover_batch_failed_sids[cursor_key] = merged
+      else:
+        self._failover_batch_failed_sids.pop(cursor_key, None)
+    return merged
+
+  def _select_failover_batch(
+    self,
+    lkey: str,
+    account_id: str,
+    cid: str,
+    cand_entries: Sequence[tuple[int, str]],
+  ) -> tuple[int, list[tuple[int, str]]]:
+    total = len(cand_entries)
+    if total == 0:
+      return 0, []
+    key = (lkey, account_id, cid)
+    start_idx = self._failover_cursor.get(key, 0)
+    if start_idx < 0 or start_idx >= total:
+      start_idx = 0
+    return start_idx, list(
+      cand_entries[start_idx : start_idx + PLAYBACK_FAILOVER_MAX_CANDIDATES]
+    )
 
   @staticmethod
-  def _is_offline_placeholder(
+  def _match_missing_offline_in_snapshot(
+    snap: LineupSnapshot,
+    refs: Sequence[str],
+    *,
+    allow_chno: bool = True,
+  ) -> ExportMissingChannelRecord | None:
+    for ref in refs:
+      cleaned = ref.strip()
+      if not cleaned:
+        continue
+      for item in snap.missing_channels:
+        if item.status != "failed_validation":
+          continue
+        if item.channel_id and item.channel_id == cleaned:
+          return item
+        if allow_chno and cleaned.isdigit() and item.chno == int(cleaned):
+          return item
+    return None
+
+  async def _find_missing_offline_channel(
+    self, lkey: str, primary_snap: LineupSnapshot, refs: Sequence[str]
+  ) -> ExportMissingChannelRecord | None:
+    direct = self._match_missing_offline_in_snapshot(primary_snap, refs)
+    if direct is not None:
+      return direct
+    all_snaps = await asyncio.to_thread(self.store.get_all_snapshots)
+    for opt_key, other_snap in all_snaps.items():
+      if not opt_key or opt_key == lkey:
+        continue
+      matched = self._match_missing_offline_in_snapshot(
+        other_snap, refs, allow_chno=False
+      )
+      if matched is not None:
+        return matched
+    return None
+
+  async def _resolve_stream_target(
+    self,
+    refs: Sequence[str],
+    lkey: str,
+    account: UserAccount,
+    *,
+    not_found_error: str,
+  ) -> tuple[WebChannel, list[tuple[int, str]]] | web.Response:
+    snap = await self.store.async_get_snapshot(lineup_key=lkey)
+    self._sync_failover_cursor_snapshot(lkey, snap.loaded_at)
+    ch: WebChannel | None = None
+    for ref in refs:
+      ch = await self._resolve_web_channel(ref, lkey)
+      if ch is not None:
+        break
+    if ch is None:
+      missing_match = await self._find_missing_offline_channel(lkey, snap, refs)
+      if missing_match is not None:
+        return self._offline_stream_response(
+          "Channel is currently offline",
+          chno=missing_match.chno,
+          channel_offline=True,
+          status=HTTPStatus.GONE,
+        )
+      return json_response(
+        {"error": not_found_error}, status=HTTPStatus.NOT_FOUND
+      )
+    cand_entries = self._candidate_entries_for(ch, account)
+    if not cand_entries:
+      return json_response(
+        {"error": not_found_error}, status=HTTPStatus.NOT_FOUND
+      )
+    return ch, cand_entries
+
+  @staticmethod
+  def _offline_stream_response(
+    message: str,
+    *,
+    chno: int,
+    channel_offline: bool,
+    status: HTTPStatus,
+  ) -> web.Response:
+    return json_response(
+      {
+        "error": message,
+        "code": "stream_offline",
+        "channel_offline": channel_offline,
+        "chno": chno,
+      },
+      status=status,
+      headers={"X-Bellhop-Error": "stream_offline"},
+    )
+
+  def _schedule_failover_persist(
+    self,
+    channel_id: str,
+    account: UserAccount | None,
+    failed_sids: Sequence[int],
+    active_sid: int | None,
+  ) -> None:
+    server_url, _ = self._upstream_settings()
+    if (
+      not failed_sids
+      or self._playback_failover_handler is None
+      or self._is_cached_account_inactive(server_url, account)
+    ):
+      return
+    self._spawn_failover_task(
+      self._playback_failover_handler(
+        channel_id,
+        tuple(failed_sids),
+        active_sid if (active_sid and active_sid > 0) else None,
+      )
+    )
+
+  async def _finalize_stream_failover(
+    self,
+    lkey: str,
+    account_id: str,
+    ch: WebChannel,
+    account: UserAccount | None,
+    *,
+    cand_entries: Sequence[tuple[int, str]],
+    start_idx: int,
+    loop_state: _FailoverLoopState,
+  ) -> web.Response:
+    all_tried_black = (
+      loop_state.saw_black_ts and not loop_state.non_black_failed
+    )
+    next_idx = start_idx + loop_state.tried_count
+    exhausted_all = next_idx >= len(cand_entries)
+    cursor_key = (lkey, account_id, ch.channel_id)
+    server_url, _ = self._upstream_settings()
+    handler = self._playback_failover_handler
+    merged_failed = self._merge_pending_failed_sids(
+      cursor_key, loop_state.black_ts_failed_sids, clear=exhausted_all
+    )
+    can_persist = (
+      bool(merged_failed)
+      and handler is not None
+      and not self._is_cached_account_inactive(server_url, account)
+    )
+    if exhausted_all:
+      self._failover_cursor.pop(cursor_key, None)
+    else:
+      self._failover_cursor[cursor_key] = next_idx
+
+    if (
+      can_persist and handler is not None and exhausted_all and all_tried_black
+    ):
+      task = self._spawn_failover_task(
+        handler(ch.channel_id, tuple(merged_failed), None)
+      )
+      try:
+        raw_res = await asyncio.wait_for(
+          asyncio.shield(task),
+          timeout=PLAYBACK_OFFLINE_WAIT_TIMEOUT_SEC,
+        )
+        if isinstance(raw_res, tuple) and len(raw_res) == 2:
+          ok, channel_offline = bool(raw_res[0]), bool(raw_res[1])
+        else:
+          ok, channel_offline = False, False
+      except Exception as exc:
+        logger.warning(
+          "Inline offline failover check failed for %s: %s",
+          ch.channel_id,
+          exc,
+        )
+        ok, channel_offline = False, False
+      if ok and channel_offline:
+        return self._offline_stream_response(
+          "Channel is currently offline",
+          chno=ch.chno,
+          channel_offline=True,
+          status=HTTPStatus.GONE,
+        )
+      return self._offline_stream_response(
+        "Channel appears offline (black.ts placeholder)",
+        chno=ch.chno,
+        channel_offline=False,
+        status=HTTPStatus.BAD_GATEWAY,
+      )
+
+    if exhausted_all and can_persist and handler is not None:
+      self._spawn_failover_task(
+        handler(ch.channel_id, tuple(merged_failed), None)
+      )
+    if not exhausted_all:
+      return json_response(
+        {
+          "error": loop_state.last_err,
+          "code": "failover_batch_exhausted",
+          "chno": ch.chno,
+        },
+        status=HTTPStatus.BAD_GATEWAY,
+      )
+    if all_tried_black:
+      return self._offline_stream_response(
+        "Channel appears offline (black.ts placeholder)",
+        chno=ch.chno,
+        channel_offline=False,
+        status=HTTPStatus.BAD_GATEWAY,
+      )
+    return json_response(
+      {"error": loop_state.last_err, "chno": ch.chno},
+      status=HTTPStatus.BAD_GATEWAY,
+    )
+
+  @staticmethod
+  def _is_channel_offline_placeholder(
     final_url: str, headers: Mapping[str, str]
   ) -> bool:
-    if is_offline_placeholder_url(final_url):
+    if is_account_error_placeholder_url(final_url):
+      return False
+    if is_channel_offline_placeholder_url(final_url):
       return True
     path_lower = final_url.split("?", 1)[0].lower()
     return bool(
@@ -2210,7 +2714,7 @@ class WebGuideApp:
   ) -> frozenset[tuple[str, int]]:
     if ch is None:
       return frozenset()
-    urls = list(self._candidate_urls_for(ch, account))
+    urls = [url for _, url in self._candidate_entries_for(ch, account)]
     if account is not None and (
       edge_url := self._hls.peek_edge_url(account.account_id, ch.channel_id)
     ):
@@ -2274,19 +2778,26 @@ class WebGuideApp:
     stripped_ref = raw_ref[:-3] if raw_ref.lower().endswith(".ts") else raw_ref
     lkey = self._requested_lineup_key(request)
     client_id = request.query.get("client", "").strip()
-    ch = await self._resolve_web_channel(stripped_ref, lkey)
-    if ch is None and stripped_ref != raw_ref:
-      ch = await self._resolve_web_channel(raw_ref, lkey)
-    cand_urls = self._candidate_urls_for(ch, account) if ch is not None else []
-    if ch is None or not cand_urls:
-      return json_response(
-        {"error": f"Channel {raw_ref} has no playable stream URL"},
-        status=HTTPStatus.NOT_FOUND,
-      )
+    refs = (
+      (stripped_ref, raw_ref) if stripped_ref != raw_ref else (stripped_ref,)
+    )
+    resolved = await self._resolve_stream_target(
+      refs,
+      lkey,
+      account,
+      not_found_error=f"Channel {raw_ref} has no playable stream URL",
+    )
+    if isinstance(resolved, web.Response):
+      return resolved
+    ch, cand_entries = resolved
 
     if request.method == "HEAD":
       return bytes_response(b"", "video/mp2t")
 
+    start_idx, batch_entries = self._select_failover_batch(
+      lkey, account_id, ch.channel_id, cand_entries
+    )
+    cursor_key = (lkey, account_id, ch.channel_id)
     allowed_origins = self._allowed_private_origins_for(ch, account)
     session = await tuner.preempt_and_acquire(
       chno=ch.chno,
@@ -2310,30 +2821,62 @@ class WebGuideApp:
       nonlocal response
       response = resp_obj
 
-    last_err = "No candidate stream succeeded"
+    loop_state = _FailoverLoopState(last_err="No candidate stream succeeded")
+    preempted = False
+    loop_t0 = self._clock()
     try:
       self._record_web_claim(account, session_token=session_tok)
-      for idx, target_url in enumerate(cand_urls):
+      for idx, (cand_sid, target_url) in enumerate(batch_entries):
         if session.cancel_event.is_set():
+          preempted = True
+          break
+        if (
+          idx > 0
+          and (self._clock() - loop_t0) >= PLAYBACK_FAILOVER_TIME_BUDGET_SEC
+        ):
           break
         if idx > 0 and tuner.settle_sec > 0:
           await asyncio.sleep(tuner.settle_sec)
+          if session.cancel_event.is_set():
+            preempted = True
+            break
 
+        loop_state.tried_count += 1
         try:
           async with open_upstream_url(
             self.client,
             target_url,
             allowed_private_origins=allowed_origins,
           ) as resp:
+            if session.cancel_event.is_set():
+              preempted = True
+              break
+            final_url = str(resp.url)
             if resp.status not in (200, 206):
-              last_err = f"Upstream HTTP {resp.status}"
+              loop_state.record_non_black(f"Upstream HTTP {resp.status}")
               continue
-            if (
-              self._is_offline_placeholder(str(resp.url), resp.headers)
-              and idx < len(cand_urls) - 1
-            ):
-              last_err = "Stream redirected to offline placeholder"
+            if is_account_error_placeholder_url(final_url):
+              loop_state.record_non_black(
+                "Upstream returned account/connection error placeholder"
+              )
               continue
+            if self._is_channel_offline_placeholder(final_url, resp.headers):
+              loop_state.record_black(
+                cand_sid, "Stream redirected to offline placeholder"
+              )
+              continue
+
+            self._failover_cursor.pop(cursor_key, None)
+            all_failed = self._merge_pending_failed_sids(
+              cursor_key, loop_state.black_ts_failed_sids, clear=True
+            )
+            if all_failed:
+              self._schedule_failover_persist(
+                ch.channel_id,
+                account,
+                all_failed,
+                cand_sid or None,
+              )
 
             ctype = resp.headers.get("Content-Type") or "video/mp2t"
             if "mpegurl" in ctype.lower():
@@ -2361,7 +2904,7 @@ class WebGuideApp:
           logger.warning(
             "Blocked upstream stream target on ch %s: %s", ch.channel_id, exc
           )
-          last_err = "Upstream target blocked by SSRF policy"
+          loop_state.record_non_black("Upstream target blocked by SSRF policy")
           if response is not None:
             return response
           continue
@@ -2371,15 +2914,23 @@ class WebGuideApp:
             ch.channel_id,
             redact_url_secrets(str(exc), secret=account.upstream_password),
           )
-          last_err = "Upstream connection failed"
+          loop_state.record_non_black("Upstream connection failed")
           if response is not None:
             return response
           continue
 
       if response is not None:
         return response
-      return json_response(
-        {"error": last_err, "chno": ch.chno}, status=HTTPStatus.BAD_GATEWAY
+      if preempted or session.cancel_event.is_set():
+        return web.Response(status=HTTPStatus.SERVICE_UNAVAILABLE)
+      return await self._finalize_stream_failover(
+        lkey,
+        account_id,
+        ch,
+        account,
+        cand_entries=cand_entries,
+        start_idx=start_idx,
+        loop_state=loop_state,
       )
     except (
       asyncio.CancelledError,
@@ -2418,13 +2969,20 @@ class WebGuideApp:
     lkey = self._requested_lineup_key(request)
     client_id = request.query.get("client", "").strip()
     tune_token = request.query.get("t", "").strip()
-    ch = await self._resolve_web_channel(req_ref, lkey)
-    cand_urls = self._candidate_urls_for(ch, account) if ch is not None else []
-    if ch is None or not cand_urls:
-      return json_response(
-        {"error": f"Channel {req_ref} not found"}, status=HTTPStatus.NOT_FOUND
-      )
+    resolved = await self._resolve_stream_target(
+      (req_ref,),
+      lkey,
+      account,
+      not_found_error=f"Channel {req_ref} not found",
+    )
+    if isinstance(resolved, web.Response):
+      return resolved
+    ch, cand_entries = resolved
 
+    start_idx, batch_entries = self._select_failover_batch(
+      lkey, account_id, ch.channel_id, cand_entries
+    )
+    cursor_key = (lkey, account_id, ch.channel_id)
     allowed_origins = self._allowed_private_origins_for(ch, account)
     session, is_new = await tuner.acquire_or_renew_hls(
       chno=ch.chno,
@@ -2451,6 +3009,7 @@ class WebGuideApp:
       return self._register_hls_asset(ch, account, resolved_u)
 
     served_manifest = False
+    channel_taken_offline = False
     try:
       if is_new:
         self._record_web_claim(
@@ -2481,7 +3040,14 @@ class WebGuideApp:
               {"error": "Stream preempted by another viewer"},
               status=HTTPStatus.SERVICE_UNAVAILABLE,
             )
-          if status == 200 and "#EXTM3U" in text:
+          if (
+            status == 200
+            and "#EXTM3U" in text
+            and not is_account_error_placeholder_url(final_url)
+            and not has_account_error_marker(text)
+            and not is_channel_offline_placeholder_url(final_url)
+            and not has_channel_offline_marker(text)
+          ):
             self._hls.set_edge_url(account_id, ch.channel_id, final_url)
             tuner.touch_hls_lease(ch.channel_id)
             served_manifest = True
@@ -2498,17 +3064,24 @@ class WebGuideApp:
         if not session.cancel_event.is_set():
           self._hls.pop_edge_url(account_id, ch.channel_id)
 
-      # 2. Acquire a fresh HLS session across candidate URLs (skipping black.ts
-      #    placeholders).
-      last_err = "Upstream HLS unavailable"
-      for idx, raw_src in enumerate(cand_urls):
+      # 2. Acquire a fresh HLS session across candidate URLs (skipping
+      #    channel-offline placeholders before #EXTM3U validation).
+      loop_state = _FailoverLoopState(last_err="Upstream HLS unavailable")
+      loop_t0 = self._clock()
+      for idx, (cand_sid, raw_src) in enumerate(batch_entries):
         if session.cancel_event.is_set():
           return json_response(
             {"error": "Stream preempted by another viewer"},
             status=HTTPStatus.SERVICE_UNAVAILABLE,
           )
+        if (
+          idx > 0
+          and (self._clock() - loop_t0) >= PLAYBACK_FAILOVER_TIME_BUDGET_SEC
+        ):
+          break
         if idx > 0 and tuner.settle_sec > 0:
           await asyncio.sleep(tuner.settle_sec)
+        loop_state.tried_count += 1
         hls_url = _to_hls_url(raw_src)
         try:
           status, final_url, manifest_text = await self._fetch_text(
@@ -2516,7 +3089,7 @@ class WebGuideApp:
           )
         except UpstreamTargetBlockedError as exc:
           logger.warning("Blocked HLS target on ch %s: %s", ch.channel_id, exc)
-          last_err = "HLS target blocked by SSRF policy"
+          loop_state.record_non_black("HLS target blocked by SSRF policy")
           continue
         except UPSTREAM_ERRORS as exc:
           logger.debug(
@@ -2524,7 +3097,7 @@ class WebGuideApp:
             ch.channel_id,
             redact_url_secrets(str(exc), secret=account.upstream_password),
           )
-          last_err = "HLS upstream connection failed"
+          loop_state.record_non_black("HLS upstream connection failed")
           continue
         if session.cancel_event.is_set():
           return json_response(
@@ -2532,14 +3105,36 @@ class WebGuideApp:
             status=HTTPStatus.SERVICE_UNAVAILABLE,
           )
         if status != 200:
-          last_err = f"Upstream HLS returned HTTP {status}"
+          loop_state.record_non_black(f"Upstream HLS returned HTTP {status}")
+          continue
+        if is_account_error_placeholder_url(
+          final_url
+        ) or has_account_error_marker(manifest_text):
+          loop_state.record_non_black(
+            "Upstream returned account/connection error placeholder"
+          )
+          continue
+        if is_channel_offline_placeholder_url(
+          final_url
+        ) or has_channel_offline_marker(manifest_text):
+          loop_state.record_black(
+            cand_sid, "Stream redirected to offline placeholder"
+          )
           continue
         if "#EXTM3U" not in manifest_text:
-          last_err = "Invalid M3U8 response"
+          loop_state.record_non_black("Invalid M3U8 response")
           continue
-        if "/black.ts" in manifest_text.lower() and idx < len(cand_urls) - 1:
-          last_err = "Stream redirected to offline black.ts placeholder"
-          continue
+        self._failover_cursor.pop(cursor_key, None)
+        all_failed = self._merge_pending_failed_sids(
+          cursor_key, loop_state.black_ts_failed_sids, clear=True
+        )
+        if all_failed:
+          self._schedule_failover_persist(
+            ch.channel_id,
+            account,
+            all_failed,
+            cand_sid or None,
+          )
         if final_url != hls_url:
           self._hls.set_edge_url(account_id, ch.channel_id, final_url)
         tuner.touch_hls_lease(ch.channel_id)
@@ -2553,7 +3148,18 @@ class WebGuideApp:
           )
         )
 
-      return json_response({"error": last_err}, status=HTTPStatus.BAD_GATEWAY)
+      resp = await self._finalize_stream_failover(
+        lkey,
+        account_id,
+        ch,
+        account,
+        cand_entries=cand_entries,
+        start_idx=start_idx,
+        loop_state=loop_state,
+      )
+      if resp.status == HTTPStatus.GONE:
+        channel_taken_offline = True
+      return resp
     except (asyncio.CancelledError, ConnectionResetError, BrokenPipeError):
       return json_response(
         {"error": "Stream preempted by another viewer"},
@@ -2562,7 +3168,11 @@ class WebGuideApp:
     finally:
       if session.task is asyncio.current_task():
         session.task = None
-      if session.cancel_event.is_set() or (is_new and not served_manifest):
+      if (
+        session.cancel_event.is_set()
+        or channel_taken_offline
+        or (is_new and not served_manifest)
+      ):
         try:
           self._release_web_claim(account, session_token=session_tok)
         finally:
@@ -2602,8 +3212,7 @@ class WebGuideApp:
         {"error": "HLS session preempted"},
         status=HTTPStatus.SERVICE_UNAVAILABLE,
       )
-    active_sess = tuner._active
-    active_tok = str(active_sess.session_id) if active_sess is not None else ""
+    active_tok = tuner.active_session_id(mode="hls", channel_id=ch.channel_id)
     self._renew_web_claim(
       account,
       session_token=active_tok,

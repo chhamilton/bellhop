@@ -10,7 +10,14 @@ from __future__ import annotations
 
 import types
 from collections.abc import Mapping
-from typing import Any, TypedDict, Union, get_args, get_origin, get_type_hints
+from typing import (
+  Any,
+  TypedDict,
+  Union,
+  get_args,
+  get_origin,
+  get_type_hints,
+)
 
 
 class _ProgramItemRequiredDict(TypedDict):
@@ -69,15 +76,19 @@ class PublicChannelDict(TypedDict):
   schedule: list[ProgramItemDict]
 
 
-class MissingChannelDict(TypedDict):
-  """Unavailable lineup slot surfaced in the Web Guide Full Lineup view."""
-
+class _MissingChannelRequiredDict(TypedDict):
   chno: int
   channel_number: str
   name: str
   callsign: str | None
   status: str
   reason: str
+
+
+class MissingChannelDict(_MissingChannelRequiredDict, total=False):
+  """Unavailable lineup slot surfaced in the Web Guide Full Lineup view."""
+
+  channel_id: str
 
 
 class LineupOptionDict(TypedDict):
@@ -173,7 +184,7 @@ class AuthStatusResponseDict(TypedDict):
   authenticated: bool
   account_id: str | None
   email: str | None
-  expires_at: float | None
+  expires_at: int | None
 
 
 class ChannelEpgResponseDict(TypedDict):
@@ -394,10 +405,26 @@ class AdminStatusResponseDict(TypedDict):
 
 
 class AdminSyncTriggerResponseDict(TypedDict):
-  """Response payload for `POST /api/admin/sync`."""
+  """Response payload for `POST /api/admin/sync` and `rescan-failed`."""
 
   ok: bool
   started: bool
+  message: str
+
+
+class AdminChannelRescanResponseDict(TypedDict):
+  """Response payload for `POST /api/admin/rescan/{channel_id}`."""
+
+  ok: bool
+  channel_id: str
+  started: bool
+  status: str
+  probed_streams: int
+  probed_ok: int
+  probed_failed: int
+  previous_stream_id: int | None
+  selected_stream_id: int | None
+  changed: bool
   message: str
 
 
@@ -453,6 +480,7 @@ API_CONTRACT_TYPES: tuple[tuple[type[Any], str], ...] = (
   (AdminTunerAccountDict, "AdminTunerAccount"),
   (AdminStatusResponseDict, "AdminStatusResponse"),
   (AdminSyncTriggerResponseDict, "AdminSyncTriggerResponse"),
+  (AdminChannelRescanResponseDict, "AdminChannelRescanResponse"),
   (PasswordChangeResponseDict, "PasswordChangeResponse"),
   (ForgotPasswordResponseDict, "ForgotPasswordResponse"),
   (ResetPasswordResponseDict, "ResetPasswordResponse"),

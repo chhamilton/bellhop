@@ -488,7 +488,7 @@ def _build_xtream_and_validation_cfg(
     val_raw, "unchanged", default_min=18.0, default_max=42.0
   )
   failed_policy = _parse_validation_age_policy(
-    val_raw, "failed", default_min=1.0, default_max=6.0
+    val_raw, "failed", default_min=1.0, default_max=22.0
   )
   validation = ValidationConfig(
     enabled=enabled_val,

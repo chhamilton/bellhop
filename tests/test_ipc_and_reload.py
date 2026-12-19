@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -209,7 +210,7 @@ def test_pipeline_lock_contention_inode_safety_and_cli_modes(
     "  print('LOCKED', flush=True)\n"
     "  time.sleep(20)\n"
   )
-  holder = subprocess.Popen(
+  with subprocess.Popen(
     [
       sys.executable,
       "-c",
@@ -219,15 +220,15 @@ def test_pipeline_lock_contention_inode_safety_and_cli_modes(
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
     text=True,
-  )
-  try:
-    assert holder.stdout is not None
-    assert holder.stdout.readline().strip() == "LOCKED"
-    assert cli_main(["run", "-c", str(cfg_path), "--quiet"]) == 3
-    assert cli_main(["run", "-c", str(cfg_path), "--dry-run", "--quiet"]) == 0
-  finally:
-    holder.terminate()
-    holder.wait(timeout=5)
+  ) as holder:
+    try:
+      assert holder.stdout is not None
+      assert holder.stdout.readline().strip() == "LOCKED"
+      assert cli_main(["run", "-c", str(cfg_path), "--quiet"]) == 3
+      assert cli_main(["run", "-c", str(cfg_path), "--dry-run", "--quiet"]) == 0
+    finally:
+      holder.terminate()
+      holder.wait(timeout=5)
 
 
 @pytest.mark.asyncio
@@ -512,7 +513,7 @@ class _SpiedServeServer(UnifiedServeServer):
         bundle.get("live_streams", [])
       )
     if self.epg_db_path is not None and self.epg_db_path.is_file():
-      with sqlite3.connect(self.epg_db_path) as conn:
+      with contextlib.closing(sqlite3.connect(self.epg_db_path)) as conn:
         titles = [
           str(r[0])
           for r in conn.execute("SELECT title FROM guide_airings").fetchall()
@@ -1112,23 +1113,23 @@ def test_inspect_pipeline_lock_states(
     "  print('LOCKED', flush=True)\n"
     "  time.sleep(20)\n"
   )
-  holder = subprocess.Popen(
+  with subprocess.Popen(
     [sys.executable, "-c", holder_code, str(lock_path)],
     stdout=subprocess.PIPE,
     stderr=subprocess.PIPE,
     text=True,
-  )
-  try:
-    assert holder.stdout is not None
-    assert holder.stdout.readline().strip() == "LOCKED"
-    held = inspect_pipeline_lock(lock_path)
-    assert held.locked is True
-    assert held.pid == holder.pid
-    assert held.started_at is not None and len(held.started_at) > 0
-    assert held.phases == ("lineup", "export")
-  finally:
-    holder.terminate()
-    holder.wait(timeout=5)
+  ) as holder:
+    try:
+      assert holder.stdout is not None
+      assert holder.stdout.readline().strip() == "LOCKED"
+      held = inspect_pipeline_lock(lock_path)
+      assert held.locked is True
+      assert held.pid == holder.pid
+      assert held.started_at is not None and len(held.started_at) > 0
+      assert held.phases == ("lineup", "export")
+    finally:
+      holder.terminate()
+      holder.wait(timeout=5)
 
   released = inspect_pipeline_lock(lock_path)
   assert released.locked is False
@@ -1173,3 +1174,38 @@ def test_inspect_pipeline_lock_states(
   assert busy_fallback.locked is True
   assert busy_fallback.pid is None
   monkeypatch.setattr(fcntl, "flock", orig_flock)
+
+
+@pytest.mark.asyncio
+async def test_serve_ipc_server_closes_writer_on_immediate_eof(
+  tmp_path: Path,
+) -> None:
+  """Immediate client EOF still closes the server-side `StreamWriter`."""
+  sock_path = tmp_path / "eof.sock"
+  closed_events: list[bool] = []
+  orig_close = asyncio.StreamWriter.close
+
+  def _tracking_close(self: asyncio.StreamWriter) -> None:
+    closed_events.append(True)
+    orig_close(self)
+
+  async def _handler(_payload: dict[str, Any]) -> dict[str, Any]:
+    return {"ok": True}
+
+  srv = ServeIpcServer(sock_path, _handler, timeout_sec=1.0)
+  await srv.start()
+  try:
+    with pytest.MonkeyPatch.context() as mp:
+      mp.setattr(asyncio.StreamWriter, "close", _tracking_close)
+      _reader, client_writer = await asyncio.open_unix_connection(
+        str(sock_path)
+      )
+      client_writer.close()
+      await client_writer.wait_closed()
+      for _ in range(20):
+        if len(closed_events) >= 2:
+          break
+        await asyncio.sleep(0.02)
+      assert len(closed_events) >= 2
+  finally:
+    await srv.stop()

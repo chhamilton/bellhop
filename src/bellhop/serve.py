@@ -555,6 +555,9 @@ class UnifiedServeServer:
         log_sources_provider=_log_sources_provider,
         admin_status_provider=admin_status_provider,
         admin_sync_trigger=scheduler.trigger_manual_run,
+        admin_rescan_failed_trigger=scheduler.trigger_failed_rescan,
+        playback_failover_handler=scheduler.trigger_playback_failover,
+        admin_rescan_handler=scheduler.trigger_channel_rescan,
         server_protocol=config.serve.xtream.server_protocol,
       )
 

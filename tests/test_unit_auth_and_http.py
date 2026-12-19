@@ -1195,3 +1195,20 @@ def test_normalize_public_host_and_advertised_url_default_ports() -> None:
     )
     == "https://tv.example.com"
   )
+
+
+def test_validate_upstream_url_blocks_malformed_urls_without_secret_echo() -> (
+  None
+):
+  from bellhop.common.http_utils import (
+    UpstreamTargetBlockedError,
+    validate_upstream_url,
+  )
+
+  for bad_url in (
+    "http://[::1/live/user/secret_pw/1.ts",
+    "http://upstream.example:99999/live/user/secret_pw/1.ts",
+  ):
+    with pytest.raises(UpstreamTargetBlockedError) as exc_info:
+      validate_upstream_url(bad_url)
+    assert "secret_pw" not in str(exc_info.value)

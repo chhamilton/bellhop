@@ -1,4 +1,4 @@
-"""Read-only store loading Xtream JSON / M3U8 outputs with hot-reload."""
+"""Read-only store loading Xtream JSON export bundles with hot-reload."""
 
 from __future__ import annotations
 
@@ -46,12 +46,6 @@ from bellhop.epg.models import (
 )
 from bellhop.epg.models import (
   ProgramItem as ProgramItem,
-)
-from bellhop.epg.models import (
-  open_xml_stream as open_xml_stream,
-)
-from bellhop.epg.models import (
-  parse_xmltv_ts as parse_xmltv_ts,
 )
 from bellhop.epg.models import (
   reconcile_non_overlapping_schedule as reconcile_non_overlapping_schedule,

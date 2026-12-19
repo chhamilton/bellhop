@@ -1,10 +1,8 @@
 /**
  * Single-tuner live video player overlay controller (`mpegts.js` & `hls.js`).
  */
-import { MAX_PLAYER_GUIDE_ENTRIES, buildPlayerGuideEntries, formatChannelNumber, isProgramLive, parseChannelParam, programKey, qualityBadgeClass, resolveSelectedProgramIndex, } from "./guide_logic.js";
+import { buildPlayerGuideEntries, dialSortTuple, errorMessage, formatChannelNumber, isProgramLive, parseChannelParam, programKey, qualityBadgeClass, resolveSelectedProgramIndex, } from "./guide_logic.js";
 import { renderLogoHtml, renderPlayerGuideListHtml, renderProgramDetailInto, restoreFocus, } from "./render.js";
-export { MAX_PLAYER_GUIDE_ENTRIES };
-const errorMessage = (err) => err instanceof Error ? err.message : String(err);
 export const MPEGTS_STASH_INITIAL_BYTES = 384 * 1024;
 export const MPEGTS_PREROLL_TARGET_SEC = 1.8;
 export const MPEGTS_PREROLL_POLL_MS = 150;
@@ -19,6 +17,7 @@ export class PlayerGuidePanel {
     entries = [];
     nowProgram = null;
     selectedKey = null;
+    loadSeq = 0;
     constructor(deps) {
         this.deps = deps;
         this.deps.elList.addEventListener("click", (e) => {
@@ -45,6 +44,7 @@ export class PlayerGuidePanel {
         });
     }
     reset() {
+        this.loadSeq += 1;
         this.entries = [];
         this.nowProgram = null;
         this.selectedKey = null;
@@ -52,13 +52,16 @@ export class PlayerGuidePanel {
         resetScrollTop(this.deps.elList.parentElement);
     }
     async loadForChannel(ch) {
+        const mySeq = ++this.loadSeq;
         this.renderState(ch, ch.schedule || []);
         try {
             const channelKey = ch.channel_id || String(ch.chno);
             const resp = await fetch(this.deps.withLineupQuery(`/api/epg/${encodeURIComponent(channelKey)}`));
-            if (!resp.ok)
+            if (!resp.ok || mySeq !== this.loadSeq)
                 return;
             const data = (await resp.json());
+            if (mySeq !== this.loadSeq)
+                return;
             const active = this.deps.getActiveChannel();
             const activeKey = active ? active.channel_id || String(active.chno) : "";
             if (active && activeKey === channelKey && Array.isArray(data.programs)) {
@@ -174,12 +177,22 @@ export const getBufferedRunwaySec = (video) => {
     return 0;
 };
 export const createPlayerController = (deps) => {
-    const { pageClientId, state, elOverlay, elBackdrop, elPlayerStage, elVideo, elUnmuteBtn, elClickPlayBox, elClickPlayBtn, elSpinner, elStatusText, elErrorBox, elErrorText, elPlayerLogoWrap, elPlayerChno, elPlayerName, elPlayerQuality, elPlayerLivePill, elPlayerCategory, elPlayerNowTitle, elPlayerProgramBody, elPlayerUpcomingList, elSettingsOverlay, requireEl, syncUrlFromState, syncModeButtons, withLineupQuery = (basePath) => basePath, } = deps;
+    const { pageClientId, state, elOverlay, elBackdrop, elPlayerStage, elVideo, elUnmuteBtn, elClickPlayBox, elClickPlayBtn, elSpinner, elStatusText, elErrorBox, elErrorText, elPlayerLogoWrap, elPlayerChno, elPlayerName, elPlayerQuality, elPlayerLivePill, elPlayerCategory, elPlayerNowTitle, elPlayerProgramBody, elPlayerUpcomingList, elSettingsOverlay, requireEl, syncUrlFromState, syncModeButtons, withLineupQuery = (basePath) => basePath, onChannelTakenOffline, } = deps;
+    const elCloseOfflineBtn = typeof document.getElementById === "function"
+        ? document.getElementById("close-offline-btn")
+        : null;
+    const elRetryBtn = requireEl("retry-stream-btn");
+    const elSwitchModeBtn = requireEl("switch-mode-btn");
+    const elFullscreenBtn = requireEl("fullscreen-btn");
+    const elPipBtn = requireEl("pip-btn");
+    const modeButtons = Array.from(document.querySelectorAll("[data-mode]"));
     let mpegtsPlayer = null;
     let hlsPlayer = null;
     let autoMuted = false;
+    let activeChannelOffline = false;
     let lastFocusedBeforePlayer = null;
     let tuneSeq = 0;
+    let overlaySeq = 0;
     let preRollPending = false;
     let hasStartedPlaying = false;
     let preRollPollTimer = null;
@@ -210,25 +223,27 @@ export const createPlayerController = (deps) => {
         tuneSeq += 1;
         hasStartedPlaying = false;
         if (mpegtsPlayer) {
+            const prevMpegts = mpegtsPlayer;
+            mpegtsPlayer = null;
             try {
-                mpegtsPlayer.pause();
-                mpegtsPlayer.unload();
-                mpegtsPlayer.detachMediaElement();
-                mpegtsPlayer.destroy();
+                prevMpegts.pause();
+                prevMpegts.unload();
+                prevMpegts.detachMediaElement();
+                prevMpegts.destroy();
             }
             catch {
                 // Ignore media teardown errors on rapid channel switches.
             }
-            mpegtsPlayer = null;
         }
         if (hlsPlayer) {
+            const prevHls = hlsPlayer;
+            hlsPlayer = null;
             try {
-                hlsPlayer.destroy();
+                prevHls.destroy();
             }
             catch {
                 // Ignore HLS teardown errors.
             }
-            hlsPlayer = null;
         }
         try {
             elVideo.pause();
@@ -273,8 +288,33 @@ export const createPlayerController = (deps) => {
             // Ignore fullscreen exit errors.
         }
     };
+    const setOfflineControlsDisabled = (disabled) => {
+        for (const btn of modeButtons) {
+            btn.disabled = disabled;
+        }
+        elFullscreenBtn.disabled = disabled;
+        elPipBtn.disabled = disabled;
+    };
+    const formatUpstream502Error = (altMode) => `Stream temporarily unavailable (upstream error). Click Retry to try remaining backups or switch to ${altMode}.`;
+    const handleStreamGone = () => {
+        const offlineCh = state.activeChannel;
+        markActiveChannelOffline();
+        if (offlineCh) {
+            onChannelTakenOffline?.(offlineCh);
+        }
+    };
     const setPlayerStatus = (status, message = "") => {
+        if (status === "error" && activeChannelOffline) {
+            return;
+        }
+        const isOffline = status === "offline";
         elPlayerLivePill.classList.remove("is-live", "is-error");
+        activeChannelOffline = isOffline;
+        setOfflineControlsDisabled(isOffline);
+        elRetryBtn.hidden = isOffline;
+        elSwitchModeBtn.hidden = isOffline;
+        if (elCloseOfflineBtn)
+            elCloseOfflineBtn.hidden = !isOffline;
         if (status === "connecting") {
             elPlayerLivePill.textContent = "TUNING…";
             elStatusText.textContent = message || "Connecting to live stream…";
@@ -288,6 +328,24 @@ export const createPlayerController = (deps) => {
             elSpinner.hidden = true;
             elErrorBox.hidden = true;
             elClickPlayBox.hidden = true;
+        }
+        else if (isOffline) {
+            elPlayerLivePill.textContent = "OFFLINE";
+            elPlayerLivePill.classList.add("is-error");
+            elSpinner.hidden = true;
+            elClickPlayBox.hidden = true;
+            elUnmuteBtn.hidden = true;
+            elErrorText.textContent =
+                message ||
+                    "This channel is currently offline and has been moved to unavailable channels.";
+            elErrorBox.hidden = false;
+            if (elCloseOfflineBtn &&
+                (!elSettingsOverlay || elSettingsOverlay.hidden)) {
+                elCloseOfflineBtn.focus();
+            }
+            if (isFullscreenActive()) {
+                void exitActiveFullscreen();
+            }
         }
         else {
             elPlayerLivePill.textContent = "OFFLINE / ERROR";
@@ -303,6 +361,13 @@ export const createPlayerController = (deps) => {
             }
         }
     };
+    const markActiveChannelOffline = (message) => {
+        activeChannelOffline = true;
+        destroyActivePlayers(true);
+        setPlayerStatus("offline", message);
+        syncUrlFromState({ replace: true });
+    };
+    const isActiveChannelOffline = () => activeChannelOffline;
     const refreshActiveOverlayEpg = () => {
         if (!elOverlay.hidden && state.activeChannel) {
             void guidePanel.loadForChannel(state.activeChannel);
@@ -431,10 +496,18 @@ export const createPlayerController = (deps) => {
                 };
                 activePreRollCheck = checkPreRollReady;
                 player.attachMediaElement(elVideo);
-                player.on(window.mpegts.Events.ERROR, (_errType, errDetail) => {
+                player.on(window.mpegts.Events.ERROR, (_errType, errDetail, errInfo) => {
                     if (mpegtsPlayer !== player)
                         return;
                     clearPreRollTimers();
+                    if (errInfo?.code === 410) {
+                        handleStreamGone();
+                        return;
+                    }
+                    if (errInfo?.code === 502) {
+                        setPlayerStatus("error", formatUpstream502Error("HLS"));
+                        return;
+                    }
                     setPlayerStatus("error", `MPEG-TS playback error (${errDetail || "stream interrupted"}). Try switching to HLS mode.`);
                 });
                 player.load();
@@ -466,7 +539,17 @@ export const createPlayerController = (deps) => {
                     void attemptPlayback(() => elVideo.play());
                 });
                 hls.on(window.Hls.Events.ERROR, (_ev, data) => {
-                    if (data && data.fatal && hlsPlayer === hls) {
+                    if (hlsPlayer !== hls)
+                        return;
+                    if (data?.response?.code === 410) {
+                        handleStreamGone();
+                        return;
+                    }
+                    if (data && data.fatal) {
+                        if (data.response?.code === 502) {
+                            setPlayerStatus("error", formatUpstream502Error("MPEG-TS"));
+                            return;
+                        }
                         setPlayerStatus("error", `HLS error: ${data.details || "manifest/network failure"}. Try MPEG-TS mode.`);
                     }
                 });
@@ -481,6 +564,8 @@ export const createPlayerController = (deps) => {
         }
     };
     elVideo.addEventListener("canplay", () => {
+        if (activeChannelOffline)
+            return;
         if (preRollPending) {
             activePreRollCheck?.();
             return;
@@ -500,7 +585,7 @@ export const createPlayerController = (deps) => {
     elVideo.addEventListener("progress", onPreRollMediaUpdate);
     elVideo.addEventListener("loadeddata", onPreRollMediaUpdate);
     elVideo.addEventListener("playing", () => {
-        if (state.activeChannel) {
+        if (state.activeChannel && !activeChannelOffline) {
             hasStartedPlaying = true;
             clearPreRollTimers();
             setPlayerStatus("live");
@@ -516,10 +601,23 @@ export const createPlayerController = (deps) => {
         }
     });
     elVideo.addEventListener("waiting", () => {
-        if (state.activeChannel && elErrorBox.hidden && elClickPlayBox.hidden) {
+        if (state.activeChannel &&
+            !activeChannelOffline &&
+            elErrorBox.hidden &&
+            elClickPlayBox.hidden) {
             elSpinner.hidden = false;
             elStatusText.textContent = "Buffering live stream…";
         }
+    });
+    elVideo.addEventListener("error", () => {
+        if (activeChannelOffline ||
+            !state.activeChannel ||
+            mpegtsPlayer ||
+            hlsPlayer ||
+            !elErrorBox.hidden) {
+            return;
+        }
+        setPlayerStatus("error", "Playback failed. Try Retry or MPEG-TS mode.");
     });
     const openChannelOverlay = (chno, { updateUrl = true, replaceUrl = false, fromDeepLink = false, } = {}) => {
         const parsedChno = typeof chno === "number"
@@ -529,11 +627,14 @@ export const createPlayerController = (deps) => {
         const ch = state.channels.find((c) => c.chno === targetChno);
         if (!ch)
             return;
+        overlaySeq += 1;
         const wasHidden = elOverlay.hidden;
         if (wasHidden && document.activeElement instanceof HTMLElement) {
             lastFocusedBeforePlayer = document.activeElement;
         }
         state.activeChannel = ch;
+        activeChannelOffline = false;
+        setOfflineControlsDisabled(false);
         guidePanel.reset();
         elPlayerLogoWrap.innerHTML = renderLogoHtml(ch);
         elPlayerChno.textContent = formatChannelNumber(ch);
@@ -558,25 +659,39 @@ export const createPlayerController = (deps) => {
         void guidePanel.loadForChannel(ch);
         startPlayback(ch, { preferMuted: fromDeepLink });
     };
-    const closeOverlay = async ({ updateUrl = true, replaceUrl = false, } = {}) => {
+    const closeOverlay = async ({ updateUrl = true, replaceUrl = false, restoreFocusOnClose = true, } = {}) => {
+        const mySeq = ++overlaySeq;
         if (isFullscreenActive()) {
             await exitActiveFullscreen();
         }
+        if (mySeq !== overlaySeq)
+            return;
+        const wasOffline = activeChannelOffline;
         state.activeChannel = null;
+        activeChannelOffline = false;
+        setOfflineControlsDisabled(false);
         guidePanel.reset();
         elOverlay.hidden = true;
         if (!elSettingsOverlay || elSettingsOverlay.hidden) {
             document.body.style.overflow = "";
         }
-        destroyActivePlayers(true);
+        destroyActivePlayers(!wasOffline);
         if (updateUrl) {
             syncUrlFromState({ replace: replaceUrl });
         }
         const toRestore = lastFocusedBeforePlayer;
         lastFocusedBeforePlayer = null;
-        restoreFocus(toRestore);
+        if (restoreFocusOnClose) {
+            const fallback = typeof document.getElementById === "function"
+                ? document.getElementById("refresh-btn") ||
+                    document.getElementById("search-input")
+                : null;
+            restoreFocus(toRestore, fallback);
+        }
     };
     const toggleFullscreen = async () => {
+        if (activeChannelOffline)
+            return;
         const webkitStage = elPlayerStage;
         try {
             if (isFullscreenActive()) {
@@ -606,14 +721,43 @@ export const createPlayerController = (deps) => {
         if (!state.activeChannel)
             return;
         const activeChno = state.activeChannel.chno;
-        const pool = state.filteredChannels.length > 0
+        const rawPool = state.filteredChannels.length > 0
             ? state.filteredChannels
             : state.channels;
+        const pool = activeChannelOffline
+            ? rawPool.filter((c) => c.chno !== activeChno)
+            : rawPool;
         if (pool.length === 0)
             return;
         const idx = pool.findIndex((c) => c.chno === activeChno);
-        const nextIdx = idx === -1 ? 0 : (idx + delta + pool.length) % pool.length;
-        const target = pool[nextIdx];
+        let target;
+        if (idx !== -1) {
+            const nextIdx = (idx + delta + pool.length) % pool.length;
+            target = pool[nextIdx];
+        }
+        else {
+            const cmpDial = (a, b) => {
+                const ta = dialSortTuple(a);
+                const tb = dialSortTuple(b);
+                return ta[0] !== tb[0] ? ta[0] - tb[0] : ta[1] - tb[1];
+            };
+            const curCh = state.activeChannel;
+            if (delta >= 0) {
+                target = pool.find((c) => cmpDial(c, curCh) > 0) ?? pool[0];
+            }
+            else {
+                for (let i = pool.length - 1; i >= 0; i -= 1) {
+                    const cand = pool[i];
+                    if (cand && cmpDial(cand, curCh) < 0) {
+                        target = cand;
+                        break;
+                    }
+                }
+                if (!target) {
+                    target = pool[pool.length - 1];
+                }
+            }
+        }
         if (target) {
             openChannelOverlay(target.chno);
         }
@@ -640,23 +784,26 @@ export const createPlayerController = (deps) => {
         elClickPlayBox.hidden = true;
         elVideo.play().catch(() => { });
     });
-    requireEl("fullscreen-btn").addEventListener("click", () => {
+    elFullscreenBtn.addEventListener("click", () => {
         void toggleFullscreen();
     });
     elPlayerStage.addEventListener("dblclick", () => {
+        if (activeChannelOffline)
+            return;
         void toggleFullscreen();
     });
     requireEl("prev-ch-btn").addEventListener("click", () => stepChannel(-1));
     requireEl("next-ch-btn").addEventListener("click", () => stepChannel(1));
-    const pipBtn = requireEl("pip-btn");
     const pipUnsupported = ("pictureInPictureEnabled" in document &&
         !document.pictureInPictureEnabled) ||
         (typeof HTMLVideoElement !== "undefined" &&
             typeof elVideo.requestPictureInPicture !== "function");
     if (pipUnsupported) {
-        pipBtn.hidden = true;
+        elPipBtn.hidden = true;
     }
-    pipBtn.addEventListener("click", async () => {
+    elPipBtn.addEventListener("click", async () => {
+        if (activeChannelOffline)
+            return;
         try {
             if (document.pictureInPictureElement) {
                 await document.exitPictureInPicture();
@@ -669,20 +816,29 @@ export const createPlayerController = (deps) => {
             // Ignore PiP rejection errors.
         }
     });
-    document.querySelectorAll("[data-mode]").forEach((btn) => {
+    for (const btn of modeButtons) {
         btn.addEventListener("click", () => {
+            if (activeChannelOffline)
+                return;
             state.streamMode = btn.dataset["mode"] === "hls" ? "hls" : "mpegts";
             syncModeButtons();
             syncUrlFromState({ replace: true });
             if (state.activeChannel)
                 startPlayback(state.activeChannel);
         });
+    }
+    elCloseOfflineBtn?.addEventListener("click", () => {
+        void closeOverlay();
     });
-    requireEl("retry-stream-btn").addEventListener("click", () => {
+    elRetryBtn.addEventListener("click", () => {
+        if (activeChannelOffline)
+            return;
         if (state.activeChannel)
             startPlayback(state.activeChannel);
     });
-    requireEl("switch-mode-btn").addEventListener("click", () => {
+    elSwitchModeBtn.addEventListener("click", () => {
+        if (activeChannelOffline)
+            return;
         state.streamMode = state.streamMode === "mpegts" ? "hls" : "mpegts";
         syncModeButtons();
         syncUrlFromState({ replace: true });
@@ -692,6 +848,8 @@ export const createPlayerController = (deps) => {
     return {
         openChannelOverlay,
         closeOverlay,
+        markActiveChannelOffline,
+        isActiveChannelOffline,
         refreshActiveOverlayEpg,
         tickOverlayEpg,
         toggleFullscreen,

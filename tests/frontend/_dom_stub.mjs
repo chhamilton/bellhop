@@ -271,7 +271,11 @@ export class FakeElement {
       preventDefault() {
         this.defaultPrevented = true;
       },
+      stopPropagation() {
+        this.propagationStopped = true;
+      },
       defaultPrevented: false,
+      propagationStopped: false,
       ...ev,
     };
     const key = `${type}:${Boolean(capture)}`;
@@ -516,7 +520,11 @@ export class FakeDocument {
       preventDefault() {
         this.defaultPrevented = true;
       },
+      stopPropagation() {
+        this.propagationStopped = true;
+      },
       defaultPrevented: false,
+      propagationStopped: false,
       ...ev,
     };
     const key = `${type}:${Boolean(capture)}`;

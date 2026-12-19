@@ -1501,3 +1501,128 @@ test("createSettingsController renders releasing state and uses fast polling unt
     globalThis.fetch = origFetch;
   }
 });
+
+test("createSettingsController fires onAdminChange on transitions only and handles 403 demotion", async () => {
+  const doc = new FakeDocument();
+  const elPlayerOverlay = doc.createElement("div");
+  elPlayerOverlay.hidden = true;
+  const elSettingsOverlay = doc.createElement("div");
+  elSettingsOverlay.hidden = true;
+  const elSettingsBody = doc.createElement("div");
+  const elSettingsStatus = doc.createElement("div");
+  const elSettingsReloadBtn = doc.createElement("button");
+  const elSettingsBtn = doc.createElement("button");
+  const elAdminTab = doc.createElement("button");
+  elAdminTab.id = "settings-tab-admin";
+  elAdminTab.dataset.settingsTab = "admin";
+  elAdminTab.hidden = true;
+  const elSettingsTabs = doc.createElement("div");
+  elSettingsTabs.appendChild(elAdminTab);
+  elSettingsOverlay.appendChild(elSettingsTabs);
+  elSettingsOverlay.appendChild(elSettingsBody);
+  elSettingsOverlay.appendChild(elSettingsStatus);
+  elSettingsOverlay.appendChild(elSettingsReloadBtn);
+  doc.body.appendChild(elPlayerOverlay);
+  doc.body.appendChild(elSettingsOverlay);
+
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origFetch = globalThis.fetch;
+
+  let nextAdmin = true;
+  let adminStatusCode = 200;
+  const changes = [];
+  globalThis.document = doc;
+  globalThis.window = {
+    setTimeout(fn) {
+      fn();
+      return 1;
+    },
+    setInterval() {
+      return 1;
+    },
+    clearInterval() {},
+    confirm: () => true,
+  };
+  globalThis.fetch = async (url) => {
+    if (url === "/api/account?include_subscription=0") {
+      return { ok: true, status: 200, json: async () => ({ is_admin: nextAdmin }) };
+    }
+    if (url === "/api/account") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          account_id: "u",
+          email: "u@example.com",
+          is_admin: nextAdmin,
+          xtream_username: "ab12cd34",
+          xtream_password: "ef56gh78",
+          available_lineups: [],
+          player_urls: {
+            xtream_server_url: "",
+            m3u_url: "",
+            m3u_hls_url: "",
+            xmltv_url: "",
+          },
+          upstream_subscription: null,
+        }),
+      };
+    }
+    if (String(url).startsWith("/api/admin/status")) {
+      return {
+        ok: adminStatusCode === 200,
+        status: adminStatusCode,
+        json: async () => ({ error: "forbidden" }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  try {
+    const ctrl = createSettingsController({
+      elPlayerOverlay,
+      elSettingsBtn,
+      elSettingsOverlay,
+      elSettingsBackdrop: null,
+      elSettingsCloseBtn: null,
+      elSettingsEmailBadge: null,
+      elSettingsTabs,
+      elSettingsBody,
+      elSettingsStatus,
+      elSettingsReloadBtn,
+      redirectToLogin: () => {},
+      onAdminChange: (flag) => changes.push(flag),
+    });
+
+    assert.equal(ctrl.isAdmin(), false);
+    await ctrl.checkSettingsAvailability();
+    assert.equal(ctrl.isAdmin(), true);
+    assert.deepEqual(changes, [true]);
+
+    // Same admin flag does not re-fire callback.
+    await ctrl.checkSettingsAvailability();
+    assert.deepEqual(changes, [true]);
+
+    // applyAccountMeta transition to false fires once.
+    nextAdmin = false;
+    await ctrl.openSettingsDrawer("stream");
+    assert.equal(ctrl.isAdmin(), false);
+    assert.deepEqual(changes, [true, false]);
+
+    // Re-promote via checkSettingsAvailability, then demote via admin 403.
+    nextAdmin = true;
+    await ctrl.checkSettingsAvailability();
+    assert.equal(ctrl.isAdmin(), true);
+    adminStatusCode = 403;
+    ctrl.setActiveTab("admin");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(ctrl.isAdmin(), false);
+    assert.deepEqual(changes, [true, false, true, false]);
+    ctrl.destroy();
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.fetch = origFetch;
+  }
+});

@@ -1,9 +1,12 @@
 /**
  * Pure, DOM-free channel filtering, EPG progress, URL state, and polling helpers.
  *
- * Imported directly by both the browser UI (`app.ts`, `render.ts`, `settings.ts`)
- * and Node unit tests (`tests/frontend/guide.test.mjs`).
+ * Imported directly by both the browser UI (`app.ts`, `render.ts`, `player.ts`,
+ * `settings.ts`, `admin.ts`) and Node unit tests (`tests/frontend/guide.test.mjs`).
  */
+
+export const errorMessage = (err: unknown): string =>
+  err instanceof Error ? err.message : String(err);
 
 export const TIMELINE_STICKY_COL_DEFAULT_PX = 255;
 export const TIMELINE_SLOT_COUNT = 8;

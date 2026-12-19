@@ -281,10 +281,8 @@ def validate_logo_theme(
   cleaned = raw.strip().lower()
   if not cleaned:
     return None
-  if cleaned == "dark":
-    return "dark"
-  if cleaned == "light":
-    return "light"
+  if cleaned in VALID_LOGO_THEMES:
+    return "dark" if cleaned == "dark" else "light"
   ctx = f" for account {account_id!r}" if account_id else ""
   raise ValueError(
     f"Invalid `logo_theme` {raw!r}{ctx}; expected 'dark', 'light', or null."
@@ -446,8 +444,9 @@ class UserAccount:
     upstream_username: Backend provider Xtream username for this tuner.
     upstream_password: Backend provider Xtream password for this tuner.
     pipeline: Whether `bellhop run` may use this tuner for validation.
-    lineup_id: Reserved optional per-user lineup override for future multi-
-      lineup customization.
+    lineup_id: Optional per-account Xtream API active lineup key override.
+    logo_theme: Optional per-account logo variant override (`'dark'`/`'light'`).
+    prefix_channel_numbers: Optional per-account Xtream dial prefix toggle.
   """
 
   account_id: str

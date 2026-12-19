@@ -7,7 +7,8 @@ import json
 import logging
 import time
 import unittest.mock
-from contextlib import AbstractAsyncContextManager
+from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -309,9 +310,15 @@ async def test_web_guide_api_filtering_search_and_stream_proxy(
         assert 40.0 <= ch_ici["now_playing"]["progress_pct"] <= 60.0
         assert ch_ici["up_next"]["title"] == "Tout le monde en parle"
 
-        # Missing channels are non-streamable directly.
+        # Missing channels are non-streamable directly (`410` for
+        # `failed_validation`, `404` for unmatched).
         async with client.get("/api/stream/334.ts") as missing_stream_resp:
-          assert missing_stream_resp.status == 404
+          assert missing_stream_resp.status == 410
+          assert missing_stream_resp.headers.get("X-Bellhop-Error") == (
+            "stream_offline"
+          )
+        async with client.get("/api/stream/999.ts") as unmatched_stream_resp:
+          assert unmatched_stream_resp.status == 404
 
         # 4. Category filter, search filter & empty-guide (`has_epg=1`) filter
         async with client.get("/api/lineup", params={"category": "2"}) as r_sp:
@@ -3008,3 +3015,1052 @@ async def test_web_app_hls_segment_errors_and_ssrf_block(
     finally:
       await runner.cleanup()
       await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_black_ts_inline_failover_rotation_expiry_guard_and_admin_rescan(
+  tmp_path: Path,
+) -> None:
+  """Cover /black.ts failover, 410/502, rotation, and admin rescan."""
+  from bellhop.common.api_contracts import AdminChannelRescanResponseDict
+  from bellhop.common.tuner_usage import UpstreamTunerInfo
+
+  ts_bytes = (bytes([0x47, 0x40, 0x00, 0x10]) + b"\xaa" * 184) * 10
+  xt_dir = tmp_path / "output" / "xtream"
+  xt_dir.mkdir(parents=True, exist_ok=True)
+  hit_paths: list[str] = []
+
+  def mock_upstream(req: web.Request) -> web.Response:
+    hit_paths.append(req.path)
+    if req.path.endswith("/video/black.ts"):
+      return web.Response(
+        status=200,
+        headers={
+          "Content-Type": "video/mp2t",
+          "Last-Modified": "Wed, 18 Dec 2026 00:00:00 GMT",
+          "ETag": '"blk"',
+          "Content-Length": str(len(ts_bytes)),
+        },
+        body=ts_bytes,
+      )
+    if req.path.endswith("/live_ok.m3u8"):
+      return web.Response(
+        status=200,
+        headers={"Content-Type": "application/vnd.apple.mpegurl"},
+        text="#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nseg1.ts\n",
+      )
+    if "/700" in req.path and req.path.endswith(".ts"):
+      raise web.HTTPFound("/video/black.ts")
+    if "/800" in req.path and req.path.endswith(".m3u8"):
+      return web.Response(
+        status=200,
+        headers={"Content-Type": "application/vnd.apple.mpegurl"},
+        text="#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\n/video/black.ts\n",
+      )
+    if req.path.endswith("/901.ts"):
+      raise web.HTTPFound("/video/black.ts")
+    if req.path.endswith("/902.ts"):
+      return web.Response(
+        status=200, headers={"Content-Type": "video/mp2t"}, body=ts_bytes
+      )
+    if req.path.endswith("/903.ts"):
+      raise web.HTTPFound("/video/black.ts")
+    if req.path.endswith("/904.ts"):
+      return web.Response(
+        status=200, headers={"Content-Type": "video/mp2t"}, body=ts_bytes
+      )
+    return web.Response(status=404)
+
+  async with MockHttpServer(mock_upstream) as mock:
+    streams = [
+      {
+        "num": 10,
+        "name": "Seven Dead",
+        "stream_type": "live",
+        "stream_id": 700,
+        "epg_channel_id": "seven.ca",
+        "category_id": "1",
+        "category_name": "General",
+        "direct_source": "",
+        "guide": {
+          "channel_id": "700001",
+          "fallback_stream_ids": [701, 702, 703, 704, 705, 706],
+        },
+      },
+      {
+        "num": 20,
+        "name": "Single HLS Black",
+        "stream_type": "live",
+        "stream_id": 800,
+        "epg_channel_id": "hlsblack.ca",
+        "category_id": "1",
+        "category_name": "General",
+        "direct_source": "",
+        "guide": {"channel_id": "800001", "fallback_stream_ids": []},
+      },
+      {
+        "num": 30,
+        "name": "Failover Winner",
+        "stream_type": "live",
+        "stream_id": 901,
+        "epg_channel_id": "win.ca",
+        "category_id": "1",
+        "category_name": "General",
+        "direct_source": "",
+        "guide": {"channel_id": "900001", "fallback_stream_ids": [902]},
+      },
+      {
+        "num": 40,
+        "name": "Single TS Black",
+        "stream_type": "live",
+        "stream_id": 903,
+        "epg_channel_id": "tsblack.ca",
+        "category_id": "1",
+        "category_name": "General",
+        "direct_source": "",
+        "guide": {"channel_id": "900003", "fallback_stream_ids": []},
+      },
+      {
+        "num": 50,
+        "name": "Steady Live",
+        "stream_type": "live",
+        "stream_id": 904,
+        "epg_channel_id": "steady.ca",
+        "category_id": "1",
+        "category_name": "General",
+        "direct_source": "",
+        "guide": {"channel_id": "900004", "fallback_stream_ids": []},
+      },
+    ]
+    missing_channels = [
+      {
+        "channel_id": "600001",
+        "chno": 60,
+        "channel_number": "60",
+        "name": "Already Offline",
+        "callsign": "OFF",
+        "status": "failed_validation",
+        "reason": "Offline placeholder stream",
+      }
+    ]
+    (xt_dir / "bellhop_xtream_playlist.json").write_text(
+      json.dumps(
+        {
+          "lineup_info": {"lineup_id": "CAN-TEST-X", "provider": "Test"},
+          "server_info": {"timezone": "UTC"},
+          "live_categories": [{"category_id": "1", "category_name": "General"}],
+          "live_streams": streams,
+          "missing_channels": missing_channels,
+        }
+      ),
+      encoding="utf-8",
+    )
+
+    admin_acct = make_test_account(
+      account_id="admin",
+      email="admin@example.com",
+      web_password_hash=hash_web_password("admin_pw"),
+      upstream_username="up_admin",
+      upstream_password="pw",
+      pipeline=True,
+    )
+    viewer_acct = make_test_account(
+      account_id="viewer",
+      email="viewer@example.com",
+      web_password_hash=hash_web_password("viewer_pw"),
+      upstream_username="up_viewer",
+      upstream_password="pw",
+      pipeline=False,
+    )
+    auth = WebAuthManager(
+      WebAuthConfig(
+        accounts=(admin_acct, viewer_acct),
+        secret_file=tmp_path / "session.key",
+      )
+    )
+    failover_calls: list[tuple[str, tuple[int, ...], int | None]] = []
+
+    async def _failover(
+      cid: str, failed: tuple[int, ...], active: int | None
+    ) -> tuple[bool, bool]:
+      failover_calls.append((cid, failed, active))
+      offline = cid in {"800001", "900003"}
+      return True, offline
+
+    next_rescan_status = "active"
+    rescan_seen: list[str] = []
+    tuner_was_released_before_rescan: list[bool] = []
+    before_start_invoked: list[bool] = []
+    app_ref: list[WebGuideApp] = []
+
+    async def _rescan(
+      cid: str,
+      before_start: Callable[[], Awaitable[None]] | None = None,
+    ) -> AdminChannelRescanResponseDict:
+      rescan_seen.append(cid)
+      ran_before = False
+      if before_start is not None and next_rescan_status not in {
+        "busy",
+        "not_found",
+      }:
+        await before_start()
+        ran_before = True
+      before_start_invoked.append(ran_before)
+      tuner_was_released_before_rescan.append(
+        app_ref[0].active_tuner_for("admin") is None
+      )
+      return {
+        "ok": next_rescan_status in {"active", "failed_validation"},
+        "channel_id": cid,
+        "started": next_rescan_status in {"active", "failed_validation"},
+        "status": next_rescan_status,
+        "probed_streams": 1 if next_rescan_status == "active" else 0,
+        "probed_ok": 1 if next_rescan_status == "active" else 0,
+        "probed_failed": 0,
+        "previous_stream_id": None,
+        "selected_stream_id": 904 if next_rescan_status == "active" else None,
+        "changed": next_rescan_status == "active",
+        "message": f"status={next_rescan_status}",
+      }
+
+    async def _expired_fetcher(
+      _srv: str, _acct: UserAccount
+    ) -> UpstreamTunerInfo:
+      return UpstreamTunerInfo(
+        status="Expired",
+        exp_date="0",
+        is_trial=False,
+        active_connections=0,
+        max_connections=1,
+        fetched_at=time.time(),
+      )
+
+    tracker = TunerUsageTracker(
+      tmp_path / "tuner.json", upstream_fetcher=_expired_fetcher
+    )
+    app = WebGuideApp(
+      LineupGuideStore(xt_dir),
+      auth=auth,
+      upstream_server_url=mock.base_url,
+      settle_sec=0.01,
+      session_factory=mock.session_factory,
+      tuner_usage=tracker,
+      playback_failover_handler=_failover,
+      admin_rescan_handler=_rescan,
+    )
+    app_ref.append(app)
+    await app.startup()
+    runner, port = await start_site(app.build_app(), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{port}"
+    try:
+      # Non-admin viewer triggers failover persistence & gets 410/502.
+      async with new_test_session(base) as viewer_c:
+        await viewer_c.post(
+          "/api/auth/login",
+          json={"email": "viewer@example.com", "password": "viewer_pw"},
+        )
+        # Already-offline missing channel returns 410 for both TS and HLS.
+        async with viewer_c.get("/api/stream/600001.ts") as r_off_ts:
+          assert r_off_ts.status == 410
+        async with viewer_c.get("/api/hls/600001/index.m3u8") as r_off_hls:
+          assert r_off_hls.status == 410
+
+        # Non-admin live failover: 901 black.ts -> 902 live winner.
+        async with viewer_c.get("/api/stream/900001.ts") as r_win:
+          assert r_win.status == 200
+          body = await r_win.read()
+          assert len(body) > 0
+        await asyncio.sleep(0.05)
+        assert failover_calls[-1] == ("900001", (901,), 902)
+
+        # Single/last candidate returning black.ts returns 410 Gone.
+        async with viewer_c.get("/api/stream/900003.ts") as r_tb:
+          assert r_tb.status == 410
+          assert r_tb.headers.get("X-Bellhop-Error") == "stream_offline"
+          assert (await r_tb.json())["channel_offline"] is True
+        async with viewer_c.get("/api/hls/800001/index.m3u8") as r_hb:
+          assert r_hb.status == 410
+          assert (await r_hb.json())["channel_offline"] is True
+
+        # 7-candidate batch cap (5), rotation, accumulated persist & reset.
+        hit_paths.clear()
+        calls_before_b1 = len(failover_calls)
+        async with viewer_c.get("/api/stream/700001.ts") as r_b1:
+          assert r_b1.status == 502
+          assert (await r_b1.json())["code"] == "failover_batch_exhausted"
+        first_sids = [
+          int(p.rsplit("/", 1)[1].split(".")[0])
+          for p in hit_paths
+          if "/70" in p
+        ]
+        assert first_sids == [700, 701, 702, 703, 704]
+        assert app._failover_cursor[("default", "viewer", "700001")] == 5
+        assert len(failover_calls) == calls_before_b1
+
+        hit_paths.clear()
+        async with viewer_c.get("/api/stream/700001.ts") as r_b2:
+          assert r_b2.status == 502
+        second_sids = [
+          int(p.rsplit("/", 1)[1].split(".")[0])
+          for p in hit_paths
+          if "/70" in p
+        ]
+        assert second_sids == [705, 706]
+        assert ("default", "viewer", "700001") not in app._failover_cursor
+        assert failover_calls[calls_before_b1:] == [("700001", (700,), None)]
+
+        # Repopulate cursor via batch 1, then verify snapshot reload clears it.
+        hit_paths.clear()
+        async with viewer_c.get("/api/stream/700001.ts") as r_b3:
+          assert r_b3.status == 502
+        assert app._failover_cursor[("default", "viewer", "700001")] == 5
+        app._sync_failover_cursor_snapshot(
+          "default", app._failover_cursor_loaded_at["default"] + 1.0
+        )
+        assert ("default", "viewer", "700001") not in app._failover_cursor
+
+        # Cached Expired upstream account skips failover persistence cleanly.
+        before_calls = len(failover_calls)
+        await tracker.get_usage(
+          mock.base_url, viewer_acct, purpose="status", force_refresh=True
+        )
+        assert app._is_cached_account_inactive(mock.base_url, viewer_acct)
+        async with viewer_c.get("/api/stream/900003.ts") as r_exp:
+          assert r_exp.status == 502
+          assert r_exp.headers.get("X-Bellhop-Error") == "stream_offline"
+        assert len(failover_calls) == before_calls
+
+        # Non-admin denied on POST /api/admin/rescan/{channel_id}.
+        async with viewer_c.post("/api/admin/rescan/900003", json={}) as r_forb:
+          assert r_forb.status == 403
+
+      # Admin rescan: CSRF 415, invalid ID 400, release, status mapping.
+      async with new_test_session(base) as admin_c:
+        await admin_c.post(
+          "/api/auth/login",
+          json={"email": "admin@example.com", "password": "admin_pw"},
+        )
+        async with admin_c.post("/api/admin/rescan/900003", data="x") as r_csrf:
+          assert r_csrf.status == 415
+        async with admin_c.post("/api/admin/rescan/-invalid", json={}) as r_bad:
+          assert r_bad.status == 400
+
+        # Active stream on admin account is released before rescan handler runs.
+        async with admin_c.get("/api/stream/900004.ts") as r_live:
+          assert r_live.status == 200
+          _ = await r_live.content.read(188)
+          async with admin_c.post("/api/admin/rescan/900003", json={}) as r_ok:
+            assert r_ok.status == 200
+            assert (await r_ok.json())["status"] == "active"
+        assert tuner_was_released_before_rescan[-1] is True
+
+        for st, expected_http in (
+          ("failed_validation", 200),
+          ("busy", 409),
+          ("not_found", 404),
+          ("error", 503),
+        ):
+          next_rescan_status = st
+          async with admin_c.post("/api/admin/rescan/900003", json={}) as r_st:
+            assert r_st.status == expected_http
+        assert before_start_invoked[-3] is False
+        assert before_start_invoked[-2] is False
+    finally:
+      await runner.cleanup()
+      await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_failover_account_errors_hls_edge_isolation_budget_501_and_shutdown(
+  tmp_path: Path,
+) -> None:
+  """Cover account error guards, HLS black.ts, multi-lineup isolation & 501."""
+  from bellhop.common.export_bundle import (
+    LineupBundleSpec,
+    MultiExportBundleReader,
+  )
+  from bellhop.web import server as web_server_mod
+
+  ts_bytes = (bytes([0x47, 0x40, 0x00, 0x10]) + b"\xaa" * 184) * 6
+  root = tmp_path / "output" / "xtream"
+  la_dir = root / "lineup_a"
+  lb_dir = root / "lineup_b"
+  la_dir.mkdir(parents=True)
+  lb_dir.mkdir(parents=True)
+  edge_calls = 0
+
+  def mock_upstream(req: web.Request) -> web.Response:
+    nonlocal edge_calls
+    if req.path.endswith("/video/black.ts"):
+      return web.Response(
+        status=200,
+        headers={"Content-Type": "video/mp2t"},
+        body=ts_bytes,
+      )
+    if req.path.endswith("/video/limit.ts"):
+      return web.Response(
+        status=200, headers={"Content-Type": "video/mp2t"}, body=ts_bytes
+      )
+    if req.path.endswith("/video/expired.ts"):
+      return web.Response(
+        status=200, headers={"Content-Type": "video/mp2t"}, body=ts_bytes
+      )
+    if req.path.endswith("/video/banned.ts"):
+      return web.Response(
+        status=200, headers={"Content-Type": "video/mp2t"}, body=ts_bytes
+      )
+    if req.path.endswith("/101.ts"):
+      raise web.HTTPFound("/video/limit.ts")
+    if req.path.endswith("/102.ts"):
+      raise web.HTTPFound("/video/expired.ts")
+    if req.path.endswith("/103.ts"):
+      raise web.HTTPFound("/video/banned.ts")
+    if req.path.endswith("/201.m3u8"):
+      raise web.HTTPFound("/video/black.ts")
+    if req.path.endswith("/301.m3u8"):
+      raise web.HTTPFound("/edge/301_live.m3u8")
+    if req.path.endswith("/edge/301_live.m3u8"):
+      edge_calls += 1
+      if edge_calls == 1:
+        return web.Response(
+          status=200,
+          headers={"Content-Type": "application/vnd.apple.mpegurl"},
+          text="#EXTM3U\n#EXTINF:4.0,\nseg1.ts\n",
+        )
+      return web.Response(
+        status=200,
+        headers={"Content-Type": "application/vnd.apple.mpegurl"},
+        text="#EXTM3U\n#EXTINF:4.0,\n/video/black.ts\n",
+      )
+    if req.path.endswith("/401.m3u8"):
+      return web.Response(
+        status=200,
+        headers={"Content-Type": "application/vnd.apple.mpegurl"},
+        text="#EXTM3U\n#EXTINF:4.0,\n/video/black.ts\n",
+      )
+    if req.path.endswith("/402.m3u8"):
+      return web.Response(
+        status=200,
+        headers={"Content-Type": "application/vnd.apple.mpegurl"},
+        text="#EXTM3U\n#EXTINF:4.0,\nseg_ok.ts\n",
+      )
+    if req.path.endswith("/501.ts") or req.path.endswith("/502.ts"):
+      raise web.HTTPFound("/video/black.ts")
+    if any(req.path.endswith(f"/{n}.ts") for n in range(700, 707)):
+      raise web.HTTPFound("/video/black.ts")
+    return web.Response(status=404)
+
+  def _write_bundle(
+    directory: Path, lid: str, streams: list[dict[str, object]]
+  ) -> None:
+    (directory / "bellhop_xtream_playlist.json").write_text(
+      json.dumps(
+        {
+          "lineup_info": {"lineup_id": lid, "provider": "Test"},
+          "server_info": {"timezone": "UTC"},
+          "live_categories": [{"category_id": "1", "category_name": "General"}],
+          "live_streams": streams,
+          "missing_channels": [],
+        }
+      ),
+      encoding="utf-8",
+    )
+
+  streams_a: list[dict[str, object]] = [
+    {
+      "num": 1,
+      "name": "Limit",
+      "stream_type": "live",
+      "stream_id": 101,
+      "epg_channel_id": "lim.ca",
+      "category_id": "1",
+      "category_name": "General",
+      "direct_source": "",
+      "guide": {"channel_id": "101001", "fallback_stream_ids": []},
+    },
+    {
+      "num": 2,
+      "name": "Expired",
+      "stream_type": "live",
+      "stream_id": 102,
+      "epg_channel_id": "exp.ca",
+      "category_id": "1",
+      "category_name": "General",
+      "direct_source": "",
+      "guide": {"channel_id": "102001", "fallback_stream_ids": []},
+    },
+    {
+      "num": 3,
+      "name": "Banned",
+      "stream_type": "live",
+      "stream_id": 103,
+      "epg_channel_id": "ban.ca",
+      "category_id": "1",
+      "category_name": "General",
+      "direct_source": "",
+      "guide": {"channel_id": "103001", "fallback_stream_ids": []},
+    },
+    {
+      "num": 4,
+      "name": "HLS 302 Black",
+      "stream_type": "live",
+      "stream_id": 201,
+      "epg_channel_id": "h302.ca",
+      "category_id": "1",
+      "category_name": "General",
+      "direct_source": "",
+      "guide": {"channel_id": "201001", "fallback_stream_ids": []},
+    },
+    {
+      "num": 5,
+      "name": "HLS Edge Turns Black",
+      "stream_type": "live",
+      "stream_id": 301,
+      "epg_channel_id": "edge.ca",
+      "category_id": "1",
+      "category_name": "General",
+      "direct_source": "",
+      "guide": {"channel_id": "301001", "fallback_stream_ids": []},
+    },
+    {
+      "num": 6,
+      "name": "HLS Failover Win",
+      "stream_type": "live",
+      "stream_id": 401,
+      "epg_channel_id": "hwin.ca",
+      "category_id": "1",
+      "category_name": "General",
+      "direct_source": "",
+      "guide": {"channel_id": "401001", "fallback_stream_ids": [402]},
+    },
+    {
+      "num": 7,
+      "name": "Budget Cap",
+      "stream_type": "live",
+      "stream_id": 501,
+      "epg_channel_id": "bcap.ca",
+      "category_id": "1",
+      "category_name": "General",
+      "direct_source": "",
+      "guide": {"channel_id": "501001", "fallback_stream_ids": [502]},
+    },
+    {
+      "num": 8,
+      "name": "All 7 Black",
+      "stream_type": "live",
+      "stream_id": 700,
+      "epg_channel_id": "allblk.ca",
+      "category_id": "1",
+      "category_name": "General",
+      "direct_source": "",
+      "guide": {
+        "channel_id": "700001",
+        "fallback_stream_ids": [701, 702, 703, 704, 705, 706],
+      },
+    },
+  ]
+  _write_bundle(la_dir, "CAN-A-X", streams_a)
+  _write_bundle(lb_dir, "CAN-B-X", streams_a)
+
+  reader = MultiExportBundleReader(
+    [
+      LineupBundleSpec(
+        key="lineup_a",
+        label="Lineup A",
+        lineup_id="CAN-A-X",
+        xtream_dir=la_dir,
+        is_default=True,
+      ),
+      LineupBundleSpec(
+        key="lineup_b",
+        label="Lineup B",
+        lineup_id="CAN-B-X",
+        xtream_dir=lb_dir,
+        is_default=False,
+      ),
+    ]
+  )
+  admin_acct = make_test_account(
+    account_id="admin",
+    email="admin@example.com",
+    web_password_hash=hash_web_password("admin_pw"),
+    upstream_username="up_admin",
+    upstream_password="pw",
+    pipeline=True,
+  )
+  viewer_acct = make_test_account(
+    account_id="viewer",
+    email="viewer@example.com",
+    web_password_hash=hash_web_password("viewer_pw"),
+    upstream_username="up_viewer",
+    upstream_password="pw",
+    pipeline=False,
+  )
+  auth = WebAuthManager(
+    WebAuthConfig(
+      accounts=(admin_acct, viewer_acct),
+      secret_file=tmp_path / "session2.key",
+    )
+  )
+  failover_calls: list[tuple[str, tuple[int, ...], int | None]] = []
+  gate_event = asyncio.Event()
+  cancelled_flag: list[bool] = []
+
+  async def _failover(
+    cid: str, failed: tuple[int, ...], active: int | None
+  ) -> tuple[bool, bool]:
+    failover_calls.append((cid, failed, active))
+    if cid == "999999":
+      try:
+        await gate_event.wait()
+      except asyncio.CancelledError:
+        cancelled_flag.append(True)
+        raise
+    return True, cid in {"201001", "301001", "700001"}
+
+  clock_now = [100.0]
+  async with MockHttpServer(mock_upstream) as mock:
+    app = WebGuideApp(
+      LineupGuideStore(multi_reader=reader),
+      auth=auth,
+      upstream_server_url=mock.base_url,
+      settle_sec=0.0,
+      session_factory=mock.session_factory,
+      playback_failover_handler=_failover,
+      admin_rescan_handler=None,
+      clock=lambda: clock_now[0],
+    )
+    await app.startup()
+    runner, port = await start_site(app.build_app(), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{port}"
+    try:
+      async with new_test_session(base) as c:
+        await c.post(
+          "/api/auth/login",
+          json={"email": "admin@example.com", "password": "admin_pw"},
+        )
+        # 1. Account error placeholders (/limit.ts, /expired.ts, /banned.ts)
+        #    never persist global failure or return 410.
+        for cid in ("101001", "102001", "103001"):
+          async with c.get(f"/api/stream/{cid}.ts") as r:
+            assert r.status == 502
+        await asyncio.sleep(0.03)
+        assert failover_calls == []
+
+        # 2. HLS 302 redirect to /black.ts caught before #EXTM3U check -> 410.
+        failover_calls.clear()
+        async with c.get("/api/hls/201001/index.m3u8") as r_h302:
+          assert r_h302.status == 410
+        assert failover_calls == [("201001", (201,), None)]
+
+        # 3. Cached HLS edge_url returning /black.ts -> 410 and releases tuner.
+        failover_calls.clear()
+        async with c.get("/api/hls/301001/index.m3u8") as r_e1:
+          assert r_e1.status == 200
+        assert app.active_tuner_for("admin") is not None
+        async with c.get("/api/hls/301001/index.m3u8") as r_e2:
+          assert r_e2.status == 410
+        assert app.active_tuner_for("admin") is None
+
+        # 4. HLS live failover winner persistence.
+        failover_calls.clear()
+        async with c.get("/api/hls/401001/index.m3u8") as r_hwin:
+          assert r_hwin.status == 200
+        await asyncio.sleep(0.05)
+        assert failover_calls == [("401001", (401,), 402)]
+
+        # 5. All-7-black batch-2 exhaustion returns 410 Gone, persists all
+        #    7 SIDs once, and clears cursor.
+        failover_calls.clear()
+        async with c.get("/api/stream/700001.ts?lineup=lineup_a") as r_7b1:
+          assert r_7b1.status == 502
+        assert app._failover_cursor[("lineup_a", "admin", "700001")] == 5
+        assert failover_calls == []
+        async with c.get("/api/stream/700001.ts?lineup=lineup_a") as r_7b2:
+          assert r_7b2.status == 410
+        assert ("lineup_a", "admin", "700001") not in app._failover_cursor
+        assert failover_calls == [
+          ("700001", (700, 701, 702, 703, 704, 705, 706), None)
+        ]
+
+        # 6. Multi-lineup & per-account cursor isolation.
+        app._failover_cursor[("lineup_a", "admin", "700001")] = 5
+        app._failover_cursor[("lineup_a", "viewer", "700001")] = 5
+        app._failover_cursor[("lineup_b", "admin", "700001")] = 5
+        app._failover_cursor_loaded_at["lineup_a"] = 1.0
+        app._failover_cursor_loaded_at["lineup_b"] = 1.0
+        app._sync_failover_cursor_snapshot("lineup_a", 2.0)
+        assert ("lineup_a", "admin", "700001") not in app._failover_cursor
+        assert ("lineup_a", "viewer", "700001") not in app._failover_cursor
+        assert ("lineup_b", "admin", "700001") in app._failover_cursor
+
+        # 7. PLAYBACK_FAILOVER_TIME_BUDGET_SEC stops probing extra candidates.
+        failover_calls.clear()
+        orig_budget = web_server_mod.PLAYBACK_FAILOVER_TIME_BUDGET_SEC
+        web_server_mod.PLAYBACK_FAILOVER_TIME_BUDGET_SEC = 0.0
+        try:
+          async with c.get("/api/stream/501001.ts?lineup=lineup_a") as r_bud:
+            assert r_bud.status == 502
+        finally:
+          web_server_mod.PLAYBACK_FAILOVER_TIME_BUDGET_SEC = orig_budget
+        # Deferred until batch exhausts remaining candidates.
+        assert failover_calls == []
+        assert app._failover_batch_failed_sids[
+          ("lineup_a", "admin", "501001")
+        ] == [501]
+
+        # 8. Missing admin_rescan_handler returns 501.
+        async with c.post("/api/admin/rescan/900003", json={}) as r_501:
+          assert r_501.status == 501
+
+        # 9. shutdown() cancels pending _failover_tasks cleanly.
+        app._spawn_failover_task(_failover("999999", (1,), None))
+        await asyncio.sleep(0.01)
+    finally:
+      await runner.cleanup()
+      await app.shutdown()
+    assert cancelled_flag == [True]
+
+
+@pytest.mark.asyncio
+async def test_admin_rescan_failed_endpoint_auth_csrf_501_202_and_409(
+  tmp_path: Path,
+) -> None:
+  """Cover POST /api/admin/rescan-failed guards and conditional release."""
+  ts_bytes = (bytes([0x47, 0x40, 0x00, 0x10]) + b"\xaa" * 184) * 6
+  xt_dir = tmp_path / "output" / "xtream"
+  xt_dir.mkdir(parents=True)
+  (xt_dir / "bellhop_xtream_playlist.json").write_text(
+    json.dumps(
+      {
+        "lineup_info": {"lineup_id": "CAN-TEST-X", "provider": "Test"},
+        "server_info": {"timezone": "UTC"},
+        "live_categories": [{"category_id": "1", "category_name": "General"}],
+        "live_streams": [
+          {
+            "num": 10,
+            "name": "Steady Live",
+            "stream_type": "live",
+            "stream_id": 904,
+            "epg_channel_id": "steady.ca",
+            "category_id": "1",
+            "category_name": "General",
+            "direct_source": "",
+            "guide": {"channel_id": "900004", "fallback_stream_ids": []},
+          }
+        ],
+        "missing_channels": [],
+      }
+    ),
+    encoding="utf-8",
+  )
+
+  stop_live = asyncio.Event()
+
+  async def mock_upstream(req: web.Request) -> web.StreamResponse:
+    if req.path.endswith("/904.ts"):
+      resp = web.StreamResponse(
+        status=200, headers={"Content-Type": "video/mp2t"}
+      )
+      await resp.prepare(req)
+      await resp.write(ts_bytes)
+      with suppress(TimeoutError, ConnectionError):
+        await asyncio.wait_for(stop_live.wait(), timeout=2.0)
+      return resp
+    return web.Response(status=404)
+
+  admin_acct = make_test_account(
+    account_id="admin",
+    email="admin@example.com",
+    web_password_hash=hash_web_password("admin_pw"),
+    upstream_username="up_admin",
+    upstream_password="pw",
+    pipeline=True,
+  )
+  viewer_acct = make_test_account(
+    account_id="viewer",
+    email="viewer@example.com",
+    web_password_hash=hash_web_password("viewer_pw"),
+    upstream_username="up_viewer",
+    upstream_password="pw",
+    pipeline=False,
+  )
+  auth = WebAuthManager(
+    WebAuthConfig(
+      accounts=(admin_acct, viewer_acct),
+      secret_file=tmp_path / "session.key",
+    )
+  )
+
+  async with MockHttpServer(mock_upstream) as mock:
+    # 1. Missing handler returns 501.
+    app_501 = WebGuideApp(
+      LineupGuideStore(xt_dir),
+      auth=auth,
+      upstream_server_url=mock.base_url,
+      settle_sec=0.0,
+      session_factory=mock.session_factory,
+    )
+    await app_501.startup()
+    r501, p501 = await start_site(app_501.build_app(), "127.0.0.1", 0)
+    try:
+      async with new_test_session(f"http://127.0.0.1:{p501}") as c:
+        await c.post(
+          "/api/auth/login",
+          json={"email": "admin@example.com", "password": "admin_pw"},
+        )
+        async with c.post("/api/admin/rescan-failed", json={}) as resp:
+          assert resp.status == 501
+    finally:
+      await r501.cleanup()
+      await app_501.shutdown()
+
+    # 2. Wired handler: 403 viewer, 415 non-JSON, 409 keeps tuner, 202 releases.
+    next_result = (False, "No currently failed channels to rescan.")
+    call_before_start = False
+    app_ref: list[WebGuideApp] = []
+    tuner_released_before_go: list[bool] = []
+
+    async def _trigger(
+      before_start: Any = None,
+    ) -> tuple[bool, str]:
+      if call_before_start and before_start is not None:
+        await before_start()
+        tuner_released_before_go.append(
+          app_ref[0].active_tuner_for("admin") is None
+        )
+      return next_result
+
+    app = WebGuideApp(
+      LineupGuideStore(xt_dir),
+      auth=auth,
+      upstream_server_url=mock.base_url,
+      settle_sec=0.0,
+      session_factory=mock.session_factory,
+      admin_rescan_failed_trigger=_trigger,
+    )
+    app_ref.append(app)
+    await app.startup()
+    runner, port = await start_site(app.build_app(), "127.0.0.1", 0)
+    base = f"http://127.0.0.1:{port}"
+    try:
+      async with new_test_session(base) as viewer_c:
+        await viewer_c.post(
+          "/api/auth/login",
+          json={"email": "viewer@example.com", "password": "viewer_pw"},
+        )
+        async with viewer_c.post("/api/admin/rescan-failed", json={}) as r403:
+          assert r403.status == 403
+
+      async with new_test_session(base) as admin_c:
+        await admin_c.post(
+          "/api/auth/login",
+          json={"email": "admin@example.com", "password": "admin_pw"},
+        )
+        async with admin_c.post("/api/admin/rescan-failed", data="x") as r415:
+          assert r415.status == 415
+
+        async with admin_c.get("/api/stream/900004.ts") as r_live:
+          assert r_live.status == 200
+          _ = await r_live.content.read(188)
+          assert app.active_tuner_for("admin") is not None
+
+          # 409 conflict must NOT release active admin tuner.
+          async with admin_c.post("/api/admin/rescan-failed", json={}) as r409:
+            assert r409.status == 409
+          assert app.active_tuner_for("admin") is not None
+
+          # 202 accepted invokes before_start and releases active admin tuner.
+          call_before_start = True
+          next_result = (True, "Rescanning 2 failed channels (3 streams).")
+          async with admin_c.post("/api/admin/rescan-failed", json={}) as r202:
+            assert r202.status == 202
+            body = await r202.json()
+            assert body["ok"] is True
+            assert body["started"] is True
+          assert tuner_released_before_go == [True]
+          stop_live.set()
+    finally:
+      stop_live.set()
+      await runner.cleanup()
+      await app.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_audit_elevation_epg_cooldown_cross_lineup_chno_and_hls_account_error(
+  tmp_path: Path,
+  caplog: pytest.LogCaptureFixture,
+) -> None:
+  """Cover audit elevation, EPG 429 cooldown, chno isolation & HLS errors."""
+  from bellhop.common.api_contracts import EpgStatusDict
+  from bellhop.common.export_bundle import (
+    LineupBundleSpec,
+    MultiExportBundleReader,
+  )
+  from bellhop.common.logging_utils import emit_audit_event
+  from bellhop.common.text_utils import has_account_error_marker
+  from bellhop.web.tuner import TunerSessionManager
+
+  # 1. Admin rescan audit events emit at WARNING (logged under "failures").
+  with caplog.at_level(logging.WARNING, logger=AUDIT_LOGGER_NAME):
+    emit_audit_event(
+      outcome="ok",
+      event="admin_rescan_failed_triggered",
+      surface="web_admin",
+      ip="192.0.2.10",
+      account_id="admin",
+    )
+    emit_audit_event(
+      outcome="ok",
+      event="admin_channel_rescan",
+      surface="web_admin",
+      ip="192.0.2.10",
+      account_id="admin",
+    )
+  assert any(
+    "admin_rescan_failed_triggered" in rec.getMessage()
+    for rec in caplog.records
+  )
+  assert any(
+    "admin_channel_rescan" in rec.getMessage() for rec in caplog.records
+  )
+
+  # 2. HLS manifest account-error marker detection.
+  assert has_account_error_marker("#EXTM3U\n/video/limit.ts\n") is True
+  assert has_account_error_marker("#EXTM3U\nseg1.ts\n") is False
+
+  # 3. Preempted HLS poll returns (None, False) without poisoning _wait_ticket.
+  tm = TunerSessionManager(settle_sec=0.05)
+  s1, acquired1 = await tm.acquire_or_renew_hls(
+    chno=1,
+    channel_name="One",
+    channel_id="ch-1",
+    client_id="c1",
+    tune_token="tok-old",
+  )
+  assert s1 is not None and acquired1 is True
+  await tm.release_all()
+  assert tm.active_session_id(mode="hls", channel_id="ch-1") == ""
+  ticket_before = tm._wait_ticket
+  stale, acquired_stale = await tm.acquire_or_renew_hls(
+    chno=1,
+    channel_name="One",
+    channel_id="ch-1",
+    client_id="c1",
+    tune_token="tok-old",
+  )
+  assert stale is None and acquired_stale is False
+  assert tm._wait_ticket == ticket_before
+
+  # 4. EPG manual refresh 30s cooldown & cross-lineup numeric chno isolation.
+  la = tmp_path / "out" / "a"
+  lb = tmp_path / "out" / "b"
+  la.mkdir(parents=True)
+  lb.mkdir(parents=True)
+  for d, lid, missing in (
+    (la, "CAN-0000001-A", []),
+    (
+      lb,
+      "CAN-0000002-B",
+      [
+        {
+          "chno": 108,
+          "name": "Other Lineup Dead",
+          "channel_id": "other-108",
+          "status": "failed_validation",
+          "reason": "dead",
+        }
+      ],
+    ),
+  ):
+    (d / "bellhop_xtream_playlist.json").write_text(
+      json.dumps(
+        {
+          "lineup_info": {"lineup_id": lid, "provider": "Test"},
+          "server_info": {"timezone": "UTC"},
+          "live_categories": [{"category_id": "1", "category_name": "All"}],
+          "live_streams": [],
+          "missing_channels": missing,
+        }
+      ),
+      encoding="utf-8",
+    )
+  multi = MultiExportBundleReader(
+    [
+      LineupBundleSpec("a", "A", "CAN-0000001-A", la, is_default=True),
+      LineupBundleSpec("b", "B", "CAN-0000002-B", lb, is_default=False),
+    ]
+  )
+  now_ref = [1000.0]
+
+  class _StubRefresher(EpgRefreshService):
+    def __init__(self, st: LineupGuideStore) -> None:
+      super().__init__(st, EpgRefreshConfig(enabled=False))
+      self.calls = 0
+
+    def status_dict(self, *, now_ts: int | None = None) -> EpgStatusDict:
+      _ = now_ts
+      return {
+        "enabled": True,
+        "configured": True,
+        "refreshing": False,
+        "state": "ok",
+        "last_updated": None,
+        "last_attempt": None,
+        "last_reason": "manual",
+        "last_error": None,
+        "program_count": 1,
+        "active_program_count": 1,
+        "channels_with_epg": 1,
+        "max_stop_timestamp": 0,
+        "refresh_hours": 6.0,
+      }
+
+    async def refresh_now(
+      self, *, force: bool = False, reason: str = "manual"
+    ) -> EpgStatusDict:
+      _ = force, reason
+      self.calls += 1
+      return self.status_dict()
+
+  store_ab = LineupGuideStore(multi_reader=multi)
+  refresher = _StubRefresher(store_ab)
+  acct = make_test_account(
+    account_id="admin",
+    email="admin@example.com",
+    web_password_hash=hash_web_password("pw"),
+    pipeline=True,
+  )
+  auth = WebAuthManager(
+    WebAuthConfig(accounts=(acct,), secret_file=tmp_path / "sec.key")
+  )
+  app = WebGuideApp(
+    store_ab,
+    auth=auth,
+    epg_refresher=refresher,
+    clock=lambda: now_ref[0],
+  )
+  await app.startup()
+  runner, port = await start_site(app.build_app(), "127.0.0.1", 0)
+  try:
+    async with new_test_session(f"http://127.0.0.1:{port}") as cli:
+      await cli.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": "pw"},
+      )
+      # Cross-lineup numeric 108 must return 404, not lineup B's 410.
+      async with cli.get("/api/stream/108.ts") as r_108:
+        assert r_108.status == 404
+      # First manual EPG refresh succeeds; immediate retry hits 429 cooldown.
+      async with cli.post("/api/epg/refresh") as r_ok:
+        assert r_ok.status == 200
+      async with cli.post("/api/epg/refresh") as r_429:
+        assert r_429.status == 429
+        assert int(r_429.headers["Retry-After"]) >= 1
+      now_ref[0] += 31.0
+      async with cli.post("/api/epg/refresh") as r_ok2:
+        assert r_ok2.status == 200
+      assert refresher.calls == 2
+  finally:
+    await runner.cleanup()
+    await app.shutdown()

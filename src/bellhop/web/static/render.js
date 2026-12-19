@@ -12,6 +12,45 @@ const FOCUSABLE_SELECTOR = [
     "video[controls]",
     "[tabindex]:not([tabindex='-1'])",
 ].join(",");
+export const escapeCssAttrValue = (raw) => typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(raw)
+    : raw.replace(/["\\]/g, "\\$&");
+const safeLogoUrl = (raw) => {
+    const trimmed = raw.trim();
+    return /^(?:\/(?!\/)|https?:\/\/)/i.test(trimmed) ? trimmed : "";
+};
+const clampProgressPct = (raw) => typeof raw === "number" && Number.isFinite(raw)
+    ? Math.max(0, Math.min(100, raw))
+    : 0;
+export const handleTablistKeydown = (e, opts) => {
+    if (e.key !== "ArrowRight" &&
+        e.key !== "ArrowLeft" &&
+        e.key !== "Home" &&
+        e.key !== "End") {
+        return false;
+    }
+    const { items, activeItem, onSelect } = opts;
+    if (items.length === 0)
+        return false;
+    e.preventDefault();
+    let target;
+    if (e.key === "Home") {
+        target = items[0];
+    }
+    else if (e.key === "End") {
+        target = items[items.length - 1];
+    }
+    else {
+        const curIdx = items.indexOf(activeItem);
+        const delta = e.key === "ArrowRight" ? 1 : -1;
+        const nextIdx = ((curIdx >= 0 ? curIdx : 0) + delta + items.length) % items.length;
+        target = items[nextIdx];
+    }
+    if (target !== undefined) {
+        onSelect(target);
+    }
+    return true;
+};
 export const getVisibleFocusable = (container) => Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter((el) => !el.hidden && !el.closest("[hidden]"));
 export const trapFocusInContainer = (container, e) => {
     if (e.key !== "Tab")
@@ -69,7 +108,7 @@ export const replaceHtmlPreservingFocus = (container, html) => {
         ? document.getElementById(focusedId)
         : null;
     if (!nextFocus && focusedLogStream) {
-        nextFocus = container.querySelector(`[data-open-log-stream="${focusedLogStream}"]`);
+        nextFocus = container.querySelector(`[data-open-log-stream="${escapeCssAttrValue(focusedLogStream)}"]`);
     }
     if (nextFocus && container.contains(nextFocus) && isFocusableControl(nextFocus)) {
         nextFocus.focus();
@@ -217,9 +256,9 @@ export const syncRenderedLogoThemes = (root, theme) => {
     root
         .querySelectorAll("img[data-logo-dark]")
         .forEach((img) => {
-        const next = theme === "light"
+        const next = safeLogoUrl(theme === "light"
             ? img.dataset["logoLight"] || img.dataset["logoDark"] || ""
-            : img.dataset["logoDark"] || img.dataset["logoLight"] || "";
+            : img.dataset["logoDark"] || img.dataset["logoLight"] || "");
         if (next && img.getAttribute("src") !== next) {
             img.setAttribute("src", next);
         }
@@ -227,8 +266,8 @@ export const syncRenderedLogoThemes = (root, theme) => {
 };
 export const renderLogoHtml = (ch, theme = currentUiTheme()) => {
     const fallback = escapeHtml(makeInitials(ch.callsign || ch.name));
-    const darkLogo = ch.logo || ch.logo_light || "";
-    const lightLogo = ch.logo_light || ch.logo || "";
+    const darkLogo = safeLogoUrl(ch.logo || ch.logo_light || "");
+    const lightLogo = safeLogoUrl(ch.logo_light || ch.logo || "");
     const src = resolveChannelLogo({ logo: darkLogo, logo_light: lightLogo }, theme);
     if (!src) {
         return `<span class="logo-fallback">${fallback}</span>`;
@@ -239,7 +278,7 @@ export const renderCategoriesHtml = (summaries) => summaries
     .map((item) => `
       <button class="cat-item ${item.isActive ? "active" : ""}${item.isEmpty ? " is-empty" : ""}" data-cat="${escapeHtml(item.category_id)}">
         <span>${escapeHtml(item.category_name)}</span>
-        <span class="${item.countClass}">${item.badge}</span>
+        <span class="${escapeHtml(item.countClass)}">${escapeHtml(String(item.badge))}</span>
       </button>
     `)
     .join("");
@@ -249,7 +288,31 @@ const renderQualityBadgeHtml = (tier) => {
         ? `<span class="quality-badge ${qualityBadgeClass(tier)}">${escapeHtml(qTier)}</span>`
         : "";
 };
-export const renderMissingCardHtml = (ch) => {
+const renderMissingRescanBtnHtml = (ch, opts) => {
+    const cid = (ch.channel_id || "").trim();
+    if (!opts?.isAdmin || ch.status !== "failed_validation" || !cid) {
+        return "";
+    }
+    const chLabel = formatChannelNumber(ch);
+    const anyBusy = Boolean(opts.rescanningChannelId);
+    const isBusy = opts.rescanningChannelId === cid;
+    const label = isBusy ? "Rescanning…" : "Rescan";
+    const ariaLabel = `Rescan ${chLabel} ${ch.name}`;
+    const title = isBusy
+        ? `Rescanning ${chLabel} ${ch.name}…`
+        : `Rescan ${chLabel} ${ch.name}`;
+    return `<button type="button" class="missing-rescan-btn${isBusy ? " is-busy" : ""}" data-rescan-channel-id="${escapeHtml(cid)}" aria-label="${escapeHtml(ariaLabel)}" title="${escapeHtml(title)}"${anyBusy ? " disabled" : ""}>${label}</button>`;
+};
+const renderMissingFeedbackHtml = (ch, opts) => {
+    const cid = (ch.channel_id || "").trim();
+    const fb = opts?.rescanFeedback;
+    if (!fb || !cid || fb.channelId !== cid) {
+        return "";
+    }
+    const kindClass = fb.kind === "ok" ? "is-ok" : "is-error";
+    return `<span class="missing-rescan-status ${kindClass}" role="status">${escapeHtml(fb.text)}</span>`;
+};
+export const renderMissingCardHtml = (ch, opts) => {
     const chLabel = formatChannelNumber(ch);
     const meta = describeMissingStatus(ch.status);
     const reasonText = (ch.reason || meta.defaultHint).trim();
@@ -257,6 +320,8 @@ export const renderMissingCardHtml = (ch) => {
         ? `<span class="card-callsign">${escapeHtml(ch.callsign)}</span><span class="card-sub-sep" aria-hidden="true">&bull;</span>`
         : "";
     const initials = escapeHtml(makeInitials(ch.callsign || ch.name));
+    const rescanBtnHtml = renderMissingRescanBtnHtml(ch, opts);
+    const feedbackHtml = renderMissingFeedbackHtml(ch, opts);
     return `
     <article class="channel-card is-missing" data-missing-chno="${escapeHtml(String(ch.chno))}" aria-label="${escapeHtml(ch.name)} — ${escapeHtml(meta.label)}">
       <div class="card-top">
@@ -271,20 +336,22 @@ export const renderMissingCardHtml = (ch) => {
       </div>
       <div class="card-epg is-missing">
         <div class="epg-empty" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</div>
+        ${feedbackHtml}
+        ${rescanBtnHtml}
       </div>
     </article>
   `;
 };
-export const renderCardHtml = (ch, timezone, theme = currentUiTheme()) => {
+export const renderCardHtml = (ch, timezone, theme = currentUiTheme(), opts) => {
     if (isMissingChannel(ch)) {
-        return renderMissingCardHtml(ch);
+        return renderMissingCardHtml(ch, opts);
     }
     const qBadge = renderQualityBadgeHtml(ch.quality_tier);
     const csText = ch.callsign ? `${escapeHtml(ch.callsign)} • ` : "";
     let epgHtml = `<div class="epg-empty">Live stream ready — no schedule listing at this hour</div>`;
     if (ch.now_playing) {
         const np = ch.now_playing;
-        const pct = typeof np.progress_pct === "number" ? np.progress_pct : 0;
+        const pct = clampProgressPct(np.progress_pct);
         const nextRow = ch.up_next
             ? `<div class="epg-next-row"><strong>Next ${formatTime(ch.up_next.start_timestamp, timezone)}:</strong> ${escapeHtml(ch.up_next.title)}</div>`
             : "";
@@ -303,7 +370,7 @@ export const renderCardHtml = (ch, timezone, theme = currentUiTheme()) => {
     }
     else if (ch.up_next) {
         epgHtml = `
-      <div class="epg-next-row" style="border-top:none;padding-top:0">
+      <div class="epg-next-row">
         <strong>Upcoming ${formatTime(ch.up_next.start_timestamp, timezone)}:</strong> ${escapeHtml(ch.up_next.title)}
       </div>
     `;
@@ -331,7 +398,7 @@ export const renderCardsSectionsHtml = (groups, timezone, theme = currentUiTheme
     let html = "";
     for (const grp of groups) {
         const cardsHtml = grp.channels
-            .map((ch) => renderCardHtml(ch, timezone, theme))
+            .map((ch) => renderCardHtml(ch, timezone, theme, opts))
             .join("");
         if (hideHeaders || !grp.category_name) {
             html += `<div class="cards-grid">${cardsHtml}</div>`;
@@ -350,7 +417,7 @@ export const renderCardsSectionsHtml = (groups, timezone, theme = currentUiTheme
     return html;
 };
 export const renderTimelineViewDom = (opts) => {
-    const { elTimelineView, elTimelineHeader, elTimelineBody, groups, timezone, timelineOffsetSec, nowSec, theme = currentUiTheme(), hideCategoryHeaders = false, showCategoryChip = false, } = opts;
+    const { elTimelineView, elTimelineHeader, elTimelineBody, groups, timezone, timelineOffsetSec, nowSec, theme = currentUiTheme(), hideCategoryHeaders = false, showCategoryChip = false, isAdmin = false, rescanningChannelId = null, rescanFeedback = null, } = opts;
     const prevScrollLeft = elTimelineView.scrollLeft;
     const prevScrollTop = elTimelineView.scrollTop;
     const stickyWidthPx = readTimelineStickyColWidthPx();
@@ -397,6 +464,13 @@ export const renderTimelineViewDom = (opts) => {
                 const meta = describeMissingStatus(ch.status);
                 const reasonText = (ch.reason || meta.defaultHint).trim();
                 const subText = ch.callsign ? escapeHtml(ch.callsign) : "&mdash;";
+                const missingOpts = {
+                    isAdmin,
+                    rescanningChannelId,
+                    rescanFeedback,
+                };
+                const rescanBtnHtml = renderMissingRescanBtnHtml(ch, missingOpts);
+                const feedbackHtml = renderMissingFeedbackHtml(ch, missingOpts);
                 rowsHtml += `
           <div class="tl-row is-missing" style="width:${totalRowWidth}px;min-width:${totalRowWidth}px">
             <div class="tl-ch-cell is-missing" title="${escapeHtml(`${chLabel} ${ch.name} — ${reasonText}`)}">
@@ -409,7 +483,11 @@ export const renderTimelineViewDom = (opts) => {
               </div>
             </div>
             <div class="tl-track is-missing" style="width:${geom.trackWidthPx}px;min-width:${geom.trackWidthPx}px">
-              <div class="tl-empty-hint is-missing" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</div>
+              <div class="tl-empty-hint is-missing">
+                ${rescanBtnHtml}
+                <span class="tl-missing-reason" title="${escapeHtml(reasonText)}">${escapeHtml(reasonText)}</span>
+                ${feedbackHtml}
+              </div>
             </div>
           </div>
         `;
@@ -484,7 +562,7 @@ export const updateLiveProgressInPlace = (opts) => {
         const pctByChno = new Map();
         for (const ch of opts.channels) {
             if (ch.now_playing && typeof ch.now_playing.progress_pct === "number") {
-                pctByChno.set(ch.chno, ch.now_playing.progress_pct);
+                pctByChno.set(ch.chno, clampProgressPct(ch.now_playing.progress_pct));
             }
         }
         opts.elCardsView
@@ -507,13 +585,26 @@ export const updateLiveProgressInPlace = (opts) => {
     const headerLine = opts.elTimelineHeader.querySelector(".tl-now-line");
     const bodyLine = opts.elTimelineBody.querySelector(":scope > .tl-now-line");
     if (geom.showNowLine) {
-        if (headerBadge)
+        if (headerBadge) {
+            headerBadge.hidden = false;
             headerBadge.style.left = `${geom.nowOffsetPx.toFixed(1)}px`;
-        if (headerLine)
+        }
+        if (headerLine) {
+            headerLine.hidden = false;
             headerLine.style.left = `${geom.nowOffsetPx.toFixed(1)}px`;
+        }
         if (bodyLine) {
+            bodyLine.hidden = false;
             bodyLine.style.left = `${(stickyWidthPx + geom.nowOffsetPx).toFixed(1)}px`;
         }
+    }
+    else {
+        if (headerBadge)
+            headerBadge.hidden = true;
+        if (headerLine)
+            headerLine.hidden = true;
+        if (bodyLine)
+            bodyLine.hidden = true;
     }
 };
 export const renderProgramChannelIdentHtml = (ch, theme = currentUiTheme()) => {

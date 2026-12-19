@@ -684,7 +684,9 @@ class StreamValidator:
               "deferring remaining validation"
             )
           else:
-            self._baseline_external = snap.upstream_external_active
+            self._baseline_external = max(
+              0, snap.upstream_external_active - snap.pending_teardown_slots
+            )
             self._seen_redirect_keys = {
               (c.claim_id, c.created_at) for c in snap.redirect_claims
             }

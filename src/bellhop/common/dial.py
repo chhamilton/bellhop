@@ -10,6 +10,7 @@ from typing import Any
 from bellhop.common.text_utils import opt_int
 
 __all__ = [
+  "SAFE_CHANNEL_ID_RE",
   "SUBCHANNEL_CHNO_BASE",
   "SUBCHANNEL_MINOR_STRIDE",
   "DialNumber",
@@ -23,14 +24,29 @@ __all__ = [
   "parse_dial_spec",
   "parse_sd_map_channel",
   "resolve_channel_id",
+  "validate_safe_channel_id",
 ]
 
+SAFE_CHANNEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 SUBCHANNEL_CHNO_BASE = 1_000_000
 SUBCHANNEL_MINOR_STRIDE = 100
 
 _DIAL_SPEC_RE = re.compile(r"^0*(\d+)(?:([.-])0*(\d+))?$")
 _CHANNEL_ID_SLUG_RE = re.compile(r"[^a-z0-9._-]+")
 _SYNTHETIC_CH_EID_RE = re.compile(r"^ch[.:-]\d+$", re.IGNORECASE)
+
+
+def validate_safe_channel_id(raw_id: str) -> str:
+  """Return cleaned channel ID if safe for CLI/URL paths, else empty string."""
+  cleaned = str(raw_id or "").strip()
+  if (
+    not cleaned
+    or cleaned.startswith("-")
+    or cleaned in {".", ".."}
+    or not SAFE_CHANNEL_ID_RE.match(cleaned)
+  ):
+    return ""
+  return cleaned
 
 
 def _strip_station_prefix(raw: str) -> str:
