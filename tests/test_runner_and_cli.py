@@ -2874,3 +2874,54 @@ async def test_single_channel_rescan_audio_and_logic_retry_and_updated_at(
   assert saved_probe is not None
   assert "/live/u1/p1/" not in saved_probe.url
   assert "***" in saved_probe.url
+
+
+def test_pipeline_runner_module_split_is_acyclic() -> None:
+  """Verify acyclic imports and re-exports across split runner modules."""
+  import ast
+
+  import bellhop.pipeline.runner as runner_mod
+
+  pipeline_dir = (
+    Path(__file__).resolve().parents[1] / "src" / "bellhop" / "pipeline"
+  )
+
+  def _imported_pipeline_siblings(module_stem: str) -> set[str]:
+    path = pipeline_dir / f"{module_stem}.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    siblings: set[str] = set()
+    for node in ast.walk(tree):
+      mod: str | None = None
+      if isinstance(node, ast.ImportFrom):
+        mod = node.module
+      elif isinstance(node, ast.Import):
+        for alias in node.names:
+          if alias.name.startswith("bellhop.pipeline."):
+            siblings.add(alias.name.split(".")[2])
+        continue
+      if mod and mod.startswith("bellhop.pipeline."):
+        siblings.add(mod.split(".")[2])
+    return siblings
+
+  assert not (
+    _imported_pipeline_siblings("runner_types")
+    & {"runner", "export_stage", "targeted"}
+  )
+  assert not (
+    _imported_pipeline_siblings("export_stage") & {"runner", "targeted"}
+  )
+  assert "runner" not in _imported_pipeline_siblings("targeted")
+
+  for sym in (
+    "ALL_PHASES",
+    "PHASE_ALIASES",
+    "PipelineConfigError",
+    "PipelineRunner",
+    "PipelineRunOptions",
+    "PipelineRunResult",
+    "LineupRunItem",
+    "parse_phase_tokens",
+    "parse_refresh_targets",
+    "resolve_active_phases",
+  ):
+    assert hasattr(runner_mod, sym), f"Missing re-export {sym}"
