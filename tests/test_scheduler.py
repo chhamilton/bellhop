@@ -2723,3 +2723,54 @@ async def test_trigger_channel_rescan_before_start_and_cancel_cleanup(
     await task
   assert len(seen_tmp) == 1
   assert not seen_tmp[0].exists()
+
+
+def test_scheduler_package_split_is_acyclic() -> None:
+  """Verify acyclic imports and re-exports across `bellhop.scheduler`."""
+  import ast
+
+  import bellhop.scheduler as scheduler_pkg
+
+  pkg_dir = (
+    Path(__file__).resolve().parents[1] / "src" / "bellhop" / "scheduler"
+  )
+
+  def _imported_scheduler_targets(module_stem: str) -> set[str]:
+    path = pkg_dir / f"{module_stem}.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    targets: set[str] = set()
+    for node in ast.walk(tree):
+      if isinstance(node, ast.ImportFrom) and node.module:
+        if node.module == "bellhop.scheduler":
+          targets.add("<root>")
+        elif node.module.startswith("bellhop.scheduler."):
+          targets.add(node.module.split(".")[2])
+      elif isinstance(node, ast.Import):
+        for alias in node.names:
+          if alias.name == "bellhop.scheduler":
+            targets.add("<root>")
+          elif alias.name.startswith("bellhop.scheduler."):
+            targets.add(alias.name.split(".")[2])
+    return targets
+
+  assert _imported_scheduler_targets("freshness") == set()
+  assert _imported_scheduler_targets("status") <= {"freshness"}
+  assert "<root>" not in _imported_scheduler_targets("service")
+
+  for sym in (
+    "EXIT_PIPELINE_LOCK_BUSY",
+    "AdminPipelineSnapshot",
+    "PipelineScheduler",
+    "ProbingHealthSummary",
+    "ScheduleCycleResult",
+    "SubprocessRunner",
+    "SyncStatusSource",
+    "build_pipeline_subprocess_cmd",
+    "check_startup_data_freshness",
+    "find_due_pipeline_reasons",
+    "inspect_admin_pipeline_status",
+    "inspect_probing_health",
+    "_forward_child_stderr_logs",
+    "_log_sync_completion_summary",
+  ):
+    assert hasattr(scheduler_pkg, sym), f"Missing re-export {sym}"
