@@ -57,8 +57,6 @@ from bellhop.pipeline.matching import (
 )
 from bellhop.pipeline.models import (
   LineupChannel,
-  MappedChannel,
-  MatchCandidate,
   ProbeResult,
   XtreamAccountInfo,
   XtreamStream,
@@ -1560,43 +1558,65 @@ async def test_validator_prefers_native_sd_over_fallback_and_falls_back_when_all
     validation=ValidationConfig(),
   )
 
-  # Native candidate #101 probes SD, fallback candidate #102 should NOT even be
-  # probed because working native SD exists!
-  m1 = MappedChannel(
-    channel=ch_native_sd,
+  lineup = CableLineup(
+    lineup_id="TEST",
+    provider="Test",
+    market="Test",
+    postal_prefix="H1A",
+    channels=[ch_native_sd, ch_all_fail],
+  )
+  # Native candidate #101 probes SD, fallback candidate #102 probes HD; working
+  # native SD must remain preferred over fallback HD.
+  slot_10 = ChannelMappingSlot(
+    chno=ch_native_sd.chno,
+    name=ch_native_sd.name,
+    group=ch_native_sd.group,
+    language=ch_native_sd.language,
+    channel_id=ch_native_sd.channel_id,
     candidates=[
-      MatchCandidate(
-        stream=XtreamStream(stream_id=101, name="Native SD"),
+      CandidateRecord(
+        stream_id=101,
+        name="Native SD",
         score=115.0,
         quality_tier="sd",
         is_fallback=False,
       ),
-      MatchCandidate(
-        stream=XtreamStream(stream_id=102, name="Swap Fallback"),
+      CandidateRecord(
+        stream_id=102,
+        name="Swap Fallback",
         score=120.0,
         quality_tier="hd",
         is_fallback=True,
       ),
     ],
   )
-  # All native candidates fail (#201 -> 503), so validator probes fallback #202.
-  m2 = MappedChannel(
-    channel=ch_all_fail,
+  # All native candidates fail (#201 -> 503), so fallback #202 salvages slot.
+  slot_11 = ChannelMappingSlot(
+    chno=ch_all_fail.chno,
+    name=ch_all_fail.name,
+    group=ch_all_fail.group,
+    language=ch_all_fail.language,
+    channel_id=ch_all_fail.channel_id,
     candidates=[
-      MatchCandidate(
-        stream=XtreamStream(stream_id=201, name="Dead Native"),
+      CandidateRecord(
+        stream_id=201,
+        name="Dead Native",
         score=120.0,
         quality_tier="hd",
         is_fallback=False,
       ),
-      MatchCandidate(
-        stream=XtreamStream(stream_id=202, name="Working Swap Fallback"),
+      CandidateRecord(
+        stream_id=202,
+        name="Working Swap Fallback",
         score=100.0,
         quality_tier="hd",
         is_fallback=True,
       ),
     ],
   )
+  doc = MappingDocument.empty(lineup_id="TEST")
+  doc.channels[ch_native_sd.channel_id] = slot_10
+  doc.channels[ch_all_fail.channel_id] = slot_11
 
   class _InjectSdValidator(StreamValidator):
     async def probe_stream(
@@ -1623,12 +1643,12 @@ async def test_validator_prefers_native_sd_over_fallback_and_falls_back_when_all
       min_bytes_to_read=2048,
       use_ffprobe=False,
     )
-    await validator.validate_mappings([m1, m2])
+    await validate_mapping_candidates(doc, lineup, cfg, validator=validator)
 
-  assert m1.selected is not None and m1.selected.stream.stream_id == 101
-  assert 102 not in probed
-  assert m2.selected is not None and m2.selected.stream.stream_id == 202
-  assert probed == [101, 201, 202]
+  assert doc.channels["ch_10"].preferred_stream_id == 101
+  assert doc.channels["ch_11"].preferred_stream_id == 202
+  assert set(probed) == {101, 102, 201, 202}
+  assert len(probed) == 4
 
 
 def test_fast_path_reconcile_preserves_pending_and_unmatched_slots(

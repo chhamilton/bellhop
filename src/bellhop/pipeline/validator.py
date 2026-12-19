@@ -22,7 +22,7 @@ from collections.abc import (
 )
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import Literal, TypeVar
+from typing import Literal
 from urllib.parse import urljoin
 
 import aiohttp
@@ -52,11 +52,9 @@ from bellhop.common.tuner_usage import (
 from bellhop.config import AppConfig, UserAccount
 from bellhop.pipeline.models import (
   MappedChannel,
-  MatchCandidate,
   ProbeResult,
   XtreamAccountInfo,
   XtreamStream,
-  is_audio_group,
 )
 from bellhop.pipeline.playlist import resolve_stream_url
 
@@ -91,9 +89,6 @@ def _is_deterministic_stream_failure(probe: ProbeResult) -> bool:
     _OFFLINE_PLACEHOLDER_ERR_TOKEN in err or _BLOCKED_UPSTREAM_ERR_TOKEN in err
   )
 
-
-_ItemT = TypeVar("_ItemT")
-_ResT = TypeVar("_ResT")
 
 UNDETERMINED_LANG_CODES = frozenset(
   {
@@ -797,49 +792,6 @@ class StreamValidator:
             self._tuner_server_url, self.pipeline_account
           )
 
-  async def _run_worker_pool(
-    self,
-    items: Sequence[_ItemT],
-    run_item: Callable[[_ItemT, aiohttp.ClientSession], Awaitable[_ResT]],
-    *,
-    on_start: Callable[[_ItemT, int, int], None] | None = None,
-    on_done: Callable[[_ItemT, _ResT, int, int], None] | None = None,
-  ) -> None:
-    if not items:
-      return
-    async with self._validator_tuner_session() as client:
-      total = len(items)
-      completed = 0
-      queue: asyncio.Queue[_ItemT] = asyncio.Queue()
-      for item in items:
-        queue.put_nowait(item)
-
-      async def _worker() -> None:
-        nonlocal completed
-        while not queue.empty():
-          if self.aborted_by_tuner_busy:
-            return
-          try:
-            item = queue.get_nowait()
-          except asyncio.QueueEmpty:
-            return
-          if on_start is not None:
-            on_start(item, completed, total)
-          try:
-            res = await run_item(item, client)
-          except TunerPreemptedError:
-            return
-          else:
-            completed += 1
-            if on_done is not None:
-              on_done(item, res, completed, total)
-          finally:
-            queue.task_done()
-
-      worker_count = min(max(1, self.concurrency), max(1, total))
-      workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
-      await asyncio.gather(*workers)
-
   async def validate_streams(
     self,
     tasks: Sequence[StreamProbeTask],
@@ -850,155 +802,61 @@ class StreamValidator:
   ) -> dict[int, ProbeResult]:
     """Probe deduplicated stream tasks once each while respecting limits."""
     results: dict[int, ProbeResult] = {}
+    if not tasks:
+      return results
 
-    async def _run_stream(
-      task: StreamProbeTask, client: aiohttp.ClientSession
-    ) -> ProbeResult:
-      probe = await self.probe_stream(
-        task.stream,
-        client,
-        allow_audio_only=task.allow_audio_only,
-      )
-      updated = probe
-      if (
-        task.stream_fingerprint
-        and updated.stream_fingerprint != task.stream_fingerprint
-      ):
-        updated = replace(updated, stream_fingerprint=task.stream_fingerprint)
-      if not updated.checked_at:
-        updated = replace(
-          updated, checked_at=datetime.now(timezone.utc).isoformat()
-        )
-      if updated is not probe:
-        self._probe_cache[task.stream.stream_id] = updated
-      results[task.stream.stream_id] = updated
-      return updated
+    async with self._validator_tuner_session() as client:
+      total = len(tasks)
+      completed = 0
+      queue: asyncio.Queue[StreamProbeTask] = asyncio.Queue()
+      for task in tasks:
+        queue.put_nowait(task)
 
-    await self._run_worker_pool(
-      tasks,
-      _run_stream,
-      on_start=on_stream_start,
-      on_done=on_stream_done,
-    )
+      async def _worker() -> None:
+        nonlocal completed
+        while not queue.empty():
+          if self.aborted_by_tuner_busy:
+            return
+          try:
+            task = queue.get_nowait()
+          except asyncio.QueueEmpty:
+            return
+          if on_stream_start is not None:
+            on_stream_start(task, completed, total)
+          try:
+            probe = await self.probe_stream(
+              task.stream,
+              client,
+              allow_audio_only=task.allow_audio_only,
+            )
+          except TunerPreemptedError:
+            return
+          else:
+            updated = probe
+            if (
+              task.stream_fingerprint
+              and updated.stream_fingerprint != task.stream_fingerprint
+            ):
+              updated = replace(
+                updated, stream_fingerprint=task.stream_fingerprint
+              )
+            if not updated.checked_at:
+              updated = replace(
+                updated, checked_at=datetime.now(timezone.utc).isoformat()
+              )
+            if updated is not probe:
+              self._probe_cache[task.stream.stream_id] = updated
+            results[task.stream.stream_id] = updated
+            completed += 1
+            if on_stream_done is not None:
+              on_stream_done(task, updated, completed, total)
+          finally:
+            queue.task_done()
+
+      worker_count = min(max(1, self.concurrency), max(1, total))
+      workers = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+      await asyncio.gather(*workers)
     return results
-
-  async def validate_mappings(
-    self,
-    mappings: list[MappedChannel],
-    *,
-    on_channel_done: ProgressCallback | None = None,
-    on_channel_start: ProgressCallback | None = None,
-  ) -> list[MappedChannel]:
-    """Validate candidates per channel, stopping on first winner."""
-
-    async def _run_channel(
-      mapped: MappedChannel, client: aiohttp.ClientSession
-    ) -> MappedChannel:
-      await self._validate_single_channel(mapped, client)
-      return mapped
-
-    def _on_done(
-      mapped: MappedChannel,
-      _res: MappedChannel,
-      completed: int,
-      total: int,
-    ) -> None:
-      if on_channel_done is not None:
-        on_channel_done(mapped, completed, total)
-
-    await self._run_worker_pool(
-      mappings,
-      _run_channel,
-      on_start=on_channel_start,
-      on_done=_on_done if on_channel_done is not None else None,
-    )
-    return mappings
-
-  async def _validate_single_channel(
-    self,
-    mapped: MappedChannel,
-    client: aiohttp.ClientSession,
-  ) -> None:
-    if not mapped.candidates:
-      return
-
-    last_probe: ProbeResult | None = None
-    fallback_sd: tuple[MatchCandidate, ProbeResult] | None = None
-    fallback_mismatch: tuple[MatchCandidate, ProbeResult] | None = None
-    allow_audio_only = is_audio_group(mapped.channel.group)
-
-    for candidate in mapped.candidates:
-      if candidate.is_fallback and (
-        fallback_sd is not None or fallback_mismatch is not None
-      ):
-        break
-      mapped.probes_attempted += 1
-      probe = await self.probe_stream(
-        candidate.stream,
-        client,
-        allow_audio_only=allow_audio_only,
-      )
-      if not probe.ok:
-        last_probe = probe
-        continue
-
-      probed_tier = probe.probed_quality_tier
-      if (
-        mapped.channel.is_4k and probed_tier is not None and probed_tier != "4k"
-      ):
-        last_probe = probe
-        continue
-
-      if probed_tier is not None:
-        candidate.quality_tier = probed_tier
-
-      if self._check_audio_language:
-        compat, _ = check_audio_language_compatibility(
-          mapped.channel.language,
-          probe.audio_languages,
-          allow_audio_only=allow_audio_only,
-        )
-        if not compat:
-          demoted_probe = clone_probe_with_language_mismatch(
-            probe, mapped.channel.language
-          )
-          if fallback_mismatch is None or _probe_quality_sort_key(
-            demoted_probe
-          ) > _probe_quality_sort_key(fallback_mismatch[1]):
-            fallback_mismatch = (candidate, demoted_probe)
-          last_probe = demoted_probe
-          continue
-
-      if (
-        not allow_audio_only
-        and not mapped.channel.is_4k
-        and probed_tier == "sd"
-      ):
-        if fallback_sd is None or _probe_quality_sort_key(
-          probe
-        ) > _probe_quality_sort_key(fallback_sd[1]):
-          fallback_sd = (candidate, probe)
-        last_probe = probe
-        continue
-
-      mapped.selected = candidate
-      mapped.probe = probe
-      return
-
-    # Fall back to best working SD stream before considering language-mismatched
-    # streams.
-    if fallback_sd is not None:
-      mapped.selected, mapped.probe = fallback_sd
-      return
-
-    # If no language-compatible stream succeeded, fall back to the highest
-    # quality working stream demoted solely for audio-track language metadata.
-    if fallback_mismatch is not None:
-      mapped.selected, mapped.probe = fallback_mismatch
-      return
-
-    # Record last failed probe for diagnostics if all candidates failed
-    mapped.probe = last_probe
 
   async def probe_stream(
     self,

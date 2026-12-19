@@ -3395,9 +3395,15 @@ async def test_validator_channel_fallback_mismatch_and_runner_preempt_dry_run(
 ) -> None:
   """Cover language-mismatch quality fallback, mid-run preempt, & dry-run."""
   from bellhop.common.file_utils import read_json_mapping
-  from bellhop.pipeline.models import MappedChannel, MatchCandidate
+  from bellhop.pipeline.lineup_loader import CableLineup
+  from bellhop.pipeline.mapping_state import (
+    CandidateRecord,
+    ChannelMappingSlot,
+    MappingDocument,
+    validate_mapping_candidates,
+  )
 
-  # 1. _validate_single_channel picks highest-quality mismatched stream.
+  # 1. validate_mapping_candidates picks highest-quality mismatched stream.
   cfg_path = _setup_pipeline_workspace(
     tmp_path / "lang_fb",
     "http://upstream.example",
@@ -3440,30 +3446,42 @@ async def test_validator_channel_fallback_mismatch_and_runner_preempt_dry_run(
     return scripted[stream.stream_id]
 
   monkeypatch.setattr(val_fb, "probe_stream", _fake_probe)
-  mapped = MappedChannel(
-    channel=LineupChannel(
-      chno=101,
-      channel_number="101",
-      channel_id="ch-fr",
-      name="French Ch",
-      group="General",
-      language="fr",
-    ),
+  ch_fr = LineupChannel(
+    chno=101,
+    channel_number="101",
+    channel_id="ch-fr",
+    name="French Ch",
+    group="General",
+    language="fr",
+  )
+  lineup_fb = CableLineup(
+    lineup_id="TEST",
+    provider="Test",
+    market="Test",
+    postal_prefix="H1A",
+    channels=[ch_fr],
+  )
+  slot_fr = ChannelMappingSlot(
+    chno=101,
+    channel_number="101",
+    channel_id="ch-fr",
+    name="French Ch",
+    group="General",
+    language="fr",
     candidates=[
-      MatchCandidate(
-        stream=XtreamStream(stream_id=701, name="C1"), score=100.0
-      ),
-      MatchCandidate(stream=XtreamStream(stream_id=702, name="C2"), score=95.0),
-      MatchCandidate(stream=XtreamStream(stream_id=703, name="C3"), score=90.0),
+      CandidateRecord(stream_id=701, name="C1", score=100.0),
+      CandidateRecord(stream_id=702, name="C2", score=95.0),
+      CandidateRecord(stream_id=703, name="C3", score=90.0),
     ],
   )
-  async with aiohttp.ClientSession() as sess:
-    await val_fb._validate_single_channel(mapped, sess)
-  assert mapped.selected is not None
-  assert mapped.selected.stream.stream_id == 703
-  assert mapped.probe is not None
-  assert mapped.probe.ok is True
-  assert mapped.probe.audio_language_mismatch is True
+  doc_fb = MappingDocument.empty(lineup_id="TEST")
+  doc_fb.channels["ch-fr"] = slot_fr
+  await validate_mapping_candidates(doc_fb, lineup_fb, cfg_fb, validator=val_fb)
+  assert slot_fr.preferred_stream_id == 703
+  winner = next(c for c in slot_fr.candidates if c.stream_id == 703)
+  assert winner.probe is not None
+  assert winner.probe.ok is True
+  assert winner.probe.audio_language_mismatch is True
 
   # 2. PipelineRunner mid-run preemption & --dry-run no-last-run guard.
   monkeypatch.setattr(validator_mod, "DEFAULT_USE_FFPROBE", False)

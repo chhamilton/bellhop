@@ -27,6 +27,7 @@ from bellhop.pipeline.models import (
 )
 from bellhop.pipeline.playlist import build_report_dict, resolve_playback_url
 from bellhop.pipeline.validator import (
+  StreamProbeTask,
   StreamValidator,
   effective_concurrency,
   has_mpegts_sync,
@@ -184,30 +185,8 @@ async def test_validator_candidate_fallback_and_hls(tmp_path: Path) -> None:
   account = XtreamAccountInfo(username="u", status="Active", max_connections=1)
   assert effective_concurrency(cfg, account) == 1
 
-  ch_rds = LineupChannel(
-    chno=1108,
-    sd_chno=108,
-    name="RDS",
-    group="Francophone - Sports",
-    language="fr",
-  )
   s_dead = XtreamStream(stream_id=1001, name="QC | RDS Primary FHD")
   s_good = XtreamStream(stream_id=1002, name="QC | RDS Backup HD")
-  m_rds = MappedChannel(
-    channel=ch_rds,
-    candidates=[
-      MatchCandidate(stream=s_dead, score=95.0, reasons=["exact"]),
-      MatchCandidate(stream=s_good, score=88.0, reasons=["exact"]),
-    ],
-  )
-
-  ch_ctv = LineupChannel(
-    chno=1201,
-    sd_chno=201,
-    name="CTV (Montréal)",
-    group="English",
-    language="en",
-  )
   s_hls = XtreamStream(
     stream_id=2001,
     name="CA | CTV Montreal HLS",
@@ -222,23 +201,16 @@ async def test_validator_candidate_fallback_and_hls(tmp_path: Path) -> None:
       min_bytes_to_read=4096,
       use_ffprobe=False,
     )
-    await validator.validate_mappings([m_rds])
-
-    assert m_rds.probes_attempted == 2
-    assert m_rds.selected is not None
-    assert m_rds.selected.stream.stream_id == 1002
-    assert (
-      m_rds.probe is not None
-      and m_rds.probe.ok
-      and m_rds.probe.ts_sync_verified
+    results = await validator.validate_streams(
+      [StreamProbeTask(stream=s_dead), StreamProbeTask(stream=s_good)]
     )
+
+    assert len(results) == 2
+    assert results[1001].ok is False
+    assert results[1002].ok is True and results[1002].ts_sync_verified is True
 
     # Also verify HLS playlist -> variant -> segment traversal
     cfg.xtream.stream_format = "m3u8"
-    m_ctv = MappedChannel(
-      channel=ch_ctv,
-      candidates=[MatchCandidate(stream=s_hls, score=92.0)],
-    )
     hls_validator = StreamValidator(
       cfg,
       account,
@@ -247,9 +219,10 @@ async def test_validator_candidate_fallback_and_hls(tmp_path: Path) -> None:
       min_bytes_to_read=4096,
       use_ffprobe=False,
     )
-    await hls_validator.validate_mappings([m_ctv])
-    assert m_ctv.selected is not None
-    assert m_ctv.probe is not None and m_ctv.probe.ok and m_ctv.probe.is_hls
+    hls_results = await hls_validator.validate_streams(
+      [StreamProbeTask(stream=s_hls)]
+    )
+    assert hls_results[2001].ok is True and hls_results[2001].is_hls is True
 
 
 def test_playlist_numbering_modes_and_password_redaction(

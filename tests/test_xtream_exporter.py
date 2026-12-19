@@ -40,7 +40,7 @@ from bellhop.pipeline.models import (
 )
 from bellhop.pipeline.xtream_exporter import (
   build_xtream_export_bundle,
-  export_xtream_playlist_and_guide,
+  stage_xtream_playlist_and_guide,
 )
 from bellhop.xtream import XtreamCatalog, load_catalog_from_json
 from tests.conftest import (
@@ -229,13 +229,15 @@ async def test_phase6_xtream_export_collapsed_hd_and_passthrough_epg(
   mappings = mapping_document_to_mapped_channels(doc, lineup)
 
   async with MockHttpServer(mock_epg) as mock, mock.new_session() as client:
-    res = await export_xtream_playlist_and_guide(
+    staged = await stage_xtream_playlist_and_guide(
       lineup,
       mappings,
       cfg,
       account=catalog.account,
       client=client,
     )
+    staged.commit()
+    res = staged.result
 
   assert len(probed_urls) == 1
   assert res.emitted_streams == 2
@@ -553,7 +555,7 @@ async def test_verify_epg_endpoint_redacts_secrets_in_error_and_bundle(
     assert "s3cr3t_epg_pw" not in ver.error
     assert "***" in ver.error
 
-    res = await export_xtream_playlist_and_guide(
+    staged = await stage_xtream_playlist_and_guide(
       lineup,
       mappings,
       cfg,
@@ -561,6 +563,8 @@ async def test_verify_epg_endpoint_redacts_secrets_in_error_and_bundle(
       verify_epg=True,
       client=client,
     )
+    staged.commit()
+    res = staged.result
   bundle = json.loads(res.bundle_path.read_text(encoding="utf-8"))
   ver_err = bundle["epg_guide"]["verification"]["error"]
   assert "s3cr3t_epg_pw" not in ver_err
@@ -726,7 +730,7 @@ async def test_export_missing_channels_classification_and_xtream_isolation(
   assert "Excluded" in by_chno[2].reason
   assert "Audio channel excluded" in by_chno[550].reason
 
-  res = await export_xtream_playlist_and_guide(
+  staged = await stage_xtream_playlist_and_guide(
     filtered_lineup,
     mappings,
     cfg,
@@ -735,6 +739,8 @@ async def test_export_missing_channels_classification_and_xtream_isolation(
     dropped_station_ids=frozenset({"27733"}),
     failed_reasons={failed_ch.channel_id: "HTTP 503"},
   )
+  staged.commit()
+  res = staged.result
   bundle_json = json.loads(res.bundle_path.read_text(encoding="utf-8"))
   live_streams_json = json.loads(
     res.live_streams_path.read_text(encoding="utf-8")

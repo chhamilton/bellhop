@@ -804,37 +804,3 @@ async def stage_xtream_playlist_and_guide(
     bundle_dict=bundle_dict,
     result=result,
   )
-
-
-async def export_xtream_playlist_and_guide(
-  lineup: CableLineup,
-  mappings: list[MappedChannel],
-  config: AppConfig,
-  *,
-  account: XtreamAccountInfo | None = None,
-  output_dir: Path | None = None,
-  verify_epg: bool | None = None,
-  client: aiohttp.ClientSession | None = None,
-  excluded_channels: Sequence[tuple[LineupChannel, str]] = (),
-  dropped_station_ids: AbstractSet[str] = frozenset(),
-  failed_reasons: Mapping[str, str] | None = None,
-) -> XtreamExportResult:
-  """Phase (5): Verify XMLTV passthrough and export Xtream JSON feeds."""
-  staged = await stage_xtream_playlist_and_guide(
-    lineup,
-    mappings,
-    config,
-    account=account,
-    output_dir=output_dir,
-    verify_epg=verify_epg,
-    client=client,
-    excluded_channels=excluded_channels,
-    dropped_station_ids=dropped_station_ids,
-    failed_reasons=failed_reasons,
-  )
-  try:
-    staged.commit()
-  except BaseException:
-    staged.cleanup()
-    raise
-  return staged.result

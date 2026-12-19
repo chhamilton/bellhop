@@ -77,6 +77,7 @@ from bellhop.pipeline.providers.schedules_direct import (
 )
 from bellhop.pipeline.validator import (
   FFMPEG_PROTOCOL_WHITELIST,
+  StreamProbeTask,
   StreamValidator,
   _extract_first_hls_uri,
   _looks_like_error_payload,
@@ -847,20 +848,13 @@ async def test_xtream_client_catalog_fetcher_and_validator_whitelist(
     )
     assert p_html.ok is False
 
-    # Exercise validate_mappings deduplication + black screen + ffprobe errors.
+    # Exercise validate_streams deduplication + black screen + ffprobe errors.
     validator._probe_cache.clear()
-    ch_shared_a = LineupChannel(chno=1, name="One", group="G")
-    ch_shared_b = LineupChannel(chno=2, name="Two", group="G")
-    cand_ok = MatchCandidate(
-      stream=XtreamStream(stream_id=1, name="OK"), score=100.0
+    s_shared = XtreamStream(stream_id=1, name="OK")
+    dedup_res = await validator.validate_streams(
+      [StreamProbeTask(stream=s_shared), StreamProbeTask(stream=s_shared)]
     )
-    mapped_pair = [
-      MappedChannel(channel=ch_shared_a, candidates=[cand_ok]),
-      MappedChannel(channel=ch_shared_b, candidates=[cand_ok]),
-    ]
-    await validator.validate_mappings(mapped_pair)
-    assert mapped_pair[0].selected is not None
-    assert mapped_pair[1].selected is not None
+    assert dedup_res[1].ok is True
 
     # Test pure-black rejection via ffmpeg blackdetect.
     async def _black_exec(*cmd: str, **_kw: object) -> _FakeProc:
