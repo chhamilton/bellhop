@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "repository": "https://github.com/iptv-org/database",
-  "commit": "7e8c10a152908ad2c7929f877aaeda7530f829bf",
+  "commit": "186d61e75e98cb7ffe3ef98ef6a156d641cc32c2",
   "license": "Unlicense",
   "patch": "patches/iptv_org_local_fixes.patch",
-  "patch_sha256": "34bb065c539573dcad09cd94b483c78077fbeffdfbe69788e58bec72716880c8",
-  "content_digest": "1c0361b936beb272b4edb1a884e5d61969ae2f8e87e98b31fad17d0015fb2a34",
+  "patch_sha256": "6e79aff78ff72b7d305f76a8585cc48d2c47d0ca4434404452e3487d9a20e39e",
+  "content_digest": "80ccc64843755cbaebe4a0c515ea4bf06c19f69b690920a9d25486fd87664463",
   "datasets": [
     "blocklist",
     "categories",
@@ -22,12 +22,12 @@
   "counts": {
     "blocklist": 726,
     "categories": 31,
-    "channels": 32329,
+    "channels": 32337,
     "cities": 57295,
     "countries": 250,
-    "feeds": 45958,
+    "feeds": 45966,
     "languages": 7893,
-    "logos": 36096,
+    "logos": 36104,
     "regions": 42,
     "subdivisions": 4997,
     "timezones": 416
@@ -35,12 +35,12 @@
   "upstream_csv_sha256": {
     "blocklist.csv": "4b70d1c7a060a5ca32c30c5e729dd984e7393547ce74cd83016526fd997948a9",
     "categories.csv": "d269247e5e2d63c39d4995157367cfb681177ddfac422ece038dab4cde2cb87b",
-    "channels.csv": "5916303b335b16c60600df0eecccaf955c6f420b99152df332cb1fafa57ea2e6",
+    "channels.csv": "7d6258e24e73236f4b5e52b5176106f053d83ceeccad0197af21d069e6d3e435",
     "cities.csv": "bcd589e11db62d6de8f0f23223a99a5124a454c40756e6bc47970b7427ab8d0b",
     "countries.csv": "aa56b37f76772e3b780c5129ddc1d7c9c45d6b5f073118d66463ac218728c192",
-    "feeds.csv": "9647c5609ab141d4105a2275bc64eeda425bbe42d62026b1a6874654fc8be263",
+    "feeds.csv": "986a2ad805950b85848559cc165f42c30353bcbcf10fa1ecd8a03d554c366582",
     "languages.csv": "a2f9d839005b80f560b06393f9544a7b4bad3d1bf1e2e0f7aea6022e01f92ccc",
-    "logos.csv": "3df426404fcedb3392703d79b9792fe8914e73aa851be1e7988ae51229835d7a",
+    "logos.csv": "bb95d0f75321b80763dbb42075764ab75243c4cc5e47af66d1406143797452eb",
     "regions.csv": "df33fb840d2c21d9dbb787af6d0d13c6213e6450c5d21d3be47376fc34d76df9",
     "subdivisions.csv": "d93232fc43ad338c32703cb3b58ac3b30e52c161c6d683eb87323a5f1b51ffcc",
     "timezones.csv": "65e81a809a229d0e77852996f752ef8f1aba2fd977e1d50c61baa76d6de42777"
@@ -48,12 +48,12 @@
   "output_sha256": {
     "blocklist.json.gz": "931330bda24b70b802b2e4db643fef85d82767d1b3d8e7f992080f029cfd25e1",
     "categories.json.gz": "fa4a2ab0b5accd5fbebf2b10f9439a35beb8bd17c50d41bcf037ab721924d180",
-    "channels.json.gz": "13c10d3997715c5d4c12b589833d90dd93cb5439c934378f21b2b0a606f26cfe",
+    "channels.json.gz": "d412acfc2e4e5e5df7422accbf3b7878f2adf285f1c25ef5c888a87cfb771b44",
     "cities.json.gz": "a4846c705be927c9bf5ec67312872614661f2aa2b12f840b9234490ad9e8939d",
     "countries.json.gz": "2802fcfcb58cd259e2b77a0057482a88710e139a922cdfc26295013c38f920a8",
-    "feeds.json.gz": "3473c8afee94d165b155b22f5b5f15ba96815e581b5c9a61fe677409557bed94",
+    "feeds.json.gz": "126f735c3b64b9bd54a1e5a64c071571d3cec73bcaaecb31a2c41f5cdad70355",
     "languages.json.gz": "ba1d60ee90293fe604b139f8c24dd4c2002c9e6515f648777fc64991cbecd9f0",
-    "logos.json.gz": "0576234903ff870a0000b338bca1070c49c7494c0272e6341b3d2fbda2d9f982",
+    "logos.json.gz": "7a3c1935073d1b3879e368f0e2788e45258c4f446c4987f736ffc42aa6cb0e25",
     "regions.json.gz": "ff826328fc5a8aea0123dfa40ec57126e3174e8a083ac4fb4240ecd6a3369abb",
     "subdivisions.json.gz": "2b85711dd562846b42c5014debe9dd082de8e5ac02ff97a3d26ee74e0dd3e73d",
     "timezones.json.gz": "cc0d13e7e50e1c3f92d91fdde12cc95b95accb1f48e9be18e7bdbd7d49222c91"
