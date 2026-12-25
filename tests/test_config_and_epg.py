@@ -13,7 +13,13 @@ from aiohttp import web
 from bellhop.common.accounts import (
   STREAM_CREDENTIAL_ALPHABET,
   STREAM_CREDENTIAL_LENGTH,
+  classify_upstream_validity,
   effective_prefix_channel_numbers,
+  generate_locked_web_password_hash,
+  is_last_admin,
+  is_valid_password_hash,
+  password_hash_version,
+  validate_account_id,
   verify_web_password,
 )
 from bellhop.config import (
@@ -1075,3 +1081,350 @@ def test_validation_failed_max_age_default_is_22_hours(tmp_path: Path) -> None:
   cfg = load_config(cfg_path, persist_credential_updates=False)
   assert cfg.validation.failed.min_age_hours == 1.0
   assert cfg.validation.failed.max_age_hours == 22.0
+
+
+def test_account_id_locked_hash_and_upstream_validity_classification() -> None:
+  """Validate account slug rules, locked hashes, and upstream health buckets."""
+  assert validate_account_id("viewer-1") == "viewer-1"
+  assert validate_account_id(" Alice_2 ") == "alice_2"
+  for bad in ("", "   ", "bad slug", "_leading", "a" * 65, "validate-upstream"):
+    with pytest.raises(ValueError):
+      validate_account_id(bad)
+
+  h1 = generate_locked_web_password_hash()
+  h2 = generate_locked_web_password_hash()
+  assert is_valid_password_hash(h1)
+  assert is_valid_password_hash(h2)
+  assert h1 != h2
+  assert not verify_web_password("password123", h1)
+
+  now = 1_800_000_000
+  assert (
+    classify_upstream_validity(
+      status="Active",
+      exp_date=str(now + 30 * 86400),
+      upstream_error=False,
+      now_ts=now,
+    )
+    == "ok"
+  )
+  assert (
+    classify_upstream_validity(
+      status="Active",
+      exp_date=str(now + 7 * 86400),
+      upstream_error=False,
+      now_ts=now,
+    )
+    == "expiring_soon"
+  )
+  assert (
+    classify_upstream_validity(
+      status="Active",
+      exp_date=str(now - 10),
+      upstream_error=False,
+      now_ts=now,
+    )
+    == "expired"
+  )
+  assert (
+    classify_upstream_validity(
+      status="Expired",
+      exp_date=str(now + 30 * 86400),
+      upstream_error=False,
+      now_ts=now,
+    )
+    == "expired"
+  )
+  assert (
+    classify_upstream_validity(
+      status="Invalid",
+      exp_date=None,
+      upstream_error=False,
+      now_ts=now,
+    )
+    == "invalid"
+  )
+  assert (
+    classify_upstream_validity(
+      status="Invalid",
+      exp_date=None,
+      upstream_error=True,
+      now_ts=now,
+    )
+    == "invalid"
+  )
+  assert (
+    classify_upstream_validity(
+      status="Banned",
+      exp_date=None,
+      upstream_error=False,
+      now_ts=now,
+    )
+    == "invalid"
+  )
+  assert (
+    classify_upstream_validity(
+      status="Active",
+      exp_date=None,
+      upstream_error=True,
+      now_ts=now,
+    )
+    == "unreachable"
+  )
+  assert (
+    classify_upstream_validity(
+      status="Unknown",
+      exp_date=None,
+      upstream_error=False,
+      now_ts=now,
+    )
+    == "unknown"
+  )
+
+
+def test_config_manager_account_crud_and_guards(tmp_path: Path) -> None:
+  """Verify ConfigManager account create/update/rotate/delete and guards."""
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    "accounts:\n"
+    "  admin:\n"
+    "    email: 'admin@example.com'\n"
+    f"    web_password_hash: '{TEST_PASSWORD_HASH}'\n"
+    "    xtream_username: 'admuser1'\n"
+    "    xtream_password: 'admpass1'\n"
+    "    upstream_username: 'up_admin'\n"
+    "    upstream_password: 'up_admin_pw'\n"
+    "    pipeline: true\n"
+    "  viewer:\n"
+    "    email: 'viewer@example.com'\n"
+    f"    web_password_hash: '{TEST_PASSWORD_HASH}'\n"
+    "    xtream_username: 'vwruser1'\n"
+    "    xtream_password: 'vwrpass1'\n"
+    "    upstream_username: 'up_viewer'\n"
+    "    upstream_password: 'up_viewer_pw'\n"
+    "    pipeline: false\n",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f'credentials_file: "{creds_path}"\n'
+    "pipeline:\n"
+    "  default_lineup: bell\n"
+    "  lineups:\n"
+    "    bell:\n"
+    "      lineup_id: 'CAN-0000001-X'\n"
+    "    vid:\n"
+    "      lineup_id: 'CAN-0000002-X'\n",
+    encoding="utf-8",
+  )
+  mgr = ConfigManager(cfg_path)
+
+  # Create valid account with auto-generated 8-char Xtream creds & locked hash.
+  created = mgr.create_account(
+    account_id="Guest_1",
+    email="Guest@Example.COM",
+    upstream_username="up_guest",
+    upstream_password="up_guest_pw",
+    lineup_id="vid",
+    logo_theme="light",
+    prefix_channel_numbers=False,
+  )
+  assert created.account_id == "guest_1"
+  assert created.email == "guest@example.com"
+  assert created.lineup_id == "vid"
+  assert created.logo_theme == "light"
+  assert created.prefix_channel_numbers is False
+  assert created.pipeline is False
+  assert len(created.xtream_username) == STREAM_CREDENTIAL_LENGTH
+  assert len(created.xtream_password) == STREAM_CREDENTIAL_LENGTH
+  assert set(created.xtream_username) <= set(STREAM_CREDENTIAL_ALPHABET)
+  assert set(created.xtream_password) <= set(STREAM_CREDENTIAL_ALPHABET)
+  assert is_valid_password_hash(created.web_password_hash)
+
+  # Reject reserved id, duplicate email/upstream, and unknown lineup.
+  with pytest.raises(ValueError, match="reserved"):
+    mgr.create_account(
+      account_id="validate-upstream",
+      email="other@example.com",
+      upstream_username="up_other",
+      upstream_password="pw",
+    )
+  with pytest.raises(ValueError, match="collision"):
+    mgr.create_account(
+      account_id="dup_email",
+      email="guest@example.com",
+      upstream_username="up_other",
+      upstream_password="pw",
+    )
+  with pytest.raises(ValueError, match="collision"):
+    mgr.create_account(
+      account_id="dup_up",
+      email="other@example.com",
+      upstream_username="up_guest",
+      upstream_password="pw",
+    )
+  with pytest.raises(ValueError, match="Unknown lineup"):
+    mgr.create_account(
+      account_id="bad_lu",
+      email="other@example.com",
+      upstream_username="up_other",
+      upstream_password="pw",
+      lineup_id="nope",
+    )
+
+  # Blank / None password retains existing secret with upstream_changed=False.
+  updated, changed = mgr.update_account(
+    "guest_1",
+    upstream_password="",
+    lineup_id=None,
+    logo_theme=None,
+    prefix_channel_numbers=None,
+  )
+  assert changed is False
+  assert updated.upstream_password == "up_guest_pw"
+  assert updated.lineup_id is None
+  assert updated.logo_theme is None
+  assert updated.prefix_channel_numbers is None
+
+  # Updating upstream_username or password sets upstream_changed=True.
+  updated2, changed2 = mgr.update_account(
+    "guest_1", upstream_username="up_guest_2"
+  )
+  assert changed2 is True
+  assert updated2.upstream_username == "up_guest_2"
+  assert updated2.upstream_password == "up_guest_pw"
+
+  # Last-admin demotion guard; promote viewer first to allow demoting admin.
+  with pytest.raises(ValueError, match="last admin"):
+    mgr.update_account("admin", pipeline=False)
+  with pytest.raises(ValueError, match="collision"):
+    mgr.update_account("guest_1", email="admin@example.com")
+  mgr.update_account("viewer", pipeline=True)
+  mgr.update_account("admin", pipeline=False)
+  mgr.update_account("admin", pipeline=True)
+  mgr.update_account("viewer", pipeline=False)
+
+  # Rotate invite lock password changes hash version.
+  prev_ver = password_hash_version(updated2.web_password_hash)
+  rotated = mgr.rotate_invite_lock_password("guest_1")
+  assert is_valid_password_hash(rotated.web_password_hash)
+  assert password_hash_version(rotated.web_password_hash) != prev_ver
+
+  # Delete guards: self, last admin, then valid deletion & last account.
+  with pytest.raises(ValueError, match="own active account"):
+    mgr.delete_account("admin", acting_account_id="admin")
+  with pytest.raises(ValueError, match="last admin"):
+    mgr.delete_account("admin", acting_account_id="viewer")
+
+  deleted = mgr.delete_account("guest_1", acting_account_id="admin")
+  assert deleted.account_id == "guest_1"
+  reloaded = load_config(cfg_path, persist_credential_updates=False)
+  assert reloaded.account_by_id("guest_1") is None
+
+  mgr.delete_account("viewer", acting_account_id="admin")
+  with pytest.raises(ValueError, match="last remaining account"):
+    mgr.delete_account("admin")
+
+
+def test_config_manager_implicit_admin_cas_and_field_edge_cases(
+  tmp_path: Path,
+) -> None:
+  """Cover implicit-admin preservation, CAS mismatch, and update edge cases."""
+  creds_path = tmp_path / "credentials.yaml"
+  creds_path.write_text(
+    "accounts:\n"
+    "  first:\n"
+    "    email: 'first@example.com'\n"
+    f"    web_password_hash: '{TEST_PASSWORD_HASH}'\n"
+    "    xtream_username: 'fstuser1'\n"
+    "    xtream_password: 'fstpass1'\n"
+    "    upstream_username: 'up_first'\n"
+    "    upstream_password: 'up_first_pw'\n"
+    "    pipeline: false\n"
+    "  second:\n"
+    "    email: 'second@example.com'\n"
+    f"    web_password_hash: '{TEST_PASSWORD_HASH}'\n"
+    "    xtream_username: 'secuser1'\n"
+    "    xtream_password: 'secpass1'\n"
+    "    upstream_username: 'up_second'\n"
+    "    upstream_password: 'up_second_pw'\n"
+    "    pipeline: false\n",
+    encoding="utf-8",
+  )
+  cfg_path = tmp_path / "config.yaml"
+  cfg_path.write_text(
+    f'credentials_file: "{creds_path}"\n'
+    "pipeline:\n"
+    "  default_lineup: bell\n"
+    "  lineups:\n"
+    "    bell:\n"
+    "      lineup_id: 'CAN-0000001-X'\n"
+    "    vid:\n"
+    "      lineup_id: 'CAN-0000002-X'\n",
+    encoding="utf-8",
+  )
+  mgr = ConfigManager(cfg_path)
+  initial_cfg = mgr.get()
+  assert is_last_admin(initial_cfg.accounts[0], initial_cfg.accounts) is True
+  assert is_last_admin(initial_cfg.accounts[1], initial_cfg.accounts) is False
+
+  # Implicit first-account admin can edit unrelated fields w/ pipeline unset.
+  upd_first, changed = mgr.update_account(
+    "first",
+    logo_theme="light",
+    lineup_id="vid",
+    prefix_channel_numbers=True,
+  )
+  assert changed is False
+  assert upd_first.logo_theme == "light"
+  assert upd_first.lineup_id == "vid"
+  assert upd_first.prefix_channel_numbers is True
+
+  # Explicit password-only upstream change returns upstream_changed=True.
+  upd_pw, pw_changed = mgr.update_account(
+    "second", upstream_password="up_second_pw_new"
+  )
+  assert pw_changed is True
+  assert upd_pw.upstream_password == "up_second_pw_new"
+
+  # Invalid field types raise ValueError cleanly.
+  for bad_kwargs in (
+    {"email": 123},
+    {"upstream_username": 123},
+    {"upstream_password": 123},
+    {"pipeline": "yes"},
+    {"lineup_id": 123},
+    {"logo_theme": 123},
+  ):
+    with pytest.raises(ValueError):
+      mgr.update_account("second", **bad_kwargs)
+
+  # Creating an explicit pipeline=True account materializes it on first.
+  created = mgr.create_account(
+    account_id="third",
+    email="third@example.com",
+    upstream_username="up_third",
+    upstream_password="up_third_pw",
+    pipeline=True,
+  )
+  assert created.pipeline is True
+  reloaded = mgr.get()
+  first_after = reloaded.account_by_id("first")
+  assert first_after is not None and first_after.pipeline is True
+
+  # CAS mismatch on rotate_invite_lock_password raises RuntimeError.
+  with pytest.raises(RuntimeError, match="concurrently"):
+    mgr.rotate_invite_lock_password("third", expected_old_hash="stale$hash")
+
+  # Promoting while no explicit admin exists also materializes accounts[0].
+  creds_path.write_text(
+    creds_path.read_text(encoding="utf-8").replace(
+      "pipeline: true", "pipeline: false"
+    ),
+    encoding="utf-8",
+  )
+  mgr.get(force_reload=True)
+  mgr.update_account("second", pipeline=True)
+  reloaded2 = mgr.get()
+  first_after2 = reloaded2.account_by_id("first")
+  assert first_after2 is not None and first_after2.pipeline is True

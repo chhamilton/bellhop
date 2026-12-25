@@ -33,6 +33,7 @@ from bellhop.common.tuner_usage import (
   DEFAULT_BELLHOP_CLAIM_TTL_SEC,
   TunerUsageTracker,
 )
+from bellhop.web.auth import WebAuthManager
 from bellhop.web.http_helpers import (
   Handler,
   bind_route,
@@ -81,6 +82,7 @@ class FailoverLoopState:
 class RelayRouteHost(Protocol):
   """Minimal `WebGuideApp` surface required by stream relay routes."""
 
+  auth: WebAuthManager
   store: LineupGuideStore
   write_timeout_sec: float
   _clock: Callable[[], float]
@@ -188,6 +190,7 @@ def release_web_claim(
   account: UserAccount,
   *,
   session_token: str = "",
+  schedule_teardown: bool = True,
 ) -> None:
   """Release a `web_relay` claim in `TunerUsageTracker` when configured."""
   if host._tuner_usage is None:
@@ -195,7 +198,10 @@ def release_web_claim(
   server_url, _ = upstream_settings(host)
   try:
     released = host._tuner_usage.release_web_relay(
-      server_url, account, session_token=session_token
+      server_url,
+      account,
+      session_token=session_token,
+      schedule_teardown=schedule_teardown,
     )
     if released or not session_token:
       host._active_web_accounts.pop(account.account_id, None)
@@ -705,6 +711,12 @@ async def handle_mpegts_stream(
     if tuner.active_info is None:
       release_web_claim(host, account)
     return web.Response(status=HTTPStatus.SERVICE_UNAVAILABLE)
+  if host.auth.account_by_id(account_id) is None:
+    await tuner.release_all()
+    release_web_claim(host, account, schedule_teardown=False)
+    return json_response(
+      {"error": "Account removed"}, status=HTTPStatus.UNAUTHORIZED
+    )
 
   session_tok = str(session.session_id)
   response: web.StreamResponse | None = None
@@ -887,6 +899,12 @@ async def handle_hls_index(
     return json_response(
       {"error": "Stream preempted by another viewer"},
       status=HTTPStatus.SERVICE_UNAVAILABLE,
+    )
+  if host.auth.account_by_id(account_id) is None:
+    await tuner.release_all()
+    release_web_claim(host, account, schedule_teardown=False)
+    return json_response(
+      {"error": "Account removed"}, status=HTTPStatus.UNAUTHORIZED
     )
   session_tok = str(session.session_id)
 

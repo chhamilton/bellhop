@@ -1502,7 +1502,7 @@ test("createSettingsController renders releasing state and uses fast polling unt
   }
 });
 
-test("createSettingsController fires onAdminChange on transitions only and handles 403 demotion", async () => {
+test("createSettingsController fires onAdminChange on transitions only", async () => {
   const doc = new FakeDocument();
   const elPlayerOverlay = doc.createElement("div");
   elPlayerOverlay.hidden = true;
@@ -1512,12 +1512,7 @@ test("createSettingsController fires onAdminChange on transitions only and handl
   const elSettingsStatus = doc.createElement("div");
   const elSettingsReloadBtn = doc.createElement("button");
   const elSettingsBtn = doc.createElement("button");
-  const elAdminTab = doc.createElement("button");
-  elAdminTab.id = "settings-tab-admin";
-  elAdminTab.dataset.settingsTab = "admin";
-  elAdminTab.hidden = true;
   const elSettingsTabs = doc.createElement("div");
-  elSettingsTabs.appendChild(elAdminTab);
   elSettingsOverlay.appendChild(elSettingsTabs);
   elSettingsOverlay.appendChild(elSettingsBody);
   elSettingsOverlay.appendChild(elSettingsStatus);
@@ -1530,7 +1525,6 @@ test("createSettingsController fires onAdminChange on transitions only and handl
   const origFetch = globalThis.fetch;
 
   let nextAdmin = true;
-  let adminStatusCode = 200;
   const changes = [];
   globalThis.document = doc;
   globalThis.window = {
@@ -1569,13 +1563,6 @@ test("createSettingsController fires onAdminChange on transitions only and handl
         }),
       };
     }
-    if (String(url).startsWith("/api/admin/status")) {
-      return {
-        ok: adminStatusCode === 200,
-        status: adminStatusCode,
-        json: async () => ({ error: "forbidden" }),
-      };
-    }
     return { ok: true, status: 200, json: async () => ({}) };
   };
 
@@ -1610,15 +1597,11 @@ test("createSettingsController fires onAdminChange on transitions only and handl
     assert.equal(ctrl.isAdmin(), false);
     assert.deepEqual(changes, [true, false]);
 
-    // Re-promote via checkSettingsAvailability, then demote via admin 403.
+    // Re-promote via checkSettingsAvailability.
     nextAdmin = true;
     await ctrl.checkSettingsAvailability();
     assert.equal(ctrl.isAdmin(), true);
-    adminStatusCode = 403;
-    ctrl.setActiveTab("admin");
-    await new Promise((r) => setTimeout(r, 0));
-    assert.equal(ctrl.isAdmin(), false);
-    assert.deepEqual(changes, [true, false, true, false]);
+    assert.deepEqual(changes, [true, false, true]);
     ctrl.destroy();
   } finally {
     globalThis.document = origDoc;

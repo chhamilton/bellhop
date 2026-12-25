@@ -706,3 +706,45 @@ export const createAdaptivePoller = (opts) => {
         isActive: () => timerId !== null,
     };
 };
+const MAX_VALID_EPOCH_SEC = 8_640_000_000_000;
+/** Format upstream provider expiry timestamp into relative status + severity. */
+export const formatSubscriptionExpiry = (expDate, nowMs = Date.now()) => {
+    const cleaned = (expDate || "").trim();
+    if (!cleaned) {
+        return { label: "Unlimited / No expiry", severity: "neutral" };
+    }
+    if (/^\d+$/.test(cleaned)) {
+        const epochSec = Number(cleaned);
+        if (Number.isFinite(epochSec) &&
+            epochSec > 0 &&
+            epochSec <= MAX_VALID_EPOCH_SEC) {
+            const targetMs = epochSec * 1000;
+            let dateStr;
+            try {
+                dateStr = new Intl.DateTimeFormat(undefined, {
+                    year: "numeric",
+                    month: "short",
+                    day: "numeric",
+                }).format(new Date(targetMs));
+            }
+            catch {
+                return { label: cleaned, severity: "neutral" };
+            }
+            const diffMs = targetMs - nowMs;
+            if (diffMs <= 0) {
+                return { label: `${dateStr} (Expired)`, severity: "expired" };
+            }
+            const daysLeft = Math.floor(diffMs / 86_400_000);
+            const rel = daysLeft === 0
+                ? "Expires today"
+                : daysLeft === 1
+                    ? "in 1 day"
+                    : `in ${daysLeft} days`;
+            return {
+                label: `${dateStr} (${rel})`,
+                severity: daysLeft <= 7 ? "warn" : "ok",
+            };
+        }
+    }
+    return { label: cleaned, severity: "neutral" };
+};

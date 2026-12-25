@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from http import HTTPStatus
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 from urllib.parse import urlsplit
 
 from aiohttp import web
@@ -51,6 +51,38 @@ def require_request_context(
 ) -> tuple[SessionInfo, UserAccount]:
   """Return the authenticated `(SessionInfo, UserAccount)` from `request`."""
   return request[REQ_SESSION_KEY], request[REQ_ACCOUNT_KEY]
+
+
+class AdminAuthHost(Protocol):
+  """Minimal host surface needed by `require_admin_request`."""
+
+  def resolve_client_ip(self, request: web.Request) -> str: ...
+  def _is_admin_account(self, account: UserAccount) -> bool: ...
+
+
+def require_admin_request(
+  host: AdminAuthHost,
+  request: web.Request,
+) -> tuple[SessionInfo, UserAccount, web.Response | None]:
+  """Enforce authenticated `pipeline` account ownership (`403` + audit)."""
+  session, account = require_request_context(request)
+  if host._is_admin_account(account):
+    return session, account, None
+  emit_audit_event(
+    outcome="fail",
+    event="admin_forbidden",
+    surface="web_admin",
+    ip=host.resolve_client_ip(request),
+    account_id=session.account_id,
+  )
+  return (
+    session,
+    account,
+    json_response(
+      {"error": "Administrator privileges required."},
+      status=HTTPStatus.FORBIDDEN,
+    ),
+  )
 
 
 def is_json_content_type(request: web.Request) -> bool:

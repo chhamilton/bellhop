@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Bellhop — Admin Console</title>
+  <link rel="icon" type="image/svg+xml" href="/static/bellhop-logo.svg" />
+  <link rel="alternate icon" href="/favicon.ico" />
+  <script src="/static/prefs.js"></script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body class="admin-page">
+  <div class="admin-app-shell">
+    <header class="topbar admin-topbar">
+      <div class="brand-group">
+        <a id="admin-back-link" class="action-btn admin-back-btn" href="/" title="Return to Live TV Guide">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6"></polyline>
+          </svg>
+          <span>Live Guide</span>
+        </a>
+        <img class="brand-logo" src="/static/bellhop-logo.svg" alt="Bellhop" width="36" height="36" />
+        <div class="brand-meta">
+          <div class="brand-title-row">
+            <span class="brand-wordmark">Bell<span>hop</span></span>
+            <span class="brand-sep" aria-hidden="true">·</span>
+            <h1>Admin Console</h1>
+          </div>
+          <div class="brand-sub">
+            <span id="admin-version-badge" class="meta-pill">ADMIN</span>
+            <span id="admin-email-badge" class="meta-text">Loading…</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-utility-actions admin-header-actions">
+        <button id="admin-refresh-btn" class="action-btn" type="button" title="Refresh sync health, upstream validity &amp; logs">Refresh Status</button>
+        <button id="admin-open-invite-top-btn" class="action-btn primary-btn" type="button">+ Invite Account</button>
+        <button
+          id="theme-toggle-btn"
+          class="action-btn icon-only-btn theme-toggle"
+          type="button"
+          aria-label="Switch to light mode"
+          aria-pressed="false"
+          title="Switch to light mode"
+        >
+          <svg class="icon-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <line x1="12" y1="2" x2="12" y2="4"></line>
+            <line x1="12" y1="20" x2="12" y2="22"></line>
+            <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"></line>
+            <line x1="17.66" y1="17.66" x2="19.07" y2="19.07"></line>
+            <line x1="2" y1="12" x2="4" y2="12"></line>
+            <line x1="20" y1="12" x2="22" y2="12"></line>
+            <line x1="4.93" y1="19.07" x2="6.34" y2="17.66"></line>
+            <line x1="17.66" y1="6.34" x2="19.07" y2="4.93"></line>
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <button id="admin-logout-btn" class="action-btn" type="button" title="Sign Out">Sign Out</button>
+      </div>
+    </header>
+
+    <main id="admin-page-root" class="admin-shell" aria-label="Bellhop Administration">
+      <div id="admin-page-status" class="admin-page-status" role="status" aria-live="polite" hidden></div>
+      <section id="admin-sync-slot" class="admin-slot" aria-label="Sync, Lineup &amp; Probing Health"></section>
+      <section id="admin-accounts-slot" class="admin-slot" aria-label="Accounts &amp; Tuners"></section>
+      <section id="admin-logs-slot" class="admin-slot" aria-label="Server Logs"></section>
+    </main>
+  </div>
+
+  <!-- Invite Account Modal (3 gated steps + Step 4 share link) -->
+  <div id="admin-invite-overlay" class="admin-modal-overlay" hidden aria-modal="true" role="dialog" aria-labelledby="admin-invite-title">
+    <div id="admin-invite-backdrop" class="admin-modal-backdrop"></div>
+    <div class="admin-modal">
+      <div class="admin-modal-header">
+        <div>
+          <h2 id="admin-invite-title">Invite Account</h2>
+          <p class="admin-modal-subtitle">Upstream validation gates account creation · 48h single-use invite link.</p>
+        </div>
+        <button id="admin-invite-close-btn" class="modal-close-btn" type="button" aria-label="Close invite modal">&times;</button>
+      </div>
+
+      <div id="admin-invite-stepper" class="admin-stepper" aria-label="Invite steps"></div>
+
+      <div class="admin-modal-body">
+        <div id="admin-invite-step-1" class="admin-modal-stack">
+          <div class="admin-callout">
+            Validates credentials against <code>player_api.php</code> (zero tuner slots consumed) and blocks duplicate <code>upstream_username</code> values.
+          </div>
+          <div class="admin-upstream-row">
+            <div class="settings-field">
+              <label for="inv-up-user">Upstream Username</label>
+              <input id="inv-up-user" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. prov_user_91" />
+            </div>
+            <div class="settings-field">
+              <label for="inv-up-pass">Upstream Password</label>
+              <input id="inv-up-pass" type="password" autocomplete="new-password" placeholder="••••••••" />
+            </div>
+            <button id="inv-validate-btn" class="modal-btn primary-btn admin-inline-btn" type="button">Validate</button>
+          </div>
+          <div id="inv-validation-result" class="admin-result-banner" role="status" hidden></div>
+        </div>
+
+        <div id="admin-invite-step-2" class="admin-modal-stack" hidden>
+          <div class="admin-form-grid-2">
+            <div class="settings-field">
+              <label for="inv-email">Email Address</label>
+              <input id="inv-email" type="email" autocomplete="off" placeholder="viewer@example.com" />
+            </div>
+            <div class="settings-field">
+              <label for="inv-slug">Account Slug (<code>account_id</code>)</label>
+              <input id="inv-slug" type="text" autocomplete="off" spellcheck="false" placeholder="viewer" />
+            </div>
+          </div>
+          <div class="admin-form-grid-2">
+            <div class="settings-field">
+              <label for="inv-lineup">Xtream Lineup</label>
+              <select id="inv-lineup"></select>
+            </div>
+            <div class="settings-field">
+              <label for="inv-logo-theme">Logo Icons</label>
+              <select id="inv-logo-theme">
+                <option value="">Server Default (Dark)</option>
+                <option value="dark">Dark Backgrounds</option>
+                <option value="light">Light Backgrounds</option>
+              </select>
+            </div>
+          </div>
+          <div class="admin-form-grid-2">
+            <label class="admin-check-card">
+              <input id="inv-prefix" type="checkbox" checked />
+              <span>
+                <strong>Channel Number Prefix</strong>
+                <span id="inv-prefix-preview" class="field-hint">Displays as &ldquo;202 - RDS&rdquo;</span>
+              </span>
+            </label>
+            <label class="admin-check-card">
+              <input id="inv-admin" type="checkbox" />
+              <span>
+                <strong>Admin / Pipeline Role</strong>
+                <span class="field-hint">Grants /admin access &amp; probe slot</span>
+              </span>
+            </label>
+          </div>
+          <div id="inv-step2-error" class="admin-result-banner is-error" role="alert" hidden></div>
+        </div>
+
+        <div id="admin-invite-step-3" class="admin-modal-stack" hidden>
+          <div id="inv-review-summary" class="admin-summary-box"></div>
+          <div class="admin-callout">
+            Creates the account with a locked random password hash, auto-generates 8-char Xtream credentials, emails a 48h invite link if SMTP is configured, and always displays the one-time Copy Invite Link afterward.
+          </div>
+          <div id="inv-step3-error" class="admin-result-banner is-error" role="alert" hidden></div>
+        </div>
+
+        <div id="admin-invite-step-4" class="admin-modal-stack" hidden>
+          <div id="inv-delivery-banner" class="admin-delivery-banner" role="status"></div>
+          <div class="settings-field">
+            <label for="inv-created-url">One-Time Invite Link (48h TTL)</label>
+            <div class="copy-row">
+              <input id="inv-created-url" type="text" readonly spellcheck="false" autocomplete="off" />
+              <button id="inv-copy-link-btn" class="modal-btn primary-btn" type="button">Copy Invite Link</button>
+            </div>
+            <span class="field-hint">Shown even when email succeeds so you can share it directly. Resending rotates this token and invalidates older links.</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="admin-modal-footer">
+        <button id="inv-back-btn" class="modal-btn" type="button" hidden>Back</button>
+        <div class="admin-modal-footer-right">
+          <button id="inv-cancel-btn" class="modal-btn" type="button">Cancel</button>
+          <button id="inv-next-btn" class="modal-btn primary-btn" type="button" disabled>Next &rarr;</button>
+          <button id="inv-submit-btn" class="modal-btn primary-btn" type="button" hidden>Create &amp; Send Invite</button>
+          <button id="inv-done-btn" class="modal-btn primary-btn" type="button" hidden>Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Resend Invite Result Modal -->
+  <div id="admin-resend-overlay" class="admin-modal-overlay" hidden aria-modal="true" role="dialog" aria-labelledby="admin-resend-title">
+    <div id="admin-resend-backdrop" class="admin-modal-backdrop"></div>
+    <div class="admin-modal admin-modal-sm">
+      <div class="admin-modal-header">
+        <div>
+          <h2 id="admin-resend-title">Invite Rotated &amp; Resent</h2>
+          <p class="admin-modal-subtitle">Previous invite links are now invalid · fresh 48h TTL.</p>
+        </div>
+        <button id="admin-resend-close-btn" class="modal-close-btn" type="button" aria-label="Close resend invite modal">&times;</button>
+      </div>
+      <div class="admin-modal-body admin-modal-stack">
+        <div id="resend-delivery-banner" class="admin-delivery-banner" role="status"></div>
+        <div class="settings-field">
+          <label for="resend-url-input">One-Time Invite Link (48h TTL)</label>
+          <div class="copy-row">
+            <input id="resend-url-input" type="text" readonly spellcheck="false" autocomplete="off" />
+            <button id="resend-copy-link-btn" class="modal-btn primary-btn" type="button">Copy Invite Link</button>
+          </div>
+        </div>
+      </div>
+      <div class="admin-modal-footer">
+        <span></span>
+        <div class="admin-modal-footer-right">
+          <button id="resend-done-btn" class="modal-btn primary-btn" type="button">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Account Modal -->
+  <div id="admin-edit-overlay" class="admin-modal-overlay" hidden aria-modal="true" role="dialog" aria-labelledby="admin-edit-title">
+    <div id="admin-edit-backdrop" class="admin-modal-backdrop"></div>
+    <div class="admin-modal admin-modal-wide">
+      <div class="admin-modal-header">
+        <div>
+          <h2 id="admin-edit-title">Edit Account</h2>
+          <p class="admin-modal-subtitle">Changes apply live across Web Guide and Xtream API without restarting.</p>
+        </div>
+        <button id="admin-edit-close-btn" class="modal-close-btn" type="button" aria-label="Close edit account modal">&times;</button>
+      </div>
+      <div class="admin-modal-body admin-modal-stack">
+        <div class="admin-modal-section">
+          <h3 class="admin-subheading">Identity &amp; Player Defaults</h3>
+          <div class="admin-form-grid-2">
+            <div class="settings-field">
+              <label for="edit-email">Email</label>
+              <input id="edit-email" type="email" autocomplete="off" />
+            </div>
+            <div class="settings-field">
+              <label for="edit-lineup">Xtream Lineup</label>
+              <select id="edit-lineup"></select>
+            </div>
+          </div>
+          <div class="admin-form-grid-3">
+            <div class="settings-field">
+              <label for="edit-logo-theme">Logo Icons</label>
+              <select id="edit-logo-theme">
+                <option value="">Server Default (Dark)</option>
+                <option value="dark">Dark Backgrounds</option>
+                <option value="light">Light Backgrounds</option>
+              </select>
+            </div>
+            <label class="admin-check-card">
+              <input id="edit-prefix" type="checkbox" />
+              <span><strong>Prefix channel #s</strong></span>
+            </label>
+            <label class="admin-check-card">
+              <input id="edit-admin" type="checkbox" aria-describedby="edit-admin-guard" />
+              <span><strong>Admin / Pipeline</strong></span>
+            </label>
+          </div>
+          <div id="edit-admin-guard" class="field-hint is-warn" hidden>Cannot remove Admin / Pipeline from the last admin account.</div>
+        </div>
+
+        <div class="admin-modal-section">
+          <div class="admin-section-header">
+            <h3 class="admin-subheading">Upstream Provider Credentials</h3>
+            <span id="edit-current-validity"></span>
+          </div>
+          <div class="admin-upstream-row">
+            <div class="settings-field">
+              <label for="edit-up-user">Upstream Username</label>
+              <input id="edit-up-user" type="text" autocomplete="off" spellcheck="false" />
+            </div>
+            <div class="settings-field">
+              <label for="edit-up-pass">Upstream Password <span class="field-hint">(blank keeps current)</span></label>
+              <div class="copy-row">
+                <input id="edit-up-pass" type="password" autocomplete="new-password" placeholder="Leave blank to keep stored" />
+                <button id="edit-reveal-up-btn" class="modal-btn" type="button">Reveal</button>
+              </div>
+            </div>
+            <button id="edit-validate-btn" class="modal-btn primary-btn admin-inline-btn" type="button" disabled>Validate</button>
+          </div>
+          <div id="edit-validate-hint" class="field-hint"><strong>Validate</strong> activates when you modify Upstream Username or Upstream Password (advisory; does not block Save).</div>
+          <div id="edit-validation-result" class="admin-result-banner" role="status" hidden></div>
+        </div>
+
+        <div class="admin-modal-section">
+          <div class="admin-section-header">
+            <h3 class="admin-subheading">Bellhop Xtream Login</h3>
+            <div class="admin-header-controls">
+              <button id="edit-rotate-xt-btn" class="modal-btn" type="button">Rotate Creds</button>
+              <button id="edit-send-reset-btn" class="modal-btn" type="button">Send Password Reset</button>
+            </div>
+          </div>
+          <div class="admin-cred-grid">
+            <div class="admin-cred-box">
+              <div>
+                <div class="admin-meta-label">Username</div>
+                <code id="edit-xt-user" class="admin-cred-val"></code>
+              </div>
+              <button id="edit-copy-xt-user-btn" class="modal-btn" type="button">Copy</button>
+            </div>
+            <div class="admin-cred-box">
+              <div>
+                <div class="admin-meta-label">Password <span id="edit-xt-timer" class="admin-reveal-timer"></span></div>
+                <code id="edit-xt-pass" class="admin-cred-val">••••••••</code>
+              </div>
+              <div class="admin-cred-actions">
+                <button id="edit-reveal-xt-btn" class="modal-btn" type="button">Reveal</button>
+                <button id="edit-copy-xt-pass-btn" class="modal-btn" type="button" hidden>Copy</button>
+              </div>
+            </div>
+          </div>
+          <div id="edit-aux-result" class="admin-result-banner" role="status" hidden></div>
+        </div>
+
+        <div id="edit-error" class="admin-result-banner is-error" role="alert" hidden></div>
+      </div>
+      <div class="admin-modal-footer">
+        <span></span>
+        <div class="admin-modal-footer-right">
+          <button id="edit-cancel-btn" class="modal-btn" type="button">Cancel</button>
+          <button id="edit-save-btn" class="modal-btn primary-btn" type="button">Save Changes</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete Account Confirmation Modal -->
+  <div id="admin-delete-overlay" class="admin-modal-overlay" hidden aria-modal="true" role="dialog" aria-labelledby="admin-delete-title">
+    <div id="admin-delete-backdrop" class="admin-modal-backdrop"></div>
+    <div class="admin-modal admin-modal-sm">
+      <div class="admin-modal-header">
+        <h2 id="admin-delete-title">Delete Account?</h2>
+        <button id="admin-delete-close-btn" class="modal-close-btn" type="button" aria-label="Close delete confirmation">&times;</button>
+      </div>
+      <div class="admin-modal-body admin-modal-stack">
+        <p id="del-message" class="admin-del-msg"></p>
+        <div id="del-stream-warn" class="admin-result-banner is-warn" role="alert" hidden>
+          This account holds an active relay stream. Deleting immediately closes its stream, invalidates cookies, removes activity state, and clears its cached tuner entry.
+        </div>
+        <div id="del-error" class="admin-result-banner is-error" role="alert" hidden></div>
+      </div>
+      <div class="admin-modal-footer">
+        <span></span>
+        <div class="admin-modal-footer-right">
+          <button id="del-cancel-btn" class="modal-btn" type="button">Cancel</button>
+          <button id="del-confirm-btn" class="modal-btn danger-btn" type="button">Delete Account</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Admin Server Log Viewer Modal -->
+  <div id="log-viewer-overlay" class="log-viewer-overlay" hidden aria-modal="true" role="dialog" aria-labelledby="log-viewer-title">
+    <div id="log-viewer-backdrop" class="log-viewer-backdrop"></div>
+    <div class="log-viewer-modal">
+      <div class="log-viewer-header">
+        <div class="log-viewer-title-group">
+          <div class="log-viewer-title-row">
+            <h2 id="log-viewer-title">Server Logs</h2>
+            <span id="log-viewer-source-badge" class="meta-pill">Server Logs</span>
+          </div>
+          <div id="log-viewer-meta" class="log-viewer-meta">Loading server log…</div>
+        </div>
+        <div id="log-viewer-stream-tabs" class="segmented log-viewer-stream-tabs" role="tablist" aria-label="Log stream">
+          <button
+            id="log-stream-tab-error"
+            class="seg-btn active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="log-viewer-scroll"
+            tabindex="0"
+            data-log-stream="error"
+          >Error</button>
+          <button
+            id="log-stream-tab-audit"
+            class="seg-btn"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="log-viewer-scroll"
+            tabindex="-1"
+            data-log-stream="audit"
+          >Audit</button>
+          <button
+            id="log-stream-tab-access"
+            class="seg-btn"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="log-viewer-scroll"
+            tabindex="-1"
+            data-log-stream="access"
+          >Access</button>
+        </div>
+        <div class="log-viewer-actions">
+          <button id="log-viewer-wrap-btn" class="modal-btn toggle-btn" type="button" aria-pressed="false" title="Toggle line wrapping">Wrap Lines</button>
+          <button id="log-viewer-bottom-btn" class="modal-btn" type="button" title="Scroll to newest entries">Jump to Bottom</button>
+          <button id="log-viewer-copy-btn" class="modal-btn" type="button" title="Copy log contents to clipboard" disabled>Copy</button>
+          <button id="log-viewer-refresh-btn" class="modal-btn primary-btn" type="button" title="Reload log">Refresh</button>
+        </div>
+        <button id="close-log-viewer-btn" class="modal-close-btn" type="button" title="Close Server Logs (Esc)" aria-label="Close server logs">&times;</button>
+      </div>
+
+      <div id="log-viewer-banner" class="log-viewer-banner" role="status" hidden></div>
+
+      <div id="log-viewer-scroll" class="log-viewer-scroll" role="tabpanel" tabindex="0" aria-labelledby="log-stream-tab-error" aria-label="Server log output">
+        <pre id="log-viewer-content" class="log-viewer-content"></pre>
+      </div>
+
+      <div class="log-viewer-footer">
+        <div id="log-viewer-status" class="log-viewer-status" role="status"></div>
+        <div id="log-viewer-stats" class="log-viewer-stats"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/admin_page.js"></script>
+</body>
+</html>

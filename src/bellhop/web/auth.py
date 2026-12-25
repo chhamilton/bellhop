@@ -38,6 +38,7 @@ from bellhop.common.http_utils import (
 
 SESSION_COOKIE_NAME = "bellhop_session"
 PASSWORD_RESET_TTL_SEC: int = 900
+INVITE_TOKEN_TTL_SEC: int = 48 * 3600
 GENERIC_PASSWORD_RESET_MESSAGE: str = (
   "If an account with that email exists, we've sent a password reset link."
 )
@@ -81,7 +82,10 @@ def sanitize_next_url(raw_next: str | None) -> str:
   if decoded_path in {
     "/login",
     "/reset-password",
-  } or decoded_path.startswith(("/login/", "/reset-password/")):
+    "/accept-invite",
+  } or decoded_path.startswith(
+    ("/login/", "/reset-password/", "/accept-invite/")
+  ):
     return "/"
   return cleaned
 
@@ -471,14 +475,14 @@ class WebAuthManager:
       pwd_ver=pv,
     )
 
-  def create_password_reset_token(
+  def _create_action_token(
     self,
     account: UserAccount,
     *,
-    ttl_sec: int = PASSWORD_RESET_TTL_SEC,
+    typ: str,
+    ttl_sec: int,
     now_ts: int | None = None,
   ) -> tuple[str, PasswordResetTokenInfo]:
-    """Mint a short-lived signed single-use password-reset token."""
     now = int(self._clock()) if now_ts is None else now_ts
     exp = now + max(1, int(ttl_sec))
     jti = secrets.token_hex(12)
@@ -486,7 +490,7 @@ class WebAuthManager:
     token = self._sign_payload(
       {
         "v": 2,
-        "typ": "pwd_reset",
+        "typ": typ,
         "aid": account.account_id,
         "eml": account.email,
         "iat": now,
@@ -502,6 +506,40 @@ class WebAuthManager:
       expires_at=exp,
       jti=jti,
       pwd_ver=pwd_ver,
+    )
+
+  def _verify_action_token(
+    self,
+    token: str,
+    *,
+    expected_type: str,
+    now_ts: int | None = None,
+  ) -> PasswordResetTokenInfo | None:
+    verified = self._verify_signed_payload(
+      token, expected_types=(expected_type,), now_ts=now_ts
+    )
+    if verified is None:
+      return None
+    acct, iat, exp, jti, pv = verified
+    return PasswordResetTokenInfo(
+      account_id=acct.account_id,
+      email=acct.email,
+      issued_at=iat,
+      expires_at=exp,
+      jti=jti,
+      pwd_ver=pv,
+    )
+
+  def create_password_reset_token(
+    self,
+    account: UserAccount,
+    *,
+    ttl_sec: int = PASSWORD_RESET_TTL_SEC,
+    now_ts: int | None = None,
+  ) -> tuple[str, PasswordResetTokenInfo]:
+    """Mint a short-lived signed single-use password-reset token."""
+    return self._create_action_token(
+      account, typ="pwd_reset", ttl_sec=ttl_sec, now_ts=now_ts
     )
 
   def run_dummy_reset_token_work(self) -> None:
@@ -525,19 +563,28 @@ class WebAuthManager:
     self, token: str, *, now_ts: int | None = None
   ) -> PasswordResetTokenInfo | None:
     """Verify a password-reset token without consuming or revoking it."""
-    verified = self._verify_signed_payload(
-      token, expected_types=("pwd_reset",), now_ts=now_ts
+    return self._verify_action_token(
+      token, expected_type="pwd_reset", now_ts=now_ts
     )
-    if verified is None:
-      return None
-    acct, iat, exp, jti, pv = verified
-    return PasswordResetTokenInfo(
-      account_id=acct.account_id,
-      email=acct.email,
-      issued_at=iat,
-      expires_at=exp,
-      jti=jti,
-      pwd_ver=pv,
+
+  def create_invite_token(
+    self,
+    account: UserAccount,
+    *,
+    ttl_sec: int = INVITE_TOKEN_TTL_SEC,
+    now_ts: int | None = None,
+  ) -> tuple[str, PasswordResetTokenInfo]:
+    """Mint a signed single-use account-invite token (`typ='invite'`)."""
+    return self._create_action_token(
+      account, typ="invite", ttl_sec=ttl_sec, now_ts=now_ts
+    )
+
+  def verify_invite_token(
+    self, token: str, *, now_ts: int | None = None
+  ) -> PasswordResetTokenInfo | None:
+    """Verify an account-invite token without consuming or revoking it."""
+    return self._verify_action_token(
+      token, expected_type="invite", now_ts=now_ts
     )
 
   def revoke_reset_token_info(
@@ -773,35 +820,49 @@ def render_login_page_html(
   )
 
 
-def render_reset_password_page_html(
+def _render_password_token_page_html(
   *,
+  title: str,
+  subtitle: str,
+  form_id: str,
+  action: str,
+  id_prefix: str,
+  new_label: str,
+  confirm_label: str,
+  submit_label: str,
   token: str = "",
   email: str = "",
   error_message: str = "",
+  extra_header_html: str = "",
+  include_notice_div: bool = False,
 ) -> bytes:
-  """Render the password-reset form page (`GET /reset-password`)."""
   esc_err = _escape_html(error_message)
   err_block = (
     f'<div id="login-error" class="login-error">{esc_err}</div>'
     if esc_err
     else '<div id="login-error" class="login-error" hidden></div>'
   )
+  notice_block = (
+    '\n    <div id="login-notice" class="login-notice" hidden></div>'
+    if include_notice_div
+    else ""
+  )
   if token and not error_message:
     esc_token = _escape_html(token)
     esc_email = _escape_html(email)
-    form_block = f"""
-    <form id="reset-password-form" method="post" action="/api/auth/reset-password">
-      <input type="hidden" id="reset-token" name="token" value="{esc_token}" />
-      <input id="reset-username" class="sr-only" type="email" name="username" value="{esc_email}" autocomplete="username" readonly tabindex="-1" aria-hidden="true" />
+    form_block = f"""{extra_header_html}
+    <form id="{form_id}" method="post" action="{action}">
+      <input type="hidden" id="{id_prefix}-token" name="token" value="{esc_token}" />
+      <input id="{id_prefix}-username" class="sr-only" type="email" name="username" value="{esc_email}" autocomplete="username" readonly tabindex="-1" aria-hidden="true" />
       <div class="field">
-        <label for="reset-new-password">New Password</label>
-        <input id="reset-new-password" name="new_password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required autofocus />
+        <label for="{id_prefix}-new-password">{new_label}</label>
+        <input id="{id_prefix}-new-password" name="new_password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required autofocus />
       </div>
       <div class="field">
-        <label for="reset-confirm-password">Confirm New Password</label>
-        <input id="reset-confirm-password" name="confirm_password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required />
+        <label for="{id_prefix}-confirm-password">{confirm_label}</label>
+        <input id="{id_prefix}-confirm-password" name="confirm_password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required />
       </div>
-      <button id="reset-submit" class="submit-btn" type="submit">Reset Password</button>
+      <button id="{id_prefix}-submit" class="submit-btn" type="submit">{submit_label}</button>
       <div class="login-aux-row">
         <a class="login-link-btn" href="/login">Back to sign in</a>
       </div>
@@ -811,10 +872,65 @@ def render_reset_password_page_html(
     <div class="login-aux-row">
       <a class="login-link-btn" href="/login">Back to sign in</a>
     </div>"""
-  body_html = f"""{err_block}
-    <div id="login-notice" class="login-notice" hidden></div>{form_block}"""
   return _render_auth_page_shell(
+    title=title,
+    subtitle=subtitle,
+    body_html=f"{err_block}{notice_block}{form_block}",
+  )
+
+
+def render_reset_password_page_html(
+  *,
+  token: str = "",
+  email: str = "",
+  error_message: str = "",
+) -> bytes:
+  """Render the password-reset form page (`GET /reset-password`)."""
+  return _render_password_token_page_html(
     title="Reset Password — Bellhop",
     subtitle="Choose a new password for your Bellhop account",
-    body_html=body_html,
+    form_id="reset-password-form",
+    action="/api/auth/reset-password",
+    id_prefix="reset",
+    new_label="New Password",
+    confirm_label="Confirm New Password",
+    submit_label="Reset Password",
+    token=token,
+    email=email,
+    error_message=error_message,
+    include_notice_div=True,
+  )
+
+
+def render_accept_invite_page_html(
+  *,
+  token: str = "",
+  email: str = "",
+  expires_at: int | None = None,
+  error_message: str = "",
+) -> bytes:
+  """Render the account invite password-creation page (`GET /accept-invite`)."""
+  exp_attr = (
+    f' data-expires-at="{int(expires_at)}"'
+    if expires_at is not None and expires_at > 0
+    else ""
+  )
+  summary_html = (
+    f'\n    <div id="invite-account-summary" class="login-notice"{exp_attr}>'
+    f'Creating password for <strong id="invite-email-display">'
+    f"{_escape_html(email)}</strong></div>"
+  )
+  return _render_password_token_page_html(
+    title="Welcome — Bellhop",
+    subtitle="Create your password to activate your Bellhop account",
+    form_id="accept-invite-form",
+    action="/api/auth/accept-invite",
+    id_prefix="invite",
+    new_label="Create Password",
+    confirm_label="Confirm Password",
+    submit_label="Create Password &amp; Sign In",
+    token=token,
+    email=email,
+    error_message=error_message,
+    extra_header_html=summary_html,
   )

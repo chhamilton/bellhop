@@ -11,10 +11,19 @@ import pytest
 from bellhop.common.api_contracts import (
   API_CONTRACT_TYPES,
   AccountInfoResponseDict,
+  AdminAccountCreateResponseDict,
+  AdminAccountDeleteResponseDict,
+  AdminAccountDict,
+  AdminAccountMutationResponseDict,
+  AdminAccountResendInviteResponseDict,
+  AdminAccountResetEmailResponseDict,
+  AdminAccountRevealResponseDict,
+  AdminAccountsListResponseDict,
   AdminChannelRescanResponseDict,
   AdminLogResponseDict,
   AdminStatusResponseDict,
   AdminSyncTriggerResponseDict,
+  AdminValidateUpstreamResponseDict,
   AuthStatusResponseDict,
   ChannelEpgResponseDict,
   ForgotPasswordResponseDict,
@@ -627,4 +636,128 @@ def test_missing_channel_optional_id_and_rescan_response_contracts() -> None:
         "message": "bad type",
       },
       AdminChannelRescanResponseDict,
+    )
+
+
+def test_admin_account_manager_contracts_positive_and_negative() -> None:
+  """Validate Admin Account Manager TypedDicts and reject secret leakage."""
+  sample_account = {
+    "account_id": "ops",
+    "email": "ops@example.com",
+    "is_admin": True,
+    "is_self": True,
+    "can_delete": False,
+    "delete_blocked_reason": "Cannot delete your own active account.",
+    "can_demote": False,
+    "xtream_username": "xtuser01",
+    "upstream_username": "up_ops",
+    "xtream_lineup": "bell",
+    "effective_xtream_lineup": "bell",
+    "xtream_logo_theme": None,
+    "effective_xtream_logo_theme": "dark",
+    "xtream_prefix_channel_numbers": True,
+    "effective_xtream_prefix_channel_numbers": True,
+    "upstream_status": "Active",
+    "upstream_validity": "ok",
+    "upstream_exp_date": "1800000000",
+    "upstream_is_trial": False,
+    "upstream_fetched_at": 1700000000.0,
+    "upstream_error": False,
+    "active_connections": 0,
+    "max_connections": 1,
+    "free_slots": 1,
+    "bellhop_web_active": 0,
+    "validator_active": 0,
+    "xtream_redirect_pending": 0,
+    "external_active": 0,
+    "releasing": False,
+    "web_channel": None,
+    "web_mode": None,
+    "last_login_at": 1700000000,
+    "invite_pending": False,
+    "invite_sent_at": None,
+    "invite_expires_at": None,
+    "invite_expired": False,
+    "last_xtream_channel": None,
+    "last_xtream_at": None,
+  }
+  sample_invite = {
+    "invite_url": "http://127.0.0.1:8080/accept-invite?token=abc",
+    "invite_sent_at": 1700000000,
+    "invite_expires_at": 1700172800,
+    "email_status": "sent",
+    "email_error": None,
+  }
+  validate_typed_dict_payload(sample_account, AdminAccountDict)
+  validate_typed_dict_payload(
+    {
+      "server_timestamp": 1700000000,
+      "writable": True,
+      "email_configured": True,
+      "invite_ttl_sec": 172800,
+      "upstream_server_url": "http://provider.example",
+      "available_lineups": [],
+      "accounts": [sample_account],
+    },
+    AdminAccountsListResponseDict,
+  )
+  validate_typed_dict_payload(
+    {
+      "ok": True,
+      "valid": True,
+      "duplicate": False,
+      "duplicate_account_id": None,
+      "status": "Active",
+      "validity": "ok",
+      "exp_date": "1800000000",
+      "is_trial": False,
+      "active_connections": 0,
+      "max_connections": 2,
+      "message": "Valid active account (2 max conn).",
+    },
+    AdminValidateUpstreamResponseDict,
+  )
+  validate_typed_dict_payload(
+    {"ok": True, "account": sample_account, "invite": sample_invite},
+    AdminAccountCreateResponseDict,
+  )
+  validate_typed_dict_payload(
+    {"ok": True, "account": sample_account, "invite": sample_invite},
+    AdminAccountResendInviteResponseDict,
+  )
+  validate_typed_dict_payload(
+    {"ok": True, "account": sample_account}, AdminAccountMutationResponseDict
+  )
+  validate_typed_dict_payload(
+    {
+      "ok": True,
+      "account_id": "ops",
+      "field": "xtream_password",
+      "value": "secret12",
+    },
+    AdminAccountRevealResponseDict,
+  )
+  validate_typed_dict_payload(
+    {"ok": True, "account_id": "guest"}, AdminAccountDeleteResponseDict
+  )
+  validate_typed_dict_payload(
+    {
+      "ok": False,
+      "account_id": "guest",
+      "email": "guest@example.com",
+      "email_status": "not_configured",
+      "message": "SMTP not configured.",
+    },
+    AdminAccountResetEmailResponseDict,
+  )
+
+  # Secret fields must never appear on AdminAccountDict.
+  for leaked in ("upstream_password", "xtream_password", "web_password_hash"):
+    with pytest.raises(AssertionError):
+      validate_typed_dict_payload(
+        {**sample_account, leaked: "leaked"}, AdminAccountDict
+      )
+  with pytest.raises(AssertionError, match="can_delete"):
+    validate_typed_dict_payload(
+      {**sample_account, "can_delete": "no"}, AdminAccountDict
     )

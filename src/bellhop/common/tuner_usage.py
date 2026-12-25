@@ -66,6 +66,7 @@ __all__ = [
   "ClaimKind",
   "SharedTunerStore",
   "TunerClaim",
+  "TunerUsageMetrics",
   "TunerUsageSnapshot",
   "TunerUsageTracker",
   "UpstreamTunerFetcher",
@@ -73,6 +74,7 @@ __all__ = [
   "UsagePurpose",
   "client_key_for",
   "default_instance_id",
+  "summarize_tuner_usage",
   "tuner_key_for",
 ]
 
@@ -413,6 +415,74 @@ class TunerUsageSnapshot:
       "max_connections": self.max_connections,
       "releasing": self.is_releasing,
     }
+
+
+@dataclass(slots=True, frozen=True)
+class TunerUsageMetrics:
+  """Normalized tuner occupancy and upstream status fields for API views."""
+
+  status: str
+  exp_date: str | None
+  is_trial: bool
+  fetched_at: float | None
+  upstream_error: bool
+  active_connections: int
+  max_connections: int
+  free_slots: int
+  bellhop_web_active: int
+  validator_active: int
+  xtream_redirect_pending: int
+  external_active: int
+  releasing: bool
+
+
+def summarize_tuner_usage(
+  snap: TunerUsageSnapshot | None,
+  *,
+  web_active_fallback: bool = False,
+) -> TunerUsageMetrics:
+  """Flatten a `TunerUsageSnapshot` (or local fallback) into API metrics."""
+  if snap is None:
+    web_slots = 1 if web_active_fallback else 0
+    return TunerUsageMetrics(
+      status="Unknown",
+      exp_date=None,
+      is_trial=False,
+      fetched_at=None,
+      upstream_error=False,
+      active_connections=web_slots,
+      max_connections=1,
+      free_slots=0 if web_active_fallback else 1,
+      bellhop_web_active=web_slots,
+      validator_active=0,
+      xtream_redirect_pending=0,
+      external_active=0,
+      releasing=False,
+    )
+  upstream = snap.upstream
+  return TunerUsageMetrics(
+    status=upstream.status if upstream is not None else "Unknown",
+    exp_date=upstream.exp_date if upstream is not None else None,
+    is_trial=upstream.is_trial if upstream is not None else False,
+    fetched_at=(
+      upstream.fetched_at
+      if (upstream is not None and upstream.fetched_at > 0)
+      else None
+    ),
+    upstream_error=snap.upstream_error,
+    active_connections=snap.effective_active,
+    max_connections=snap.max_connections,
+    free_slots=snap.free_slots,
+    bellhop_web_active=sum(
+      c.slots for c in snap.bellhop_claims if c.kind == "web_relay"
+    ),
+    validator_active=sum(
+      c.slots for c in snap.bellhop_claims if c.kind == "validator"
+    ),
+    xtream_redirect_pending=snap.redirect_pending,
+    external_active=snap.external_active,
+    releasing=snap.is_releasing,
+  )
 
 
 def _snapshot_from_entry(
@@ -1027,16 +1097,26 @@ class SharedTunerStore:
 
     return self.mutate(_op, now=now)
 
-  def invalidate_upstream(self, *, now: float) -> None:
+  def invalidate_upstream(
+    self, *, now: float, tuner_key: str | None = None
+  ) -> None:
     """Clear cached upstream metadata while preserving active local claims."""
 
+    def _clear(entry: _TunerEntry) -> None:
+      entry.upstream = None
+      entry.upstream_observed_at = 0.0
+      entry.last_error_at = 0.0
+      entry.pending_teardown_slots = 0
+      entry.pending_teardown_until = 0.0
+
     def _op(entries: dict[str, _TunerEntry]) -> None:
+      if tuner_key is not None:
+        target = entries.get(tuner_key)
+        if target is not None:
+          _clear(target)
+        return
       for entry in entries.values():
-        entry.upstream = None
-        entry.upstream_observed_at = 0.0
-        entry.last_error_at = 0.0
-        entry.pending_teardown_slots = 0
-        entry.pending_teardown_until = 0.0
+        _clear(entry)
 
     self.mutate(_op, now=now)
 
@@ -1550,14 +1630,15 @@ class TunerUsageTracker:
     account: UserAccount,
     *,
     session_token: str = "",
+    schedule_teardown: bool = True,
   ) -> bool:
-    """Release an active Web Guide claim and schedule teardown reconcile."""
+    """Release an active Web Guide claim and optionally schedule reconcile."""
     return self._release_local_claim(
       server_url,
       account,
       claim_id=self.web_claim_id_for(account),
       expected_token=session_token,
-      schedule_teardown=True,
+      schedule_teardown=schedule_teardown,
     )
 
   def record_xtream_redirect(
@@ -1619,9 +1700,17 @@ class TunerUsageTracker:
       claim_id=self.validator_claim_id_for(account),
     )
 
-  def invalidate_upstream(self) -> None:
-    """Clear cached upstream `user_info` across all tracked tuners."""
-    self._store.invalidate_upstream(now=self._clock())
+  def invalidate_upstream(self, *, tuner_key: str | None = None) -> None:
+    """Clear cached upstream `user_info` for one key or all tuners."""
+    self._store.invalidate_upstream(now=self._clock(), tuner_key=tuner_key)
+
+  def invalidate_upstream_for(
+    self, server_url: str, account: UserAccount
+  ) -> None:
+    """Clear cached upstream `user_info` for a single account tuner key."""
+    tkey = self._tuner_key(server_url, account)
+    if tkey:
+      self._store.invalidate_upstream(now=self._clock(), tuner_key=tkey)
 
   async def close(self) -> None:
     """Cancel background tasks and release this instance's active claims."""

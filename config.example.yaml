@@ -9,7 +9,7 @@ credentials_file: "credentials.yaml"
 strict: false
 
 paths:
-  # Cache dir stores `epg.sqlite3`, `logos/`, `tuner_usage.json`, `serve.sock`, and auth secrets/keys.
+  # Cache dir stores `epg.sqlite3`, `logos/`, `tuner_usage.json`, `account_activity.json`, `serve.sock`, and auth secrets/keys.
   cache_dir: "cache"
   state_dir: "state"
   log_dir: "logs"
@@ -147,7 +147,7 @@ logging:
   level: "info"
   # HTTP access log verbosity: "errors" (4xx/5xx), "normal" (skip /health), or "verbose"
   access_verbosity: "normal"
-  # Security audit verbosity: "failures" (auth fails, admin forbidden/sync/rescan, & cred changes) or "all"
+  # Security audit verbosity: "failures" (auth fails, admin forbidden/sync/rescan/accounts/reveal, & cred changes) or "all"
   audit_verbosity: "failures"
   # Stream destinations: "stderr", "stdout", "none", "file" (<log_dir>/<stream>.log),
   # or an explicit path. `stderr`/`stdout` keep a 256 KiB in-memory ring for Web Admin logs;

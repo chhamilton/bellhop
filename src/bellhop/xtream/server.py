@@ -576,6 +576,7 @@ class XtreamPassthroughServer:
       Callable[[int, str, str, int, str], Awaitable[list[dict[str, Any]]]]
       | None
     ) = None,
+    on_redirect: Callable[[str, str], None] | None = None,
   ) -> None:
     self.store = store
     self._accounts: tuple[UserAccount, ...] = tuple(accounts)
@@ -585,6 +586,7 @@ class XtreamPassthroughServer:
     self._upstream_config_provider = upstream_config_provider
     self._upstream_account_provider = upstream_account_provider
     self._tuner_usage = tuner_usage
+    self._on_redirect = on_redirect
     self.bind_host = resolve_bind_host(host)
     self.port = port
     self.public_host = public_host
@@ -1205,25 +1207,32 @@ class XtreamPassthroughServer:
         b"Stream not found", "text/plain", status=HTTPStatus.NOT_FOUND
       )
 
-    if (
-      request.method != "HEAD"
-      and self._tuner_usage is not None
-      and item is not None
-    ):
-      server_url, _fmt = self._upstream_settings()
-      ckey = client_key_for(
-        self.resolve_client_ip(request),
-        request.headers.get("User-Agent", ""),
-        salt=self._client_key_salt,
-      )
-      try:
-        self._tuner_usage.record_xtream_redirect(
-          server_url,
-          acct,
-          client_key=ckey,
+    if request.method != "HEAD" and item is not None:
+      if self._tuner_usage is not None:
+        server_url, _fmt = self._upstream_settings()
+        ckey = client_key_for(
+          self.resolve_client_ip(request),
+          request.headers.get("User-Agent", ""),
+          salt=self._client_key_salt,
         )
-      except OSError as exc:
-        logger.warning("Failed recording Xtream redirect claim: %s", exc)
+        try:
+          self._tuner_usage.record_xtream_redirect(
+            server_url,
+            acct,
+            client_key=ckey,
+          )
+        except OSError as exc:
+          logger.warning("Failed recording Xtream redirect claim: %s", exc)
+      if self._on_redirect is not None:
+        label = format_xtream_channel_name(
+          item.name,
+          default_channel_number(item.num, item.channel_number),
+          prefix=True,
+        )
+        try:
+          self._on_redirect(acct.account_id, label)
+        except Exception as exc:
+          logger.debug("Redirect callback failed: %s", exc)
 
     logger.debug("Passthrough redirect stream %s -> upstream", stream_key)
     return redirect_response(target_url)

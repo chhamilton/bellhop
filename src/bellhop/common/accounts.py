@@ -13,6 +13,7 @@ import hmac
 import math
 import re
 import secrets
+import time
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -20,26 +21,42 @@ from urllib.parse import quote, urlsplit
 
 LogoTheme = Literal["dark", "light"]
 VALID_LOGO_THEMES: frozenset[str] = frozenset({"dark", "light"})
+UpstreamValidity = Literal[
+  "ok",
+  "expiring_soon",
+  "expired",
+  "invalid",
+  "unreachable",
+  "unknown",
+]
+DEFAULT_EXPIRING_SOON_DAYS: int = 14
+RESERVED_ACCOUNT_IDS: frozenset[str] = frozenset({"validate-upstream"})
 
 __all__ = [
+  "DEFAULT_EXPIRING_SOON_DAYS",
+  "MAX_WEB_PASSWORD_BYTES",
+  "MAX_WEB_PASSWORD_CHARS",
+  "RESERVED_ACCOUNT_IDS",
   "SCRYPT_DKLEN",
   "SCRYPT_N",
   "SCRYPT_P",
   "SCRYPT_R",
   "STREAM_CREDENTIAL_ALPHABET",
   "STREAM_CREDENTIAL_LENGTH",
-  "MAX_WEB_PASSWORD_BYTES",
-  "MAX_WEB_PASSWORD_CHARS",
   "VALID_LOGO_THEMES",
   "LogoTheme",
+  "UpstreamValidity",
   "UserAccount",
   "build_upstream_stream_url",
   "build_upstream_xmltv_url",
+  "classify_upstream_validity",
   "effective_logo_theme",
   "effective_prefix_channel_numbers",
   "format_xtream_channel_name",
+  "generate_locked_web_password_hash",
   "generate_stream_credential",
   "hash_web_password",
+  "is_last_admin",
   "is_pipeline_account",
   "is_valid_password_hash",
   "normalize_email",
@@ -48,6 +65,7 @@ __all__ = [
   "normalize_upstream_host_key",
   "password_hash_version",
   "select_pipeline_accounts",
+  "validate_account_id",
   "validate_accounts_collection",
   "validate_email",
   "validate_logo_theme",
@@ -72,6 +90,7 @@ _SCRYPT_SALT_BYTES: int = 16
 _SCRYPT_MAXMEM: int = 64 * 1024 * 1024
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+_ACCOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _URL_UNSAFE_CRED_CHARS = frozenset("/\\?#")
 
 # Constant valid scrypt envelope used only for dummy verification on unknown
@@ -90,6 +109,61 @@ _DUMMY_SCRYPT_HASH = (
 def normalize_email(raw: str) -> str:
   """Normalize an email login identifier via strip + lowercase."""
   return raw.strip().lower()
+
+
+def validate_account_id(raw: str) -> str:
+  """Validate and normalize an immutable account slug under `accounts:`.
+
+  Raises:
+    ValueError: If `raw` is empty, reserved, or violates slug syntax.
+  """
+  cleaned = raw.strip().lower()
+  if not cleaned:
+    raise ValueError("Account identifier cannot be empty.")
+  if not _ACCOUNT_ID_RE.fullmatch(cleaned):
+    raise ValueError(
+      f"Invalid account identifier {raw!r}: must start with a letter or "
+      "digit and contain only lowercase letters, digits, '_', or '-' (max 64)."
+    )
+  if cleaned in RESERVED_ACCOUNT_IDS:
+    raise ValueError(f"Account identifier {cleaned!r} is reserved.")
+  return cleaned
+
+
+def generate_locked_web_password_hash() -> str:
+  """Generate an unguessable `scrypt$` hash locking `/login` pre-invite."""
+  return hash_web_password(secrets.token_urlsafe(32))
+
+
+def classify_upstream_validity(
+  *,
+  status: str,
+  exp_date: str | None,
+  upstream_error: bool,
+  now_ts: int | None = None,
+  expiring_soon_days: int = DEFAULT_EXPIRING_SOON_DAYS,
+) -> UpstreamValidity:
+  """Classify upstream provider health for display and creation gating."""
+  norm = status.strip().lower()
+  if norm == "invalid":
+    return "invalid"
+  if upstream_error:
+    return "unreachable"
+  if norm == "expired":
+    return "expired"
+  if norm not in {"", "active", "unknown"}:
+    return "invalid"
+  norm_exp = normalize_exp_date(exp_date)
+  if norm_exp and norm_exp.isdigit():
+    exp_ts = int(norm_exp)
+    now = int(time.time()) if now_ts is None else now_ts
+    if exp_ts <= now:
+      return "expired"
+    if exp_ts - now <= max(0, int(expiring_soon_days)) * 86400:
+      return "expiring_soon"
+  if norm == "active":
+    return "ok"
+  return "unknown"
 
 
 def validate_email(raw: str, *, account_id: str = "") -> str:
@@ -589,3 +663,14 @@ def is_pipeline_account(
     acct.account_id == account.account_id
     for acct in select_pipeline_accounts(accounts)
   )
+
+
+def is_last_admin(
+  account: UserAccount,
+  accounts: Sequence[UserAccount],
+) -> bool:
+  """Return `True` when `account` is the sole admin/pipeline account."""
+  pipeline_ids = {
+    acct.account_id for acct in select_pipeline_accounts(accounts)
+  }
+  return account.account_id in pipeline_ids and len(pipeline_ids) <= 1

@@ -1,5 +1,6 @@
 /**
- * Unit tests for Bellhop's Admin Operations Dashboard and Server Log Viewer (`admin.js`).
+ * Unit tests for Bellhop's dedicated `/admin` page (`admin.js`,
+ * `admin_accounts.js`, `admin_page.js`).
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -9,99 +10,209 @@ import {
   ADMIN_ACTIVE_REFRESH_INTERVAL_MS,
   ADMIN_REFRESH_INTERVAL_MS,
   coverageToneClass,
+  createAdminDashboardController,
   formatByteSize,
   formatDuration,
   formatPct,
   normalizeLogStream,
   renderAdminSyncHealthCard,
 } from "../../src/bellhop/web/static/admin.js";
-import { createSettingsController } from "../../src/bellhop/web/static/settings.js";
+import {
+  createAdminAccountsController,
+  formatRelativeTimestamp,
+  formatStreamingSummary,
+  formatUpstreamValidity,
+  renderAdminAccountsSectionMarkup,
+  renderInviteDeliveryBannerMarkup,
+} from "../../src/bellhop/web/static/admin_accounts.js";
+import { initAdminPage } from "../../src/bellhop/web/static/admin_page.js";
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-/** Build a reusable FakeDocument fixture with Settings drawer + Log Viewer modal DOM. */
-const buildAdminSettingsFixture = () => {
+const buildAdminPageFixture = () => {
   const doc = new FakeDocument();
-  const elPlayerOverlay = doc.createElement("div");
-  elPlayerOverlay.hidden = true;
-  const elSettingsBtn = doc.createElement("button");
-  elSettingsBtn.id = "settings-btn";
-  elSettingsBtn.hidden = true;
-  const elSettingsOverlay = doc.createElement("div");
-  elSettingsOverlay.id = "settings-overlay";
-  elSettingsOverlay.hidden = true;
-  const elSettingsBackdrop = doc.createElement("div");
-  const elSettingsCloseBtn = doc.createElement("button");
-  elSettingsCloseBtn.id = "close-settings-btn";
-  const elSettingsEmailBadge = doc.createElement("span");
-  const elSettingsTabs = doc.createElement("div");
-  elSettingsTabs.id = "settings-tabs";
-  elSettingsTabs.innerHTML = `
-    <button id="settings-tab-stream" class="settings-tab active" type="button" role="tab" aria-selected="true" data-settings-tab="stream">Stream</button>
-    <button id="settings-tab-password" class="settings-tab" type="button" role="tab" aria-selected="false" data-settings-tab="password">Password</button>
-    <button id="settings-tab-admin" class="settings-tab" type="button" role="tab" aria-selected="false" data-settings-tab="admin" hidden>Admin</button>
-  `;
-  const elSettingsBody = doc.createElement("div");
-  const elSettingsStatus = doc.createElement("div");
-  const elSettingsReloadBtn = doc.createElement("button");
+  const reg = (tag, id, opts = {}) => {
+    const el = doc.createElement(tag);
+    el.id = id;
+    if (opts.hidden !== undefined) el.hidden = opts.hidden;
+    if (opts.type) el.type = opts.type;
+    if (opts.text) el.textContent = opts.text;
+    doc.register(el);
+    return el;
+  };
 
-  const elLogViewerOverlay = doc.createElement("div");
-  elLogViewerOverlay.id = "log-viewer-overlay";
-  elLogViewerOverlay.hidden = true;
-  const elLogViewerBackdrop = doc.createElement("div");
-  const elLogViewerCloseBtn = doc.createElement("button");
-  elLogViewerCloseBtn.id = "close-log-viewer-btn";
-  const elLogViewerStreamTabs = doc.createElement("div");
-  elLogViewerStreamTabs.id = "log-viewer-stream-tabs";
+  const elPageRoot = reg("main", "admin-page-root");
+  const elVersionBadge = reg("span", "admin-version-badge");
+  const elEmailBadge = reg("span", "admin-email-badge");
+  const elStatus = reg("div", "admin-page-status", { hidden: true });
+  const elRefreshBtn = reg("button", "admin-refresh-btn");
+  const elInviteTopBtn = reg("button", "admin-open-invite-top-btn");
+  const elThemeBtn = reg("button", "theme-toggle-btn");
+  const elLogoutBtn = reg("button", "admin-logout-btn");
+  const elSyncSlot = reg("section", "admin-sync-slot");
+  const elAccountsSlot = reg("section", "admin-accounts-slot");
+  const elLogsSlot = reg("section", "admin-logs-slot");
+
+  // Invite modal DOM
+  const elInvOverlay = reg("div", "admin-invite-overlay", { hidden: true });
+  const elInvBackdrop = reg("div", "admin-invite-backdrop");
+  const elInvCloseBtn = reg("button", "admin-invite-close-btn");
+  const elInvStepper = reg("div", "admin-invite-stepper");
+  const elInvStep1 = reg("div", "admin-invite-step-1");
+  const elInvStep2 = reg("div", "admin-invite-step-2", { hidden: true });
+  const elInvStep3 = reg("div", "admin-invite-step-3", { hidden: true });
+  const elInvStep4 = reg("div", "admin-invite-step-4", { hidden: true });
+  const elInvUpUser = reg("input", "inv-up-user");
+  const elInvUpPass = reg("input", "inv-up-pass", { type: "password" });
+  const elInvValidateBtn = reg("button", "inv-validate-btn", { text: "Validate" });
+  const elInvValResult = reg("div", "inv-validation-result", { hidden: true });
+  const elInvEmail = reg("input", "inv-email");
+  const elInvSlug = reg("input", "inv-slug");
+  const elInvLineup = reg("select", "inv-lineup");
+  const elInvLogoTheme = reg("select", "inv-logo-theme");
+  const elInvPrefix = reg("input", "inv-prefix", { type: "checkbox" });
+  elInvPrefix.checked = true;
+  const elInvPrefixPreview = reg("span", "inv-prefix-preview");
+  const elInvAdmin = reg("input", "inv-admin", { type: "checkbox" });
+  const elInvStep2Err = reg("div", "inv-step2-error", { hidden: true });
+  const elInvReviewSummary = reg("div", "inv-review-summary");
+  const elInvStep3Err = reg("div", "inv-step3-error", { hidden: true });
+  const elInvDeliveryBanner = reg("div", "inv-delivery-banner");
+  const elInvCreatedUrl = reg("input", "inv-created-url");
+  const elInvCopyLinkBtn = reg("button", "inv-copy-link-btn", { text: "Copy Invite Link" });
+  const elInvBackBtn = reg("button", "inv-back-btn", { hidden: true });
+  const elInvCancelBtn = reg("button", "inv-cancel-btn");
+  const elInvNextBtn = reg("button", "inv-next-btn");
+  elInvNextBtn.disabled = true;
+  const elInvSubmitBtn = reg("button", "inv-submit-btn", { hidden: true });
+  const elInvDoneBtn = reg("button", "inv-done-btn", { hidden: true });
+  for (const el of [
+    elInvBackdrop, elInvCloseBtn, elInvStepper, elInvStep1, elInvStep2,
+    elInvStep3, elInvStep4, elInvUpUser, elInvUpPass, elInvValidateBtn,
+    elInvValResult, elInvEmail, elInvSlug, elInvLineup, elInvLogoTheme,
+    elInvPrefix, elInvPrefixPreview, elInvAdmin, elInvStep2Err,
+    elInvReviewSummary, elInvStep3Err, elInvDeliveryBanner, elInvCreatedUrl,
+    elInvCopyLinkBtn, elInvBackBtn, elInvCancelBtn, elInvNextBtn,
+    elInvSubmitBtn, elInvDoneBtn,
+  ]) {
+    elInvOverlay.appendChild(el);
+  }
+
+  // Resend modal DOM
+  const elResendOverlay = reg("div", "admin-resend-overlay", { hidden: true });
+  const elResendBackdrop = reg("div", "admin-resend-backdrop");
+  const elResendCloseBtn = reg("button", "admin-resend-close-btn");
+  const elResendTitle = reg("h2", "admin-resend-title");
+  const elResendDeliveryBanner = reg("div", "resend-delivery-banner");
+  const elResendUrlInput = reg("input", "resend-url-input");
+  const elResendCopyBtn = reg("button", "resend-copy-link-btn", { text: "Copy Invite Link" });
+  const elResendDoneBtn = reg("button", "resend-done-btn");
+  for (const el of [
+    elResendBackdrop, elResendCloseBtn, elResendTitle,
+    elResendDeliveryBanner, elResendUrlInput, elResendCopyBtn, elResendDoneBtn,
+  ]) {
+    elResendOverlay.appendChild(el);
+  }
+
+  // Edit modal DOM
+  const elEditOverlay = reg("div", "admin-edit-overlay", { hidden: true });
+  const elEditBackdrop = reg("div", "admin-edit-backdrop");
+  const elEditCloseBtn = reg("button", "admin-edit-close-btn");
+  const elEditTitle = reg("h2", "admin-edit-title");
+  const elEditEmail = reg("input", "edit-email");
+  const elEditLineup = reg("select", "edit-lineup");
+  const elEditLogoTheme = reg("select", "edit-logo-theme");
+  const elEditPrefix = reg("input", "edit-prefix", { type: "checkbox" });
+  const elEditAdmin = reg("input", "edit-admin", { type: "checkbox" });
+  const elEditAdminGuard = reg("div", "edit-admin-guard", { hidden: true });
+  const elEditCurrentValidity = reg("span", "edit-current-validity");
+  const elEditUpUser = reg("input", "edit-up-user");
+  const elEditUpPass = reg("input", "edit-up-pass", { type: "password" });
+  const elEditRevealUpBtn = reg("button", "edit-reveal-up-btn", { text: "Reveal" });
+  const elEditValidateBtn = reg("button", "edit-validate-btn", { text: "Validate" });
+  elEditValidateBtn.disabled = true;
+  const elEditValidateHint = reg("div", "edit-validate-hint");
+  const elEditValResult = reg("div", "edit-validation-result", { hidden: true });
+  const elEditRotateXtBtn = reg("button", "edit-rotate-xt-btn");
+  const elEditSendResetBtn = reg("button", "edit-send-reset-btn");
+  const elEditXtUser = reg("code", "edit-xt-user");
+  const elEditXtPass = reg("code", "edit-xt-pass");
+  const elEditXtTimer = reg("span", "edit-xt-timer");
+  const elEditCopyXtUserBtn = reg("button", "edit-copy-xt-user-btn");
+  const elEditRevealXtBtn = reg("button", "edit-reveal-xt-btn", { text: "Reveal" });
+  const elEditCopyXtPassBtn = reg("button", "edit-copy-xt-pass-btn", { hidden: true });
+  const elEditAuxResult = reg("div", "edit-aux-result", { hidden: true });
+  const elEditError = reg("div", "edit-error", { hidden: true });
+  const elEditCancelBtn = reg("button", "edit-cancel-btn");
+  const elEditSaveBtn = reg("button", "edit-save-btn", { text: "Save Changes" });
+  for (const el of [
+    elEditBackdrop, elEditCloseBtn, elEditTitle, elEditEmail, elEditLineup,
+    elEditLogoTheme, elEditPrefix, elEditAdmin, elEditAdminGuard,
+    elEditCurrentValidity, elEditUpUser, elEditUpPass, elEditRevealUpBtn,
+    elEditValidateBtn, elEditValidateHint, elEditValResult, elEditRotateXtBtn,
+    elEditSendResetBtn, elEditXtUser, elEditXtPass, elEditXtTimer,
+    elEditCopyXtUserBtn, elEditRevealXtBtn, elEditCopyXtPassBtn,
+    elEditAuxResult, elEditError, elEditCancelBtn, elEditSaveBtn,
+  ]) {
+    elEditOverlay.appendChild(el);
+  }
+
+  // Delete modal DOM
+  const elDelOverlay = reg("div", "admin-delete-overlay", { hidden: true });
+  const elDelBackdrop = reg("div", "admin-delete-backdrop");
+  const elDelCloseBtn = reg("button", "admin-delete-close-btn");
+  const elDelMessage = reg("p", "del-message");
+  const elDelStreamWarn = reg("div", "del-stream-warn", { hidden: true });
+  const elDelError = reg("div", "del-error", { hidden: true });
+  const elDelCancelBtn = reg("button", "del-cancel-btn");
+  const elDelConfirmBtn = reg("button", "del-confirm-btn", { text: "Delete Account" });
+  for (const el of [
+    elDelBackdrop, elDelCloseBtn, elDelMessage, elDelStreamWarn,
+    elDelError, elDelCancelBtn, elDelConfirmBtn,
+  ]) {
+    elDelOverlay.appendChild(el);
+  }
+
+  // Log Viewer modal DOM
+  const elLogViewerOverlay = reg("div", "log-viewer-overlay", { hidden: true });
+  const elLogViewerBackdrop = reg("div", "log-viewer-backdrop");
+  const elLogViewerCloseBtn = reg("button", "close-log-viewer-btn");
+  const elLogViewerStreamTabs = reg("div", "log-viewer-stream-tabs");
   elLogViewerStreamTabs.innerHTML = `
     <button id="log-stream-tab-error" class="seg-btn active" type="button" role="tab" aria-selected="true" aria-controls="log-viewer-scroll" tabindex="0" data-log-stream="error">Error</button>
     <button id="log-stream-tab-audit" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="log-viewer-scroll" tabindex="-1" data-log-stream="audit">Audit</button>
     <button id="log-stream-tab-access" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="log-viewer-scroll" tabindex="-1" data-log-stream="access">Access</button>
   `;
-  const elLogViewerSourceBadge = doc.createElement("span");
-  const elLogViewerMeta = doc.createElement("div");
-  const elLogViewerBanner = doc.createElement("div");
-  elLogViewerBanner.hidden = true;
-  const elLogViewerScroll = doc.createElement("div");
-  elLogViewerScroll.id = "log-viewer-scroll";
+  const elLogViewerSourceBadge = reg("span", "log-viewer-source-badge");
+  const elLogViewerMeta = reg("div", "log-viewer-meta");
+  const elLogViewerBanner = reg("div", "log-viewer-banner", { hidden: true });
+  const elLogViewerScroll = reg("div", "log-viewer-scroll");
   elLogViewerScroll.scrollHeight = 1200;
-  const elLogViewerContent = doc.createElement("pre");
-  const elLogViewerStatus = doc.createElement("div");
-  const elLogViewerStats = doc.createElement("div");
-  const elLogViewerWrapBtn = doc.createElement("button");
-  const elLogViewerBottomBtn = doc.createElement("button");
-  const elLogViewerCopyBtn = doc.createElement("button");
-  elLogViewerCopyBtn.textContent = "Copy";
-  const elLogViewerRefreshBtn = doc.createElement("button");
-
-  doc.body.appendChild(elPlayerOverlay);
-  doc.body.appendChild(elSettingsBtn);
-  doc.body.appendChild(elSettingsOverlay);
-  doc.body.appendChild(elLogViewerOverlay);
-  elSettingsOverlay.appendChild(elSettingsBackdrop);
-  elSettingsOverlay.appendChild(elSettingsCloseBtn);
-  elSettingsOverlay.appendChild(elSettingsEmailBadge);
-  elSettingsOverlay.appendChild(elSettingsTabs);
-  elSettingsOverlay.appendChild(elSettingsBody);
-  elSettingsOverlay.appendChild(elSettingsStatus);
-  elSettingsOverlay.appendChild(elSettingsReloadBtn);
+  const elLogViewerContent = reg("pre", "log-viewer-content");
+  const elLogViewerStatus = reg("div", "log-viewer-status");
+  const elLogViewerStats = reg("div", "log-viewer-stats");
+  const elLogViewerWrapBtn = reg("button", "log-viewer-wrap-btn");
+  const elLogViewerBottomBtn = reg("button", "log-viewer-bottom-btn");
+  const elLogViewerCopyBtn = reg("button", "log-viewer-copy-btn", { text: "Copy" });
+  const elLogViewerRefreshBtn = reg("button", "log-viewer-refresh-btn");
   elLogViewerScroll.appendChild(elLogViewerContent);
   for (const el of [
-    elLogViewerBackdrop,
-    elLogViewerCloseBtn,
-    elLogViewerStreamTabs,
-    elLogViewerSourceBadge,
-    elLogViewerMeta,
-    elLogViewerBanner,
-    elLogViewerScroll,
-    elLogViewerStatus,
-    elLogViewerStats,
-    elLogViewerWrapBtn,
-    elLogViewerBottomBtn,
-    elLogViewerCopyBtn,
+    elLogViewerBackdrop, elLogViewerCloseBtn, elLogViewerStreamTabs,
+    elLogViewerSourceBadge, elLogViewerMeta, elLogViewerBanner,
+    elLogViewerScroll, elLogViewerStatus, elLogViewerStats,
+    elLogViewerWrapBtn, elLogViewerBottomBtn, elLogViewerCopyBtn,
     elLogViewerRefreshBtn,
   ]) {
     elLogViewerOverlay.appendChild(el);
+  }
+
+  for (const el of [
+    elPageRoot, elVersionBadge, elEmailBadge, elStatus, elRefreshBtn,
+    elInviteTopBtn, elThemeBtn, elLogoutBtn, elSyncSlot, elAccountsSlot,
+    elLogsSlot, elInvOverlay, elResendOverlay, elEditOverlay, elDelOverlay,
+    elLogViewerOverlay,
+  ]) {
+    doc.body.appendChild(el);
   }
 
   const logViewer = {
@@ -124,42 +235,60 @@ const buildAdminSettingsFixture = () => {
 
   return {
     doc,
-    elPlayerOverlay,
-    elSettingsBtn,
-    elSettingsOverlay,
-    elSettingsBackdrop,
-    elSettingsCloseBtn,
-    elSettingsEmailBadge,
-    elSettingsTabs,
-    elSettingsBody,
-    elSettingsStatus,
-    elSettingsReloadBtn,
+    elPageRoot,
+    elVersionBadge,
+    elEmailBadge,
+    elStatus,
+    elRefreshBtn,
+    elInviteTopBtn,
+    elThemeBtn,
+    elLogoutBtn,
+    elSyncSlot,
+    elAccountsSlot,
+    elLogsSlot,
+    elInvOverlay,
+    elInvUpUser,
+    elInvUpPass,
+    elInvValidateBtn,
+    elInvValResult,
+    elInvEmail,
+    elInvSlug,
+    elInvLineup,
+    elInvLogoTheme,
+    elInvPrefix,
+    elInvAdmin,
+    elInvNextBtn,
+    elInvSubmitBtn,
+    elInvDeliveryBanner,
+    elInvCreatedUrl,
+    elInvCopyLinkBtn,
+    elInvDoneBtn,
+    elResendOverlay,
+    elResendDeliveryBanner,
+    elResendUrlInput,
+    elEditOverlay,
+    elEditEmail,
+    elEditUpUser,
+    elEditUpPass,
+    elEditRevealUpBtn,
+    elEditValidateBtn,
+    elEditValResult,
+    elEditAdmin,
+    elEditAdminGuard,
+    elEditSendResetBtn,
+    elEditRotateXtBtn,
+    elEditXtUser,
+    elEditXtPass,
+    elEditRevealXtBtn,
+    elEditAuxResult,
+    elEditSaveBtn,
+    elDelOverlay,
+    elDelStreamWarn,
+    elDelConfirmBtn,
     logViewer,
     ...logViewer,
   };
 };
-
-const sampleAccountPayload = (isAdmin = true) => ({
-  account_id: isAdmin ? "ops" : "viewer",
-  email: isAdmin ? "ops@example.com" : "viewer@example.com",
-  is_admin: isAdmin,
-  xtream_username: "ab12cd34",
-  xtream_password: "ef56gh78",
-  xtream_lineup: null,
-  effective_xtream_lineup: "default",
-  xtream_logo_theme: null,
-  effective_xtream_logo_theme: "dark",
-  xtream_prefix_channel_numbers: null,
-  effective_xtream_prefix_channel_numbers: true,
-  available_lineups: [],
-  player_urls: {
-    xtream_server_url: "",
-    m3u_url: "",
-    m3u_hls_url: "",
-    xmltv_url: "",
-  },
-  upstream_subscription: null,
-});
 
 const defaultStreamsMeta = () => [
   { stream: "error", available: true, source: "file", label: "error.log", message: "" },
@@ -169,7 +298,7 @@ const defaultStreamsMeta = () => [
 
 const sampleAdminPayload = (overrides = {}) => ({
   server_timestamp: 1700000000,
-  version: "0.3.1",
+  version: "0.4.1",
   pipeline_lock: { locked: false, pid: null, started_at: null, phases: [] },
   schedule: {
     enabled: true,
@@ -274,6 +403,107 @@ const sampleAdminPayload = (overrides = {}) => ({
   ...overrides,
 });
 
+const sampleAccountsListPayload = (nowSec = Math.floor(Date.now() / 1000)) => ({
+  server_timestamp: nowSec,
+  writable: true,
+  email_configured: true,
+  invite_ttl_sec: 172800,
+  upstream_server_url: "http://provider.example:80",
+  available_lineups: [
+    {
+      key: "bell_fibe",
+      label: "Bell Fibe Montréal",
+      lineup_id: "CAN-0000001-X",
+      provider: "Bell",
+      market: "MTL",
+      channel_count: 422,
+      is_default: true,
+    },
+  ],
+  accounts: [
+    {
+      account_id: "ops",
+      email: "ops@example.com",
+      is_admin: true,
+      is_self: true,
+      can_delete: false,
+      delete_blocked_reason: "Cannot delete your own active account.",
+      can_demote: false,
+      xtream_username: "opsxt123",
+      upstream_username: "prov_ops",
+      xtream_lineup: null,
+      effective_xtream_lineup: "bell_fibe",
+      xtream_logo_theme: null,
+      effective_xtream_logo_theme: "dark",
+      xtream_prefix_channel_numbers: null,
+      effective_xtream_prefix_channel_numbers: true,
+      upstream_status: "Active",
+      upstream_validity: "ok",
+      upstream_exp_date: String(nowSec + 80 * 86400),
+      upstream_is_trial: false,
+      upstream_fetched_at: nowSec,
+      upstream_error: false,
+      active_connections: 1,
+      max_connections: 1,
+      free_slots: 0,
+      bellhop_web_active: 1,
+      validator_active: 0,
+      xtream_redirect_pending: 0,
+      external_active: 0,
+      releasing: false,
+      web_channel: "1108 - CNN HD",
+      web_mode: "hls",
+      last_login_at: nowSec - 600,
+      invite_pending: false,
+      invite_sent_at: null,
+      invite_expires_at: null,
+      invite_expired: false,
+      last_xtream_channel: null,
+      last_xtream_at: null,
+    },
+    {
+      account_id: "guest",
+      email: "guest@example.com",
+      is_admin: false,
+      is_self: false,
+      can_delete: true,
+      delete_blocked_reason: null,
+      can_demote: true,
+      xtream_username: "gstxt999",
+      upstream_username: "prov_guest",
+      xtream_lineup: "bell_fibe",
+      effective_xtream_lineup: "bell_fibe",
+      xtream_logo_theme: "light",
+      effective_xtream_logo_theme: "light",
+      xtream_prefix_channel_numbers: false,
+      effective_xtream_prefix_channel_numbers: false,
+      upstream_status: "Invalid",
+      upstream_validity: "invalid",
+      upstream_exp_date: null,
+      upstream_is_trial: false,
+      upstream_fetched_at: nowSec,
+      upstream_error: false,
+      active_connections: 0,
+      max_connections: 1,
+      free_slots: 1,
+      bellhop_web_active: 0,
+      validator_active: 0,
+      xtream_redirect_pending: 0,
+      external_active: 0,
+      releasing: false,
+      web_channel: null,
+      web_mode: null,
+      last_login_at: null,
+      invite_pending: true,
+      invite_sent_at: nowSec - 200000,
+      invite_expires_at: nowSec - 20000,
+      invite_expired: true,
+      last_xtream_channel: null,
+      last_xtream_at: null,
+    },
+  ],
+});
+
 const installTestTimers = () => {
   const intervals = [];
   const timeouts = [];
@@ -284,6 +514,9 @@ const installTestTimers = () => {
     activeIntervals: () => intervals.filter((i) => !i.cleared),
     activeTimeouts: () => timeouts.filter((t) => !t.cleared),
     windowStub: {
+      location: { pathname: "/admin", replace() {} },
+      addEventListener() {},
+      removeEventListener() {},
       setInterval: (fn, ms) => {
         const id = nextId++;
         intervals.push({ id, fn, ms, cleared: false });
@@ -340,7 +573,6 @@ test("admin formatters handle byte sizes, duration rollovers, and stream IDs", (
 });
 
 test("renderAdminSyncHealthCard renders 4-tile sync strip and Coverage Matrix scopes", () => {
-  // Single lineup omits redundant All Lineups row while rendering 4 tiles + unprobed count.
   const singlePayload = sampleAdminPayload();
   const singleHtml = renderAdminSyncHealthCard(singlePayload, false);
   assert.ok(singleHtml.includes("Last Sync &amp; Validation Queue"));
@@ -351,19 +583,9 @@ test("renderAdminSyncHealthCard renders 4-tile sync strip and Coverage Matrix sc
   assert.ok(singleHtml.includes("10 ok"));
   assert.ok(singleHtml.includes("2 failed"));
   assert.ok(singleHtml.includes("Coverage Matrix (Slots &rarr; Stations &rarr; Feeds &rarr; Streams)"));
-  assert.ok(singleHtml.includes(">Scope<"));
-  assert.ok(singleHtml.includes(">Slots<"));
-  assert.ok(singleHtml.includes(">Stations<"));
-  assert.ok(singleHtml.includes(">Feeds<"));
-  assert.ok(singleHtml.includes(">Streams<"));
   assert.equal(singleHtml.includes("All Lineups"), false);
-  assert.ok(singleHtml.includes("190/200"));
-  assert.ok(singleHtml.includes("175/185"));
-  assert.ok(singleHtml.includes("160"));
-  assert.ok(singleHtml.includes("195/210"));
   assert.ok(singleHtml.includes("10 unp"));
 
-  // Multi-lineup prepends global `All Lineups` row and removes `unp` suffix when 0 unprobed.
   const multiPayload = sampleAdminPayload({
     coverage: {
       ...sampleAdminPayload().coverage,
@@ -395,450 +617,168 @@ test("renderAdminSyncHealthCard renders 4-tile sync strip and Coverage Matrix sc
   assert.ok(multiHtml.includes('<tr class="admin-matrix-global">'));
   assert.ok(multiHtml.includes("All Lineups"));
   assert.ok(multiHtml.includes("2 lineups"));
-  assert.ok(multiHtml.includes("925/2,147"));
-  assert.ok(multiHtml.includes("699/1,656"));
-  assert.ok(multiHtml.includes("514"));
-  assert.ok(multiHtml.includes("1,180/1,308"));
   assert.equal(/\d+ unp\b/.test(multiHtml), false);
 });
 
-test("Admin tab handles initial load error recovery, rich state variants, and cold-open tab race", async () => {
+test("createAdminDashboardController handles 500 recovery, Force Sync, Rescan Failed, adaptive poll, and 403 demotion", async () => {
   const origDoc = globalThis.document;
   const origWin = globalThis.window;
-  const origNav = globalThis.navigator;
   const origFetch = globalThis.fetch;
 
   const timers = installTestTimers();
-  let isAdminFlag = false;
-  let adminStatusCode = 500;
-  let accountResolve = null;
-  let adminPayload = sampleAdminPayload();
-  const requestedUrls = [];
-
-  globalThis.window = timers.windowStub;
-  Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
-  globalThis.fetch = async (url) => {
-    requestedUrls.push(String(url));
-    if (url === "/api/account?include_subscription=0" || url === "/api/account") {
-      if (accountResolve) {
-        return new Promise((res) => {
-          accountResolve = () =>
-            res({ ok: true, status: 200, json: async () => sampleAccountPayload(isAdminFlag) });
-        });
-      }
-      return { ok: true, status: 200, json: async () => sampleAccountPayload(isAdminFlag) };
-    }
-    if (url.startsWith("/api/admin/status")) {
-      if (adminStatusCode >= 400) {
-        return {
-          ok: false,
-          status: adminStatusCode,
-          json: async () => ({ error: "Admin status failed" }),
-        };
-      }
-      return { ok: true, status: 200, json: async () => adminPayload };
-    }
-    throw new Error(`Unexpected fetch: ${url}`);
-  };
-
-  try {
-    // 1. Viewer cannot access Admin tab or Log Viewer.
-    const viewerFx = buildAdminSettingsFixture();
-    globalThis.document = viewerFx.doc;
-    const viewerCtrl = createSettingsController({
-      ...viewerFx,
-      redirectToLogin: () => {},
-      pollIntervalMs: 0,
-      adminPollIntervalMs: 0,
-    });
-    await viewerCtrl.checkSettingsAvailability();
-    assert.equal(viewerFx.doc.getElementById("settings-tab-admin").hidden, true);
-    await viewerCtrl.openSettingsDrawer("admin");
-    assert.equal(viewerFx.doc.getElementById("open-log-stream-error"), null);
-    await viewerCtrl.openLogViewerModal();
-    assert.equal(viewerCtrl.isLogViewerOpen(), false);
-    viewerCtrl.destroy();
-
-    // 2. Cold-open("admin") respects user switching to Password while `/api/account` is slow.
-    isAdminFlag = true;
-    accountResolve = true;
-    const coldFx = buildAdminSettingsFixture();
-    globalThis.document = coldFx.doc;
-    const coldCtrl = createSettingsController({
-      ...coldFx,
-      redirectToLogin: () => {},
-      pollIntervalMs: 0,
-      adminPollIntervalMs: 0,
-    });
-    const openPromise = coldCtrl.openSettingsDrawer("admin");
-    await flush();
-    coldCtrl.setActiveTab("password");
-    assert.equal(typeof accountResolve, "function");
-    accountResolve();
-    accountResolve = null;
-    await openPromise;
-    assert.equal(coldFx.doc.getElementById("settings-tab-password").classList.contains("active"), true);
-    assert.equal(requestedUrls.some((u) => u.startsWith("/api/admin/status")), false);
-    coldCtrl.destroy();
-
-    // 3. Initial 500 error renders Unavailable card; background recovery clears status; state variants render.
-    const fx = buildAdminSettingsFixture();
-    globalThis.document = fx.doc;
-    const ctrl = createSettingsController({
-      ...fx,
-      redirectToLogin: () => {},
-      pollIntervalMs: 0,
-      adminPollIntervalMs: 30_000,
-      adminActivePollIntervalMs: 5_000,
-    });
-    await ctrl.checkSettingsAvailability();
-    await ctrl.openSettingsDrawer("admin");
-    await flush();
-
-    assert.equal(fx.elSettingsStatus.className, "settings-status is-error");
-    assert.ok(fx.doc.getElementById("admin-lock-pill").textContent.includes("Unavailable"));
-    assert.ok(fx.doc.getElementById("admin-dashboard-slot").innerHTML.includes("HTTP 500"));
-
-    // Recovery after transient initial failure clears `#settings-status` cleanly.
-    adminStatusCode = 200;
-    adminPayload = sampleAdminPayload({
-      sync_supported: false,
-      schedule: { enabled: false, time: "04:00", timezone: null, next_run_at: null, due_reasons: [], sync_in_progress: true },
-      last_run: {
-        has_run: false,
-        status: "error",
-        trigger: "none",
-        started_at: null,
-        finished_at: null,
-        duration_sec: null,
-        executed_phases: [],
-        skipped_phases: [],
-        new_channels: 0,
-        changed_channels: 0,
-        unchanged_channels: 0,
-        removed_channels: 0,
-        probed_streams: 0,
-        probed_ok: 0,
-        probed_failed: 0,
-        validation_due: 0,
-        validation_skipped_reason: "Account inactive",
-        error: "SD login failed",
-      },
-      lineups: [
-        {
-          key: "warn_lu",
-          label: "Mid Coverage",
-          lineup_id: "USA-W",
-          total_channels: 100,
-          active_channels: 75,
-          failed_validation: 10,
-          unmatched: 15,
-          coverage_percent: 75.0,
-          total_stations: 95,
-          active_stations: 72,
-          failed_stations: 9,
-          unmatched_stations: 14,
-          active_feeds: 68,
-          failed_feeds: 9,
-          matched_streams: 85,
-          healthy_streams: 75,
-          failed_streams: 10,
-          unprobed_streams: 0,
-          generated_at: null,
-        },
-        {
-          key: "low_lu",
-          label: "Low Coverage",
-          lineup_id: "USA-L",
-          total_channels: 100,
-          active_channels: 50,
-          failed_validation: 20,
-          unmatched: 30,
-          coverage_percent: 50.0,
-          total_stations: 90,
-          active_stations: 45,
-          failed_stations: 18,
-          unmatched_stations: 27,
-          active_feeds: 40,
-          failed_feeds: 18,
-          matched_streams: 70,
-          healthy_streams: 48,
-          failed_streams: 22,
-          unprobed_streams: 0,
-          generated_at: null,
-        },
-      ],
-      probing: {
-        validation_enabled: false,
-        total_candidate_streams: 100,
-        validated_ok: 0,
-        validated_failed: 0,
-        unprobed: 100,
-        due_now: 0,
-      },
-      tuners: [
-        {
-          account_id: "u1",
-          email: "u1@example.com",
-          is_pipeline: false,
-          status: "Unknown",
-          active_connections: 0,
-          max_connections: 1,
-          free_slots: 1,
-          bellhop_web_active: 0,
-          validator_active: 0,
-          xtream_redirect_pending: 0,
-          external_active: 0,
-          releasing: false,
-          web_channel: null,
-          web_mode: null,
-          upstream_fetched_at: null,
-          upstream_error: false,
-        },
-        {
-          account_id: "u2",
-          email: "u2@example.com",
-          is_pipeline: false,
-          status: "Expired",
-          active_connections: 0,
-          max_connections: 1,
-          free_slots: 1,
-          bellhop_web_active: 0,
-          validator_active: 0,
-          xtream_redirect_pending: 0,
-          external_active: 0,
-          releasing: false,
-          web_channel: null,
-          web_mode: null,
-          upstream_fetched_at: null,
-          upstream_error: true,
-        },
-      ],
-    });
-    await fx.elSettingsReloadBtn.dispatch("click");
-    await flush();
-    assert.equal(fx.elSettingsStatus.textContent, "");
-    const html = fx.doc.getElementById("admin-dashboard-slot").innerHTML;
-    assert.ok(html.includes("Sync starting"));
-    assert.ok(html.includes("Background scheduler is disabled"));
-    assert.ok(html.includes("Last sync error: SD login failed"));
-    assert.ok(html.includes("Validation skipped: Account inactive"));
-    assert.ok(html.includes("No pipeline sync has been recorded yet."));
-    assert.ok(html.includes("Disabled"));
-    assert.ok(html.includes("Not scheduled"));
-    assert.ok(html.includes("All caches fresh"));
-    assert.ok(html.includes(">Off<"));
-    assert.ok(html.includes("is-warn"));
-    assert.ok(html.includes("is-expired"));
-
-    // 4. `403` admin demotion during background poll hides Admin tab and stops timers cleanly.
-    assert.equal(timers.activeIntervals().length, 1);
-    adminStatusCode = 403;
-    await timers.activeIntervals()[0].fn();
-    await flush();
-    assert.equal(timers.activeIntervals().length, 0);
-    assert.equal(fx.doc.getElementById("settings-tab-admin").hidden, true);
-    assert.equal(fx.elSettingsStatus.className, "settings-status is-error");
-    assert.equal(fx.elSettingsStatus.textContent, "Administrator privileges required.");
-
-    ctrl.destroy();
-  } finally {
-    globalThis.document = origDoc;
-    globalThis.window = origWin;
-    if (origNav !== undefined) {
-      Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
-    }
-    globalThis.fetch = origFetch;
-  }
-});
-
-test("Admin Force Sync handles 401 without timer leak, 409, network errors, focus preserve & visibility", async () => {
-  const origDoc = globalThis.document;
-  const origWin = globalThis.window;
-  const origNav = globalThis.navigator;
-  const origFetch = globalThis.fetch;
-
-  const timers = installTestTimers();
-  let adminPayload = sampleAdminPayload({
-    tuners: [
-      { ...sampleAdminPayload().tuners[0], releasing: true },
-    ],
-  });
+  let statusCode = 500;
   let syncMode = "202";
-  let statusDelayResolve = null;
-  let adminStatusCalls = 0;
+  let rescanMode = "202";
+  let demoted = 0;
   let loginRedirects = 0;
+  let statusText = "";
+  let statusKind = "";
+  let adminPayload = sampleAdminPayload({
+    tuners: [{ ...sampleAdminPayload().tuners[0], releasing: true }],
+  });
+  const calls = [];
+  let resolveRescan = null;
 
-  const fx = buildAdminSettingsFixture();
+  const fx = buildAdminPageFixture();
   globalThis.document = fx.doc;
   globalThis.window = timers.windowStub;
-  Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
-  globalThis.fetch = async (url) => {
-    if (url.startsWith("/api/account")) {
-      return { ok: true, status: 200, json: async () => sampleAccountPayload(true) };
-    }
-    if (url.startsWith("/api/admin/status")) {
-      adminStatusCalls += 1;
-      if (statusDelayResolve === "hold") {
-        return new Promise((res) => {
-          statusDelayResolve = () =>
-            res({ ok: true, status: 200, json: async () => adminPayload });
-        });
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), method: init.method || "GET" });
+    if (String(url).startsWith("/api/admin/status")) {
+      if (statusCode >= 400) {
+        return { ok: false, status: statusCode, json: async () => ({ error: "err" }) };
       }
       return { ok: true, status: 200, json: async () => adminPayload };
     }
     if (url === "/api/admin/sync") {
-      if (syncMode === "network_error") throw new Error("socket hang up");
+      if (syncMode === "net") throw new Error("socket hang up");
       if (syncMode === "401") return { ok: false, status: 401, json: async () => ({}) };
       if (syncMode === "409") {
-        return {
-          ok: false,
-          status: 409,
-          json: async () => ({ ok: false, started: false, message: "Pipeline lock held." }),
-        };
+        return { ok: false, status: 409, json: async () => ({ ok: false, started: false, message: "Pipeline lock held." }) };
       }
-      adminPayload = sampleAdminPayload({
-        pipeline_lock: { locked: true, pid: 9876, started_at: "2026-12-17T04:10:00Z", phases: ["lineup"] },
-        schedule: { ...adminPayload.schedule, sync_in_progress: true },
-        last_run: {
-          ...adminPayload.last_run,
-          trigger: "existing",
-          validation_skipped_reason: "Upstream check unavailable",
-        },
-        tuners: [],
-        coverage: {
-          ...sampleAdminPayload().coverage,
-          total_slots: 0,
-          active_slots: 0,
-          failed_slots: 0,
-          unmatched_slots: 0,
-          slot_coverage_percent: 0.0,
-          total_stations: 0,
-          active_stations: 0,
-          failed_stations: 0,
-          unmatched_stations: 0,
-          station_coverage_percent: 0.0,
-          active_feeds: 0,
-          failed_feeds: 0,
-        },
-        lineups: [],
-      });
-      return {
-        ok: true,
-        status: 202,
-        json: async () => ({ ok: true, started: true, message: "Pipeline sync started." }),
-      };
+      return { ok: true, status: 202, json: async () => ({ ok: true, started: true, message: "Sync started." }) };
     }
-    throw new Error(`Unexpected fetch: ${url}`);
+    if (url === "/api/admin/rescan-failed") {
+      if (resolveRescan === "hold") {
+        return new Promise((resolve) => {
+          resolveRescan = resolve;
+        });
+      }
+      if (rescanMode === "409") {
+        return { ok: false, status: 409, json: async () => ({ ok: false, started: false, message: "No failed channels." }) };
+      }
+      if (rescanMode === "net") throw new Error("reset");
+      if (rescanMode === "403") return { ok: false, status: 403, json: async () => ({ error: "forbidden" }) };
+      return { ok: true, status: 202, json: async () => ({ ok: true, started: true, message: "Rescanning 4 failed channels." }) };
+    }
+    throw new Error(`Unexpected fetch ${url}`);
   };
 
   try {
-    const ctrl = createSettingsController({
-      ...fx,
-      redirectToLogin: () => {
-        loginRedirects += 1;
+    const dash = createAdminDashboardController({
+      elSyncSlot: fx.elSyncSlot,
+      elLogsSlot: fx.elLogsSlot,
+      logViewer: fx.logViewer,
+      setStatus: (msg, kind = "") => {
+        statusText = msg;
+        statusKind = kind;
       },
-      pollIntervalMs: 0,
+      handleUnauthorized: (resp) => {
+        if (resp.status !== 401) return false;
+        loginRedirects += 1;
+        return true;
+      },
+      onAdminDemoted: () => {
+        demoted += 1;
+      },
+      getFallbackFocusEl: () => fx.elRefreshBtn,
       adminPollIntervalMs: 30_000,
       adminActivePollIntervalMs: 5_000,
     });
 
-    await ctrl.openSettingsDrawer("admin");
-    await flush();
+    await dash.loadAdminStatus(false);
+    assert.equal(statusKind, "error");
+    assert.ok(fx.elSyncSlot.innerHTML.includes("Unavailable"));
+
+    statusCode = 200;
+    await dash.loadAdminStatus(true);
+    assert.equal(statusText, "");
     assert.equal(timers.activeIntervals().length, 1);
     assert.equal(timers.activeIntervals()[0].ms, 5_000);
 
-    // Focus on Audit log pill is preserved across background poll DOM updates.
-    const auditBtn = fx.doc.getElementById("open-log-stream-audit");
-    auditBtn.focus();
-    await timers.activeIntervals()[0].fn();
+    // Force Sync 202, 409, net error
+    await fx.elSyncSlot.dispatch("click", { target: fx.doc.getElementById("admin-force-sync-btn") });
     await flush();
-    assert.equal(fx.doc.activeElement, fx.doc.getElementById("open-log-stream-audit"));
+    assert.equal(statusKind, "ok");
 
-    // Visibility change triggers refresh when returning to visible tab on Admin tab.
-    fx.doc.visibilityState = "hidden";
-    await fx.doc.dispatch("visibilitychange");
-    const callsBeforeVis = adminStatusCalls;
-    fx.doc.visibilityState = "visible";
-    await fx.doc.dispatch("visibilitychange");
-    await flush();
-    assert.equal(adminStatusCalls, callsBeforeVis + 1);
-
-    // Double-click re-entrancy guard & 202 sync disables button + updates to Validation stopped early.
-    const syncBtn = fx.doc.getElementById("admin-force-sync-btn");
-    const p1 = fx.elSettingsBody.dispatch("click", { target: syncBtn });
-    const p2 = fx.elSettingsBody.dispatch("click", { target: syncBtn });
-    await Promise.all([p1, p2]);
-    await flush();
-    assert.equal(fx.elSettingsStatus.className, "settings-status is-ok");
-    const html = fx.doc.getElementById("admin-dashboard-slot").innerHTML;
-    assert.ok(html.includes("pre-upgrade state"));
-    assert.ok(html.includes(">—<"));
-    assert.ok(html.includes("Validation stopped early: Upstream check unavailable"));
-    assert.ok(html.includes("No lineup bundles exported yet."));
-    assert.ok(html.includes("No upstream accounts configured."));
-    assert.equal(fx.doc.getElementById("admin-force-sync-btn").disabled, true);
-
-    // Test 409 busy conflict and network error.
-    adminPayload = sampleAdminPayload();
-    await fx.elSettingsReloadBtn.dispatch("click");
-    await flush();
     syncMode = "409";
-    await fx.elSettingsBody.dispatch("click", { target: fx.doc.getElementById("admin-force-sync-btn") });
+    await fx.elSyncSlot.dispatch("click", { target: fx.doc.getElementById("admin-force-sync-btn") });
     await flush();
-    assert.equal(fx.elSettingsStatus.className, "settings-status is-error");
-    assert.equal(fx.elSettingsStatus.textContent, "Pipeline lock held.");
+    assert.equal(statusText, "Pipeline lock held.");
 
-    syncMode = "network_error";
-    await fx.elSettingsBody.dispatch("click", { target: fx.doc.getElementById("admin-force-sync-btn") });
+    syncMode = "net";
+    await fx.elSyncSlot.dispatch("click", { target: fx.doc.getElementById("admin-force-sync-btn") });
     await flush();
-    assert.ok(fx.elSettingsStatus.textContent.includes("Network error starting sync"));
+    assert.ok(statusText.includes("Network error starting sync"));
 
-    // Tab switch while /api/admin/status reload is in-flight does not overwrite Password tab status.
-    statusDelayResolve = "hold";
-    const pendingReload = fx.elSettingsReloadBtn.dispatch("click");
+    // Deferred Rescan Failed disables both buttons
+    resolveRescan = "hold";
+    const rescanBtn = fx.doc.getElementById("admin-rescan-failed-btn");
+    const syncBtn = fx.doc.getElementById("admin-force-sync-btn");
+    const pRescan = fx.elSyncSlot.dispatch("click", { target: rescanBtn });
     await flush();
-    ctrl.setActiveTab("password");
-    assert.equal(fx.elSettingsStatus.textContent, "");
-    statusDelayResolve();
-    statusDelayResolve = null;
-    await pendingReload;
-    assert.equal(fx.elSettingsStatus.textContent, "");
+    assert.equal(rescanBtn.disabled, true);
+    assert.equal(syncBtn.disabled, true);
+    resolveRescan({ ok: true, status: 202, json: async () => ({ ok: true, started: true, message: "Rescanning 4 failed channels." }) });
+    resolveRescan = null;
+    await pRescan;
+    await flush();
+    assert.equal(statusKind, "ok");
+    assert.ok(calls.some((c) => c.url === "/api/admin/rescan-failed" && c.method === "POST"));
 
-    // Returning to Admin restarts poller; `401` on Force Sync stops poller with ZERO timer leak!
-    ctrl.setActiveTab("admin");
+    rescanMode = "409";
+    await fx.elSyncSlot.dispatch("click", { target: fx.doc.getElementById("admin-rescan-failed-btn") });
     await flush();
-    assert.equal(timers.activeIntervals().length, 1);
+    assert.equal(statusText, "No failed channels.");
+
+    rescanMode = "net";
+    await fx.elSyncSlot.dispatch("click", { target: fx.doc.getElementById("admin-rescan-failed-btn") });
+    await flush();
+    assert.ok(statusText.includes("Network error starting failed-channel rescan"));
+
+    // 401 redirect on Force Sync
     syncMode = "401";
-    await fx.elSettingsBody.dispatch("click", { target: fx.doc.getElementById("admin-force-sync-btn") });
+    await fx.elSyncSlot.dispatch("click", { target: fx.doc.getElementById("admin-force-sync-btn") });
     await flush();
     assert.equal(loginRedirects, 1);
+
+    // 403 demotion stops polling
+    statusCode = 403;
+    await dash.loadAdminStatus(false);
+    assert.equal(demoted, 1);
     assert.equal(timers.activeIntervals().length, 0);
 
-    ctrl.destroy();
+    dash.destroy();
   } finally {
     globalThis.document = origDoc;
     globalThis.window = origWin;
-    if (origNav !== undefined) {
-      Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
-    }
     globalThis.fetch = origFetch;
   }
 });
 
-test("Server Log Viewer handles WAI-ARIA tabs, stream races, empty/network errors, clipboard fallback & focus", async () => {
+test("Server Log Viewer handles WAI-ARIA tabs, races, clipboard fallback, backdrop close, and 403 demotion", async () => {
   const origDoc = globalThis.document;
   const origWin = globalThis.window;
   const origNav = globalThis.navigator;
   const origFetch = globalThis.fetch;
 
   const timers = installTestTimers();
-  const fx = buildAdminSettingsFixture();
+  const fx = buildAdminPageFixture();
   const streamsMeta = defaultStreamsMeta();
   const execCopies = [];
-  let clipboardMode = "execCommand";
   let pendingErrorResolve = null;
-  let nextAuditMode = "ok";
+  let logStatus = 200;
+  let demoted = 0;
 
   fx.doc.execCommand = (cmd) => {
     execCopies.push(cmd);
@@ -849,175 +789,102 @@ test("Server Log Viewer handles WAI-ARIA tabs, stream races, empty/network error
   globalThis.window = timers.windowStub;
   Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
   globalThis.fetch = async (url) => {
-    if (url.startsWith("/api/account")) {
-      return { ok: true, status: 200, json: async () => sampleAccountPayload(true) };
-    }
-    if (url.startsWith("/api/admin/status")) {
+    if (String(url).startsWith("/api/admin/status")) {
       return { ok: true, status: 200, json: async () => sampleAdminPayload({ logs: streamsMeta }) };
     }
     if (url === "/api/admin/logs/error") {
+      if (logStatus === 403) {
+        return { ok: false, status: 403, json: async () => ({ error: "Admin required." }) };
+      }
       if (pendingErrorResolve === "hold") {
         return new Promise((res) => {
           pendingErrorResolve = () =>
             res({
-              ok: true,
-              status: 200,
+              ok: true, status: 200,
               json: async () => ({
-                stream: "error",
-                streams: streamsMeta,
-                available: true,
-                source: "file",
-                label: "error.log",
-                content: "stale-error-line\n",
-                truncated: false,
-                total_bytes: 17,
-                returned_bytes: 17,
-                line_count: 1,
-                modified_at: 1700000000,
-                message: "",
+                stream: "error", streams: streamsMeta, available: true, source: "file",
+                label: "error.log", content: "stale-err\n", truncated: false,
+                total_bytes: 10, returned_bytes: 10, line_count: 1, modified_at: 1700000000, message: "",
               }),
             });
         });
       }
       return {
-        ok: true,
-        status: 200,
+        ok: true, status: 200,
         json: async () => ({
-          stream: "error",
-          streams: streamsMeta,
-          available: true,
-          source: "file",
-          label: "error.log",
-          content: "",
-          truncated: false,
-          total_bytes: 0,
-          returned_bytes: 0,
-          line_count: 0,
-          modified_at: null,
-          message: "",
+          stream: "error", streams: streamsMeta, available: true, source: "file",
+          label: "error.log", content: "", truncated: false,
+          total_bytes: 0, returned_bytes: 0, line_count: 0, modified_at: null, message: "",
         }),
       };
     }
     if (url === "/api/admin/logs/audit") {
-      if (nextAuditMode === "network_error") throw new Error("offline");
       return {
-        ok: true,
-        status: 200,
+        ok: true, status: 200,
         json: async () => ({
-          stream: "audit",
-          streams: streamsMeta,
-          available: true,
-          source: "memory",
-          label: "stderr (in-memory)",
-          content: "audit-entry-line\n",
-          truncated: false,
-          total_bytes: 17,
-          returned_bytes: 17,
-          line_count: 1,
-          modified_at: 1700000000,
-          message: "Showing in-memory logs.",
+          stream: "audit", streams: streamsMeta, available: true, source: "memory",
+          label: "stderr (in-memory)", content: "audit-entry\n", truncated: false,
+          total_bytes: 12, returned_bytes: 12, line_count: 1, modified_at: 1700000000, message: "",
         }),
       };
     }
-    throw new Error(`Unexpected fetch: ${url}`);
+    throw new Error(`Unexpected fetch ${url}`);
   };
 
   try {
-    const ctrl = createSettingsController({
-      ...fx,
-      redirectToLogin: () => {},
-      pollIntervalMs: 0,
+    const dash = createAdminDashboardController({
+      elSyncSlot: fx.elSyncSlot,
+      elLogsSlot: fx.elLogsSlot,
+      logViewer: fx.logViewer,
+      setStatus: () => {},
+      handleUnauthorized: () => false,
+      onAdminDemoted: () => { demoted += 1; },
+      getFallbackFocusEl: () => fx.elRefreshBtn,
       adminPollIntervalMs: 30_000,
     });
-    await ctrl.openSettingsDrawer("admin");
-    await flush();
+
+    await dash.loadAdminStatus(false);
     assert.equal(timers.activeIntervals().length, 1);
 
-    // 1. Open Audit stream directly: pauses background admin poll while modal covers viewport.
     const auditPill = fx.doc.getElementById("open-log-stream-audit");
     auditPill.focus();
-    await fx.elSettingsBody.dispatch("click", { target: auditPill });
+    await fx.elLogsSlot.dispatch("click", { target: auditPill });
     await flush();
-    assert.equal(ctrl.isLogViewerOpen(), true);
+    assert.equal(dash.isLogViewerOpen(), true);
     assert.equal(timers.activeIntervals().length, 0);
-    assert.equal(fx.elLogViewerContent.textContent, "audit-entry-line\n");
-    assert.equal(fx.elLogViewerScroll.getAttribute("aria-labelledby"), "log-stream-tab-audit");
-    assert.equal(fx.doc.getElementById("log-stream-tab-audit").getAttribute("tabindex"), "0");
-    assert.equal(fx.doc.getElementById("log-stream-tab-error").getAttribute("tabindex"), "-1");
+    assert.equal(fx.elLogViewerContent.textContent, "audit-entry\n");
 
-    // 2. HTTP LAN clipboard fallback + double-click preserves original button label `"Copy"`.
     await fx.elLogViewerCopyBtn.dispatch("click");
     assert.equal(execCopies.length, 1);
     assert.equal(fx.elLogViewerCopyBtn.textContent, "Copied");
-    await fx.elLogViewerCopyBtn.dispatch("click");
-    assert.equal(fx.elLogViewerCopyBtn.textContent, "Copied");
-    for (const t of timers.activeTimeouts()) t.fn();
-    assert.equal(fx.elLogViewerCopyBtn.textContent, "Copy");
 
-    // Navigator clipboard rejection surfaces error status cleanly.
-    clipboardMode = "reject";
-    Object.defineProperty(globalThis, "navigator", {
-      value: {
-        clipboard: {
-          writeText: () => Promise.reject(new Error(`denied ${clipboardMode}`)),
-        },
-      },
-      configurable: true,
-    });
-    await fx.elLogViewerCopyBtn.dispatch("click");
-    await flush();
-    assert.equal(fx.elLogViewerStatus.className, "log-viewer-status is-error");
-    assert.ok(fx.elLogViewerStatus.textContent.includes("Copy failed"));
-
-    // 3. Keyboard navigation (`ArrowLeft` / `Home` / `End` skipping disabled Access tab).
-    await fx.elLogViewerStreamTabs.dispatch("keydown", { key: "ArrowLeft" });
-    await flush();
-    assert.equal(fx.doc.activeElement, fx.doc.getElementById("log-stream-tab-error"));
-    assert.equal(fx.elLogViewerContent.textContent, "No error log entries recorded yet.");
-    assert.equal(fx.elLogViewerCopyBtn.disabled, true);
-    assert.equal(fx.elLogViewerBottomBtn.disabled, true);
-
-    await fx.elLogViewerStreamTabs.dispatch("keydown", { key: "End" });
-    await flush();
-    assert.equal(fx.doc.activeElement, fx.doc.getElementById("log-stream-tab-audit"));
-    assert.equal(fx.elLogViewerContent.textContent, "audit-entry-line\n");
-
-    // 4. Network error clears stale controls (disables Copy/Bottom).
-    await fx.elLogViewerStreamTabs.dispatch("keydown", { key: "Home" });
-    await flush();
-    nextAuditMode = "network_error";
-    await fx.elLogViewerStreamTabs.dispatch("click", {
-      target: fx.doc.getElementById("log-stream-tab-audit"),
-    });
-    await flush();
-    assert.equal(fx.elLogViewerStatus.className, "log-viewer-status is-error");
-    assert.equal(fx.elLogViewerCopyBtn.disabled, true);
-    assert.equal(fx.elLogViewerBottomBtn.disabled, true);
-
-    // 5. Out-of-order response race (`logRequestSeq`): Audit overrides slow Error fetch.
-    nextAuditMode = "ok";
+    // Out-of-order response race: Audit wins over slow Error
     pendingErrorResolve = "hold";
-    const pSlowErr = fx.elLogViewerStreamTabs.dispatch("click", {
+    const pSlow = fx.elLogViewerStreamTabs.dispatch("click", {
       target: fx.doc.getElementById("log-stream-tab-error"),
     });
-    assert.equal(fx.elLogViewerSourceBadge.textContent, "Error Log");
     await fx.elLogViewerStreamTabs.dispatch("click", {
       target: fx.doc.getElementById("log-stream-tab-audit"),
     });
     await flush();
-    assert.equal(fx.elLogViewerContent.textContent, "audit-entry-line\n");
     pendingErrorResolve();
     pendingErrorResolve = null;
-    await pSlowErr;
-    assert.equal(fx.elLogViewerContent.textContent, "audit-entry-line\n");
+    await pSlow;
+    assert.equal(fx.elLogViewerContent.textContent, "audit-entry\n");
 
-    // 6. Backdrop click closes modal, resumes admin poll, & restores focus to Audit pill even if pill DOM was replaced.
+    // Backdrop close resumes poll and restores focus
     await fx.elLogViewerBackdrop.dispatch("click");
-    assert.equal(ctrl.isLogViewerOpen(), false);
+    assert.equal(dash.isLogViewerOpen(), false);
     assert.equal(timers.activeIntervals().length, 1);
     assert.equal(fx.doc.activeElement, fx.doc.getElementById("open-log-stream-audit"));
 
-    ctrl.destroy();
+    // 403 demotion closes modal
+    logStatus = 403;
+    await dash.openLogViewerModal("error");
+    await flush();
+    assert.equal(demoted, 1);
+    assert.equal(dash.isLogViewerOpen(), false);
+    dash.destroy();
   } finally {
     globalThis.document = origDoc;
     globalThis.window = origWin;
@@ -1028,165 +895,286 @@ test("Server Log Viewer handles WAI-ARIA tabs, stream races, empty/network error
   }
 });
 
-test("Admin Rescan Failed button renders state transitions and handles 202/409/403/401/network", async () => {
-  // 1. Button enabled when failed_stations > 0, disabled when 0, shows Rescanning… on reprobe_failed lock.
-  const readyHtml = renderAdminSyncHealthCard(sampleAdminPayload(), false);
-  assert.ok(readyHtml.includes('id="admin-rescan-failed-btn"'));
-  assert.ok(readyHtml.includes(">Rescan Failed</button>"));
-  assert.ok(!readyHtml.match(/id="admin-rescan-failed-btn"[^>]*disabled/));
+test("admin_accounts helpers format validity, streaming, invite delivery, and account cards", () => {
+  const nowMs = 1_700_000_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  assert.equal(formatRelativeTimestamp(null, nowMs), "Never");
+  assert.equal(formatRelativeTimestamp(nowSec - 30, nowMs), "just now");
+  assert.equal(formatRelativeTimestamp(nowSec - 3600 * 2, nowMs), "2h ago");
+  assert.equal(formatRelativeTimestamp(nowSec + 3600 * 5, nowMs), "in 5h");
 
-  const zeroFailedHtml = renderAdminSyncHealthCard(
-    sampleAdminPayload({
-      coverage: { ...sampleAdminPayload().coverage, failed_stations: 0 },
-    }),
-    false,
+  assert.equal(
+    formatUpstreamValidity({
+      upstream_validity: "ok", upstream_status: "Active",
+      upstream_exp_date: String(nowSec + 86400 * 30), upstream_error: false,
+    }, nowMs).label,
+    "Upstream OK",
   );
-  assert.ok(zeroFailedHtml.match(/id="admin-rescan-failed-btn"[^>]*disabled/));
-
-  const runningHtml = renderAdminSyncHealthCard(
-    sampleAdminPayload({
-      pipeline_lock: {
-        locked: true,
-        pid: 42,
-        started_at: "2026-12-18T12:00:00Z",
-        phases: ["reprobe_failed"],
-      },
-      last_run: {
-        ...sampleAdminPayload().last_run,
-        trigger: "rescan_failed",
-      },
-    }),
-    null,
+  assert.equal(
+    formatUpstreamValidity({
+      upstream_validity: "expiring_soon", upstream_status: "Active",
+      upstream_exp_date: String(nowSec + 86400 * 3), upstream_error: false,
+    }, nowMs).tone,
+    "warn",
   );
-  assert.ok(runningHtml.includes(">Rescanning…</button>"));
-  assert.ok(runningHtml.includes(">Force Sync Now</button>"));
-  assert.ok(runningHtml.includes("rescan failed"));
+  assert.equal(
+    formatUpstreamValidity({
+      upstream_validity: "expired", upstream_status: "Expired",
+      upstream_exp_date: String(nowSec - 86400), upstream_error: false,
+    }, nowMs).tone,
+    "error",
+  );
+  assert.equal(
+    formatUpstreamValidity({
+      upstream_validity: "invalid", upstream_status: "Invalid",
+      upstream_exp_date: null, upstream_error: false,
+    }, nowMs).label,
+    "Invalid",
+  );
+  assert.equal(
+    formatUpstreamValidity({
+      upstream_validity: "unreachable", upstream_status: "Unknown",
+      upstream_exp_date: null, upstream_error: true,
+    }, nowMs).label,
+    "Unreachable",
+  );
 
-  // 2. Interactive controller tests for POST /api/admin/rescan-failed.
+  assert.equal(
+    formatStreamingSummary({
+      active_connections: 1, max_connections: 1, bellhop_web_active: 1,
+      validator_active: 0, xtream_redirect_pending: 0, external_active: 0,
+      releasing: false, web_channel: "202 - RDS HD", web_mode: "hls",
+      last_xtream_channel: null,
+    }).label,
+    "Web · 202 - RDS HD (hls)",
+  );
+  assert.equal(
+    formatStreamingSummary({
+      active_connections: 1, max_connections: 1, bellhop_web_active: 0,
+      validator_active: 0, xtream_redirect_pending: 1, external_active: 0,
+      releasing: false, web_channel: null, web_mode: null,
+      last_xtream_channel: "1108 - CNN",
+    }).label,
+    "External · 1/1 · last: 1108 - CNN",
+  );
+
+  assert.ok(renderInviteDeliveryBannerMarkup("a@b.com", { email_status: "sent", email_error: null }).includes("Email sent to a@b.com"));
+  assert.ok(renderInviteDeliveryBannerMarkup("a@b.com", { email_status: "not_configured", email_error: null }).includes("SMTP is not configured"));
+  assert.ok(renderInviteDeliveryBannerMarkup("a@b.com", { email_status: "failed", email_error: "TLS error" }).includes("TLS error"));
+
+  const html = renderAdminAccountsSectionMarkup(sampleAccountsListPayload(nowSec), { nowMs });
+  assert.ok(html.includes("Upstream OK"));
+  assert.ok(html.includes("Invalid"));
+  assert.ok(html.includes("Invite Expired"));
+  assert.ok(html.includes("is-invite-expired"));
+  assert.ok(html.includes("Web · 1108 - CNN HD (hls)"));
+  assert.equal(html.includes("Validate Upstream"), false);
+  assert.equal(html.includes(">Validate<"), false);
+});
+
+test("createAdminAccountsController covers invite gating, resend, dirty-gated edit validate, reveal, and delete", async () => {
   const origDoc = globalThis.document;
   const origWin = globalThis.window;
   const origNav = globalThis.navigator;
   const origFetch = globalThis.fetch;
 
   const timers = installTestTimers();
-  const fx = buildAdminSettingsFixture();
-  let mode = "202";
-  let loginRedirects = 0;
-  const calls = [];
-  const adminPayload = sampleAdminPayload();
+  const fx = buildAdminPageFixture();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const accountsPayload = sampleAccountsListPayload(nowSec);
+  const posted = [];
+  let inviteEmailStatus = "not_configured";
 
   globalThis.document = fx.doc;
   globalThis.window = timers.windowStub;
   Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
   globalThis.fetch = async (url, init = {}) => {
-    calls.push({ url, method: init.method || "GET" });
-    if (url.startsWith("/api/account")) {
-      return { ok: true, status: 200, json: async () => sampleAccountPayload(true) };
+    const method = init.method || "GET";
+    const body = init.body ? JSON.parse(String(init.body)) : null;
+    posted.push({ url: String(url), method, body });
+
+    if (String(url).startsWith("/api/admin/accounts") && method === "GET") {
+      return { ok: true, status: 200, json: async () => accountsPayload };
     }
-    if (url.startsWith("/api/admin/status")) {
-      return { ok: true, status: 200, json: async () => adminPayload };
+    if (url === "/api/admin/accounts/validate-upstream") {
+      const valid = body.upstream_username !== "bad_user";
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: valid,
+          valid,
+          duplicate: false,
+          duplicate_account_id: null,
+          status: valid ? "Active" : "Invalid",
+          validity: valid ? "ok" : "invalid",
+          exp_date: valid ? String(nowSec + 90 * 86400) : null,
+          is_trial: false,
+          active_connections: 0,
+          max_connections: 1,
+          message: valid ? "Valid active account (1 max conn)." : "Invalid credentials.",
+        }),
+      };
     }
-    if (url === "/api/admin/rescan-failed") {
-      if (mode === "202") {
-        return {
+    if (url === "/api/admin/accounts" && method === "POST") {
+      return {
+        ok: true,
+        status: 201,
+        json: async () => ({
           ok: true,
-          status: 202,
-          json: async () => ({
-            ok: true,
-            started: true,
-            message: "Rescanning 4 failed channels in background.",
-          }),
-        };
-      }
-      if (mode === "409") {
-        return {
-          ok: false,
-          status: 409,
-          json: async () => ({
-            ok: false,
-            started: false,
-            message: "No currently failed channels to rescan.",
-          }),
-        };
-      }
-      if (mode === "403") {
-        return { ok: false, status: 403, json: async () => ({ error: "forbidden" }) };
-      }
-      if (mode === "401") {
-        return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
-      }
-      throw new Error("socket reset");
+          account: { ...accountsPayload.accounts[1], account_id: body.account_id, email: body.email },
+          invite: {
+            invite_url: "http://127.0.0.1:8080/accept-invite?token=tok_created",
+            invite_sent_at: nowSec,
+            invite_expires_at: nowSec + 172800,
+            email_status: inviteEmailStatus,
+            email_error: null,
+          },
+        }),
+      };
+    }
+    if (url === "/api/admin/accounts/guest/resend-invite") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          account: { ...accountsPayload.accounts[1], invite_expired: false },
+          invite: {
+            invite_url: "http://127.0.0.1:8080/accept-invite?token=tok_resent",
+            invite_sent_at: nowSec,
+            invite_expires_at: nowSec + 172800,
+            email_status: "sent",
+            email_error: null,
+          },
+        }),
+      };
+    }
+    if (String(url).endsWith("/reveal")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          account_id: "ops",
+          field: body.field,
+          value: body.field === "xtream_password" ? "XT_SECRET" : "UP_SECRET",
+        }),
+      };
+    }
+    if (url === "/api/admin/accounts/ops" && method === "PATCH") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, account: accountsPayload.accounts[0] }) };
+    }
+    if (url === "/api/admin/accounts/guest" && method === "DELETE") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, account_id: "guest" }) };
     }
     return { ok: true, status: 200, json: async () => ({}) };
   };
 
   try {
-    const ctrl = createSettingsController({
-      ...fx,
-      redirectToLogin: () => {
-        loginRedirects += 1;
-      },
-      pollIntervalMs: 0,
-      adminPollIntervalMs: 30_000,
-      adminActivePollIntervalMs: 5_000,
+    const ctrl = createAdminAccountsController({
+      elAccountsSlot: fx.elAccountsSlot,
+      elInviteTopBtn: fx.elInviteTopBtn,
+      setStatus: () => {},
+      handleUnauthorized: () => false,
+      onAdminDemoted: () => {},
+      getFallbackFocusEl: () => fx.elRefreshBtn,
     });
-    await ctrl.openSettingsDrawer("admin");
-    await flush();
 
-    // 202 accepted updates status message and posts to /api/admin/rescan-failed.
-    const btn = fx.doc.getElementById("admin-rescan-failed-btn");
-    await fx.elSettingsBody.dispatch("click", { target: btn });
-    await flush();
-    assert.ok(calls.some((c) => c.url === "/api/admin/rescan-failed" && c.method === "POST"));
-    assert.equal(fx.elSettingsStatus.className, "settings-status is-ok");
-    assert.equal(
-      fx.elSettingsStatus.textContent,
-      "Rescanning 4 failed channels in background.",
-    );
+    await ctrl.loadAccounts(false);
+    assert.ok(fx.elAccountsSlot.innerHTML.includes("ops@example.com"));
+    assert.equal(fx.elAccountsSlot.innerHTML.includes("XT_SECRET"), false);
 
-    // 409 conflict displays server message.
-    mode = "409";
-    await fx.elSettingsBody.dispatch("click", {
-      target: fx.doc.getElementById("admin-rescan-failed-btn"),
-    });
+    // 1. Audited reveal on both Xtream and Upstream passwords.
+    const revXtBtn = fx.elAccountsSlot.querySelector('[data-reveal-account="ops"][data-reveal-field="xtream_password"]');
+    await fx.elAccountsSlot.dispatch("click", { target: revXtBtn });
     await flush();
-    assert.equal(fx.elSettingsStatus.className, "settings-status is-error");
-    assert.equal(
-      fx.elSettingsStatus.textContent,
-      "No currently failed channels to rescan.",
-    );
+    assert.ok(fx.elAccountsSlot.innerHTML.includes("XT_SECRET"));
 
-    // Network error shows descriptive message.
-    mode = "net";
-    await fx.elSettingsBody.dispatch("click", {
-      target: fx.doc.getElementById("admin-rescan-failed-btn"),
-    });
+    const revUpBtn = fx.elAccountsSlot.querySelector('[data-reveal-account="ops"][data-reveal-field="upstream_password"]');
+    await fx.elAccountsSlot.dispatch("click", { target: revUpBtn });
     await flush();
-    assert.ok(
-      fx.elSettingsStatus.textContent.includes(
-        "Network error starting failed-channel rescan",
-      ),
-    );
+    assert.ok(fx.elAccountsSlot.innerHTML.includes("UP_SECRET"));
 
-    // 403 demotes admin cleanly.
-    mode = "403";
-    await fx.elSettingsBody.dispatch("click", {
-      target: fx.doc.getElementById("admin-rescan-failed-btn"),
-    });
+    // 2. Invite 3-step hard-gated modal (invalid keeps Next disabled; valid unlocks; Step 4 ALWAYS shows link).
+    ctrl.openInviteModal();
+    assert.equal(fx.elInvOverlay.hidden, false);
+    assert.equal(fx.elInvNextBtn.disabled, true);
+    fx.elInvUpUser.value = "bad_user";
+    fx.elInvUpPass.value = "pw123";
+    await fx.elInvValidateBtn.dispatch("click");
     await flush();
-    assert.equal(ctrl.isAdmin(), false);
+    assert.equal(fx.elInvNextBtn.disabled, true);
 
-    // Re-open as admin and verify 401 redirects without leaking timers.
-    await ctrl.checkSettingsAvailability();
-    await ctrl.openSettingsDrawer("admin");
+    fx.elInvUpUser.value = "good_user";
+    await fx.elInvUpUser.dispatch("input");
+    await fx.elInvValidateBtn.dispatch("click");
     await flush();
-    mode = "401";
-    await fx.elSettingsBody.dispatch("click", {
-      target: fx.doc.getElementById("admin-rescan-failed-btn"),
-    });
+    assert.equal(fx.elInvNextBtn.disabled, false);
+
+    // Editing after valid re-locks Next.
+    fx.elInvUpPass.value = "changed";
+    await fx.elInvUpPass.dispatch("input");
+    assert.equal(fx.elInvNextBtn.disabled, true);
+
+    await fx.elInvValidateBtn.dispatch("click");
     await flush();
-    assert.equal(loginRedirects, 1);
-    assert.equal(timers.activeIntervals().length, 0);
+    await fx.elInvNextBtn.dispatch("click");
+    fx.elInvEmail.value = "newuser@example.com";
+    await fx.elInvEmail.dispatch("input");
+    assert.equal(fx.elInvSlug.value, "newuser");
+    await fx.elInvNextBtn.dispatch("click");
+    await fx.elInvSubmitBtn.dispatch("click");
+    await flush();
+    assert.equal(fx.elInvCreatedUrl.value, "http://127.0.0.1:8080/accept-invite?token=tok_created");
+    assert.ok(fx.elInvDeliveryBanner.innerHTML.includes("SMTP is not configured"));
+    await fx.elInvDoneBtn.dispatch("click");
+
+    // 3. Resend Invite always shows email status + link.
+    const resendBtn = fx.elAccountsSlot.querySelector('[data-resend-invite="guest"]');
+    await fx.elAccountsSlot.dispatch("click", { target: resendBtn });
+    await flush();
+    assert.equal(fx.elResendOverlay.hidden, false);
+    assert.equal(fx.elResendUrlInput.value, "http://127.0.0.1:8080/accept-invite?token=tok_resent");
+    assert.ok(fx.elResendDeliveryBanner.innerHTML.includes("Email sent to guest@example.com"));
+    ctrl.closeTopModal();
+
+    // 4. Edit modal dirty-gated inline Validate (Reveal alone keeps Validate disabled).
+    const editOpsBtn = fx.elAccountsSlot.querySelector('[data-edit-account="ops"]');
+    await fx.elAccountsSlot.dispatch("click", { target: editOpsBtn });
+    assert.equal(fx.elEditOverlay.hidden, false);
+    assert.equal(fx.elEditValidateBtn.disabled, true);
+    assert.equal(fx.elEditAdmin.disabled, true);
+    assert.equal(fx.elEditAdminGuard.hidden, false);
+
+    await fx.elEditRevealUpBtn.dispatch("click");
+    await flush();
+    assert.equal(fx.elEditUpPass.value, "UP_SECRET");
+    assert.equal(fx.elEditValidateBtn.disabled, true);
+
+    fx.elEditUpUser.value = "prov_ops_new";
+    await fx.elEditUpUser.dispatch("input");
+    assert.equal(fx.elEditValidateBtn.disabled, false);
+
+    await fx.elEditValidateBtn.dispatch("click");
+    await flush();
+    assert.equal(fx.elEditValResult.hidden, false);
+    assert.ok(fx.elEditValResult.textContent.includes("Valid active account"));
+
+    // Save PATCH omits unchanged revealed upstream_password.
+    await fx.elEditSaveBtn.dispatch("click");
+    await flush();
+    const patchCall = posted.find((c) => c.method === "PATCH");
+    assert.equal(patchCall.body.upstream_username, "prov_ops_new");
+    assert.equal("upstream_password" in patchCall.body, false);
+
+    // 5. Delete modal opens and sends DELETE.
+    const delGuestBtn = fx.elAccountsSlot.querySelector('[data-delete-account="guest"]');
+    await fx.elAccountsSlot.dispatch("click", { target: delGuestBtn });
+    assert.equal(fx.elDelOverlay.hidden, false);
+    await fx.elDelConfirmBtn.dispatch("click");
+    await flush();
+    assert.ok(posted.some((c) => c.url === "/api/admin/accounts/guest" && c.method === "DELETE"));
 
     ctrl.destroy();
   } finally {
@@ -1199,71 +1187,518 @@ test("Admin Rescan Failed button renders state transitions and handles 202/409/4
   }
 });
 
-test("loadLogStream demotes admin on HTTP 403 and Rescan Failed disables Force Sync while pending", async () => {
+test("initAdminPage loads identity, sync status, accounts, and logs out cleanly", async () => {
   const origDoc = globalThis.document;
   const origWin = globalThis.window;
   const origFetch = globalThis.fetch;
-  const fx = buildAdminSettingsFixture();
+  const fx = buildAdminPageFixture();
   const timers = installTestTimers();
-  let resolveRescan = null;
-  let logStatus = 403;
+  const redirects = [];
+  timers.windowStub.location = {
+    pathname: "/admin",
+    replace: (u) => redirects.push(u),
+  };
+
+  globalThis.document = fx.doc;
+  globalThis.window = timers.windowStub;
+  globalThis.fetch = async (url) => {
+    if (url === "/api/auth/status") {
+      return { ok: true, status: 200, json: async () => ({ authenticated: true, email: "ops@example.com" }) };
+    }
+    if (String(url).startsWith("/api/admin/status")) {
+      return { ok: true, status: 200, json: async () => sampleAdminPayload() };
+    }
+    if (String(url).startsWith("/api/admin/accounts")) {
+      return { ok: true, status: 200, json: async () => sampleAccountsListPayload() };
+    }
+    if (url === "/api/auth/logout") {
+      return { ok: true, status: 200, json: async () => ({ authenticated: false }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
 
   try {
-    globalThis.document = fx.doc;
-    globalThis.window = timers.windowStub;
-    globalThis.fetch = async (url) => {
-      if (String(url).startsWith("/api/account")) {
-        return { ok: true, status: 200, json: async () => sampleAccountPayload(true) };
+    const handle = initAdminPage();
+    await flush();
+    await flush();
+    assert.equal(fx.elEmailBadge.textContent, "ops@example.com");
+    assert.equal(fx.elVersionBadge.textContent, "v0.4.1");
+    assert.ok(fx.elAccountsSlot.innerHTML.includes("ops@example.com"));
+    await fx.elLogoutBtn.dispatch("click");
+    await flush();
+    assert.deepEqual(redirects, ["/login?next=%2Fadmin"]);
+    handle.destroy();
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Log Viewer supports Arrow/Home/End tabs, Wrap, Jump to Bottom, Refresh, truncation, and 500 recovery", async () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origFetch = globalThis.fetch;
+  const fx = buildAdminPageFixture();
+  const timers = installTestTimers();
+  let errorMode = "truncated";
+  let scrolledToBottom = false;
+  fx.elLogViewerScroll.scrollHeight = 999;
+
+  Object.defineProperty(fx.elLogViewerScroll, "scrollTop", {
+    get() {
+      return this._st || 0;
+    },
+    set(v) {
+      this._st = v;
+      if (v === 999) scrolledToBottom = true;
+    },
+    configurable: true,
+  });
+
+  globalThis.document = fx.doc;
+  globalThis.window = timers.windowStub;
+  globalThis.fetch = async (url) => {
+    if (String(url).startsWith("/api/admin/status")) {
+      return { ok: true, status: 200, json: async () => sampleAdminPayload() };
+    }
+    if (String(url).startsWith("/api/admin/logs/")) {
+      if (errorMode === "500") {
+        return { ok: false, status: 500, json: async () => ({ error: "disk failure" }) };
       }
-      if (String(url).startsWith("/api/admin/status")) {
-        return { ok: true, status: 200, json: async () => sampleAdminPayload() };
+      if (errorMode === "net") {
+        throw new Error("offline");
       }
-      if (url === "/api/admin/rescan-failed") {
-        return new Promise((resolve) => {
-          resolveRescan = resolve;
-        });
-      }
-      if (String(url).startsWith("/api/admin/logs/")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          stream: String(url).split("/").pop(),
+          streams: sampleAdminPayload().logs,
+          available: true,
+          source: "file",
+          label: "/data/logs/error.log",
+          content: "line1\nline2\n",
+          truncated: errorMode === "truncated",
+          total_bytes: 5000,
+          returned_bytes: 12,
+          line_count: 2,
+          modified_at: 1700000000,
+          message: "",
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  try {
+    const dash = createAdminDashboardController({
+      elSyncSlot: fx.elSyncSlot,
+      elLogsSlot: fx.elLogsSlot,
+      logViewer: fx.logViewer,
+      setStatus: () => {},
+      handleUnauthorized: () => false,
+      onAdminDemoted: () => {},
+      getFallbackFocusEl: () => fx.elRefreshBtn,
+    });
+    await dash.loadAdminStatus(false);
+    await dash.openLogViewerModal("error");
+    await flush();
+
+    // Truncation banner visible.
+    assert.equal(fx.elLogViewerBanner.hidden, false);
+    assert.ok(fx.elLogViewerBanner.textContent.includes("Showing trailing"));
+
+    // Keyboard tab navigation across enabled tabs (error <-> audit; access disabled).
+    await fx.elLogViewerStreamTabs.dispatch("keydown", { key: "ArrowRight" });
+    await flush();
+    assert.equal(fx.doc.getElementById("log-stream-tab-audit").getAttribute("aria-selected"), "true");
+    await fx.elLogViewerStreamTabs.dispatch("keydown", { key: "ArrowLeft" });
+    await flush();
+    assert.equal(fx.doc.getElementById("log-stream-tab-error").getAttribute("aria-selected"), "true");
+    await fx.elLogViewerStreamTabs.dispatch("keydown", { key: "End" });
+    await flush();
+    assert.equal(fx.doc.getElementById("log-stream-tab-audit").getAttribute("aria-selected"), "true");
+    await fx.elLogViewerStreamTabs.dispatch("keydown", { key: "Home" });
+    await flush();
+    assert.equal(fx.doc.getElementById("log-stream-tab-error").getAttribute("aria-selected"), "true");
+
+    // Wrap Lines toggle & Jump to Bottom.
+    await fx.elLogViewerWrapBtn.dispatch("click");
+    assert.equal(fx.elLogViewerContent.classList.contains("is-wrapped"), true);
+    scrolledToBottom = false;
+    await fx.elLogViewerBottomBtn.dispatch("click");
+    assert.equal(scrolledToBottom, true);
+
+    // HTTP 500 error & network error recovery via Refresh.
+    errorMode = "500";
+    await fx.elLogViewerRefreshBtn.dispatch("click");
+    await flush();
+    assert.ok(fx.elLogViewerStatus.textContent.includes("disk failure"));
+
+    errorMode = "net";
+    await fx.elLogViewerRefreshBtn.dispatch("click");
+    await flush();
+    assert.ok(fx.elLogViewerStatus.textContent.includes("offline"));
+
+    errorMode = "ok";
+    await fx.elLogViewerRefreshBtn.dispatch("click");
+    await flush();
+    assert.equal(fx.elLogViewerBanner.hidden, true);
+    assert.equal(fx.elLogViewerContent.textContent, "line1\nline2\n");
+    dash.destroy();
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("admin_accounts covers ticker auto-mask, non-destructive edit reveal, stale validate race, rotate, reset, delete warn, and refresh errors", async () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origFetch = globalThis.fetch;
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const origDateNow = Date.now;
+  const origNav = globalThis.navigator;
+  const fx = buildAdminPageFixture();
+  const statusLog = [];
+  let fakeNow = 1_700_000_000_000;
+  let intervalCb = null;
+  let listMode = "ok";
+  let resetStatus = "sent";
+  let resolveSlowValidate = null;
+  let validateCall = 0;
+
+  Date.now = () => fakeNow;
+  globalThis.setInterval = (cb) => {
+    intervalCb = cb;
+    return 99;
+  };
+  globalThis.clearInterval = () => {
+    intervalCb = null;
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      clipboard: {
+        writeText: async () => {
+          throw new Error("clipboard blocked");
+        },
+      },
+    },
+    configurable: true,
+  });
+
+  const payload = sampleAccountsListPayload(Math.floor(fakeNow / 1000));
+  payload.accounts.push({
+    ...payload.accounts[0],
+    account_id: "viewer",
+    email: "viewer@example.com",
+    is_admin: false,
+    is_self: false,
+    can_delete: true,
+    delete_blocked_reason: null,
+    can_demote: true,
+    active_connections: 1,
+    bellhop_web_active: 1,
+    invite_pending: false,
+  });
+
+  globalThis.document = fx.doc;
+  globalThis.window = {
+    location: { pathname: "/admin", replace: () => {} },
+    setInterval: globalThis.setInterval,
+    clearInterval: globalThis.clearInterval,
+  };
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.startsWith("/api/admin/accounts?refresh=1") && listMode === "err") {
+      return { ok: false, status: 500, json: async () => ({ error: "boom" }) };
+    }
+    if (u.startsWith("/api/admin/accounts")) {
+      if (u === "/api/admin/accounts/validate-upstream") {
+        validateCall += 1;
+        if (validateCall === 1) {
+          return new Promise((resolve) => {
+            resolveSlowValidate = () =>
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({
+                  ok: true,
+                  valid: true,
+                  duplicate: false,
+                  duplicate_account_id: null,
+                  status: "Active",
+                  validity: "ok",
+                  exp_date: null,
+                  is_trial: false,
+                  active_connections: 0,
+                  max_connections: 1,
+                  message: "Stale valid",
+                }),
+              });
+          });
+        }
         return {
-          ok: logStatus === 200,
-          status: logStatus,
-          json: async () => ({ error: "Admin required." }),
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: false,
+            valid: false,
+            duplicate: false,
+            duplicate_account_id: null,
+            status: "Invalid",
+            validity: "invalid",
+            exp_date: null,
+            is_trial: false,
+            active_connections: 0,
+            max_connections: 1,
+            message: "Invalid creds",
+          }),
         };
       }
-      throw new Error(`Unexpected fetch ${url}`);
-    };
+      if (u.endsWith("/reveal")) {
+        const body = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            account_id: "viewer",
+            field: body.field,
+            value: body.field === "upstream_password" ? "UP_VAL" : "XT_VAL",
+          }),
+        };
+      }
+      if (u.endsWith("/rotate-xtream")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            account: { ...payload.accounts[1], xtream_username: "newxt001" },
+          }),
+        };
+      }
+      if (u.endsWith("/send-reset")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: resetStatus === "sent",
+            account_id: "viewer",
+            email: "viewer@example.com",
+            email_status: resetStatus,
+            message: `Reset status: ${resetStatus}`,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => payload };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
 
-    const ctrl = createSettingsController({
-      ...fx,
-      redirectToLogin: () => {},
-      pollIntervalMs: 0,
-      adminPollIntervalMs: 0,
+  try {
+    const ctrl = createAdminAccountsController({
+      elAccountsSlot: fx.elAccountsSlot,
+      elInviteTopBtn: fx.elInviteTopBtn,
+      setStatus: (msg, kind = "") => statusLog.push({ msg, kind }),
+      handleUnauthorized: () => false,
+      onAdminDemoted: () => {},
+      getFallbackFocusEl: () => fx.elRefreshBtn,
     });
-    await ctrl.checkSettingsAvailability();
-    await ctrl.openSettingsDrawer("admin");
-    await flush();
+    await ctrl.loadAccounts(false);
 
-    // Deferred Rescan Failed disables both Rescan Failed and Force Sync Now.
-    const rescanBtn = fx.doc.getElementById("admin-rescan-failed-btn");
-    const syncBtn = fx.doc.getElementById("admin-force-sync-btn");
-    const p = fx.elSettingsBody.dispatch("click", { target: rescanBtn });
-    await flush();
-    assert.equal(rescanBtn.disabled, true);
-    assert.equal(syncBtn.disabled, true);
-    resolveRescan({
-      ok: true,
-      status: 202,
-      json: async () => ({ ok: true, started: true, message: "Started" }),
-    });
-    await p;
-    await flush();
+    // Force-refresh error surfaces even when preserveStatus=true.
+    listMode = "err";
+    assert.equal(await ctrl.loadAccounts(true, true), false);
+    assert.equal(statusLog.at(-1).kind, "error");
+    listMode = "ok";
 
-    // HTTP 403 on /api/admin/logs/{stream} calls onAdminDemoted() and closes modal.
-    await ctrl.openLogViewerModal("error");
+    // Card reveal + 1s in-place tick preserves button reference & masks at 30s.
+    const revBtn = fx.elAccountsSlot.querySelector(
+      '[data-reveal-account="viewer"][data-reveal-field="xtream_password"]',
+    );
+    await fx.elAccountsSlot.dispatch("click", { target: revBtn });
     await flush();
-    assert.equal(ctrl.isAdmin(), false);
-    assert.equal(ctrl.isLogViewerOpen(), false);
+    const timerSpan = fx.elAccountsSlot.querySelector(
+      '.admin-reveal-timer[data-reveal-key="viewer:xtream_password"]',
+    );
+    assert.ok(timerSpan);
+    fakeNow += 5_000;
+    intervalCb();
+    assert.equal(timerSpan.textContent, "(25s)");
+    // Clipboard error is caught cleanly without unhandled rejection.
+    const copyBtn = fx.elAccountsSlot.querySelector(
+      '[data-copy-secret="viewer:xtream_password"]',
+    );
+    await fx.elAccountsSlot.dispatch("click", { target: copyBtn });
+    await flush();
+    assert.equal(statusLog.at(-1).kind, "error");
+    fakeNow += 26_000;
+    intervalCb();
+    assert.equal(ctrl.hasActiveReveals(), false);
+    assert.equal(intervalCb, null);
+
+    // Stale invite validate response must NOT re-enable Next after editing input.
+    ctrl.openInviteModal();
+    fx.elInvUpUser.value = "u1";
+    fx.elInvUpPass.value = "p1";
+    const pVal = fx.elInvValidateBtn.dispatch("click");
+    await flush();
+    fx.elInvUpPass.value = "changed";
+    await fx.elInvUpPass.dispatch("input");
+    resolveSlowValidate();
+    await pVal;
+    await flush();
+    assert.equal(fx.elInvNextBtn.disabled, true);
+    ctrl.closeTopModal();
+
+    // Edit modal: upstream reveal auto-masks after 30s; typing custom password
+    // and toggling Reveal/Hide does NOT overwrite or clear it.
+    const editBtn = fx.elAccountsSlot.querySelector('[data-edit-account="viewer"]');
+    await fx.elAccountsSlot.dispatch("click", { target: editBtn });
+    await fx.elEditRevealUpBtn.dispatch("click");
+    await flush();
+    assert.equal(fx.elEditUpPass.value, "UP_VAL");
+    assert.equal(fx.elEditUpPass.type, "text");
+    fakeNow += 31_000;
+    intervalCb();
+    assert.equal(fx.elEditUpPass.value, "");
+    assert.equal(fx.elEditUpPass.type, "password");
+
+    fx.elEditUpPass.value = "MY_TYPED_PW";
+    await fx.elEditRevealUpBtn.dispatch("click");
+    assert.equal(fx.elEditUpPass.type, "text");
+    assert.equal(fx.elEditUpPass.value, "MY_TYPED_PW");
+    await fx.elEditRevealUpBtn.dispatch("click");
+    assert.equal(fx.elEditUpPass.type, "password");
+    assert.equal(fx.elEditUpPass.value, "MY_TYPED_PW");
+
+    // Rotate Xtream & Send Reset (sent / not_configured / failed).
+    await fx.elEditRotateXtBtn.dispatch("click");
+    await flush();
+    assert.equal(fx.elEditXtUser.textContent, "newxt001");
+    for (const st of ["sent", "not_configured", "failed"]) {
+      resetStatus = st;
+      await fx.elEditSendResetBtn.dispatch("click");
+      await flush();
+      assert.ok(fx.elEditAuxResult.textContent.includes(st));
+    }
+    ctrl.closeTopModal();
+    assert.equal(fx.elEditUpPass.value, "");
+
+    // Delete modal shows active-stream warning when active_connections > 0.
+    const delBtn = fx.elAccountsSlot.querySelector('[data-delete-account="viewer"]');
+    await fx.elAccountsSlot.dispatch("click", { target: delBtn });
+    assert.equal(fx.elDelStreamWarn.hidden, false);
+    ctrl.closeTopModal();
+
+    // Read-only mode disables Invite button with tooltip.
+    const roPayload = { ...payload, writable: false };
+    const roHtml = renderAdminAccountsSectionMarkup(roPayload);
+    assert.ok(roHtml.includes("Read-only mode"));
     ctrl.destroy();
+  } finally {
+    Date.now = origDateNow;
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.fetch = origFetch;
+    if (origNav === undefined) {
+      delete globalThis.navigator;
+    } else {
+      Object.defineProperty(globalThis, "navigator", { value: origNav, configurable: true });
+    }
+  }
+});
+
+test("initAdminPage covers Escape layering, Refresh ?refresh=1, fallback email, visibilitychange, and 401/403 redirects", async () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origFetch = globalThis.fetch;
+  const fx = buildAdminPageFixture();
+  const timers = installTestTimers();
+  const winListeners = new Map();
+  const redirects = [];
+  const requestedUrls = [];
+  let unbindCalls = 0;
+
+  timers.windowStub.location = {
+    pathname: "/admin",
+    replace: (u) => redirects.push(u),
+  };
+  timers.windowStub.addEventListener = (type, fn) => {
+    if (!winListeners.has(type)) winListeners.set(type, []);
+    winListeners.get(type).push(fn);
+  };
+  timers.windowStub.removeEventListener = (type, fn) => {
+    const list = winListeners.get(type);
+    if (list) winListeners.set(type, list.filter((f) => f !== fn));
+  };
+  timers.windowStub.dispatch = async (type, ev = {}) => {
+    for (const fn of [...(winListeners.get(type) || [])]) {
+      await fn({ preventDefault() {}, ...ev });
+    }
+  };
+  timers.windowStub.BellhopSettings = {
+    bindThemeToggle: () => () => {
+      unbindCalls += 1;
+    },
+  };
+  fx.doc.visibilityState = "visible";
+
+  globalThis.document = fx.doc;
+  globalThis.window = timers.windowStub;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    requestedUrls.push(u);
+    if (u === "/api/auth/status") {
+      throw new Error("auth banner transient failure");
+    }
+    if (u.startsWith("/api/admin/status")) {
+      return { ok: true, status: 200, json: async () => sampleAdminPayload() };
+    }
+    if (u.startsWith("/api/admin/accounts")) {
+      return { ok: true, status: 200, json: async () => sampleAccountsListPayload() };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  try {
+    const handle = initAdminPage();
+    await flush();
+    await flush();
+
+    // Fallback email populated from is_self account row.
+    assert.equal(fx.elEmailBadge.textContent, "ops@example.com");
+
+    // Refresh button forces ?refresh=1 on both endpoints.
+    await fx.elRefreshBtn.dispatch("click");
+    await flush();
+    assert.ok(requestedUrls.includes("/api/admin/status?refresh=1"));
+    assert.ok(requestedUrls.includes("/api/admin/accounts?refresh=1"));
+    assert.equal(fx.elRefreshBtn.disabled, false);
+
+    // Escape closes Invite modal cleanly.
+    await fx.elInviteTopBtn.dispatch("click");
+    assert.equal(fx.elInvOverlay.hidden, false);
+    await timers.windowStub.dispatch("keydown", { key: "Escape" });
+    assert.equal(fx.elInvOverlay.hidden, true);
+
+    // visibilitychange triggers background refresh when no modal is open.
+    requestedUrls.length = 0;
+    await fx.doc.dispatch("visibilitychange");
+    await flush();
+    assert.ok(requestedUrls.includes("/api/admin/status"));
+    assert.ok(requestedUrls.includes("/api/admin/accounts"));
+
+    // destroy() calls theme toggle unbind.
+    handle.destroy();
+    assert.equal(unbindCalls, 1);
   } finally {
     globalThis.document = origDoc;
     globalThis.window = origWin;

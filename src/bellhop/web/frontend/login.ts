@@ -1,5 +1,6 @@
 /**
- * Bellhop authentication pages controller (`/login` & `/reset-password`).
+ * Bellhop authentication pages controller (`/login`, `/reset-password`, &
+ * `/accept-invite`).
  *
  * Binds the theme toggle button to `window.BellhopSettings`, handles email +
  * password login, optional Forgot Password initiation, and token-based
@@ -222,39 +223,52 @@
     }
   }
 
-  const resetForm = document.getElementById(
-    "reset-password-form",
-  ) as HTMLFormElement | null;
-  const resetTokenInput = document.getElementById(
-    "reset-token",
-  ) as HTMLInputElement | null;
-  const resetNewInput = document.getElementById(
-    "reset-new-password",
-  ) as HTMLInputElement | null;
-  const resetConfirmInput = document.getElementById(
-    "reset-confirm-password",
-  ) as HTMLInputElement | null;
-  const resetBtn = document.getElementById(
-    "reset-submit",
-  ) as HTMLButtonElement | null;
-
-  if (
-    resetForm &&
-    errEl &&
-    resetTokenInput &&
-    resetNewInput &&
-    resetConfirmInput &&
-    resetBtn
-  ) {
-    resetForm.addEventListener("submit", async (e: SubmitEvent) => {
+  const bindTokenPasswordForm = (opts: {
+    formId: string;
+    tokenId: string;
+    newId: string;
+    confirmId: string;
+    submitId: string;
+    endpoint: string;
+    busyLabel: string;
+    idleLabel: string;
+    invalidMsg: string;
+    errorFallback: string;
+  }): void => {
+    const targetForm = document.getElementById(
+      opts.formId,
+    ) as HTMLFormElement | null;
+    const tokenInput = document.getElementById(
+      opts.tokenId,
+    ) as HTMLInputElement | null;
+    const newInput = document.getElementById(
+      opts.newId,
+    ) as HTMLInputElement | null;
+    const confirmInput = document.getElementById(
+      opts.confirmId,
+    ) as HTMLInputElement | null;
+    const submitBtn = document.getElementById(
+      opts.submitId,
+    ) as HTMLButtonElement | null;
+    if (
+      !targetForm ||
+      !errEl ||
+      !tokenInput ||
+      !newInput ||
+      !confirmInput ||
+      !submitBtn
+    ) {
+      return;
+    }
+    targetForm.addEventListener("submit", async (e: SubmitEvent) => {
       e.preventDefault();
       clearAlerts();
-      const token = resetTokenInput.value;
-      const newPassword = resetNewInput.value;
-      const confirmPassword = resetConfirmInput.value;
+      const token = tokenInput.value;
+      const newPassword = newInput.value;
+      const confirmPassword = confirmInput.value;
 
       if (!token) {
-        showError("This password reset link is invalid or has expired.");
+        showError(opts.invalidMsg);
         return;
       }
       if (newPassword.trim().length < 8) {
@@ -275,10 +289,10 @@
         return;
       }
 
-      resetBtn.disabled = true;
-      resetBtn.textContent = "Resetting…";
+      submitBtn.disabled = true;
+      submitBtn.textContent = opts.busyLabel;
       try {
-        const resp = await fetch("/api/auth/reset-password", {
+        const resp = await fetch(opts.endpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -290,17 +304,43 @@
           ResetPasswordResponse & ApiErrorShape
         >;
         if (!resp.ok) {
-          showError(data.error || "Unable to reset password. Please try again.");
-          resetBtn.disabled = false;
-          resetBtn.textContent = "Reset Password";
+          showError(data.error || opts.errorFallback);
+          submitBtn.disabled = false;
+          submitBtn.textContent = opts.idleLabel;
           return;
         }
         window.location.replace("/");
       } catch {
         showError("Unable to reach server. Please try again.");
-        resetBtn.disabled = false;
-        resetBtn.textContent = "Reset Password";
+        submitBtn.disabled = false;
+        submitBtn.textContent = opts.idleLabel;
       }
     });
-  }
+  };
+
+  bindTokenPasswordForm({
+    formId: "reset-password-form",
+    tokenId: "reset-token",
+    newId: "reset-new-password",
+    confirmId: "reset-confirm-password",
+    submitId: "reset-submit",
+    endpoint: "/api/auth/reset-password",
+    busyLabel: "Resetting…",
+    idleLabel: "Reset Password",
+    invalidMsg: "This password reset link is invalid or has expired.",
+    errorFallback: "Unable to reset password. Please try again.",
+  });
+
+  bindTokenPasswordForm({
+    formId: "accept-invite-form",
+    tokenId: "invite-token",
+    newId: "invite-new-password",
+    confirmId: "invite-confirm-password",
+    submitId: "invite-submit",
+    endpoint: "/api/auth/accept-invite",
+    busyLabel: "Creating Account…",
+    idleLabel: "Create Password & Sign In",
+    invalidMsg: "This invite link is invalid or has expired.",
+    errorFallback: "Unable to accept invite. Please try again.",
+  });
 })();

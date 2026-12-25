@@ -336,36 +336,47 @@ export const renderAdminMatrixRow = (row: CoverageMatrixRowInput): string => {
   `;
 };
 
-export const renderAdminTunerCard = (t: AdminTunerAccount): string => {
-  const stLow = (t.status || "Unknown").toLowerCase();
-  const stKind =
-    stLow === "active" ? "ok" : stLow === "unknown" ? "neutral" : "expired";
-  const playingLabel = t.web_channel
-    ? `${t.web_channel}${t.web_mode ? ` (${t.web_mode})` : ""}`
-    : "";
-  return `
-    <div class="admin-tuner-card">
-      <div class="admin-row-top">
-        <div class="admin-row-title">
-          <span>${escapeHtml(t.email)}</span>
-          <span class="meta-pill">${escapeHtml(t.account_id)}</span>
-          ${t.is_pipeline ? '<span class="sub-badge is-ok">Pipeline</span>' : ""}
-        </div>
-        <div class="admin-header-controls">
-          <span class="sub-badge is-${stKind}">${escapeHtml(t.status)}</span>
-          <span class="admin-meta-value">${String(t.active_connections)} / ${String(t.max_connections)} active · ${String(t.free_slots)} free${t.releasing ? " (releasing…)" : ""}</span>
-        </div>
-      </div>
-      <div class="admin-tuner-breakdown">
-        <span>Web: ${String(t.bellhop_web_active)}</span>
-        <span>Validator: ${String(t.validator_active)}</span>
-        <span>Redirect pending: ${String(t.xtream_redirect_pending)}</span>
-        <span>External: ${String(t.external_active)}</span>
-        ${playingLabel ? `<span>Playing: ${escapeHtml(playingLabel)}</span>` : ""}
-        ${t.upstream_error ? '<span class="sub-badge is-warn">Upstream query failed</span>' : ""}
-      </div>
-    </div>
-  `;
+export type AdminFetchResult<T> =
+  | { kind: "unauthorized" }
+  | { kind: "forbidden" }
+  | {
+      kind: "ok";
+      status: number;
+      ok: true;
+      data: Partial<T> & { error?: string };
+    }
+  | {
+      kind: "http_error";
+      status: number;
+      ok: false;
+      data: Partial<T> & { error?: string };
+    };
+
+export interface AdminFetchHooks {
+  handleUnauthorized: (resp: Response) => boolean;
+  onAdminDemoted: () => void;
+}
+
+/** Shared authenticated JSON fetch helper for `/api/admin/*` endpoints. */
+export const adminFetchJson = async <T>(
+  url: string,
+  init: RequestInit,
+  hooks: AdminFetchHooks,
+): Promise<AdminFetchResult<T>> => {
+  const resp = await fetch(url, init);
+  if (hooks.handleUnauthorized(resp)) {
+    return { kind: "unauthorized" };
+  }
+  if (resp.status === 403) {
+    hooks.onAdminDemoted();
+    return { kind: "forbidden" };
+  }
+  const data = (await resp.json().catch(() => ({}))) as Partial<T> & {
+    error?: string;
+  };
+  return resp.ok
+    ? { kind: "ok", status: resp.status, ok: true, data }
+    : { kind: "http_error", status: resp.status, ok: false, data };
 };
 
 export type AdminBackgroundAction = "sync" | "rescan_failed";
@@ -538,7 +549,7 @@ export const renderAdminSyncHealthCard = (
         </div>
         <div class="admin-meta-item">
           <span class="admin-meta-label">Next Scheduled Sync</span>
-          <span class="admin-meta-value" id="admin-next-sync">${escapeHtml(nextRunDesc)}</span>
+          <span class="admin-meta-value">${escapeHtml(nextRunDesc)}</span>
         </div>
         <div class="admin-meta-item">
           <span class="admin-meta-label">Last Sync Outcome</span>
@@ -580,68 +591,6 @@ export const renderAdminSyncHealthCard = (
         <span class="field-hint">${fmtCount(status.lineups.length)} lineup${status.lineups.length === 1 ? "" : "s"}</span>
       </div>
       ${matrixHtml}
-    </div>
-  `;
-};
-
-export const renderAdminDashboardMarkup = (
-  status: AdminStatusResponse | null,
-  opts: {
-    adminActionInFlight?: AdminBackgroundAction | null;
-    loadError?: string;
-    fallbackStreams?: readonly AdminLogStreamInfo[];
-  } = {},
-): string => {
-  if (!status) {
-    const fallbackLogs =
-      opts.fallbackStreams && opts.fallbackStreams.length > 0
-        ? opts.fallbackStreams
-        : defaultUnloadedLogStreams();
-    const hasErr = Boolean(opts.loadError);
-    return `
-      <div class="settings-group" id="admin-sync-health-card">
-        <div class="admin-section-header">
-          <h3>Sync, Lineup &amp; Probing Health</h3>
-          <span id="admin-lock-pill" class="admin-lock-pill">${hasErr ? "Unavailable" : "Loading…"}</span>
-        </div>
-        ${
-          hasErr
-            ? `<div class="settings-alert-note">${escapeHtml(opts.loadError!)}</div>`
-            : `<p class="field-hint">Loading pipeline schedule, lineup health, and tuner status…</p>`
-        }
-      </div>
-      <div class="settings-group" id="admin-logs-card">
-        <h3>Server Logs</h3>
-        ${renderLogButtonsMarkup(fallbackLogs)}
-      </div>
-    `;
-  }
-
-  const tunersHtml =
-    status.tuners.length > 0
-      ? status.tuners.map(renderAdminTunerCard).join("")
-      : `<p class="field-hint">No upstream accounts configured.</p>`;
-
-  const activeAction: AdminBackgroundAction | null =
-    opts.adminActionInFlight ?? null;
-
-  return `
-    ${renderAdminSyncHealthCard(status, activeAction)}
-
-    <div class="settings-group" id="admin-tuners-card">
-      <div class="admin-section-header">
-        <h3>Tuner Allocation</h3>
-        <span class="field-hint">${String(status.tuners.length)} account${status.tuners.length === 1 ? "" : "s"}</span>
-      </div>
-      <div class="admin-tuner-list">${tunersHtml}</div>
-    </div>
-
-    <div class="settings-group" id="admin-logs-card">
-      <div class="admin-section-header">
-        <h3>Server Logs</h3>
-        <span class="field-hint">Switch across Error, Audit, and Access streams inside the log console.</span>
-      </div>
-      ${renderLogButtonsMarkup(status.logs)}
     </div>
   `;
 };
@@ -1138,30 +1087,23 @@ export const createLogViewerController = (
   };
 };
 
-export interface AdminPanelControllerDeps {
-  elSettingsOverlay: HTMLElement | null;
-  elSettingsBody: HTMLElement | null;
-  elSettingsReloadBtn: HTMLButtonElement | null;
+export interface AdminDashboardControllerDeps {
+  elSyncSlot: HTMLElement | null;
+  elLogsSlot: HTMLElement | null;
   logViewer?: LogViewerDomDeps;
   clipboard?: ClipboardCopyHelper;
-  isAdmin: () => boolean;
-  getActiveTab: () => SettingsTabId;
-  isDrawerOpen: () => boolean;
-  isDrawerOpenAndVisible: () => boolean;
-  setSettingsStatus: (msg: string, kind?: SettingsStatusKind) => void;
+  setStatus: (msg: string, kind?: SettingsStatusKind) => void;
   handleUnauthorized: (resp: Response) => boolean;
   onAdminDemoted: () => void;
-  onRenderFallbackRequired: () => void;
-  onSyncVisibilityListener: () => void;
+  onVersionLoaded?: (version: string) => void;
+  onBackgroundPollTick?: () => void;
   getFallbackFocusEl: () => HTMLElement | null;
-  beginReloadBusy?: () => void;
-  endReloadBusy?: () => void;
+  isPageVisible?: () => boolean;
   adminPollIntervalMs?: number;
   adminActivePollIntervalMs?: number;
 }
 
-export interface AdminPanelController {
-  renderDashboardSlot(): string;
+export interface AdminDashboardController {
   loadAdminStatus(
     forceRefresh?: boolean,
     preserveStatus?: boolean,
@@ -1172,98 +1114,117 @@ export interface AdminPanelController {
   syncAdminPolling(): void;
   stopAdminPolling(): void;
   isPollingActive(): boolean;
-  isLoading(): boolean;
+  getLastStatus(): AdminStatusResponse | null;
   openLogViewerModal(stream?: LogStreamId): Promise<void>;
   closeLogViewerModal(restore?: boolean): void;
   isLogViewerOpen(): boolean;
-  reset(): void;
+  destroy(): void;
 }
 
-export const createAdminPanelController = (
-  deps: AdminPanelControllerDeps,
-): AdminPanelController => {
+/** Controller managing Sync/Coverage Health, Rescan/Sync actions & Logs. */
+export const createAdminDashboardController = (
+  deps: AdminDashboardControllerDeps,
+): AdminDashboardController => {
   const {
-    elSettingsOverlay,
-    elSettingsBody,
-    elSettingsReloadBtn,
+    elSyncSlot,
+    elLogsSlot,
     logViewer = {},
     clipboard = createClipboardCopyHelper(),
-    isAdmin,
-    getActiveTab,
-    isDrawerOpen,
-    isDrawerOpenAndVisible,
-    setSettingsStatus,
+    setStatus,
     handleUnauthorized,
     onAdminDemoted,
-    onRenderFallbackRequired,
-    onSyncVisibilityListener,
+    onVersionLoaded,
+    onBackgroundPollTick,
     getFallbackFocusEl,
-    beginReloadBusy,
-    endReloadBusy,
+    isPageVisible = (): boolean =>
+      typeof document === "undefined" || document.visibilityState !== "hidden",
     adminPollIntervalMs = ADMIN_REFRESH_INTERVAL_MS,
     adminActivePollIntervalMs = ADMIN_ACTIVE_REFRESH_INTERVAL_MS,
   } = deps;
 
+  const listenerAbort =
+    typeof AbortController === "function" ? new AbortController() : null;
+  const listenerOpts = listenerAbort ? { signal: listenerAbort.signal } : undefined;
+
   let lastAdminStatus: AdminStatusResponse | null = null;
   let adminLoadError = "";
   let adminBackgroundRefreshInFlight = false;
-  let adminForegroundRequests = 0;
   let adminActionInFlight: AdminBackgroundAction | null = null;
   let adminRequestSeq = 0;
-  let activeAdminReloadSeq = 0;
   let lastStatusFetchErrored = false;
-
-  const setAdminStatusText = (
-    msg: string,
-    kind: SettingsStatusKind = "",
-  ): void => {
-    if (getActiveTab() !== "admin") return;
-    setSettingsStatus(msg, kind);
-  };
+  let isAdminActive = true;
+  let destroyed = false;
 
   const logViewerCtrl = createLogViewerController({
     ...logViewer,
     clipboard,
-    isAdmin,
+    isAdmin: (): boolean => isAdminActive,
     handleUnauthorized,
-    onAdminDemoted,
-    onOpenStateChange: () => {
+    onAdminDemoted: (): void => {
+      isAdminActive = false;
+      stopAdminPolling();
+      logViewerCtrl.closeLogViewerModal(false);
+      onAdminDemoted();
+    },
+    onOpenStateChange: (): void => {
       syncAdminPolling();
     },
     getFallbackFocusEl,
   });
 
-  const patchAdminDashboardDom = (
+  const renderLogsCard = (logs: readonly AdminLogStreamInfo[]): string => `
+    <div class="settings-group" id="admin-logs-card">
+      <div class="admin-section-header">
+        <h3>Server Logs</h3>
+        <span class="field-hint">Switch across Error, Audit, and Access streams inside the log console.</span>
+      </div>
+      ${renderLogButtonsMarkup(logs)}
+    </div>
+  `;
+
+  const patchDom = (
     status: AdminStatusResponse | null,
     loadError = "",
   ): void => {
     if (status) {
       lastAdminStatus = status;
       adminLoadError = "";
+      if (status.version) {
+        onVersionLoaded?.(status.version);
+      }
       if (Array.isArray(status.logs)) {
         logViewerCtrl.setLastStreams(status.logs);
       }
     } else if (loadError) {
       adminLoadError = loadError;
     }
-    if (!elSettingsBody) return;
-    const slotEl = elSettingsBody.querySelector<HTMLElement>(
-      "#admin-dashboard-slot",
-    );
-    if (!slotEl) {
-      if (status) {
-        onRenderFallbackRequired();
-      }
-      return;
+
+    if (elSyncSlot) {
+      const syncHtml = status
+        ? renderAdminSyncHealthCard(status, adminActionInFlight)
+        : `
+          <div class="settings-group" id="admin-sync-health-card">
+            <div class="admin-section-header">
+              <h3>Sync, Lineup &amp; Probing Health</h3>
+              <span id="admin-lock-pill" class="admin-lock-pill">${adminLoadError ? "Unavailable" : "Loading…"}</span>
+            </div>
+            ${
+              adminLoadError
+                ? `<div class="settings-alert-note">${escapeHtml(adminLoadError)}</div>`
+                : `<p class="field-hint">Loading pipeline schedule, lineup health, and validation status…</p>`
+            }
+          </div>
+        `;
+      replaceHtmlPreservingFocus(elSyncSlot, syncHtml);
     }
-    replaceHtmlPreservingFocus(
-      slotEl,
-      renderAdminDashboardMarkup(status, {
-        adminActionInFlight,
-        loadError: adminLoadError,
-        fallbackStreams: logViewerCtrl.getLastStreams(),
-      }),
-    );
+
+    if (elLogsSlot) {
+      const logs = status ? status.logs : logViewerCtrl.getLastStreams();
+      replaceHtmlPreservingFocus(
+        elLogsSlot,
+        renderLogsCard(logs.length > 0 ? logs : defaultUnloadedLogStreams()),
+      );
+    }
   };
 
   const desiredAdminPollIntervalMs = (): number => {
@@ -1285,50 +1246,38 @@ export const createAdminPanelController = (
 
   const refreshAdminStatusInPlace = async (): Promise<void> => {
     if (
+      destroyed ||
+      !isAdminActive ||
       adminBackgroundRefreshInFlight ||
-      !isAdmin() ||
-      getActiveTab() !== "admin" ||
       logViewerCtrl.isLogViewerOpen() ||
-      !isDrawerOpenAndVisible()
+      !isPageVisible()
     ) {
       return;
     }
     const seqAtStart = adminRequestSeq;
     adminBackgroundRefreshInFlight = true;
     try {
-      const resp = await fetch("/api/admin/status");
-      if (handleUnauthorized(resp)) return;
-      if (resp.status === 403) {
-        stopAdminPolling();
-        onAdminDemoted();
-        return;
-      }
-      if (!resp.ok) return;
-      if (
-        seqAtStart !== adminRequestSeq ||
-        !isAdmin() ||
-        getActiveTab() !== "admin" ||
-        !elSettingsOverlay ||
-        elSettingsOverlay.hidden
-      ) {
-        return;
-      }
-      const data = (await resp.json()) as AdminStatusResponse;
-      if (
-        seqAtStart !== adminRequestSeq ||
-        !isAdmin() ||
-        getActiveTab() !== "admin" ||
-        !elSettingsOverlay ||
-        elSettingsOverlay.hidden
-      ) {
-        return;
-      }
-      patchAdminDashboardDom(data);
+      const res = await adminFetchJson<AdminStatusResponse>(
+        "/api/admin/status",
+        {},
+        {
+          handleUnauthorized,
+          onAdminDemoted: (): void => {
+            isAdminActive = false;
+            stopAdminPolling();
+            onAdminDemoted();
+          },
+        },
+      );
+      if (res.kind !== "ok") return;
+      if (destroyed || seqAtStart !== adminRequestSeq || !isAdminActive) return;
+      patchDom(res.data as AdminStatusResponse);
       if (lastStatusFetchErrored) {
         lastStatusFetchErrored = false;
-        setAdminStatusText("");
+        setStatus("");
       }
       syncAdminPolling();
+      onBackgroundPollTick?.();
     } catch {
       // Transient background polling errors are ignored cleanly.
     } finally {
@@ -1338,97 +1287,76 @@ export const createAdminPanelController = (
 
   const adminPoller = createAdaptivePoller({
     shouldPoll: (): boolean =>
-      isDrawerOpen() &&
-      isAdmin() &&
-      getActiveTab() === "admin" &&
-      !logViewerCtrl.isLogViewerOpen(),
+      !destroyed && isAdminActive && !logViewerCtrl.isLogViewerOpen(),
     getIntervalMs: desiredAdminPollIntervalMs,
     onTick: refreshAdminStatusInPlace,
   });
 
   const stopAdminPolling = (): void => {
     adminPoller.stop();
-    onSyncVisibilityListener();
   };
 
   const syncAdminPolling = (): void => {
     adminPoller.sync();
-    onSyncVisibilityListener();
   };
 
   const loadAdminStatus = async (
     forceRefresh = false,
     preserveStatus = false,
   ): Promise<boolean> => {
-    if (!isAdmin()) return false;
+    if (destroyed || !isAdminActive) return false;
     const reqSeq = ++adminRequestSeq;
-    const reloadSeq = forceRefresh ? ++activeAdminReloadSeq : 0;
-    adminForegroundRequests += 1;
-    if (forceRefresh) {
-      if (beginReloadBusy) {
-        beginReloadBusy();
-      } else if (elSettingsReloadBtn) {
-        elSettingsReloadBtn.disabled = true;
-      }
+    if (!lastAdminStatus) {
+      patchDom(null, "");
     }
     if (!preserveStatus) {
-      setAdminStatusText("Loading admin status…");
+      setStatus("Loading sync health & logs…");
     }
     try {
       const url = forceRefresh
         ? "/api/admin/status?refresh=1"
         : "/api/admin/status";
-      const resp = await fetch(url);
-      if (handleUnauthorized(resp)) return false;
-      if (resp.status === 403) {
-        stopAdminPolling();
-        onAdminDemoted();
+      const res = await adminFetchJson<AdminStatusResponse>(
+        url,
+        {},
+        {
+          handleUnauthorized,
+          onAdminDemoted: (): void => {
+            isAdminActive = false;
+            stopAdminPolling();
+            onAdminDemoted();
+          },
+        },
+      );
+      if (res.kind === "unauthorized" || res.kind === "forbidden") {
         return false;
       }
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
       }
-      const data = (await resp.json()) as AdminStatusResponse;
-      if (
-        reqSeq !== adminRequestSeq ||
-        !isDrawerOpen() ||
-        !isAdmin()
-      ) {
+      if (destroyed || reqSeq !== adminRequestSeq || !isAdminActive) {
         return false;
       }
-      patchAdminDashboardDom(data);
+      patchDom(res.data as AdminStatusResponse);
       lastStatusFetchErrored = false;
       if (!preserveStatus) {
-        setAdminStatusText("");
+        setStatus("");
       }
       syncAdminPolling();
       return true;
     } catch (err: unknown) {
-      if (
-        reqSeq !== adminRequestSeq ||
-        !isDrawerOpen() ||
-        !isAdmin()
-      ) {
+      if (destroyed || reqSeq !== adminRequestSeq || !isAdminActive) {
         return false;
       }
       const errMsg = `Unable to load admin status: ${errorMessage(err)}`;
       if (!lastAdminStatus) {
-        patchAdminDashboardDom(null, errMsg);
+        patchDom(null, errMsg);
       }
-      if (!preserveStatus) {
+      if (!preserveStatus || forceRefresh) {
         lastStatusFetchErrored = true;
-        setAdminStatusText(errMsg, "error");
+        setStatus(errMsg, "error");
       }
       return false;
-    } finally {
-      adminForegroundRequests = Math.max(0, adminForegroundRequests - 1);
-      if (forceRefresh) {
-        if (endReloadBusy) {
-          endReloadBusy();
-        } else if (reloadSeq === activeAdminReloadSeq && elSettingsReloadBtn) {
-          elSettingsReloadBtn.disabled = false;
-        }
-      }
     }
   };
 
@@ -1443,69 +1371,68 @@ export const createAdminPanelController = (
       errPrefix: string;
     },
   ): Promise<void> => {
-    if (!isAdmin() || adminActionInFlight !== null) return;
+    if (!isAdminActive || adminActionInFlight !== null) return;
     adminActionInFlight = action;
     btn.disabled = true;
     btn.textContent = cfg.busyLabel;
     const otherBtnId =
       action === "sync" ? "admin-rescan-failed-btn" : "admin-force-sync-btn";
-    const otherBtn = elSettingsBody?.querySelector<HTMLButtonElement>(
+    const otherBtn = elSyncSlot?.querySelector<HTMLButtonElement>(
       `#${otherBtnId}`,
     );
     if (otherBtn) otherBtn.disabled = true;
-    setAdminStatusText(cfg.pendingMsg);
+    setStatus(cfg.pendingMsg);
     let unauthorized = false;
     let reloaded = false;
     try {
-      const resp = await fetch(cfg.endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      });
-      if (handleUnauthorized(resp)) {
+      const res = await adminFetchJson<AdminSyncTriggerResponse>(
+        cfg.endpoint,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        },
+        {
+          handleUnauthorized,
+          onAdminDemoted: (): void => {
+            isAdminActive = false;
+            stopAdminPolling();
+            onAdminDemoted();
+          },
+        },
+      );
+      if (res.kind === "unauthorized") {
         unauthorized = true;
         return;
       }
-      if (resp.status === 403) {
-        stopAdminPolling();
-        onAdminDemoted();
-        return;
-      }
-      const data = (await resp.json().catch(() => ({}))) as Partial<
-        AdminSyncTriggerResponse
-      > & { error?: string };
-      if (!isDrawerOpen() || !isAdmin()) return;
-      if (!resp.ok || !data.started) {
-        setAdminStatusText(
-          data.message ||
-            data.error ||
-            `${cfg.errPrefix} (HTTP ${resp.status})`,
+      if (res.kind === "forbidden") return;
+      if (!isAdminActive || destroyed) return;
+      if (!res.ok || !res.data.started) {
+        setStatus(
+          res.data.message ||
+            res.data.error ||
+            `${cfg.errPrefix} (HTTP ${res.status})`,
           "error",
         );
         adminActionInFlight = null;
         reloaded = await loadAdminStatus(false, true);
         return;
       }
-      setAdminStatusText(data.message || cfg.defaultSuccessMsg, "ok");
+      setStatus(res.data.message || cfg.defaultSuccessMsg, "ok");
       adminActionInFlight = null;
       reloaded = await loadAdminStatus(false, true);
     } catch (err: unknown) {
-      if (isDrawerOpen() && isAdmin()) {
-        setAdminStatusText(
+      if (isAdminActive && !destroyed) {
+        setStatus(
           `Network error starting ${action === "sync" ? "sync" : "failed-channel rescan"}: ${errorMessage(err)}`,
           "error",
         );
       }
     } finally {
       adminActionInFlight = null;
-      if (!unauthorized) {
-        if (
-          !reloaded &&
-          lastAdminStatus &&
-          isDrawerOpen() &&
-          getActiveTab() === "admin"
-        ) {
-          patchAdminDashboardDom(lastAdminStatus);
+      if (!unauthorized && !destroyed) {
+        if (!reloaded && lastAdminStatus && isAdminActive) {
+          patchDom(lastAdminStatus);
         }
         syncAdminPolling();
       }
@@ -1530,13 +1457,48 @@ export const createAdminPanelController = (
       errPrefix: "Rescan failed",
     });
 
+  if (elSyncSlot) {
+    elSyncSlot.addEventListener(
+      "click",
+      (e: MouseEvent) => {
+        const target = e.target as HTMLElement | null;
+        const btn = target ? target.closest<HTMLButtonElement>("button") : null;
+        if (!btn || btn.disabled) return;
+        if (btn.id === "admin-force-sync-btn") {
+          void handleForceSyncNow(btn);
+        } else if (btn.id === "admin-rescan-failed-btn") {
+          void handleRescanFailed(btn);
+        }
+      },
+      listenerOpts,
+    );
+  }
+
+  if (elLogsSlot) {
+    elLogsSlot.addEventListener(
+      "click",
+      (e: MouseEvent) => {
+        const target = e.target as HTMLElement | null;
+        const btn = target
+          ? target.closest<HTMLButtonElement>("[data-open-log-stream]")
+          : null;
+        if (
+          !btn ||
+          btn.disabled ||
+          btn.classList.contains("is-disabled") ||
+          btn.getAttribute("aria-disabled") === "true"
+        ) {
+          return;
+        }
+        void logViewerCtrl.openLogViewerModal(
+          normalizeLogStream(btn.dataset["openLogStream"]),
+        );
+      },
+      listenerOpts,
+    );
+  }
+
   return {
-    renderDashboardSlot: (): string =>
-      renderAdminDashboardMarkup(lastAdminStatus, {
-        adminActionInFlight,
-        loadError: adminLoadError,
-        fallbackStreams: logViewerCtrl.getLastStreams(),
-      }),
     loadAdminStatus,
     refreshAdminStatusInPlace,
     handleForceSyncNow,
@@ -1544,18 +1506,16 @@ export const createAdminPanelController = (
     syncAdminPolling,
     stopAdminPolling,
     isPollingActive: (): boolean => adminPoller.isActive(),
-    isLoading: (): boolean => adminForegroundRequests > 0,
+    getLastStatus: (): AdminStatusResponse | null => lastAdminStatus,
     openLogViewerModal: logViewerCtrl.openLogViewerModal,
     closeLogViewerModal: logViewerCtrl.closeLogViewerModal,
     isLogViewerOpen: logViewerCtrl.isLogViewerOpen,
-    reset: (): void => {
+    destroy: (): void => {
+      destroyed = true;
       adminRequestSeq += 1;
-      lastAdminStatus = null;
-      adminLoadError = "";
-      adminActionInFlight = null;
-      lastStatusFetchErrored = false;
       stopAdminPolling();
       logViewerCtrl.reset();
+      listenerAbort?.abort();
     },
   };
 };

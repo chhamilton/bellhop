@@ -37,13 +37,14 @@ from bellhop.common.logging_utils import (
   inspect_log_streams,
   read_log_snapshot,
 )
-from bellhop.web.auth import SessionInfo, WebAuthManager
+from bellhop.common.tuner_usage import summarize_tuner_usage
+from bellhop.web.auth import WebAuthManager
 from bellhop.web.http_helpers import (
   Handler,
   bind_route,
   format_active_web_channel,
   is_json_content_type,
-  require_request_context,
+  require_admin_request,
 )
 from bellhop.web.tuner import HlsRelayState, TunerSessionManager
 
@@ -94,32 +95,8 @@ class AdminRouteHost(Protocol):
     account: UserAccount,
     *,
     session_token: str = "",
+    schedule_teardown: bool = True,
   ) -> None: ...
-
-
-def _require_admin_request(
-  host: AdminRouteHost,
-  request: web.Request,
-) -> tuple[SessionInfo, UserAccount, web.Response | None]:
-  """Enforce authenticated `pipeline` account ownership (`403` + audit)."""
-  session, account = require_request_context(request)
-  if host._is_admin_account(account):
-    return session, account, None
-  emit_audit_event(
-    outcome="fail",
-    event="admin_forbidden",
-    surface="web_admin",
-    ip=host.resolve_client_ip(request),
-    account_id=session.account_id,
-  )
-  return (
-    session,
-    account,
-    json_response(
-      {"error": "Administrator privileges required."},
-      status=HTTPStatus.FORBIDDEN,
-    ),
-  )
 
 
 def _resolve_log_sources(
@@ -145,26 +122,28 @@ def _build_fallback_admin_status(
   tuners: list[AdminTunerAccountDict] = []
   for acct in accounts:
     active_web = host.active_tuner_for(acct.account_id)
-    is_active = active_web is not None
+    metrics = summarize_tuner_usage(
+      None, web_active_fallback=active_web is not None
+    )
     web_channel, web_mode = format_active_web_channel(active_web)
     tuners.append(
       {
         "account_id": acct.account_id,
         "email": acct.email,
         "is_pipeline": acct.account_id in pipeline_ids,
-        "status": "Unknown",
-        "active_connections": 1 if is_active else 0,
-        "max_connections": 1,
-        "free_slots": 0 if is_active else 1,
-        "bellhop_web_active": 1 if is_active else 0,
-        "validator_active": 0,
-        "xtream_redirect_pending": 0,
-        "external_active": 0,
-        "releasing": False,
+        "status": metrics.status,
+        "active_connections": metrics.active_connections,
+        "max_connections": metrics.max_connections,
+        "free_slots": metrics.free_slots,
+        "bellhop_web_active": metrics.bellhop_web_active,
+        "validator_active": metrics.validator_active,
+        "xtream_redirect_pending": metrics.xtream_redirect_pending,
+        "external_active": metrics.external_active,
+        "releasing": metrics.releasing,
         "web_channel": web_channel,
         "web_mode": web_mode,
-        "upstream_fetched_at": None,
-        "upstream_error": False,
+        "upstream_fetched_at": metrics.fetched_at,
+        "upstream_error": metrics.upstream_error,
       }
     )
   return {
@@ -233,7 +212,7 @@ async def _run_admin_background_trigger(
   audit_event: str,
   invoke: Callable[[UserAccount], Awaitable[tuple[bool, str]]],
 ) -> web.StreamResponse:
-  session, account, denied = _require_admin_request(host, request)
+  session, account, denied = require_admin_request(host, request)
   if denied is not None:
     return denied
   if not is_json_content_type(request):
@@ -277,7 +256,7 @@ async def handle_admin_status(
   host: AdminRouteHost, request: web.Request
 ) -> web.StreamResponse:
   """Return pipeline health, tuner allocations, and log stream metadata."""
-  session, _account, denied = _require_admin_request(host, request)
+  session, _account, denied = require_admin_request(host, request)
   if denied is not None:
     return denied
 
@@ -345,7 +324,7 @@ async def handle_admin_rescan(
   host: AdminRouteHost, request: web.Request
 ) -> web.StreamResponse:
   """Probe all candidates for one channel (JSON CSRF-guarded)."""
-  session, account, denied = _require_admin_request(host, request)
+  session, account, denied = require_admin_request(host, request)
   if denied is not None:
     return denied
   if not is_json_content_type(request):
@@ -400,7 +379,7 @@ async def handle_admin_log(
   host: AdminRouteHost, request: web.Request
 ) -> web.StreamResponse:
   """Serve bounded log tail snapshots for `error`, `audit`, or `access`."""
-  _session, _account, denied = _require_admin_request(host, request)
+  _session, _account, denied = require_admin_request(host, request)
   if denied is not None:
     return denied
 

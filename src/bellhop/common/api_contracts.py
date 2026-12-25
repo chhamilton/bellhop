@@ -452,6 +452,136 @@ class ResetPasswordResponseDict(TypedDict):
   expires_at: int
 
 
+class AdminAccountDict(TypedDict):
+  """Secret-free admin account record joined with tuner & activity state."""
+
+  account_id: str
+  email: str
+  is_admin: bool
+  is_self: bool
+  can_delete: bool
+  delete_blocked_reason: str | None
+  can_demote: bool
+  xtream_username: str
+  upstream_username: str
+  xtream_lineup: str | None
+  effective_xtream_lineup: str
+  xtream_logo_theme: str | None
+  effective_xtream_logo_theme: str
+  xtream_prefix_channel_numbers: bool | None
+  effective_xtream_prefix_channel_numbers: bool
+  upstream_status: str
+  upstream_validity: str
+  upstream_exp_date: str | None
+  upstream_is_trial: bool
+  upstream_fetched_at: float | None
+  upstream_error: bool
+  active_connections: int
+  max_connections: int
+  free_slots: int
+  bellhop_web_active: int
+  validator_active: int
+  xtream_redirect_pending: int
+  external_active: int
+  releasing: bool
+  web_channel: str | None
+  web_mode: str | None
+  last_login_at: int | None
+  invite_pending: bool
+  invite_sent_at: int | None
+  invite_expires_at: int | None
+  invite_expired: bool
+  last_xtream_channel: str | None
+  last_xtream_at: int | None
+
+
+class AdminAccountsListResponseDict(TypedDict):
+  """Response payload for `GET /api/admin/accounts`."""
+
+  server_timestamp: int
+  writable: bool
+  email_configured: bool
+  invite_ttl_sec: int
+  upstream_server_url: str
+  available_lineups: list[LineupOptionDict]
+  accounts: list[AdminAccountDict]
+
+
+class AdminValidateUpstreamResponseDict(TypedDict):
+  """Response payload for `POST /api/admin/accounts/validate-upstream`."""
+
+  ok: bool
+  valid: bool
+  duplicate: bool
+  duplicate_account_id: str | None
+  status: str
+  validity: str
+  exp_date: str | None
+  is_trial: bool
+  active_connections: int
+  max_connections: int
+  message: str
+
+
+class AdminInviteDeliveryDict(TypedDict):
+  """One-time invite URL and SMTP delivery result returned on invite/resend."""
+
+  invite_url: str
+  invite_sent_at: int
+  invite_expires_at: int
+  email_status: str
+  email_error: str | None
+
+
+class AdminAccountCreateResponseDict(TypedDict):
+  """Response payload for `POST /api/admin/accounts`."""
+
+  ok: bool
+  account: AdminAccountDict
+  invite: AdminInviteDeliveryDict
+
+
+class AdminAccountMutationResponseDict(TypedDict):
+  """Response payload for account update and Xtream rotation mutations."""
+
+  ok: bool
+  account: AdminAccountDict
+
+
+class AdminAccountResendInviteResponseDict(TypedDict):
+  """Response payload for `POST /api/admin/accounts/{id}/resend-invite`."""
+
+  ok: bool
+  account: AdminAccountDict
+  invite: AdminInviteDeliveryDict
+
+
+class AdminAccountRevealResponseDict(TypedDict):
+  """Audited one-shot credential reveal payload (`Cache-Control: no-store`)."""
+
+  ok: bool
+  account_id: str
+  field: str
+  value: str
+
+
+class AdminAccountDeleteResponseDict(TypedDict):
+  """Response payload for `DELETE /api/admin/accounts/{id}`."""
+
+  ok: bool
+  account_id: str
+
+
+class AdminAccountResetEmailResponseDict(TypedDict):
+  """Response payload for `POST /api/admin/accounts/{id}/send-reset`."""
+
+  ok: bool
+  account_id: str
+  email: str
+  email_status: str
+  message: str
+
+
 # Ordered mapping from Python TypedDict class -> TypeScript interface name.
 API_CONTRACT_TYPES: tuple[tuple[type[Any], str], ...] = (
   (LineupOptionDict, "LineupOption"),
@@ -484,6 +614,16 @@ API_CONTRACT_TYPES: tuple[tuple[type[Any], str], ...] = (
   (PasswordChangeResponseDict, "PasswordChangeResponse"),
   (ForgotPasswordResponseDict, "ForgotPasswordResponse"),
   (ResetPasswordResponseDict, "ResetPasswordResponse"),
+  (AdminAccountDict, "AdminAccount"),
+  (AdminAccountsListResponseDict, "AdminAccountsListResponse"),
+  (AdminValidateUpstreamResponseDict, "AdminValidateUpstreamResponse"),
+  (AdminInviteDeliveryDict, "AdminInviteDelivery"),
+  (AdminAccountCreateResponseDict, "AdminAccountCreateResponse"),
+  (AdminAccountMutationResponseDict, "AdminAccountMutationResponse"),
+  (AdminAccountResendInviteResponseDict, "AdminAccountResendInviteResponse"),
+  (AdminAccountRevealResponseDict, "AdminAccountRevealResponse"),
+  (AdminAccountDeleteResponseDict, "AdminAccountDeleteResponse"),
+  (AdminAccountResetEmailResponseDict, "AdminAccountResetEmailResponse"),
 )
 
 _TS_NAME_BY_CLASS: dict[type[Any], str] = dict(API_CONTRACT_TYPES)

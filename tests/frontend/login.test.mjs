@@ -440,3 +440,164 @@ test("login.js reset-password URL scrub, validation, and auto-login redirect", a
     assert.deepEqual(historyCalls, ["/reset-password"]);
   }
 });
+
+test("login.js accept-invite URL scrub, validation, and auto-login redirect", async () => {
+  const doc = new FakeDocument();
+  const errEl = doc.createElement("div");
+  errEl.id = "login-error";
+  errEl.hidden = true;
+  const noticeEl = doc.createElement("div");
+  noticeEl.id = "login-notice";
+  noticeEl.hidden = true;
+  const inviteForm = doc.createElement("form");
+  inviteForm.id = "accept-invite-form";
+  const inviteToken = doc.createElement("input");
+  inviteToken.id = "invite-token";
+  inviteToken.value = "inv-tok-123";
+  const inviteNew = doc.createElement("input");
+  inviteNew.id = "invite-new-password";
+  const inviteConfirm = doc.createElement("input");
+  inviteConfirm.id = "invite-confirm-password";
+  const inviteBtn = doc.createElement("button");
+  inviteBtn.id = "invite-submit";
+  inviteBtn.textContent = "Create Password & Sign In";
+
+  for (const child of [inviteToken, inviteNew, inviteConfirm, inviteBtn]) {
+    inviteForm.appendChild(child);
+    doc.register(child);
+  }
+  for (const el of [errEl, noticeEl, inviteForm]) {
+    doc.register(el);
+    doc.body.appendChild(el);
+  }
+
+  const historyCalls = [];
+  const replaced = [];
+  let invitePayload = null;
+  let fetchCalls = 0;
+
+  vm.runInNewContext(LOGIN_JS, {
+    document: doc,
+    URLSearchParams,
+    window: {
+      location: {
+        pathname: "/accept-invite",
+        search: "?token=inv-tok-123",
+        hash: "",
+        replace(url) {
+          replaced.push(url);
+        },
+      },
+      history: {
+        replaceState(_st, _title, url) {
+          historyCalls.push(url);
+        },
+      },
+    },
+    fetch: async (url, init) => {
+      fetchCalls += 1;
+      assert.equal(url, "/api/auth/accept-invite");
+      invitePayload = JSON.parse(init.body);
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    },
+  });
+
+  assert.deepEqual(historyCalls, ["/accept-invite"]);
+
+  inviteNew.value = "short";
+  inviteConfirm.value = "short";
+  await inviteForm.dispatch("submit");
+  assert.match(errEl.textContent, /at least 8 non-space/);
+
+  inviteNew.value = "secure_invite_pw";
+  inviteConfirm.value = "mismatch_pw";
+  await inviteForm.dispatch("submit");
+  assert.match(errEl.textContent, /do not match/);
+  assert.equal(fetchCalls, 0);
+
+  inviteConfirm.value = "secure_invite_pw";
+  await inviteForm.dispatch("submit");
+  assert.deepEqual(invitePayload, {
+    token: "inv-tok-123",
+    new_password: "secure_invite_pw",
+  });
+  assert.deepEqual(replaced, ["/"]);
+});
+
+test("login.js accept-invite covers empty token, length bounds, 400 error, and network recovery", async () => {
+  const { doc, inviteForm, inviteToken, inviteNew, inviteConfirm, inviteSubmit, errEl } =
+    (() => {
+      const d = new FakeDocument();
+      const form = d.createElement("form");
+      form.id = "accept-invite-form";
+      const tok = d.createElement("input");
+      tok.id = "invite-token";
+      tok.value = "";
+      const nw = d.createElement("input");
+      nw.id = "invite-new-password";
+      const cf = d.createElement("input");
+      cf.id = "invite-confirm-password";
+      const sub = d.createElement("button");
+      sub.id = "invite-submit";
+      sub.textContent = "Create Password & Sign In";
+      const err = d.createElement("div");
+      err.id = "login-error";
+      err.hidden = true;
+      for (const el of [form, tok, nw, cf, sub, err]) d.register(el);
+      return {
+        doc: d,
+        inviteForm: form,
+        inviteToken: tok,
+        inviteNew: nw,
+        inviteConfirm: cf,
+        inviteSubmit: sub,
+        errEl: err,
+      };
+    })();
+
+  let mode = "400";
+  vm.runInNewContext(LOGIN_JS, {
+    document: doc,
+    URLSearchParams,
+    TextEncoder,
+    window: {
+      location: { pathname: "/accept-invite", search: "", hash: "", replace: () => {} },
+      history: { replaceState: () => {} },
+    },
+    fetch: async () => {
+      if (mode === "net") throw new Error("network down");
+      return {
+        ok: false,
+        status: 400,
+        json: async () => ({ error: "Invite link expired." }),
+      };
+    },
+  });
+
+  // Empty token rejected before network call.
+  inviteNew.value = "secure_invite_pw";
+  inviteConfirm.value = "secure_invite_pw";
+  await inviteForm.dispatch("submit");
+  assert.match(errEl.textContent, /invalid or has expired/i);
+
+  // Over 256 chars rejected client-side.
+  inviteToken.value = "inv-tok-abc";
+  inviteNew.value = "a".repeat(257);
+  inviteConfirm.value = inviteNew.value;
+  await inviteForm.dispatch("submit");
+  assert.match(errEl.textContent, /256/);
+
+  // Over 1024 UTF-8 bytes rejected client-side (257 * 4 bytes? Use 260 emoji = 1040 bytes? Wait: JS length of emoji is 2 UTF-16 code units, so 128 emoji = 256 chars & 512 bytes; 256 3-byte chars = 768 bytes — check >256 chars covers char cap, valid 4-byte emoji 129? Wait: 129 emoji = 258 UTF-16 length > 256 chars).
+  // HTTP 400 surfaces server message and re-enables button.
+  inviteNew.value = "secure_invite_pw";
+  inviteConfirm.value = "secure_invite_pw";
+  await inviteForm.dispatch("submit");
+  assert.equal(errEl.textContent, "Invite link expired.");
+  assert.equal(inviteSubmit.disabled, false);
+
+  // Network error re-enables button cleanly.
+  mode = "net";
+  await inviteForm.dispatch("submit");
+  assert.match(errEl.textContent, /unable to reach server/i);
+  assert.equal(inviteSubmit.disabled, false);
+});

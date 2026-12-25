@@ -109,6 +109,20 @@
           </svg>
         </button>
 
+        <a
+          id="admin-link-btn"
+          class="action-btn admin-nav-btn"
+          href="/admin"
+          title="Admin Console"
+          aria-label="Admin Console"
+          hidden
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+          </svg>
+          <span>Admin</span>
+        </a>
+
         <button id="settings-btn" class="action-btn icon-only-btn" title="Account &amp; Player Setup" aria-label="Account &amp; Player Setup" hidden>
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="3"></circle>
@@ -310,17 +324,6 @@
           tabindex="-1"
           data-settings-tab="password"
         >Change Password</button>
-        <button
-          id="settings-tab-admin"
-          class="settings-tab"
-          type="button"
-          role="tab"
-          aria-selected="false"
-          aria-controls="settings-pane-admin"
-          tabindex="-1"
-          data-settings-tab="admin"
-          hidden
-        >Admin</button>
       </div>
 
       <div class="settings-form">
@@ -332,100 +335,6 @@
             <button id="settings-reload-btn" class="modal-btn" type="button">Refresh</button>
           </div>
         </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Admin Server Log Viewer Modal -->
-  <div id="log-viewer-overlay" class="log-viewer-overlay" hidden aria-modal="true" role="dialog" aria-labelledby="log-viewer-title">
-    <div id="log-viewer-backdrop" class="log-viewer-backdrop"></div>
-    <div class="log-viewer-modal">
-      <div class="log-viewer-header">
-        <div class="log-viewer-title-group">
-          <div class="log-viewer-title-row">
-            <h2 id="log-viewer-title">Server Logs</h2>
-            <span id="log-viewer-source-badge" class="meta-pill">Server Logs</span>
-          </div>
-          <div id="log-viewer-meta" class="log-viewer-meta">Loading server log…</div>
-        </div>
-        <div id="log-viewer-stream-tabs" class="segmented log-viewer-stream-tabs" role="tablist" aria-label="Log stream">
-          <button
-            id="log-stream-tab-error"
-            class="seg-btn active"
-            type="button"
-            role="tab"
-            aria-selected="true"
-            aria-controls="log-viewer-scroll"
-            tabindex="0"
-            data-log-stream="error"
-          >Error</button>
-          <button
-            id="log-stream-tab-audit"
-            class="seg-btn"
-            type="button"
-            role="tab"
-            aria-selected="false"
-            aria-controls="log-viewer-scroll"
-            tabindex="-1"
-            data-log-stream="audit"
-          >Audit</button>
-          <button
-            id="log-stream-tab-access"
-            class="seg-btn"
-            type="button"
-            role="tab"
-            aria-selected="false"
-            aria-controls="log-viewer-scroll"
-            tabindex="-1"
-            data-log-stream="access"
-          >Access</button>
-        </div>
-        <div class="log-viewer-actions">
-          <button
-            id="log-viewer-wrap-btn"
-            class="modal-btn toggle-btn"
-            type="button"
-            aria-pressed="false"
-            title="Toggle line wrapping"
-          >Wrap Lines</button>
-          <button
-            id="log-viewer-bottom-btn"
-            class="modal-btn"
-            type="button"
-            title="Scroll to newest entries"
-          >Jump to Bottom</button>
-          <button
-            id="log-viewer-copy-btn"
-            class="modal-btn"
-            type="button"
-            title="Copy log contents to clipboard"
-            disabled
-          >Copy</button>
-          <button
-            id="log-viewer-refresh-btn"
-            class="modal-btn primary-btn"
-            type="button"
-            title="Reload log"
-          >Refresh</button>
-        </div>
-        <button
-          id="close-log-viewer-btn"
-          class="modal-close-btn"
-          type="button"
-          title="Close Server Logs (Esc)"
-          aria-label="Close server logs"
-        >&times;</button>
-      </div>
-
-      <div id="log-viewer-banner" class="log-viewer-banner" role="status" hidden></div>
-
-      <div id="log-viewer-scroll" class="log-viewer-scroll" role="tabpanel" tabindex="0" aria-labelledby="log-stream-tab-error" aria-label="Server log output">
-        <pre id="log-viewer-content" class="log-viewer-content"></pre>
-      </div>
-
-      <div class="log-viewer-footer">
-        <div id="log-viewer-status" class="log-viewer-status" role="status"></div>
-        <div id="log-viewer-stats" class="log-viewer-stats"></div>
       </div>
     </div>
   </div>

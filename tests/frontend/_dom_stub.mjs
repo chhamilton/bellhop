@@ -249,14 +249,34 @@ export class FakeElement {
     return "";
   }
 
-  addEventListener(type, fn, capture = false) {
-    const key = `${type}:${Boolean(capture)}`;
+  addEventListener(type, fn, options = false) {
+    const capture =
+      typeof options === "object" && options !== null
+        ? Boolean(options.capture)
+        : Boolean(options);
+    const signal =
+      typeof options === "object" && options !== null ? options.signal : null;
+    if (signal?.aborted) return;
+    const key = `${type}:${capture}`;
     if (!this._listeners.has(key)) this._listeners.set(key, []);
     this._listeners.get(key).push(fn);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener(
+        "abort",
+        () => {
+          this.removeEventListener(type, fn, capture);
+        },
+        { once: true },
+      );
+    }
   }
 
-  removeEventListener(type, fn, capture = false) {
-    const key = `${type}:${Boolean(capture)}`;
+  removeEventListener(type, fn, options = false) {
+    const capture =
+      typeof options === "object" && options !== null
+        ? Boolean(options.capture)
+        : Boolean(options);
+    const key = `${type}:${capture}`;
     const list = this._listeners.get(key);
     if (!list) return;
     this._listeners.set(
@@ -499,14 +519,34 @@ export class FakeDocument {
     return this.body.querySelector(selector);
   }
 
-  addEventListener(type, fn, capture = false) {
-    const key = `${type}:${Boolean(capture)}`;
+  addEventListener(type, fn, options = false) {
+    const capture =
+      typeof options === "object" && options !== null
+        ? Boolean(options.capture)
+        : Boolean(options);
+    const signal =
+      typeof options === "object" && options !== null ? options.signal : null;
+    if (signal?.aborted) return;
+    const key = `${type}:${capture}`;
     if (!this._listeners.has(key)) this._listeners.set(key, []);
     this._listeners.get(key).push(fn);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener(
+        "abort",
+        () => {
+          this.removeEventListener(type, fn, capture);
+        },
+        { once: true },
+      );
+    }
   }
 
-  removeEventListener(type, fn, capture = false) {
-    const key = `${type}:${Boolean(capture)}`;
+  removeEventListener(type, fn, options = false) {
+    const capture =
+      typeof options === "object" && options !== null
+        ? Boolean(options.capture)
+        : Boolean(options);
+    const key = `${type}:${capture}`;
     const list = this._listeners.get(key);
     if (!list) return;
     this._listeners.set(

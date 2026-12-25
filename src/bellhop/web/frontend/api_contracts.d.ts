@@ -367,3 +367,113 @@ interface ResetPasswordResponse {
   email: string;
   expires_at: number;
 }
+
+interface AdminAccount {
+  account_id: string;
+  email: string;
+  is_admin: boolean;
+  is_self: boolean;
+  can_delete: boolean;
+  delete_blocked_reason: string | null;
+  can_demote: boolean;
+  xtream_username: string;
+  upstream_username: string;
+  xtream_lineup: string | null;
+  effective_xtream_lineup: string;
+  xtream_logo_theme: string | null;
+  effective_xtream_logo_theme: string;
+  xtream_prefix_channel_numbers: boolean | null;
+  effective_xtream_prefix_channel_numbers: boolean;
+  upstream_status: string;
+  upstream_validity: string;
+  upstream_exp_date: string | null;
+  upstream_is_trial: boolean;
+  upstream_fetched_at: number | null;
+  upstream_error: boolean;
+  active_connections: number;
+  max_connections: number;
+  free_slots: number;
+  bellhop_web_active: number;
+  validator_active: number;
+  xtream_redirect_pending: number;
+  external_active: number;
+  releasing: boolean;
+  web_channel: string | null;
+  web_mode: string | null;
+  last_login_at: number | null;
+  invite_pending: boolean;
+  invite_sent_at: number | null;
+  invite_expires_at: number | null;
+  invite_expired: boolean;
+  last_xtream_channel: string | null;
+  last_xtream_at: number | null;
+}
+
+interface AdminAccountsListResponse {
+  server_timestamp: number;
+  writable: boolean;
+  email_configured: boolean;
+  invite_ttl_sec: number;
+  upstream_server_url: string;
+  available_lineups: LineupOption[];
+  accounts: AdminAccount[];
+}
+
+interface AdminValidateUpstreamResponse {
+  ok: boolean;
+  valid: boolean;
+  duplicate: boolean;
+  duplicate_account_id: string | null;
+  status: string;
+  validity: string;
+  exp_date: string | null;
+  is_trial: boolean;
+  active_connections: number;
+  max_connections: number;
+  message: string;
+}
+
+interface AdminInviteDelivery {
+  invite_url: string;
+  invite_sent_at: number;
+  invite_expires_at: number;
+  email_status: string;
+  email_error: string | null;
+}
+
+interface AdminAccountCreateResponse {
+  ok: boolean;
+  account: AdminAccount;
+  invite: AdminInviteDelivery;
+}
+
+interface AdminAccountMutationResponse {
+  ok: boolean;
+  account: AdminAccount;
+}
+
+interface AdminAccountResendInviteResponse {
+  ok: boolean;
+  account: AdminAccount;
+  invite: AdminInviteDelivery;
+}
+
+interface AdminAccountRevealResponse {
+  ok: boolean;
+  account_id: string;
+  field: string;
+  value: string;
+}
+
+interface AdminAccountDeleteResponse {
+  ok: boolean;
+  account_id: string;
+}
+
+interface AdminAccountResetEmailResponse {
+  ok: boolean;
+  account_id: string;
+  email: string;
+  email_status: string;
+  message: string;
+}

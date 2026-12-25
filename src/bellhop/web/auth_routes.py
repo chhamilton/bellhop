@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, quote
 
 from aiohttp import web
 
+from bellhop.common.account_activity import AccountActivityStore
 from bellhop.common.accounts import (
   UserAccount,
   effective_logo_theme,
@@ -46,8 +47,10 @@ from bellhop.common.logging_utils import emit_audit_event
 from bellhop.common.mailer import EmailSenderProtocol
 from bellhop.web.auth import (
   GENERIC_PASSWORD_RESET_MESSAGE,
+  PasswordResetTokenInfo,
   SessionInfo,
   WebAuthManager,
+  render_accept_invite_page_html,
   render_login_page_html,
   render_reset_password_page_html,
   sanitize_next_url,
@@ -94,6 +97,7 @@ class AuthRouteHost(Protocol):
   _account_lineup_setter: Callable[[str, str | None], UserAccount] | None
   _account_logo_theme_setter: Callable[[str, str | None], UserAccount] | None
   _account_prefix_setter: Callable[[str, bool | None], UserAccount] | None
+  _activity_store: AccountActivityStore
   _upstream_account_provider: (
     Callable[[UserAccount, bool], Awaitable[UpstreamSubscriptionDict | None]]
     | None
@@ -103,6 +107,7 @@ class AuthRouteHost(Protocol):
   _password_reset_ttl_sec: int
   _account_reset_sends: dict[str, list[float]]
   _inflight_reset_jtis: set[str]
+  _inflight_account_pw_ops: set[str]
 
   @property
   def password_reset_enabled(self) -> bool: ...
@@ -222,18 +227,62 @@ def _allow_account_reset_send(
   return True
 
 
-async def _send_password_reset_email(
+def _format_expiry_label(ttl_sec: int) -> str:
+  if ttl_sec >= 3600 and ttl_sec % 3600 == 0:
+    hrs = ttl_sec // 3600
+    return "1 hour" if hrs == 1 else f"{hrs} hours"
+  if ttl_sec >= 60:
+    mins = max(1, round(ttl_sec / 60))
+    return f"{mins} minute" if mins == 1 else f"{mins} minutes"
+  return f"{ttl_sec} second" if ttl_sec == 1 else f"{ttl_sec} seconds"
+
+
+def build_action_link(
+  host: AuthRouteHost, request: web.Request, path: str, token: str
+) -> str:
+  """Build an allowlisted absolute link for reset or invite actions."""
+  base_url = resolve_reset_base_url(host, request).rstrip("/")
+  clean_path = path if path.startswith("/") else f"/{path}"
+  return f"{base_url}{clean_path}?token={quote(token, safe='')}"
+
+
+async def _deliver_templated_email(
   *,
-  sender: EmailSenderProtocol,
+  sender: EmailSenderProtocol | None,
+  to_address: str,
+  subject: str,
+  text_body: str,
+  html_body: str,
+  failure_label: str,
+) -> tuple[str, str | None]:
+  if sender is None:
+    return "not_configured", None
+  try:
+    await asyncio.wait_for(
+      sender.send(
+        to_address=to_address,
+        subject=subject,
+        text_body=text_body,
+        html_body=html_body,
+      ),
+      timeout=15.0,
+    )
+    return "sent", None
+  except Exception as exc:
+    redacted = redact_url_secrets(str(exc))
+    logger.warning("%s email delivery failed: %s", failure_label, redacted)
+    return "failed", redacted
+
+
+async def send_password_reset_email_result(
+  *,
+  sender: EmailSenderProtocol | None,
   to_address: str,
   reset_url: str,
   ttl_sec: int,
-) -> None:
-  if ttl_sec >= 60:
-    mins = max(1, round(ttl_sec / 60))
-    expiry_label = f"{mins} minute" if mins == 1 else f"{mins} minutes"
-  else:
-    expiry_label = f"{ttl_sec} second" if ttl_sec == 1 else f"{ttl_sec} seconds"
+) -> tuple[str, str | None]:
+  """Deliver a password reset email and return `(email_status, error)`."""
+  expiry_label = _format_expiry_label(ttl_sec)
   text_body = (
     "You requested a password reset for your Bellhop account.\n\n"
     f"Open the link below within {expiry_label} to choose a new password:\n"
@@ -251,18 +300,49 @@ async def _send_password_reset_email(
     "&mdash; your current password will keep working unless you open the "
     "link and submit a new password.</p>"
   )
-  try:
-    await sender.send(
-      to_address=to_address,
-      subject="Bellhop password reset",
-      text_body=text_body,
-      html_body=html_body,
-    )
-  except Exception as exc:
-    logger.warning(
-      "Password reset email delivery failed: %s",
-      redact_url_secrets(str(exc)),
-    )
+  return await _deliver_templated_email(
+    sender=sender,
+    to_address=to_address,
+    subject="Bellhop password reset",
+    text_body=text_body,
+    html_body=html_body,
+    failure_label="Password reset",
+  )
+
+
+async def send_invite_email(
+  *,
+  sender: EmailSenderProtocol | None,
+  to_address: str,
+  invite_url: str,
+  ttl_sec: int,
+) -> tuple[str, str | None]:
+  """Deliver a single-use account invite email and return `(status, error)`."""
+  expiry_label = _format_expiry_label(ttl_sec)
+  text_body = (
+    "You've been invited to Bellhop.\n\n"
+    f"Open the link below within {expiry_label} to create your password and "
+    "sign in:\n"
+    f"{invite_url}\n\n"
+    "This link can only be used once. If you were not expecting an invite, "
+    "you can safely ignore this email.\n"
+  )
+  esc_url = _html.escape(invite_url, quote=True)
+  html_body = (
+    "<p>You&rsquo;ve been invited to <strong>Bellhop</strong>.</p>"
+    f'<p><a href="{esc_url}">Create your Bellhop password</a> '
+    f"(expires in {expiry_label}).</p>"
+    "<p>This link can only be used once. If you were not expecting an invite, "
+    "you can safely ignore this email.</p>"
+  )
+  return await _deliver_templated_email(
+    sender=sender,
+    to_address=to_address,
+    subject="Welcome to Bellhop — create your password",
+    text_body=text_body,
+    html_body=html_body,
+    failure_label="Invite",
+  )
 
 
 async def handle_login_page(
@@ -285,7 +365,11 @@ async def handle_reset_password_page(
   host: AuthRouteHost, request: web.Request
 ) -> web.StreamResponse:
   """Render the password-reset form after verifying the reset token."""
-  no_ref = {"Referrer-Policy": "no-referrer"}
+  no_ref = {
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "Pragma": "no-cache",
+  }
   token = request.query.get("token", "").strip()
   now_ts = int(host._clock())
   info = (
@@ -304,6 +388,41 @@ async def handle_reset_password_page(
     )
   return bytes_response(
     render_reset_password_page_html(token=token, email=info.email),
+    "text/html; charset=utf-8",
+    headers=no_ref,
+  )
+
+
+async def handle_accept_invite_page(
+  host: AuthRouteHost, request: web.Request
+) -> web.StreamResponse:
+  """Render the account-invite password creation page (`GET /accept-invite`)."""
+  no_ref = {
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+  }
+  token = request.query.get("token", "").strip()
+  now_ts = int(host._clock())
+  info = (
+    host.auth.verify_invite_token(token, now_ts=now_ts)
+    if host._password_resetter is not None and token
+    else None
+  )
+  if info is None:
+    return bytes_response(
+      render_accept_invite_page_html(
+        error_message="This invite link is invalid or has expired."
+      ),
+      "text/html; charset=utf-8",
+      status=HTTPStatus.BAD_REQUEST,
+      headers=no_ref,
+    )
+  return bytes_response(
+    render_accept_invite_page_html(
+      token=token,
+      email=info.email,
+      expires_at=info.expires_at,
+    ),
     "text/html; charset=utf-8",
     headers=no_ref,
   )
@@ -413,6 +532,11 @@ async def handle_auth_login(
     )
 
   host.login_limiter.record_success(client_ip)
+  await asyncio.to_thread(
+    host._activity_store.record_login,
+    acct.account_id,
+    now_ts=int(host._clock()),
+  )
   emit_audit_event(
     outcome="ok",
     event="auth_ok",
@@ -525,10 +649,9 @@ async def handle_auth_forgot_password(
       ttl_sec=host._password_reset_ttl_sec,
       now_ts=int(now_mono),
     )
-    base_url = resolve_reset_base_url(host, request).rstrip("/")
-    reset_url = f"{base_url}/reset-password?token={quote(reset_tok, safe='')}"
+    reset_url = build_action_link(host, request, "/reset-password", reset_tok)
     host._spawn_background_task(
-      _send_password_reset_email(
+      send_password_reset_email_result(
         sender=sender,
         to_address=acct.email,
         reset_url=reset_url,
@@ -552,19 +675,34 @@ async def handle_auth_forgot_password(
   return json_response(res_payload)
 
 
-async def handle_auth_reset_password(
-  host: AuthRouteHost, request: web.Request
+async def _consume_password_token(
+  host: AuthRouteHost,
+  request: web.Request,
+  *,
+  verify_token: Callable[[str, int], PasswordResetTokenInfo | None],
+  scope: str,
+  surface: str,
+  invalid_event: str,
+  success_event: str,
+  invalid_message: str,
+  forbidden_message: str,
+  disabled_message: str,
+  require_email_enabled: bool,
 ) -> web.StreamResponse:
-  """Consume a single-use reset token, update password, and sign in."""
   if host._reject_cross_site(request):
     return json_response(
-      {"error": "Cross-site password reset is forbidden"},
+      {"error": forbidden_message},
       status=HTTPStatus.FORBIDDEN,
     )
-  if not host.password_reset_enabled:
+  if require_email_enabled and not host.password_reset_enabled:
     return json_response(
-      {"error": "Password reset via email is not enabled."},
+      {"error": disabled_message},
       status=HTTPStatus.NOT_FOUND,
+    )
+  if not require_email_enabled and host._password_resetter is None:
+    return json_response(
+      {"error": disabled_message},
+      status=HTTPStatus.NOT_IMPLEMENTED,
     )
   payload, err_resp = await read_json_object(request)
   if err_resp is not None:
@@ -579,30 +717,33 @@ async def handle_auth_reset_password(
     )
 
   client_ip = host.resolve_client_ip(request)
-  rst_scope = "rst"
-  retry_after = host.login_limiter.check(client_ip, scope=rst_scope)
+  retry_after = host.login_limiter.check(client_ip, scope=scope)
   if retry_after > 0:
     return throttled_response(
       client_ip=client_ip,
       retry_after=retry_after,
       event="auth_throttled",
-      surface="web_reset",
-      message=f"Too many password reset attempts. Retry in {retry_after}s.",
+      surface=surface,
+      message=f"Too many password attempts. Retry in {retry_after}s.",
     )
 
   clean_token = raw_token.strip()
   now_ts = int(host._clock())
-  info = host.auth.verify_password_reset_token(clean_token, now_ts=now_ts)
-  if info is None or info.jti in host._inflight_reset_jtis:
-    host.login_limiter.record_failure(client_ip, scope=rst_scope)
+  info = verify_token(clean_token, now_ts)
+  if (
+    info is None
+    or info.jti in host._inflight_reset_jtis
+    or info.account_id in host._inflight_account_pw_ops
+  ):
+    host.login_limiter.record_failure(client_ip, scope=scope)
     emit_audit_event(
       outcome="fail",
-      event="reset_invalid_token",
-      surface="web_reset",
+      event=invalid_event,
+      surface=surface,
       ip=client_ip,
     )
     return json_response(
-      {"error": "This password reset link is invalid or has expired."},
+      {"error": invalid_message},
       status=HTTPStatus.BAD_REQUEST,
     )
 
@@ -613,21 +754,33 @@ async def handle_auth_reset_password(
 
   assert host._password_resetter is not None
   host._inflight_reset_jtis.add(info.jti)
+  host._inflight_account_pw_ops.add(info.account_id)
   try:
     updated = await asyncio.to_thread(
       host._password_resetter, info.account_id, new_pw
     )
+  except RuntimeError as exc:
+    return json_response({"error": str(exc)}, status=HTTPStatus.CONFLICT)
   except (ValueError, KeyError) as exc:
     return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
   finally:
     host._inflight_reset_jtis.discard(info.jti)
+    host._inflight_account_pw_ops.discard(info.account_id)
 
-  host.auth.revoke_reset_token_info(info, raw_token=clean_token, now_ts=now_ts)
-  host.login_limiter.record_success(client_ip, scope=rst_scope)
+  await asyncio.to_thread(
+    host.auth.revoke_reset_token_info,
+    info,
+    raw_token=clean_token,
+    now_ts=now_ts,
+  )
+  await asyncio.to_thread(
+    host._activity_store.record_login, updated.account_id, now_ts=now_ts
+  )
+  host.login_limiter.record_success(client_ip, scope=scope)
   emit_audit_event(
     outcome="ok",
-    event="password_reset",
-    surface="web_reset",
+    event=success_event,
+    surface=surface,
     ip=client_ip,
     account_id=updated.account_id,
   )
@@ -642,6 +795,48 @@ async def handle_auth_reset_password(
     "expires_at": new_session.expires_at,
   }
   return json_response(res_payload, headers=set_cookie)
+
+
+async def handle_auth_reset_password(
+  host: AuthRouteHost, request: web.Request
+) -> web.StreamResponse:
+  """Consume a single-use reset token, update password, and sign in."""
+  return await _consume_password_token(
+    host,
+    request,
+    verify_token=lambda tok, now_ts: host.auth.verify_password_reset_token(
+      tok, now_ts=now_ts
+    ),
+    scope="rst",
+    surface="web_reset",
+    invalid_event="reset_invalid_token",
+    success_event="password_reset",
+    invalid_message="This password reset link is invalid or has expired.",
+    forbidden_message="Cross-site password reset is forbidden",
+    disabled_message="Password reset via email is not enabled.",
+    require_email_enabled=True,
+  )
+
+
+async def handle_auth_accept_invite(
+  host: AuthRouteHost, request: web.Request
+) -> web.StreamResponse:
+  """Consume a single-use invite token, create password, and sign in."""
+  return await _consume_password_token(
+    host,
+    request,
+    verify_token=lambda tok, now_ts: host.auth.verify_invite_token(
+      tok, now_ts=now_ts
+    ),
+    scope="inv",
+    surface="web_invite",
+    invalid_event="invite_invalid_token",
+    success_event="invite_accepted",
+    invalid_message="This invite link is invalid or has expired.",
+    forbidden_message="Cross-site invite acceptance is forbidden",
+    disabled_message="Account invites are not writable in this mode.",
+    require_email_enabled=False,
+  )
 
 
 def _build_player_urls(
@@ -772,6 +967,12 @@ async def handle_account_password(
       message=f"Too many failed password attempts. Retry in {retry_after}s.",
     )
 
+  if session.account_id in host._inflight_account_pw_ops:
+    return json_response(
+      {"error": "Password update already in progress; please retry."},
+      status=HTTPStatus.CONFLICT,
+    )
+  host._inflight_account_pw_ops.add(session.account_id)
   try:
     updated = await asyncio.to_thread(
       host._password_changer, session.account_id, current_pw, new_pw
@@ -786,8 +987,12 @@ async def handle_account_password(
       account_id=session.account_id,
     )
     return json_response({"error": str(exc)}, status=HTTPStatus.FORBIDDEN)
+  except RuntimeError as exc:
+    return json_response({"error": str(exc)}, status=HTTPStatus.CONFLICT)
   except (ValueError, KeyError) as exc:
     return json_response({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+  finally:
+    host._inflight_account_pw_ops.discard(session.account_id)
 
   host.login_limiter.record_success(client_ip, scope=pwd_scope)
   emit_audit_event(
@@ -938,6 +1143,7 @@ def register_auth_and_account_routes(
   r = app.router
   r.add_get("/login", bind_route(host, handle_login_page))
   r.add_get("/reset-password", bind_route(host, handle_reset_password_page))
+  r.add_get("/accept-invite", bind_route(host, handle_accept_invite_page))
   r.add_get("/api/auth/status", bind_route(host, handle_auth_status))
   r.add_post("/api/auth/login", bind_route(host, handle_auth_login))
   r.add_post("/api/auth/logout", bind_route(host, handle_auth_logout))
@@ -948,6 +1154,10 @@ def register_auth_and_account_routes(
   r.add_post(
     "/api/auth/reset-password",
     bind_route(host, handle_auth_reset_password),
+  )
+  r.add_post(
+    "/api/auth/accept-invite",
+    bind_route(host, handle_auth_accept_invite),
   )
 
   r.add_get("/api/account", protect(bind_route(host, handle_account_get)))

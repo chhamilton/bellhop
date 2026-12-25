@@ -92,7 +92,8 @@ export const restoreFocus = (saved, fallback) => {
 };
 /**
  * Replace `container.innerHTML` while keeping keyboard focus inside `container`
- * by matching the previously focused element's `id` or `data-open-log-stream`.
+ * by matching the previously focused element's `id`, `data-focus-key`, or
+ * `data-open-log-stream`.
  */
 export const replaceHtmlPreservingFocus = (container, html) => {
     const active = typeof document !== "undefined"
@@ -100,6 +101,7 @@ export const replaceHtmlPreservingFocus = (container, html) => {
         : null;
     const inContainer = Boolean(active && container.contains(active));
     const focusedId = inContainer && active?.id ? active.id : "";
+    const focusedKey = inContainer && active ? active.dataset?.["focusKey"] || "" : "";
     const focusedLogStream = inContainer && active ? active.dataset?.["openLogStream"] || "" : "";
     container.innerHTML = html;
     if (!inContainer || typeof document === "undefined")
@@ -107,12 +109,28 @@ export const replaceHtmlPreservingFocus = (container, html) => {
     let nextFocus = focusedId
         ? document.getElementById(focusedId)
         : null;
+    if (!nextFocus && focusedKey) {
+        nextFocus = container.querySelector(`[data-focus-key="${escapeCssAttrValue(focusedKey)}"]`);
+    }
     if (!nextFocus && focusedLogStream) {
         nextFocus = container.querySelector(`[data-open-log-stream="${escapeCssAttrValue(focusedLogStream)}"]`);
     }
     if (nextFocus && container.contains(nextFocus) && isFocusableControl(nextFocus)) {
         nextFocus.focus();
     }
+};
+/** Handle Escape close & Tab focus-trap for an active modal overlay. */
+export const handleModalOverlayKeydown = (overlay, e, onClose) => {
+    if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return true;
+    }
+    if (e.key === "Tab") {
+        trapFocusInContainer(overlay, e);
+        return true;
+    }
+    return false;
 };
 const copyViaTextareaExecCommand = (text) => {
     if (typeof document === "undefined" || !document.body)

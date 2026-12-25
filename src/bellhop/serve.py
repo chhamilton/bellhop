@@ -17,6 +17,10 @@ from typing import Any
 from aiohttp import web
 
 from bellhop import __version__
+from bellhop.common.account_activity import (
+  ACCOUNT_ACTIVITY_FILENAME,
+  AccountActivityStore,
+)
 from bellhop.common.accounts import (
   LogoTheme,
   UserAccount,
@@ -50,7 +54,12 @@ from bellhop.common.mailer import (
   SmtpConfig,
   SmtpMailer,
 )
-from bellhop.common.tuner_usage import TunerUsageSnapshot, TunerUsageTracker
+from bellhop.common.tuner_usage import (
+  TunerUsageSnapshot,
+  TunerUsageTracker,
+  UpstreamTunerInfo,
+  summarize_tuner_usage,
+)
 from bellhop.config import (
   DEFAULT_SD_BASE_URL,
   AppConfig,
@@ -85,6 +94,7 @@ from bellhop.xtream.client import (
   XtreamAccountInfo,
   make_upstream_tuner_fetcher,
   upstream_tuner_to_account_info,
+  validate_upstream_credentials,
 )
 from bellhop.xtream.server import (
   XtreamExportStore,
@@ -206,36 +216,27 @@ def _build_admin_tuner_row(
   is_pipeline: bool,
   active_web: TunerActiveInfoDict | None,
 ) -> AdminTunerAccountDict:
-  bellhop_web_active = sum(
-    c.slots for c in snap.bellhop_claims if c.kind == "web_relay"
-  )
-  validator_active = sum(
-    c.slots for c in snap.bellhop_claims if c.kind == "validator"
+  metrics = summarize_tuner_usage(
+    snap, web_active_fallback=active_web is not None
   )
   web_channel, web_mode = WebGuideApp.format_active_web_channel(active_web)
   return {
     "account_id": acct.account_id,
     "email": acct.email,
     "is_pipeline": is_pipeline,
-    "status": (
-      snap.upstream.status if snap.upstream is not None else "Unknown"
-    ),
-    "active_connections": snap.effective_active,
-    "max_connections": snap.max_connections,
-    "free_slots": snap.free_slots,
-    "bellhop_web_active": bellhop_web_active,
-    "validator_active": validator_active,
-    "xtream_redirect_pending": snap.redirect_pending,
-    "external_active": snap.external_active,
-    "releasing": snap.is_releasing,
+    "status": metrics.status,
+    "active_connections": metrics.active_connections,
+    "max_connections": metrics.max_connections,
+    "free_slots": metrics.free_slots,
+    "bellhop_web_active": metrics.bellhop_web_active,
+    "validator_active": metrics.validator_active,
+    "xtream_redirect_pending": metrics.xtream_redirect_pending,
+    "external_active": metrics.external_active,
+    "releasing": metrics.releasing,
     "web_channel": web_channel,
     "web_mode": web_mode,
-    "upstream_fetched_at": (
-      snap.upstream.fetched_at
-      if (snap.upstream is not None and snap.upstream.fetched_at > 0)
-      else None
-    ),
-    "upstream_error": snap.upstream_error,
+    "upstream_fetched_at": metrics.fetched_at,
+    "upstream_error": metrics.upstream_error,
   }
 
 
@@ -478,6 +479,28 @@ class UnifiedServeServer:
     )
 
     epg_active = epg_refresher.config.enabled and epg_refresher.is_configured
+    account_activity = AccountActivityStore(
+      cache_dir / ACCOUNT_ACTIVITY_FILENAME
+    )
+
+    def _record_xtream_redirect(account_id: str, label: str) -> None:
+      now_ts = int(time.time())
+      try:
+        loop = asyncio.get_running_loop()
+      except RuntimeError:
+        account_activity.record_xtream_redirect(
+          account_id, label, now_ts=now_ts
+        )
+        return
+      loop.create_task(
+        asyncio.to_thread(
+          account_activity.record_xtream_redirect,
+          account_id,
+          label,
+          now_ts=now_ts,
+        )
+      )
+
     xtream_app = XtreamPassthroughServer(
       xtream_store,
       accounts=config.accounts,
@@ -497,6 +520,7 @@ class UnifiedServeServer:
       logos_dir=logos_dir,
       epg_xmltv_chunks_provider=provide_xmltv_chunks if epg_active else None,
       epg_short_provider=provide_short_epg if epg_active else None,
+      on_redirect=_record_xtream_redirect,
     )
 
     web_app: WebGuideApp | None = None
@@ -514,6 +538,18 @@ class UnifiedServeServer:
       def _active_web_for(account_id: str) -> TunerActiveInfoDict | None:
         return (
           web_app.active_tuner_for(account_id) if web_app is not None else None
+        )
+
+      async def _validate_admin_upstream(
+        username: str, password: str
+      ) -> tuple[bool, UpstreamTunerInfo | None, str]:
+        server_url, _fmt = _upstream_config_provider()
+        return await validate_upstream_credentials(
+          server_url,
+          username,
+          password,
+          timeout_sec=DEFAULT_ACCOUNT_INFO_TIMEOUT_SEC,
+          session_factory=session_factory,
         )
 
       admin_status_provider = _build_admin_status_provider(
@@ -543,6 +579,12 @@ class UnifiedServeServer:
         account_lineup_setter=mgr.set_account_xtream_lineup,
         account_logo_theme_setter=mgr.set_account_logo_theme,
         account_prefix_setter=mgr.set_account_prefix_channel_numbers,
+        account_activity=account_activity,
+        admin_account_creator=mgr.create_account,
+        admin_account_updater=mgr.update_account,
+        admin_account_deleter=mgr.delete_account,
+        admin_invite_lock_rotator=mgr.rotate_invite_lock_password,
+        admin_upstream_validator=_validate_admin_upstream,
         upstream_account_provider=_fetch_web_upstream_subscription,
         tuner_usage=tuner_usage,
         logos_dir=logos_dir,

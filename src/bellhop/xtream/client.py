@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -196,6 +197,19 @@ def make_upstream_tuner_fetcher(
         timeout_sec=timeout_sec,
         session_factory=session_factory,
       )
+    except XtreamAuthError:
+      logger.debug(
+        "Upstream Xtream authentication failed for account %s.",
+        account.account_id,
+      )
+      return UpstreamTunerInfo(
+        status="Invalid",
+        exp_date=None,
+        is_trial=False,
+        active_connections=0,
+        max_connections=1,
+        fetched_at=0.0,
+      )
     except XtreamError as exc:
       msg = redact_url_secrets(str(exc), secret=account.upstream_password)
       if warn_on_error:
@@ -279,6 +293,10 @@ class XtreamError(RuntimeError):
   """Raised when Xtream Codes API authentication or fetching fails."""
 
 
+class XtreamAuthError(XtreamError):
+  """Raised when upstream `player_api.php` explicitly rejects credentials."""
+
+
 @dataclass(slots=True)
 class XtreamCatalog:
   """Complete Xtream live TV catalog (account info, categories, and streams)."""
@@ -341,7 +359,7 @@ async def _negotiate_xtream_handshake(
 
   user_info = account_payload.get("user_info") or {}
   if str(user_info.get("auth", "1")) == "0":
-    raise XtreamError(
+    raise XtreamAuthError(
       "Xtream authentication failed (invalid username or password)."
     )
   return base_url, account_payload
@@ -415,6 +433,47 @@ async def fetch_upstream_account_info_by_url(
   finally:
     if owns_client:
       await client.close()
+
+
+async def validate_upstream_credentials(
+  server_url: str,
+  username: str,
+  password: str,
+  *,
+  timeout_sec: float = DEFAULT_ACCOUNT_INFO_TIMEOUT_SEC,
+  session_factory: ClientSessionFactory | None = None,
+) -> tuple[bool, UpstreamTunerInfo | None, str]:
+  """Validate candidate upstream credentials via `player_api.php`.
+
+  Returns:
+    `(ok, info, message)` where `info` has `status="Invalid"` when the server
+    explicitly returns `auth=0`, or `None` on network/HTTP errors.
+  """
+  now = time.time()
+  try:
+    acct_info = await fetch_upstream_account_info_by_url(
+      server_url,
+      username,
+      password,
+      timeout_sec=timeout_sec,
+      session_factory=session_factory,
+    )
+  except XtreamAuthError:
+    return (
+      False,
+      UpstreamTunerInfo(
+        status="Invalid",
+        exp_date=None,
+        is_trial=False,
+        active_connections=0,
+        max_connections=1,
+        fetched_at=now,
+      ),
+      "Upstream authentication failed (invalid username or password).",
+    )
+  except XtreamError as exc:
+    return False, None, redact_url_secrets(str(exc), secret=password)
+  return True, account_info_to_upstream_tuner(acct_info, fetched_at=now), ""
 
 
 async def fetch_xtream_catalog(

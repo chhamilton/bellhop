@@ -7,7 +7,7 @@
  */
 import { DEFAULT_UPDATE_CHECK_INTERVAL_MS, buildUrlQueryString, computeCategorySummaries, computeTimelineGeometry, createLineupUpdatePoller, errorMessage, escapeHtml, groupChannelsByCategory, matchesCategory, matchesMissingSearch, matchesSecondaryFilters, mergeFullLineupEntries, parseUrlState, refreshScheduleWindows, resolveBrowserTimezone, resolveDisplayTimezone, resolveSelectedCategory, } from "./guide_logic.js";
 import { createPlayerController, } from "./player.js";
-import { escapeCssAttrValue, readTimelineStickyColWidthPx, renderCardsSectionsHtml, renderCategoriesHtml, renderProgramChannelIdentHtml, renderProgramDetailInto, renderTimelineViewDom, restoreFocus, syncRenderedLogoThemes, trapFocusInContainer, updateLiveProgressInPlace, } from "./render.js";
+import { escapeCssAttrValue, handleModalOverlayKeydown, readTimelineStickyColWidthPx, renderCardsSectionsHtml, renderCategoriesHtml, renderProgramChannelIdentHtml, renderProgramDetailInto, renderTimelineViewDom, restoreFocus, syncRenderedLogoThemes, updateLiveProgressInPlace, } from "./render.js";
 import { createSettingsController, } from "./settings.js";
 const PAGE_CLIENT_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 class ProgramModalController {
@@ -161,6 +161,7 @@ export const initGuideApp = () => {
     const elLogoutBtn = document.getElementById("logout-btn");
     const elThemeToggleBtn = document.getElementById("theme-toggle-btn");
     const elSettingsBtn = document.getElementById("settings-btn");
+    const elAdminLinkBtn = document.getElementById("admin-link-btn");
     const elSettingsOverlay = document.getElementById("settings-overlay");
     const elOverlay = requireEl("player-overlay");
     const elProgramOverlay = document.getElementById("program-overlay");
@@ -558,7 +559,6 @@ export const initGuideApp = () => {
     });
     playerRef = player;
     const elSettingsEmailBadge = document.getElementById("settings-email-badge");
-    const elLogViewerOverlay = document.getElementById("log-viewer-overlay");
     const settings = createSettingsController({
         elPlayerOverlay: elOverlay,
         elSettingsBtn,
@@ -570,25 +570,11 @@ export const initGuideApp = () => {
         elSettingsBody: document.getElementById("settings-body"),
         elSettingsStatus: document.getElementById("settings-status"),
         elSettingsReloadBtn: document.getElementById("settings-reload-btn"),
-        logViewer: {
-            elLogViewerOverlay,
-            elLogViewerBackdrop: document.getElementById("log-viewer-backdrop"),
-            elLogViewerCloseBtn: document.getElementById("close-log-viewer-btn"),
-            elLogViewerStreamTabs: document.getElementById("log-viewer-stream-tabs"),
-            elLogViewerSourceBadge: document.getElementById("log-viewer-source-badge"),
-            elLogViewerMeta: document.getElementById("log-viewer-meta"),
-            elLogViewerBanner: document.getElementById("log-viewer-banner"),
-            elLogViewerScroll: document.getElementById("log-viewer-scroll"),
-            elLogViewerContent: document.getElementById("log-viewer-content"),
-            elLogViewerStatus: document.getElementById("log-viewer-status"),
-            elLogViewerStats: document.getElementById("log-viewer-stats"),
-            elLogViewerWrapBtn: document.getElementById("log-viewer-wrap-btn"),
-            elLogViewerBottomBtn: document.getElementById("log-viewer-bottom-btn"),
-            elLogViewerCopyBtn: document.getElementById("log-viewer-copy-btn"),
-            elLogViewerRefreshBtn: document.getElementById("log-viewer-refresh-btn"),
-        },
         redirectToLogin,
-        onAdminChange: () => {
+        onAdminChange: (flag) => {
+            if (elAdminLinkBtn) {
+                elAdminLinkBtn.hidden = !flag;
+            }
             if (state.lineupMeta !== null) {
                 applyFiltersAndRender();
             }
@@ -1247,35 +1233,19 @@ export const initGuideApp = () => {
         const target = e.target;
         const tag = target?.tagName || "";
         const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-        if (elLogViewerOverlay && settings.isLogViewerOpen()) {
-            if (e.key === "Escape") {
-                e.preventDefault();
-                settings.closeLogViewerModal();
-            }
-            else if (e.key === "Tab") {
-                trapFocusInContainer(elLogViewerOverlay, e);
-            }
-            return;
-        }
         if (elSettingsOverlay && !elSettingsOverlay.hidden) {
-            if (e.key === "Escape") {
-                e.preventDefault();
+            handleModalOverlayKeydown(elSettingsOverlay, e, () => {
                 settings.closeSettingsDrawer();
-            }
-            else if (e.key === "Tab") {
-                trapFocusInContainer(elSettingsOverlay, e);
-            }
+            });
             return;
         }
         if (!elOverlay.hidden) {
-            if (e.key === "Escape") {
-                e.preventDefault();
+            if (handleModalOverlayKeydown(elOverlay, e, () => {
                 void player.closeOverlay();
+            })) {
+                return;
             }
-            else if (e.key === "Tab") {
-                trapFocusInContainer(elOverlay, e);
-            }
-            else if ((e.key === "f" || e.key === "F") && !inInput) {
+            if ((e.key === "f" || e.key === "F") && !inInput) {
                 e.preventDefault();
                 void player.toggleFullscreen();
             }
@@ -1290,23 +1260,13 @@ export const initGuideApp = () => {
             return;
         }
         if (elProgramOverlay && programModal.isOpen()) {
-            if (e.key === "Escape") {
-                e.preventDefault();
+            handleModalOverlayKeydown(elProgramOverlay, e, () => {
                 programModal.close();
-            }
-            else if (e.key === "Tab") {
-                trapFocusInContainer(elProgramOverlay, e);
-            }
+            });
             return;
         }
         if (isMobileViewport() && mobileDrawerOpen && elSidebar) {
-            if (e.key === "Escape") {
-                e.preventDefault();
-                closeMobileDrawer();
-            }
-            else if (e.key === "Tab") {
-                trapFocusInContainer(elSidebar, e);
-            }
+            handleModalOverlayKeydown(elSidebar, e, closeMobileDrawer);
             return;
         }
         if (e.key === "/" && !inInput) {

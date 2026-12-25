@@ -16,6 +16,7 @@ from typing import Any
 import aiohttp
 from aiohttp import web
 
+from bellhop.common.account_activity import AccountActivityStore
 from bellhop.common.accounts import UserAccount, is_pipeline_account
 from bellhop.common.api_contracts import (
   AdminChannelRescanResponseDict,
@@ -47,14 +48,26 @@ from bellhop.common.http_utils import (
 from bellhop.common.http_utils import (
   detect_device_ip as detect_device_ip,
 )
-from bellhop.common.logging_utils import LogStreamName, StreamDestination
+from bellhop.common.logging_utils import (
+  LogStreamName,
+  StreamDestination,
+  emit_audit_event,
+)
 from bellhop.common.mailer import EmailSenderProtocol
 from bellhop.common.tuner_usage import TunerUsageTracker
 from bellhop.epg.constants import EPG_RECENT_FLOOR_SEC
 from bellhop.epg.refresh import EpgRefreshService, EpgRefreshStatus
 from bellhop.logos import add_logo_routes
 from bellhop.web.admin import register_admin_routes
+from bellhop.web.admin_accounts import (
+  AdminAccountCreator,
+  AdminAccountDeleter,
+  AdminAccountUpdater,
+  AdminUpstreamValidator,
+  register_admin_account_routes,
+)
 from bellhop.web.auth import (
+  INVITE_TOKEN_TTL_SEC,
   PASSWORD_RESET_TTL_SEC,
   SESSION_COOKIE_NAME,
   SessionInfo,
@@ -199,6 +212,13 @@ class WebGuideApp:
     public_base_urls_provider: Callable[[], Sequence[str]] | None = None,
     server_protocol: str = "http",
     password_reset_ttl_sec: int = PASSWORD_RESET_TTL_SEC,
+    invite_ttl_sec: int = INVITE_TOKEN_TTL_SEC,
+    account_activity: AccountActivityStore | None = None,
+    admin_account_creator: AdminAccountCreator | None = None,
+    admin_account_updater: AdminAccountUpdater | None = None,
+    admin_account_deleter: AdminAccountDeleter | None = None,
+    admin_invite_lock_rotator: Callable[[str], UserAccount] | None = None,
+    admin_upstream_validator: AdminUpstreamValidator | None = None,
     reset_request_limiter: LoginRateLimiter | None = None,
     log_sources_provider: (
       Callable[[], Mapping[LogStreamName, StreamDestination]] | None
@@ -283,6 +303,15 @@ class WebGuideApp:
       "https" if str(server_protocol).strip().lower() == "https" else "http"
     )
     self._password_reset_ttl_sec = max(1, int(password_reset_ttl_sec))
+    self._invite_ttl_sec = max(1, int(invite_ttl_sec))
+    self._activity_store: AccountActivityStore = (
+      account_activity or AccountActivityStore()
+    )
+    self._admin_account_creator = admin_account_creator
+    self._admin_account_updater = admin_account_updater
+    self._admin_account_deleter = admin_account_deleter
+    self._admin_invite_lock_rotator = admin_invite_lock_rotator
+    self._admin_upstream_validator = admin_upstream_validator
     self._log_sources_provider = log_sources_provider
     self._admin_status_provider = admin_status_provider
     self._admin_sync_trigger = admin_sync_trigger
@@ -294,8 +323,16 @@ class WebGuideApp:
     self._failover_cursor_loaded_at: dict[str, float] = {}
     self._failover_tasks: set[asyncio.Task[object]] = set()
     self._last_admin_refresh_at: dict[str, float] = {}
+    self._last_admin_accounts_refresh_at: dict[str, float] = {}
     self._account_reset_sends: dict[str, list[float]] = {}
     self._inflight_reset_jtis: set[str] = set()
+    self._inflight_account_pw_ops: set[str] = set()
+    self._admin_validate_sem = asyncio.Semaphore(4)
+    self._admin_action_limiter = LoginRateLimiter(
+      max_failures=20,
+      window_sec=60.0,
+      clock=clock,
+    )
     self._bg_tasks: set[asyncio.Task[Any]] = set()
     self._session_factory: ClientSessionFactory = (
       session_factory or default_session_factory
@@ -430,8 +467,11 @@ class WebGuideApp:
     # Authenticated UI, guide/EPG APIs, admin routes & stream relay.
     r.add_get("/", protect(self._handle_index))
     r.add_get("/index.html", protect(self._handle_index))
+    r.add_get("/admin", protect(self._handle_admin_page))
+    r.add_get("/admin/", protect(self._handle_admin_page))
     r.add_get("/static/{path:.+}", protect(self._handle_static))
     register_admin_routes(app, self, protect=protect)
+    register_admin_account_routes(app, self, protect=protect)
     r.add_get("/api/health", protect(self._handle_health))
     r.add_post("/api/epg/refresh", protect(self._handle_epg_refresh))
     r.add_get("/api/lineup", protect(self._handle_lineup))
@@ -488,8 +528,14 @@ class WebGuideApp:
     account: UserAccount,
     *,
     session_token: str = "",
+    schedule_teardown: bool = True,
   ) -> None:
-    release_web_claim(self, account, session_token=session_token)
+    release_web_claim(
+      self,
+      account,
+      session_token=session_token,
+      schedule_teardown=schedule_teardown,
+    )
 
   def _sync_failover_cursor_snapshot(self, lkey: str, loaded_at: float) -> None:
     sync_failover_cursor_snapshot(self, lkey, loaded_at)
@@ -565,7 +611,7 @@ class WebGuideApp:
           if f"{SESSION_COOKIE_NAME}=" in request.headers.get("Cookie", "")
           else None
         )
-        if request.path in ("/", "/index.html"):
+        if request.path in ("/", "/index.html", "/admin", "/admin/"):
           return redirect_response(
             self.auth.login_redirect_location(request.raw_path),
             headers=clear_hdr,
@@ -696,11 +742,43 @@ class WebGuideApp:
   async def _handle_index(self, _request: web.Request) -> web.StreamResponse:
     return self._static_file_response(self.static_dir / "index.html")
 
+  async def _handle_admin_page(
+    self, request: web.Request
+  ) -> web.StreamResponse:
+    session, account = require_request_context(request)
+    if not self._is_admin_account(account):
+      emit_audit_event(
+        outcome="fail",
+        event="admin_forbidden",
+        surface="web_admin",
+        ip=self.resolve_client_ip(request),
+        account_id=session.account_id,
+      )
+      return redirect_response("/")
+    return self._static_file_response(
+      self.static_dir / "admin.html", cache_control="no-store"
+    )
+
   async def _handle_static(self, request: web.Request) -> web.StreamResponse:
     root = self.static_dir.resolve()
     target = (root / request.match_info["path"]).resolve()
     if not target.is_relative_to(root):
       return json_response({"error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+    if target.name.lower() == "admin.html":
+      session, account = require_request_context(request)
+      if not self._is_admin_account(account):
+        emit_audit_event(
+          outcome="fail",
+          event="admin_forbidden",
+          surface="web_admin",
+          ip=self.resolve_client_ip(request),
+          account_id=session.account_id,
+        )
+        return json_response(
+          {"error": "Administrator privileges required."},
+          status=HTTPStatus.FORBIDDEN,
+        )
+      return self._static_file_response(target, cache_control="no-store")
     return self._static_file_response(target)
 
   async def _handle_api_not_found(
@@ -970,7 +1048,9 @@ class WebGuideApp:
   # Static files
   # ---------------------------------------------------------------------------
   @staticmethod
-  def _static_file_response(file_path: Path) -> web.StreamResponse:
+  def _static_file_response(
+    file_path: Path, *, cache_control: str | None = None
+  ) -> web.StreamResponse:
     if not file_path.is_file():
       return json_response(
         {"error": "Static file not found"}, status=HTTPStatus.NOT_FOUND
@@ -982,11 +1062,12 @@ class WebGuideApp:
       "application/json",
     ):
       content_type = f"{content_type}; charset=utf-8"
-    cache_hdr = (
-      "public, max-age=3600"
-      if ("vendor" in file_path.parts or file_path.suffix in (".svg", ".ico"))
-      else "no-cache"
-    )
+    if cache_control is not None:
+      cache_hdr = cache_control
+    elif "vendor" in file_path.parts or file_path.suffix in (".svg", ".ico"):
+      cache_hdr = "public, max-age=3600"
+    else:
+      cache_hdr = "no-cache"
     return web.FileResponse(
       file_path,
       headers={"Content-Type": content_type, "Cache-Control": cache_hdr},

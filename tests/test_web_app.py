@@ -5,24 +5,42 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import stat
 import time
 import unittest.mock
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, suppress
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 import pytest
 from aiohttp import web
 from yarl import URL
 
+from bellhop.common.account_activity import (
+  ACCOUNT_ACTIVITY_FILENAME,
+  AccountActivityStore,
+)
 from bellhop.common.accounts import (
   UserAccount,
   hash_web_password,
   is_pipeline_account,
   validate_logo_theme,
   validate_prefix_channel_numbers,
+)
+from bellhop.common.api_contracts import (
+  AdminAccountCreateResponseDict,
+  AdminAccountDeleteResponseDict,
+  AdminAccountMutationResponseDict,
+  AdminAccountResendInviteResponseDict,
+  AdminAccountResetEmailResponseDict,
+  AdminAccountRevealResponseDict,
+  AdminAccountsListResponseDict,
+  AdminValidateUpstreamResponseDict,
+  ResetPasswordResponseDict,
+  validate_typed_dict_payload,
 )
 from bellhop.common.http_utils import (
   DEFAULT_CLIENT_MAX_SIZE,
@@ -35,14 +53,20 @@ from bellhop.common.logging_utils import (
   LoggingConfig,
   setup_logging,
 )
-from bellhop.common.tuner_usage import TunerUsageTracker
+from bellhop.common.tuner_usage import TunerUsageTracker, tuner_key_for
+from bellhop.config import load_config
 from bellhop.epg.db import EpgDatabase
 from bellhop.epg.refresh import (
   EpgRefreshConfig,
   EpgRefreshService,
   parse_xmltv_for_channels,
 )
-from bellhop.web.auth import WebAuthConfig, WebAuthManager
+from bellhop.serve import UnifiedServeServer
+from bellhop.web.auth import (
+  SESSION_COOKIE_NAME,
+  WebAuthConfig,
+  WebAuthManager,
+)
 from bellhop.web.server import (
   WebGuideApp,
 )
@@ -51,8 +75,20 @@ from bellhop.web.store import (
   ProgramItem,
   reconcile_non_overlapping_schedule,
 )
-from tests.conftest import await_until, make_test_account
+from bellhop.xtream.client import (
+  make_upstream_tuner_fetcher,
+  validate_upstream_credentials,
+)
+from tests.conftest import (
+  TEST_PASSWORD_HASH,
+  TEST_WEB_PASSWORD,
+  await_until,
+  make_mpegts_packet,
+  make_test_account,
+  write_minimal_xtream_export,
+)
 from tests.http_mock import MockHttpServer, new_test_session
+from tests.test_password_reset import DummyEmailSender
 
 
 def _make_auth(
@@ -4090,13 +4126,16 @@ def test_web_server_module_split_is_acyclic() -> None:
 
   assert not (
     _imported_web_siblings("http_helpers")
-    & {"server", "admin", "auth_routes", "relay"}
+    & {"server", "admin", "admin_accounts", "auth_routes", "relay"}
   )
   for sibling in ("admin", "auth_routes", "relay"):
-    forbidden = {"server", "admin", "auth_routes", "relay"}
+    forbidden = {"server", "admin", "admin_accounts", "auth_routes", "relay"}
     assert not (_imported_web_siblings(sibling) & forbidden), (
       f"{sibling}.py must not import {forbidden}"
     )
+  assert not (
+    _imported_web_siblings("admin_accounts") & {"server", "relay", "admin"}
+  )
 
   for sym in (
     "ActiveTunerSession",
@@ -4118,3 +4157,1174 @@ def test_web_server_module_split_is_acyclic() -> None:
     "PLAYBACK_OFFLINE_WAIT_TIMEOUT_SEC",
   ):
     assert hasattr(server_mod, sym), f"Missing re-export {sym}"
+
+
+def test_account_activity_store_permissions_lifecycle_and_corruption(
+  tmp_path: Path,
+) -> None:
+  """Verify AccountActivityStore `0600` persistence, transitions, & recovery."""
+  path = tmp_path / ACCOUNT_ACTIVITY_FILENAME
+  store = AccountActivityStore(path)
+  store.record_invite("guest", sent_at=1000, expires_at=2000)
+  assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+  long_label = " 101 - " + ("A" * 150)
+  store.record_xtream_redirect("guest", long_label, now_ts=1100)
+  store.record_xtream_redirect("guest", "   ", now_ts=1200)
+
+  reloaded = AccountActivityStore(path)
+  rec = reloaded.get("guest")
+  assert rec.invite_pending is True
+  assert rec.invite_sent_at == 1000
+  assert rec.invite_expires_at == 2000
+  assert rec.last_xtream_channel is not None
+  assert len(rec.last_xtream_channel) == 120
+  assert rec.last_xtream_at == 1100
+
+  after_login = reloaded.record_login("guest", now_ts=1500)
+  assert after_login.invite_pending is False
+  assert after_login.invite_sent_at is None
+  assert after_login.invite_expires_at is None
+  assert after_login.last_login_at == 1500
+  assert after_login.last_xtream_channel == rec.last_xtream_channel
+
+  reloaded.delete("guest")
+  assert AccountActivityStore(path).snapshot() == {}
+
+  path.write_text("{not valid json", encoding="utf-8")
+  corrupt_store = AccountActivityStore(path)
+  assert corrupt_store.get("guest").is_empty()
+
+
+async def test_xtream_auth_error_distinguishes_invalid_from_unreachable() -> (
+  None
+):
+  """Distinguish explicit `auth=0` rejections from upstream HTTP errors."""
+
+  async def _handler(request: web.Request) -> web.StreamResponse:
+    user = request.query.get("username", "")
+    if user == "ok_user":
+      return web.json_response(
+        {
+          "user_info": {
+            "auth": 1,
+            "status": "Active",
+            "exp_date": str(int(time.time()) + 30 * 86400),
+            "is_trial": "0",
+            "active_cons": "0",
+            "max_connections": "2",
+            "allowed_output_formats": ["ts", "m3u8"],
+          }
+        }
+      )
+    if user == "bad_user":
+      return web.json_response({"user_info": {"auth": 0}})
+    return web.Response(status=500, text="boom")
+
+  async with MockHttpServer(_handler) as upstream:
+    fetcher = make_upstream_tuner_fetcher(timeout_sec=2.0)
+
+    ok_acct = make_test_account(
+      upstream_username="ok_user", upstream_password="pw"
+    )
+    bad_acct = make_test_account(
+      upstream_username="bad_user", upstream_password="pw"
+    )
+    err_acct = make_test_account(
+      upstream_username="err_user", upstream_password="pw"
+    )
+
+    ok_info = await fetcher(upstream.base_url, ok_acct)
+    assert ok_info is not None
+    assert ok_info.status == "Active"
+    assert ok_info.max_connections == 2
+
+    bad_info = await fetcher(upstream.base_url, bad_acct)
+    assert bad_info is not None
+    assert bad_info.status == "Invalid"
+
+    assert await fetcher(upstream.base_url, err_acct) is None
+
+    v_ok, v_ok_info, v_ok_msg = await validate_upstream_credentials(
+      upstream.base_url, "ok_user", "pw", timeout_sec=2.0
+    )
+    assert v_ok is True
+    assert v_ok_info is not None
+    assert v_ok_info.max_connections == 2
+    assert v_ok_msg == ""
+
+    v_bad, v_bad_info, v_bad_msg = await validate_upstream_credentials(
+      upstream.base_url, "bad_user", "pw", timeout_sec=2.0
+    )
+    assert v_bad is False
+    assert v_bad_info is not None
+    assert v_bad_info.status == "Invalid"
+    assert "authentication failed" in v_bad_msg.lower()
+
+    v_err, v_err_info, v_err_msg = await validate_upstream_credentials(
+      upstream.base_url, "err_user", "pw", timeout_sec=2.0
+    )
+    assert v_err is False
+    assert v_err_info is None
+    assert "500" in v_err_msg
+
+
+async def test_admin_page_guards_and_dedicated_routes(
+  tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+  """Verify `/admin` redirects unauthenticated & non-admin users properly."""
+  xt_dir = tmp_path / "out" / "xtream"
+  write_minimal_xtream_export(xt_dir)
+  store = LineupGuideStore(xt_dir)
+  admin_acct = make_test_account(
+    account_id="admin",
+    email="admin@example.com",
+    web_password_hash=TEST_PASSWORD_HASH,
+    xtream_username="admuser1",
+    xtream_password="admpass1",
+    upstream_username="up_adm",
+    upstream_password="pw",
+    pipeline=True,
+  )
+  viewer_acct = make_test_account(
+    account_id="viewer",
+    email="viewer@example.com",
+    web_password_hash=TEST_PASSWORD_HASH,
+    xtream_username="vwruser1",
+    xtream_password="vwrpass1",
+    upstream_username="up_vwr",
+    upstream_password="pw",
+    pipeline=False,
+  )
+  auth = WebAuthManager(
+    WebAuthConfig(
+      accounts=(admin_acct, viewer_acct),
+      secret_file=tmp_path / "sec.key",
+    )
+  )
+  app = WebGuideApp(store, auth=auth)
+  await app.startup()
+  runner, port = await start_site(app.build_app(), "127.0.0.1", 0)
+  try:
+    async with new_test_session(f"http://127.0.0.1:{port}") as anon:
+      for path, expected_next in (
+        ("/admin", "/login?next=%2Fadmin"),
+        ("/admin/", "/login?next=%2Fadmin%2F"),
+      ):
+        async with anon.get(path, allow_redirects=False) as resp:
+          assert resp.status == 302
+          assert resp.headers["Location"] == expected_next
+
+    async with new_test_session(f"http://127.0.0.1:{port}") as vwr:
+      await vwr.post(
+        "/api/auth/login",
+        json={"email": "viewer@example.com", "password": TEST_WEB_PASSWORD},
+      )
+      with caplog.at_level(logging.INFO, logger=AUDIT_LOGGER_NAME):
+        async with vwr.get("/admin", allow_redirects=False) as resp:
+          assert resp.status == 302
+          assert resp.headers["Location"] == "/"
+      assert any("admin_forbidden" in r.getMessage() for r in caplog.records)
+
+    async with new_test_session(f"http://127.0.0.1:{port}") as adm:
+      await adm.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": TEST_WEB_PASSWORD},
+      )
+      async with adm.get("/admin", allow_redirects=False) as resp:
+        assert resp.status == 200
+        body = await resp.text()
+        assert "admin-accounts-slot" in body
+        assert "Bellhop — Admin Console" in body
+  finally:
+    await runner.cleanup()
+    await app.shutdown()
+
+
+async def test_admin_accounts_full_lifecycle_invite_reveal_teardown_and_contracts(
+  tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+  """Exercise `/api/admin/accounts*`, invite acceptance, reveal & teardown."""
+  now = int(time.time())
+  up_db: dict[str, tuple[str, str, str | None, int]] = {
+    "up_admin": ("pw_admin", "Active", str(now + 45 * 86400), 2),
+    "up_viewer": ("pw_viewer", "Active", str(now + 5 * 86400), 1),
+    "up_expired": ("pw_exp", "Active", str(now - 3600), 1),
+    "up_guest": ("pw_guest", "Active", str(now + 60 * 86400), 1),
+    "up_guest2": ("pw_guest2", "Active", str(now + 60 * 86400), 1),
+    "up_guest3": ("pw_guest3", "Active", str(now + 60 * 86400), 1),
+  }
+
+  async def _player_api(request: web.Request) -> web.StreamResponse:
+    user = request.query.get("username", "")
+    pw = request.query.get("password", "")
+    entry = up_db.get(user)
+    if entry is None or entry[0] != pw:
+      return web.json_response({"user_info": {"auth": 0}})
+    _exp_pw, status, exp_date, max_cons = entry
+    return web.json_response(
+      {
+        "user_info": {
+          "auth": 1,
+          "status": status,
+          "exp_date": exp_date or "",
+          "is_trial": "0",
+          "active_cons": "0",
+          "max_connections": str(max_cons),
+          "allowed_output_formats": ["ts", "m3u8"],
+        }
+      }
+    )
+
+  async def _live_ts(request: web.Request) -> web.StreamResponse:
+    resp = web.StreamResponse(
+      status=200, headers={"Content-Type": "video/mp2t"}
+    )
+    await resp.prepare(request)
+    pkt = make_mpegts_packet(0x41, count=4)
+    try:
+      while True:
+        await resp.write(pkt)
+        await asyncio.sleep(0.05)
+    except (ConnectionResetError, asyncio.CancelledError):
+      return resp
+
+  def _extract_token(invite_url: str) -> str:
+    parsed = urlsplit(invite_url)
+    assert parsed.path == "/accept-invite"
+    toks = parse_qs(parsed.query).get("token")
+    assert toks and toks[0]
+    return toks[0]
+
+  async def _upstream_dispatch(request: web.Request) -> web.StreamResponse:
+    if request.path == "/player_api.php":
+      return await _player_api(request)
+    if request.path.startswith("/live/") and request.path.endswith(".ts"):
+      return await _live_ts(request)
+    return web.Response(status=404)
+
+  async with MockHttpServer(_upstream_dispatch) as upstream:
+    out_dir = tmp_path / "output" / "xtream" / "bell"
+    write_minimal_xtream_export(out_dir)
+    creds_path = tmp_path / "credentials.yaml"
+    creds_path.write_text(
+      "accounts:\n"
+      "  admin:\n"
+      "    email: 'admin@example.com'\n"
+      f"    web_password_hash: '{TEST_PASSWORD_HASH}'\n"
+      "    xtream_username: 'admuser1'\n"
+      "    xtream_password: 'admpass1'\n"
+      "    upstream_username: 'up_admin'\n"
+      "    upstream_password: 'pw_admin'\n"
+      "    pipeline: true\n"
+      "  viewer:\n"
+      "    email: 'viewer@example.com'\n"
+      f"    web_password_hash: '{TEST_PASSWORD_HASH}'\n"
+      "    xtream_username: 'vwruser1'\n"
+      "    xtream_password: 'vwrpass1'\n"
+      "    upstream_username: 'up_viewer'\n"
+      "    upstream_password: 'pw_viewer'\n"
+      "    pipeline: false\n",
+      encoding="utf-8",
+    )
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+      f'credentials_file: "{creds_path}"\n'
+      "paths:\n"
+      f'  state_dir: "{tmp_path / "state"}"\n'
+      f'  cache_dir: "{tmp_path / "cache"}"\n'
+      f'  output_dir: "{tmp_path / "output"}"\n'
+      f'  logs_dir: "{tmp_path / "logs"}"\n'
+      "upstream_xtream:\n"
+      f'  server_url: "{upstream.base_url}"\n'
+      "pipeline:\n"
+      "  default_lineup: bell\n"
+      "  lineups:\n"
+      "    bell:\n"
+      "      lineup_id: 'CAN-0000001-X'\n"
+      "  validation:\n"
+      "    enabled: false\n"
+      "serve:\n"
+      "  host: '127.0.0.1'\n"
+      "  port: 0\n"
+      "  web:\n"
+      "    settle_ms: 0\n"
+      "  epg:\n"
+      "    enabled: false\n",
+      encoding="utf-8",
+    )
+    cfg = load_config(cfg_path, persist_credential_updates=False)
+    sender = DummyEmailSender()
+    srv = UnifiedServeServer.from_config(cfg, email_sender=sender)
+    await srv.start()
+    base = f"http://127.0.0.1:{srv.bound_port}"
+    assert srv.web_app is not None
+    try:
+      async with (
+        new_test_session(base) as adm,
+        new_test_session(base) as vwr,
+        new_test_session(base) as anon,
+      ):
+        await adm.post(
+          "/api/auth/login",
+          json={"email": "admin@example.com", "password": TEST_WEB_PASSWORD},
+        )
+        await vwr.post(
+          "/api/auth/login",
+          json={"email": "viewer@example.com", "password": TEST_WEB_PASSWORD},
+        )
+
+        # Viewer gets 403 on admin accounts endpoints.
+        async with vwr.get("/api/admin/accounts") as r_forb:
+          assert r_forb.status == 403
+        async with vwr.post(
+          "/api/admin/accounts/viewer/reveal",
+          json={"field": "xtream_password"},
+        ) as r_rev_forb:
+          assert r_rev_forb.status == 403
+
+        # Trigger an Xtream redirect to verify last_xtream_channel tracking.
+        async with anon.get(
+          "/live/vwruser1/vwrpass1/410101.ts", allow_redirects=False
+        ) as r_redir:
+          assert r_redir.status == 302
+
+        # List accounts: auto-validated health, no secret leakage.
+        async with adm.get("/api/admin/accounts?refresh=1") as r_list:
+          assert r_list.status == 200
+          list_data = await r_list.json()
+        validate_typed_dict_payload(list_data, AdminAccountsListResponseDict)
+        assert list_data["writable"] is True
+        assert list_data["email_configured"] is True
+        raw_text = json.dumps(list_data)
+        for secret in ("pw_admin", "pw_viewer", "admpass1", "vwrpass1"):
+          assert secret not in raw_text
+        by_id = {row["account_id"]: row for row in list_data["accounts"]}
+        assert by_id["admin"]["upstream_validity"] == "ok"
+        assert by_id["admin"]["last_login_at"] is not None
+        assert by_id["viewer"]["upstream_validity"] == "expiring_soon"
+        assert by_id["viewer"]["last_xtream_channel"] is not None
+
+        # CSRF checks on mutating endpoints.
+        async with adm.post(
+          "/api/admin/accounts/validate-upstream",
+          json={"upstream_username": "up_guest", "upstream_password": "pw"},
+          headers={"Origin": "https://evil.example"},
+        ) as r_csrf_orig:
+          assert r_csrf_orig.status == 403
+        async with adm.post(
+          "/api/admin/accounts/viewer/rotate-xtream",
+          data="not-json",
+          headers={"Content-Type": "text/plain"},
+        ) as r_csrf_ct:
+          assert r_csrf_ct.status == 415
+
+        # validate-upstream: valid, auth=0, expired, duplicate, blank fallback.
+        for req_body, exp_valid, exp_validity, exp_dup in (
+          (
+            {"upstream_username": "up_guest", "upstream_password": "pw_guest"},
+            True,
+            "ok",
+            False,
+          ),
+          (
+            {"upstream_username": "up_guest", "upstream_password": "wrong"},
+            False,
+            "invalid",
+            False,
+          ),
+          (
+            {"upstream_username": "up_expired", "upstream_password": "pw_exp"},
+            False,
+            "expired",
+            False,
+          ),
+          (
+            {
+              "upstream_username": "up_viewer",
+              "upstream_password": "pw_viewer",
+            },
+            False,
+            "expiring_soon",
+            True,
+          ),
+          (
+            {
+              "upstream_username": "up_viewer",
+              "upstream_password": "",
+              "exclude_account_id": "viewer",
+            },
+            True,
+            "expiring_soon",
+            False,
+          ),
+        ):
+          async with adm.post(
+            "/api/admin/accounts/validate-upstream", json=req_body
+          ) as r_val:
+            assert r_val.status == 200
+            assert r_val.headers.get("Cache-Control") == "no-store"
+            val_data = await r_val.json()
+          validate_typed_dict_payload(
+            val_data, AdminValidateUpstreamResponseDict
+          )
+          assert val_data["valid"] is exp_valid
+          assert val_data["validity"] == exp_validity
+          assert val_data["duplicate"] is exp_dup
+
+        # Hard-gate account creation on invalid & duplicate upstream creds.
+        async with adm.post(
+          "/api/admin/accounts",
+          json={
+            "account_id": "bad_g",
+            "email": "bad_g@example.com",
+            "upstream_username": "up_guest",
+            "upstream_password": "wrong",
+          },
+        ) as r_bad_create:
+          assert r_bad_create.status == 400
+        async with adm.post(
+          "/api/admin/accounts",
+          json={
+            "account_id": "dup_g",
+            "email": "dup_g@example.com",
+            "upstream_username": "up_viewer",
+            "upstream_password": "pw_viewer",
+          },
+        ) as r_dup_create:
+          assert r_dup_create.status == 409
+
+        # Create account with SMTP `sent`.
+        async with adm.post(
+          "/api/admin/accounts",
+          json={
+            "account_id": "guest",
+            "email": "guest@example.com",
+            "upstream_username": "up_guest",
+            "upstream_password": "pw_guest",
+            "lineup_id": "bell",
+            "logo_theme": "light",
+            "prefix_channel_numbers": False,
+          },
+        ) as r_create:
+          assert r_create.status == 201
+          assert r_create.headers.get("Cache-Control") == "no-store"
+          created_data = await r_create.json()
+        validate_typed_dict_payload(
+          created_data, AdminAccountCreateResponseDict
+        )
+        assert created_data["invite"]["email_status"] == "sent"
+        assert created_data["account"]["invite_pending"] is True
+        inv_url_1 = created_data["invite"]["invite_url"]
+        tok_1 = _extract_token(inv_url_1)
+        assert len(sender.sent) == 1
+
+        # Create second account while SMTP fails -> still returns invite_url!
+        sender.fail_with = RuntimeError("smtp down")
+        async with adm.post(
+          "/api/admin/accounts",
+          json={
+            "account_id": "guest2",
+            "email": "guest2@example.com",
+            "upstream_username": "up_guest2",
+            "upstream_password": "pw_guest2",
+          },
+        ) as r_create2:
+          assert r_create2.status == 201
+          created2 = await r_create2.json()
+        validate_typed_dict_payload(created2, AdminAccountCreateResponseDict)
+        assert created2["invite"]["email_status"] == "failed"
+        assert "smtp down" in (created2["invite"]["email_error"] or "")
+        tok_2_old = _extract_token(created2["invite"]["invite_url"])
+        sender.fail_with = None
+
+        # Pending account cannot use send-reset (409).
+        async with adm.post(
+          "/api/admin/accounts/guest2/send-reset", json={}
+        ) as r_sr_p:
+          assert r_sr_p.status == 409
+
+        # Resend invite rotates lock hash, invalidating old invite token.
+        async with adm.post(
+          "/api/admin/accounts/guest2/resend-invite", json={}
+        ) as r_resend:
+          assert r_resend.status == 200
+          assert r_resend.headers.get("Cache-Control") == "no-store"
+          resend_data = await r_resend.json()
+        validate_typed_dict_payload(
+          resend_data, AdminAccountResendInviteResponseDict
+        )
+        assert resend_data["invite"]["email_status"] == "sent"
+        tok_2_new = _extract_token(resend_data["invite"]["invite_url"])
+        assert tok_2_new != tok_2_old
+
+        # Old invite token fails; pwd_reset token rejected (domain separation).
+        guest_acct = srv.web_app.auth.account_by_id("guest")
+        assert guest_acct is not None
+        reset_tok, _rinfo = srv.web_app.auth.create_password_reset_token(
+          guest_acct, ttl_sec=3600
+        )
+        async with anon.post(
+          "/api/auth/accept-invite",
+          json={"token": reset_tok, "new_password": "ValidPassword123!"},
+        ) as r_wrong_typ:
+          assert r_wrong_typ.status == 400
+        async with anon.post(
+          "/api/auth/accept-invite",
+          json={"token": tok_2_old, "new_password": "ValidPassword123!"},
+        ) as r_stale_tok:
+          assert r_stale_tok.status == 400
+
+        # Scanner-safe GET /accept-invite does not consume token.
+        async with anon.get(f"/accept-invite?token={tok_1}") as r_inv_pg:
+          assert r_inv_pg.status == 200
+          assert "accept-invite-form" in await r_inv_pg.text()
+
+        # Accept invite once -> sets cookie, clears pending, records login.
+        async with new_test_session(base) as guest_cli:
+          async with guest_cli.post(
+            "/api/auth/accept-invite",
+            json={"token": tok_1, "new_password": "GuestPassword!9"},
+          ) as r_acc:
+            assert r_acc.status == 200
+            acc_data = await r_acc.json()
+            validate_typed_dict_payload(acc_data, ResetPasswordResponseDict)
+            assert SESSION_COOKIE_NAME in guest_cli.cookie_jar.filter_cookies(
+              URL(base)
+            )
+          async with guest_cli.post(
+            "/api/auth/accept-invite",
+            json={"token": tok_1, "new_password": "GuestPassword!9"},
+          ) as r_replay:
+            assert r_replay.status == 400
+        # Accepted account cannot resend invite (409).
+        async with adm.post(
+          "/api/admin/accounts/guest/resend-invite", json={}
+        ) as r_res_done:
+          assert r_res_done.status == 409
+
+        # Audited reveal for both xtream_password & upstream_password.
+        with caplog.at_level(logging.INFO, logger=AUDIT_LOGGER_NAME):
+          for field_name, expected in (
+            ("xtream_password", "vwrpass1"),
+            ("upstream_password", "pw_viewer"),
+          ):
+            async with adm.post(
+              "/api/admin/accounts/viewer/reveal", json={"field": field_name}
+            ) as r_rev:
+              assert r_rev.status == 200
+              assert r_rev.headers.get("Cache-Control") == "no-store"
+              assert r_rev.headers.get("Pragma") == "no-cache"
+              rev_data = await r_rev.json()
+            validate_typed_dict_payload(
+              rev_data, AdminAccountRevealResponseDict
+            )
+            assert rev_data["value"] == expected
+        assert any(
+          "admin_secret_revealed" in r.getMessage() for r in caplog.records
+        )
+        async with adm.post(
+          "/api/admin/accounts/viewer/reveal", json={"field": "web_password"}
+        ) as r_rev_bad:
+          assert r_rev_bad.status == 400
+
+        # Send password reset for accepted account (SMTP enabled).
+        async with adm.post(
+          "/api/admin/accounts/guest/send-reset", json={}
+        ) as r_sr:
+          assert r_sr.status == 200
+          sr_data = await r_sr.json()
+        validate_typed_dict_payload(sr_data, AdminAccountResetEmailResponseDict)
+        assert sr_data["ok"] is True
+        assert sr_data["email_status"] == "sent"
+
+        # Rotate Xtream credentials.
+        async with adm.post(
+          "/api/admin/accounts/viewer/rotate-xtream", json={}
+        ) as r_rot:
+          assert r_rot.status == 200
+          rot_data = await r_rot.json()
+        validate_typed_dict_payload(rot_data, AdminAccountMutationResponseDict)
+        assert rot_data["account"]["xtream_username"] != "vwruser1"
+
+        # Last-admin demotion guard via PATCH.
+        async with adm.patch(
+          "/api/admin/accounts/admin", json={"pipeline": False}
+        ) as r_demote:
+          assert r_demote.status == 400
+
+        # Start a live Web relay on viewer; verify upstream change tears down.
+        stream_task = asyncio.create_task(
+          vwr.get("/api/stream/1101.ts").__aenter__()
+        )
+        try:
+          await await_until(
+            lambda: (
+              srv.web_app is not None
+              and srv.web_app.active_tuner_for("viewer") is not None
+            ),
+            description="viewer active web relay",
+          )
+          async with adm.patch(
+            "/api/admin/accounts/viewer",
+            json={
+              "upstream_username": "up_guest3",
+              "upstream_password": "pw_guest3",
+              "logo_theme": "light",
+            },
+          ) as r_upd:
+            assert r_upd.status == 200
+            upd_data = await r_upd.json()
+          validate_typed_dict_payload(
+            upd_data, AdminAccountMutationResponseDict
+          )
+          assert upd_data["account"]["upstream_username"] == "up_guest3"
+          assert upd_data["account"]["xtream_logo_theme"] == "light"
+          assert srv.web_app.active_tuner_for("viewer") is None
+        finally:
+          stream_task.cancel()
+          with suppress(BaseException):
+            await stream_task
+
+        # Delete guards: self & last admin; delete guest cleans up activity.
+        async with adm.delete("/api/admin/accounts/admin", json={}) as r_del_s:
+          assert r_del_s.status == 400
+        async with vwr.delete("/api/admin/accounts/admin", json={}) as r_del_v:
+          assert r_del_v.status == 403
+        async with adm.delete("/api/admin/accounts/guest", json={}) as r_del_g:
+          assert r_del_g.status == 200
+          del_data = await r_del_g.json()
+        validate_typed_dict_payload(del_data, AdminAccountDeleteResponseDict)
+        assert del_data["account_id"] == "guest"
+        assert (
+          AccountActivityStore(tmp_path / "cache" / ACCOUNT_ACTIVITY_FILENAME)
+          .get("guest")
+          .is_empty()
+        )
+        # Deleted guest credentials are immediately rejected.
+        async with (
+          new_test_session(base) as guest_post,
+          guest_post.post(
+            "/api/auth/login",
+            json={"email": "guest@example.com", "password": "GuestPassword!9"},
+          ) as r_gl,
+        ):
+          assert r_gl.status == 401
+    finally:
+      await srv.stop()
+
+    # Verify invite creation, accept-invite, and send-reset without SMTP.
+    srv_no_smtp = UnifiedServeServer.from_config(cfg, email_sender=None)
+    await srv_no_smtp.start()
+    base2 = f"http://127.0.0.1:{srv_no_smtp.bound_port}"
+    try:
+      async with new_test_session(base2) as adm2:
+        await adm2.post(
+          "/api/auth/login",
+          json={"email": "admin@example.com", "password": TEST_WEB_PASSWORD},
+        )
+        async with adm2.post(
+          "/api/admin/accounts",
+          json={
+            "account_id": "guest_nosmtp",
+            "email": "nosmtp@example.com",
+            "upstream_username": "up_guest",
+            "upstream_password": "pw_guest",
+          },
+        ) as r_c3:
+          assert r_c3.status == 201
+          c3 = await r_c3.json()
+        validate_typed_dict_payload(c3, AdminAccountCreateResponseDict)
+        assert c3["invite"]["email_status"] == "not_configured"
+        tok_3 = _extract_token(c3["invite"]["invite_url"])
+
+        async with (
+          new_test_session(base2) as g3,
+          g3.post(
+            "/api/auth/accept-invite",
+            json={"token": tok_3, "new_password": "NoSmtpPassword!1"},
+          ) as r_acc3,
+        ):
+          assert r_acc3.status == 200
+
+        async with adm2.post(
+          "/api/admin/accounts/guest_nosmtp/send-reset", json={}
+        ) as r_sr_none:
+          assert r_sr_none.status == 200
+          sr_none = await r_sr_none.json()
+        validate_typed_dict_payload(sr_none, AdminAccountResetEmailResponseDict)
+        assert sr_none["ok"] is False
+        assert sr_none["email_status"] == "not_configured"
+    finally:
+      await srv_no_smtp.stop()
+
+
+def test_account_activity_store_lru_delete_missing_and_inode_reload(
+  tmp_path: Path,
+) -> None:
+  """Cover LRU pruning, untracked delete, missing file reset & inode reload."""
+  path = tmp_path / ACCOUNT_ACTIVITY_FILENAME
+  store = AccountActivityStore(path, max_accounts=2)
+  store.record_login("a", now_ts=100)
+  store.record_login("b", now_ts=200)
+  # Touching "a" moves it to MRU so adding "c" evicts "b".
+  store.record_login("a", now_ts=300)
+  store.record_login("c", now_ts=400)
+  snap = store.snapshot()
+  assert set(snap.keys()) == {"a", "c"}
+
+  # Deleting an untracked account is a safe no-op.
+  store.delete("nonexistent")
+  assert set(store.snapshot().keys()) == {"a", "c"}
+
+  # Replacing the file atomically (new inode) reloads even with identical size.
+  payload_bytes = json.dumps(
+    {
+      "v": 1,
+      "accounts": {
+        "a": {
+          "last_login_at": 999,
+          "invite_pending": False,
+          "invite_sent_at": None,
+          "invite_expires_at": None,
+          "last_xtream_channel": None,
+          "last_xtream_at": None,
+        },
+        "c": {
+          "last_login_at": 400,
+          "invite_pending": False,
+          "invite_sent_at": None,
+          "invite_expires_at": None,
+          "last_xtream_channel": None,
+          "last_xtream_at": None,
+        },
+      },
+    },
+    separators=(",", ":"),
+  )
+  tmp_swap = path.with_suffix(".swap")
+  tmp_swap.write_text(payload_bytes, encoding="utf-8")
+  tmp_swap.replace(path)
+  assert store.get("a").last_login_at == 999
+
+  # Deleting the file clears cached in-memory records.
+  path.unlink()
+  assert store.snapshot() == {}
+
+
+async def test_admin_pages_static_gate_and_readonly_501_endpoints(
+  tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+  """Cover `no-store` headers, `/static/admin.html` gate, & read-only 501s."""
+  xt_dir = tmp_path / "out" / "xtream"
+  write_minimal_xtream_export(xt_dir)
+  store = LineupGuideStore(xt_dir)
+  admin_acct = make_test_account(
+    account_id="admin",
+    email="admin@example.com",
+    web_password_hash=TEST_PASSWORD_HASH,
+    xtream_username="admuser1",
+    xtream_password="admpass1",
+    upstream_username="up_adm",
+    upstream_password="pw",
+    pipeline=True,
+  )
+  viewer_acct = make_test_account(
+    account_id="viewer",
+    email="viewer@example.com",
+    web_password_hash=TEST_PASSWORD_HASH,
+    xtream_username="vwruser1",
+    xtream_password="vwrpass1",
+    upstream_username="up_vwr",
+    upstream_password="pw",
+    pipeline=False,
+  )
+  auth = WebAuthManager(
+    WebAuthConfig(
+      accounts=(admin_acct, viewer_acct),
+      secret_file=tmp_path / "sec.key",
+    )
+  )
+  app = WebGuideApp(store, auth=auth)
+  await app.startup()
+  runner, port = await start_site(app.build_app(), "127.0.0.1", 0)
+  base = f"http://127.0.0.1:{port}"
+  try:
+    async with (
+      new_test_session(base) as anon,
+      new_test_session(base) as vwr,
+      new_test_session(base) as adm,
+    ):
+      await vwr.post(
+        "/api/auth/login",
+        json={"email": "viewer@example.com", "password": TEST_WEB_PASSWORD},
+      )
+      await adm.post(
+        "/api/auth/login",
+        json={"email": "admin@example.com", "password": TEST_WEB_PASSWORD},
+      )
+
+      # `/admin` and `/static/admin.html` send `Cache-Control: no-store`.
+      async with adm.get("/admin") as r_adm:
+        assert r_adm.status == 200
+        assert r_adm.headers.get("Cache-Control") == "no-store"
+      async with adm.get("/static/admin.html") as r_sa:
+        assert r_sa.status == 200
+        assert r_sa.headers.get("Cache-Control") == "no-store"
+
+      # Viewer blocked from `/static/admin.html` with audit event.
+      with caplog.at_level(logging.INFO, logger=AUDIT_LOGGER_NAME):
+        async with vwr.get("/static/admin.html") as r_sv:
+          assert r_sv.status == 403
+      assert any("admin_forbidden" in r.getMessage() for r in caplog.records)
+
+      # `/accept-invite` and `/reset-password` invalid token pages are no-store.
+      async with anon.get("/accept-invite") as r_ai:
+        assert r_ai.status == 400
+        assert r_ai.headers.get("Cache-Control") == "no-store"
+      async with anon.get("/reset-password?token=bad") as r_rp:
+        assert r_rp.status == 400
+        assert r_rp.headers.get("Cache-Control") == "no-store"
+
+      # Read-only `/api/admin/accounts` returns writable=False & fallback stats.
+      async with adm.get("/api/admin/accounts") as r_list:
+        assert r_list.status == 200
+        list_data = await r_list.json()
+      validate_typed_dict_payload(list_data, AdminAccountsListResponseDict)
+      assert list_data["writable"] is False
+      assert list_data["accounts"][0]["upstream_validity"] == "unknown"
+
+      # `validate-upstream`: empty -> invalid; no validator -> unreachable.
+      async with adm.post(
+        "/api/admin/accounts/validate-upstream",
+        json={"upstream_username": "", "upstream_password": ""},
+      ) as r_empty:
+        assert r_empty.status == 200
+        e_data = await r_empty.json()
+      validate_typed_dict_payload(e_data, AdminValidateUpstreamResponseDict)
+      assert e_data["validity"] == "invalid"
+
+      async with adm.post(
+        "/api/admin/accounts/validate-upstream",
+        json={"upstream_username": "x", "upstream_password": "y"},
+      ) as r_unreach:
+        assert r_unreach.status == 200
+        u_data = await r_unreach.json()
+      validate_typed_dict_payload(u_data, AdminValidateUpstreamResponseDict)
+      assert u_data["validity"] == "unreachable"
+
+      # All mutators & accept-invite return 501 in read-only mode.
+      for method, path, body in (
+        ("POST", "/api/admin/accounts", {}),
+        ("PATCH", "/api/admin/accounts/viewer", {}),
+        ("DELETE", "/api/admin/accounts/viewer", {}),
+        ("POST", "/api/admin/accounts/viewer/resend-invite", {}),
+        ("POST", "/api/admin/accounts/viewer/rotate-xtream", {}),
+        ("POST", "/api/admin/accounts/viewer/send-reset", {}),
+        (
+          "POST",
+          "/api/auth/accept-invite",
+          {"token": "t", "new_password": "p"},
+        ),
+      ):
+        async with adm.request(method, path, json=body) as r_501:
+          assert r_501.status == 501, f"{method} {path} returned {r_501.status}"
+  finally:
+    await runner.cleanup()
+    await app.shutdown()
+
+
+async def test_admin_accounts_edge_cases_teardown_self_email_and_cas(
+  tmp_path: Path,
+) -> None:
+  """Cover 404/409/400 errors, old-key claim teardown, self-email & CAS 409."""
+  now = int(time.time())
+  up_db: dict[str, tuple[str, str, str | None]] = {
+    "up_admin": ("pw_admin", "Active", str(now + 40 * 86400)),
+    "up_viewer": ("pw_viewer", "Active", str(now + 40 * 86400)),
+    "up_viewer2": ("pw_viewer2", "Active", str(now + 40 * 86400)),
+    "up_banned": ("pw_ban", "Banned", str(now + 40 * 86400)),
+    "up_nostatus": ("pw_ns", "", str(now + 40 * 86400)),
+    "up_guest": ("pw_guest", "Active", str(now + 40 * 86400)),
+  }
+
+  async def _upstream_handler(request: web.Request) -> web.StreamResponse:
+    if request.path == "/player_api.php":
+      user = request.query.get("username", "")
+      pw = request.query.get("password", "")
+      if user == "up_500":
+        return web.Response(status=500, text="boom")
+      entry = up_db.get(user)
+      if entry is None or entry[0] != pw:
+        return web.json_response({"user_info": {"auth": 0}})
+      _exp_pw, status, exp_date = entry
+      user_info: dict[str, Any] = {
+        "auth": 1,
+        "exp_date": exp_date or "",
+        "is_trial": "0",
+        "active_cons": "0",
+        "max_connections": "1",
+        "allowed_output_formats": ["ts", "m3u8"],
+      }
+      if status:
+        user_info["status"] = status
+      return web.json_response({"user_info": user_info})
+    if request.path.startswith("/live/") and request.path.endswith(".ts"):
+      resp = web.StreamResponse(
+        status=200, headers={"Content-Type": "video/mp2t"}
+      )
+      await resp.prepare(request)
+      pkt = make_mpegts_packet(0x42, count=4)
+      try:
+        while True:
+          await resp.write(pkt)
+          await asyncio.sleep(0.05)
+      except (ConnectionResetError, asyncio.CancelledError):
+        return resp
+    return web.Response(status=404)
+
+  async with MockHttpServer(_upstream_handler) as upstream:
+    out_dir = tmp_path / "output" / "xtream" / "bell"
+    write_minimal_xtream_export(out_dir)
+    creds_path = tmp_path / "credentials.yaml"
+    creds_path.write_text(
+      "accounts:\n"
+      "  admin:\n"
+      "    email: 'admin@example.com'\n"
+      f"    web_password_hash: '{TEST_PASSWORD_HASH}'\n"
+      "    xtream_username: 'admuser1'\n"
+      "    xtream_password: 'admpass1'\n"
+      "    upstream_username: 'up_admin'\n"
+      "    upstream_password: 'pw_admin'\n"
+      "    pipeline: true\n"
+      "  viewer:\n"
+      "    email: 'viewer@example.com'\n"
+      f"    web_password_hash: '{TEST_PASSWORD_HASH}'\n"
+      "    xtream_username: 'vwruser1'\n"
+      "    xtream_password: 'vwrpass1'\n"
+      "    upstream_username: 'up_viewer'\n"
+      "    upstream_password: 'pw_viewer'\n"
+      "    pipeline: false\n",
+      encoding="utf-8",
+    )
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(
+      f'credentials_file: "{creds_path}"\n'
+      "paths:\n"
+      f'  state_dir: "{tmp_path / "state"}"\n'
+      f'  cache_dir: "{tmp_path / "cache"}"\n'
+      f'  output_dir: "{tmp_path / "output"}"\n'
+      f'  logs_dir: "{tmp_path / "logs"}"\n'
+      "upstream_xtream:\n"
+      f'  server_url: "{upstream.base_url}"\n'
+      "pipeline:\n"
+      "  default_lineup: bell\n"
+      "  lineups:\n"
+      "    bell:\n"
+      "      lineup_id: 'CAN-0000001-X'\n"
+      "  validation:\n"
+      "    enabled: false\n"
+      "serve:\n"
+      "  host: '127.0.0.1'\n"
+      "  port: 0\n"
+      "  web:\n"
+      "    settle_ms: 0\n"
+      "  epg:\n"
+      "    enabled: false\n",
+      encoding="utf-8",
+    )
+    cfg = load_config(cfg_path, persist_credential_updates=False)
+    srv = UnifiedServeServer.from_config(cfg, email_sender=DummyEmailSender())
+    await srv.start()
+    base = f"http://127.0.0.1:{srv.bound_port}"
+    assert srv.web_app is not None
+    assert srv._tuner_usage is not None
+    try:
+      async with (
+        new_test_session(base) as adm,
+        new_test_session(base) as vwr,
+      ):
+        await adm.post(
+          "/api/auth/login",
+          json={"email": "admin@example.com", "password": TEST_WEB_PASSWORD},
+        )
+        await vwr.post(
+          "/api/auth/login",
+          json={"email": "viewer@example.com", "password": TEST_WEB_PASSWORD},
+        )
+
+        # 404 across all target-account endpoints.
+        for method, path, body in (
+          ("PATCH", "/api/admin/accounts/ghost", {"logo_theme": "light"}),
+          ("DELETE", "/api/admin/accounts/ghost", {}),
+          (
+            "POST",
+            "/api/admin/accounts/ghost/reveal",
+            {"field": "xtream_password"},
+          ),
+          ("POST", "/api/admin/accounts/ghost/resend-invite", {}),
+          ("POST", "/api/admin/accounts/ghost/rotate-xtream", {}),
+          ("POST", "/api/admin/accounts/ghost/send-reset", {}),
+        ):
+          async with adm.request(method, path, json=body) as r_404:
+            assert r_404.status == 404, f"{method} {path} -> {r_404.status}"
+
+        # Preflight local conflicts (409) & unknown lineup (400).
+        async with adm.post(
+          "/api/admin/accounts",
+          json={
+            "account_id": "viewer",
+            "email": "fresh@example.com",
+            "upstream_username": "up_guest",
+            "upstream_password": "pw_guest",
+          },
+        ) as r_dup_id:
+          assert r_dup_id.status == 409
+        async with adm.post(
+          "/api/admin/accounts",
+          json={
+            "account_id": "fresh",
+            "email": "viewer@example.com",
+            "upstream_username": "up_guest",
+            "upstream_password": "pw_guest",
+          },
+        ) as r_dup_email:
+          assert r_dup_email.status == 409
+        async with adm.post(
+          "/api/admin/accounts",
+          json={
+            "account_id": "fresh",
+            "email": "fresh@example.com",
+            "upstream_username": "up_guest",
+            "upstream_password": "pw_guest",
+            "lineup_id": "unknown_lu",
+          },
+        ) as r_bad_lu:
+          assert r_bad_lu.status == 400
+        async with adm.patch(
+          "/api/admin/accounts/viewer",
+          json={"prefix_channel_numbers": "true"},
+        ) as r_bad_pref:
+          assert r_bad_pref.status == 400
+
+        # validate-upstream: 500 unreachable, Banned, missing status.
+        for up_u, up_p, exp_validity in (
+          ("up_500", "pw", "unreachable"),
+          ("up_banned", "pw_ban", "invalid"),
+          ("up_nostatus", "pw_ns", "unknown"),
+        ):
+          async with adm.post(
+            "/api/admin/accounts/validate-upstream",
+            json={"upstream_username": up_u, "upstream_password": up_p},
+          ) as r_v:
+            assert r_v.status == 200
+            vdata = await r_v.json()
+          validate_typed_dict_payload(vdata, AdminValidateUpstreamResponseDict)
+          assert vdata["valid"] is False
+          assert vdata["validity"] == exp_validity
+          assert "Valid active account" not in vdata["message"]
+
+        # Non-upstream PATCH keeps active Web relay alive; upstream_username
+        # change releases the OLD tuner_key claim (no leak).
+        old_vwr = srv.web_app.auth.account_by_id("viewer")
+        assert old_vwr is not None
+        old_key = tuner_key_for(upstream.base_url, "up_viewer")
+        stream_task = asyncio.create_task(
+          vwr.get("/api/stream/1101.ts").__aenter__()
+        )
+        try:
+          await await_until(
+            lambda: (
+              srv.web_app is not None
+              and srv.web_app.active_tuner_for("viewer") is not None
+            ),
+            description="viewer web relay started",
+          )
+          async with adm.patch(
+            "/api/admin/accounts/viewer", json={"logo_theme": "light"}
+          ) as r_non_up:
+            assert r_non_up.status == 200
+          assert srv.web_app.active_tuner_for("viewer") is not None
+
+          async with adm.patch(
+            "/api/admin/accounts/viewer",
+            json={
+              "upstream_username": "up_viewer2",
+              "upstream_password": "pw_viewer2",
+            },
+          ) as r_up_chg:
+            assert r_up_chg.status == 200
+          assert srv.web_app.active_tuner_for("viewer") is None
+          assert old_key
+          old_entry = srv._tuner_usage._store.read_entry(
+            old_key, now=time.time()
+          )
+          assert not any(
+            c.kind == "web_relay" for c in old_entry.claims.values()
+          )
+        finally:
+          stream_task.cancel()
+          with suppress(BaseException):
+            await stream_task
+
+        # Self-email edit rotates cookie so subsequent request stays 200.
+        async with adm.patch(
+          "/api/admin/accounts/admin",
+          json={"email": "admin-new@example.com"},
+        ) as r_self_email:
+          assert r_self_email.status == 200
+          assert SESSION_COOKIE_NAME in r_self_email.cookies
+        async with adm.get("/api/admin/accounts") as r_still_ok:
+          assert r_still_ok.status == 200
+          sdata = await r_still_ok.json()
+        assert any(
+          a["email"] == "admin-new@example.com" for a in sdata["accounts"]
+        )
+
+        # Create invited account; simulate CAS conflict on resend-invite (409).
+        async with adm.post(
+          "/api/admin/accounts",
+          json={
+            "account_id": "cas_guest",
+            "email": "cas@example.com",
+            "upstream_username": "up_guest",
+            "upstream_password": "pw_guest",
+          },
+        ) as r_cas_create:
+          assert r_cas_create.status == 201
+
+        orig_rotator = srv.web_app._admin_invite_lock_rotator
+        assert orig_rotator is not None
+
+        def _cas_conflict(
+          account_id: str, *, expected_old_hash: str | None = None
+        ) -> UserAccount:
+          raise RuntimeError(
+            "Account password changed concurrently; please retry."
+          )
+
+        srv.web_app._admin_invite_lock_rotator = _cas_conflict
+        try:
+          async with adm.post(
+            "/api/admin/accounts/cas_guest/resend-invite", json={}
+          ) as r_cas_409:
+            assert r_cas_409.status == 409
+        finally:
+          srv.web_app._admin_invite_lock_rotator = orig_rotator
+
+        # DELETE passes schedule_teardown=False so no trailing reconcile runs.
+        with unittest.mock.patch.object(
+          srv._tuner_usage,
+          "release_web_relay",
+          wraps=srv._tuner_usage.release_web_relay,
+        ) as spy_rel:
+          async with adm.delete(
+            "/api/admin/accounts/cas_guest", json={}
+          ) as r_del:
+            assert r_del.status == 200
+          assert any(
+            call.kwargs.get("schedule_teardown") is False
+            for call in spy_rel.call_args_list
+          )
+    finally:
+      await srv.stop()

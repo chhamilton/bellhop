@@ -15,7 +15,7 @@ type ThemeMode = "dark" | "light";
 type ViewMode = "cards" | "grid";
 type StreamMode = "mpegts" | "hls";
 type SettingsStatusKind = "" | "ok" | "error";
-type SettingsTabId = "stream" | "password" | "admin";
+type SettingsTabId = "stream" | "password";
 type LogStreamId = "error" | "audit" | "access";
 
 interface BellhopUiSettings extends JsonObject {
