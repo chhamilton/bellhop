@@ -322,6 +322,15 @@ def test_no_personal_setup_identifiers_in_tracked_files() -> None:
     "default",
     "localhost",
     "127.0.0.1",
+    "runner",
+    "root",
+    "ubuntu",
+    "user",
+    "docker",
+    "vscode",
+    "codespace",
+    "github",
+    "nobody",
   }
   forbidden_patterns: list[tuple[str, re.Pattern[str]]] = [
     (
@@ -381,10 +390,12 @@ def test_no_personal_setup_identifiers_in_tracked_files() -> None:
             _add_token("cfg.lineup_key", lk, word_bound=True)
             if isinstance(lv, dict):
               _add_token("cfg.lineup_id", lv.get("lineup_id"))
-        xt_raw = pipe_raw.get("upstream_xtream")
-        if isinstance(xt_raw, dict):
-          host = urlparse(str(xt_raw.get("server_url") or "")).hostname or ""
-          _add_token("cfg.xtream_host", host)
+      xt_raw = cfg_raw.get("upstream_xtream") or (
+        pipe_raw.get("upstream_xtream") if isinstance(pipe_raw, dict) else None
+      )
+      if isinstance(xt_raw, dict):
+        host = urlparse(str(xt_raw.get("server_url") or "")).hostname or ""
+        _add_token("cfg.xtream_host", host)
       ws_raw = cfg_raw.get("web_server")
       if isinstance(ws_raw, dict):
         for base_url in ws_raw.get("public_base_urls") or ():
