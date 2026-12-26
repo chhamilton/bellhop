@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { FakeDocument, FakeElement } from "./_dom_stub.mjs";
 import {
+  createClipboardCopyHelper,
   getVisibleFocusable,
   readTimelineStickyColWidthPx,
   renderCardHtml,
@@ -18,8 +19,11 @@ import {
   renderProgramDetailBodyHtml,
   renderProgramDetailInto,
   renderTimelineViewDom,
+  resetPasswordFieldToggles,
   restoreFocus,
+  setPasswordFieldVisibility,
   syncRenderedLogoThemes,
+  togglePasswordFieldVisibility,
   trapFocusInContainer,
   updateLiveProgressInPlace,
 } from "../../src/bellhop/web/static/render.js";
@@ -883,4 +887,71 @@ test("missing channel Rescan button renders only for admin failed_validation row
   });
   assert.ok(okFeedbackHtml.includes("missing-rescan-status is-ok"));
   assert.ok(okFeedbackHtml.includes("No change"));
+});
+
+test("password toggle helpers and ClipboardCopyHelper.flashButtonClass synchronize ARIA and timers", () => {
+  const doc = new FakeDocument();
+  const root = doc.createElement("div");
+  const inp = doc.createElement("input");
+  inp.id = "secret-inp";
+  inp.type = "password";
+  const btn = doc.createElement("button");
+  btn.setAttribute("data-toggle-password", "secret-inp");
+  btn.setAttribute("data-toggle-label", "Secret");
+  btn.setAttribute("aria-pressed", "false");
+  btn.textContent = "Show";
+  root.appendChild(inp);
+  root.appendChild(btn);
+  doc.register(inp);
+  doc.register(btn);
+  doc.body.appendChild(root);
+
+  const scheduled = [];
+  let cleared = 0;
+  let nextId = 1;
+  const fakeWin = {
+    setTimeout(cb) {
+      const id = nextId++;
+      scheduled.push({ id, cb });
+      return id;
+    },
+    clearTimeout() {
+      cleared += 1;
+    },
+  };
+
+  withGlobals(doc, fakeWin, () => {
+    assert.equal(togglePasswordFieldVisibility(btn), true);
+    assert.equal(inp.type, "text");
+    assert.equal(btn.textContent, "Hide");
+    assert.equal(btn.getAttribute("aria-pressed"), "true");
+    assert.equal(btn.getAttribute("aria-label"), "Hide Secret");
+
+    resetPasswordFieldToggles(root);
+    assert.equal(inp.type, "password");
+    assert.equal(btn.textContent, "Show");
+    assert.equal(btn.getAttribute("aria-pressed"), "false");
+    assert.equal(btn.getAttribute("aria-label"), "Show Secret");
+
+    setPasswordFieldVisibility(inp, btn, true, { showLabel: "Reveal" });
+    assert.equal(btn.textContent, "Hide");
+    setPasswordFieldVisibility(inp, btn, false, { showLabel: "Reveal" });
+    assert.equal(btn.textContent, "Reveal");
+    assert.equal(btn.getAttribute("aria-label"), "Reveal Secret");
+
+    // flashButtonClass toggles class, replaces prior timer on double-click, and cleans up.
+    const helper = createClipboardCopyHelper();
+    const iconBtn = doc.createElement("button");
+    helper.flashButtonClass(iconBtn, "is-copied", 1500);
+    assert.equal(iconBtn.classList.contains("is-copied"), true);
+    helper.flashButtonClass(iconBtn, "is-copied", 1500);
+    assert.equal(cleared, 1);
+    assert.equal(iconBtn.classList.contains("is-copied"), true);
+    scheduled.at(-1).cb();
+    assert.equal(iconBtn.classList.contains("is-copied"), false);
+
+    helper.flashButtonClass(iconBtn, "is-copied", 1500);
+    helper.clearTimers();
+    assert.equal(cleared, 2);
+  });
 });

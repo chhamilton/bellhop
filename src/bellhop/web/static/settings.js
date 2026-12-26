@@ -1,13 +1,11 @@
 /**
  * Account & Player Setup drawer controller (`/api/account*`).
  */
-import { createAdaptivePoller, errorMessage, escapeHtml, formatSubscriptionExpiry, } from "./guide_logic.js";
+import { MAX_PASSWORD_CHARS, createAdaptivePoller, errorMessage, escapeHtml, formatSubscriptionExpiry, validateNewPassword, } from "./guide_logic.js";
 export { formatSubscriptionExpiry, };
-import { createClipboardCopyHelper, handleTablistKeydown, replaceHtmlPreservingFocus, restoreFocus, } from "./render.js";
+import { createClipboardCopyHelper, handleTablistKeydown, replaceHtmlPreservingFocus, resetPasswordFieldToggles, restoreFocus, setPasswordFieldVisibility, togglePasswordFieldVisibility, } from "./render.js";
 export const SETTINGS_REFRESH_INTERVAL_MS = 30_000;
 export const SETTINGS_RELEASING_REFRESH_INTERVAL_MS = 4_000;
-const MAX_PASSWORD_CHARS = 256;
-const MAX_PASSWORD_BYTES = 1024;
 const defaultConfirmRegenerate = () => window.confirm("Regenerate both your Bellhop Xtream username and password? " +
     "Any external IPTV players using the old credentials must be updated.");
 export const createSettingsController = (deps) => {
@@ -161,7 +159,7 @@ export const createSettingsController = (deps) => {
       <div class="copy-row">
         <input id="${id}" type="${inputType}" value="${escapeHtml(value)}" autocomplete="off" spellcheck="false" readonly />
         ${toggleReveal
-        ? `<button id="toggle-xt-pass-btn" class="modal-btn" type="button">${inputType === "password" ? "Show" : "Hide"}</button>`
+        ? `<button id="toggle-xt-pass-btn" class="modal-btn" type="button" data-toggle-label="${escapeHtml(label)}" aria-pressed="${inputType === "password" ? "false" : "true"}" aria-label="${inputType === "password" ? "Show" : "Hide"} ${escapeHtml(label)}">${inputType === "password" ? "Show" : "Hide"}</button>`
         : ""}
         <button class="modal-btn" type="button" data-copy-target="${id}"${value ? "" : " disabled"}>Copy</button>
       </div>
@@ -357,15 +355,24 @@ export const createSettingsController = (deps) => {
           <div class="settings-stack">
             <div class="settings-field">
               <label for="pwd-current">Current Password</label>
-              <input id="pwd-current" type="password" autocomplete="current-password" maxlength="${MAX_PASSWORD_CHARS}" required />
+              <div class="copy-row">
+                <input id="pwd-current" type="password" autocomplete="current-password" maxlength="${MAX_PASSWORD_CHARS}" required />
+                <button class="modal-btn" type="button" data-toggle-password="pwd-current" data-toggle-label="Current Password" aria-pressed="false" aria-label="Show Current Password">Show</button>
+              </div>
             </div>
             <div class="settings-field">
               <label for="pwd-new">New Password</label>
-              <input id="pwd-new" type="password" autocomplete="new-password" minlength="8" maxlength="${MAX_PASSWORD_CHARS}" required />
+              <div class="copy-row">
+                <input id="pwd-new" type="password" autocomplete="new-password" minlength="8" maxlength="${MAX_PASSWORD_CHARS}" required />
+                <button class="modal-btn" type="button" data-toggle-password="pwd-new" data-toggle-label="New Password" aria-pressed="false" aria-label="Show New Password">Show</button>
+              </div>
             </div>
             <div class="settings-field">
               <label for="pwd-confirm">Confirm New Password</label>
-              <input id="pwd-confirm" type="password" autocomplete="new-password" minlength="8" maxlength="${MAX_PASSWORD_CHARS}" required />
+              <div class="copy-row">
+                <input id="pwd-confirm" type="password" autocomplete="new-password" minlength="8" maxlength="${MAX_PASSWORD_CHARS}" required />
+                <button class="modal-btn" type="button" data-toggle-password="pwd-confirm" data-toggle-label="Confirm New Password" aria-pressed="false" aria-label="Show Confirm New Password">Show</button>
+              </div>
             </div>
           </div>
           <div class="settings-actions-row">
@@ -523,6 +530,7 @@ export const createSettingsController = (deps) => {
             return;
         stopSubscriptionPolling();
         clipboard.clearTimers();
+        resetPasswordFieldToggles(elSettingsBody);
         elSettingsOverlay.hidden = true;
         restoreFocus(lastFocusedBeforeSettings, !elPlayerOverlay.hidden ? elPlayerOverlay : elSettingsBtn);
         lastFocusedBeforeSettings = null;
@@ -698,25 +706,13 @@ export const createSettingsController = (deps) => {
         const currentPassword = curInput.value;
         const newPassword = newInput.value;
         const confirmPassword = confInput.value;
-        if (!currentPassword || !newPassword) {
-            setSettingsStatus("Enter current and new passwords.", "error");
-            return;
-        }
-        if (newPassword.trim().length < 8) {
-            setSettingsStatus("New password must be at least 8 non-space characters.", "error");
-            return;
-        }
-        if (newPassword.length > MAX_PASSWORD_CHARS ||
-            new TextEncoder().encode(newPassword).length > MAX_PASSWORD_BYTES) {
-            setSettingsStatus(`New password must not exceed ${MAX_PASSWORD_CHARS} characters.`, "error");
-            return;
-        }
-        if (newPassword !== confirmPassword) {
-            setSettingsStatus("New password and confirmation do not match.", "error");
-            return;
-        }
-        if (newPassword === currentPassword) {
-            setSettingsStatus("New password must be different from your current password.", "error");
+        const validationErr = validateNewPassword({
+            currentPassword,
+            newPassword,
+            confirmPassword,
+        });
+        if (validationErr) {
+            setSettingsStatus(validationErr, "error");
             return;
         }
         if (saveBtn)
@@ -741,6 +737,7 @@ export const createSettingsController = (deps) => {
             curInput.value = "";
             newInput.value = "";
             confInput.value = "";
+            resetPasswordFieldToggles(form);
             setSettingsStatus("Web password updated.", "ok");
         }
         catch (err) {
@@ -797,10 +794,11 @@ export const createSettingsController = (deps) => {
             if (btn.id === "toggle-xt-pass-btn") {
                 revealPassword = !revealPassword;
                 const passEl = document.getElementById("acct-xt-pass");
-                if (passEl) {
-                    passEl.type = revealPassword ? "text" : "password";
-                }
-                btn.textContent = revealPassword ? "Hide" : "Show";
+                setPasswordFieldVisibility(passEl, btn, revealPassword);
+                return;
+            }
+            if (btn.dataset["togglePassword"]) {
+                togglePasswordFieldVisibility(btn);
                 return;
             }
             if (btn.id === "regen-stream-creds-btn") {

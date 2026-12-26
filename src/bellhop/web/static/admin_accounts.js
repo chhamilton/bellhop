@@ -4,7 +4,7 @@
  */
 import { adminFetchJson } from "./admin.js";
 import { errorMessage, escapeHtml, formatSubscriptionExpiry, } from "./guide_logic.js";
-import { createClipboardCopyHelper, replaceHtmlPreservingFocus, restoreFocus, } from "./render.js";
+import { createClipboardCopyHelper, replaceHtmlPreservingFocus, restoreFocus, setPasswordFieldVisibility, } from "./render.js";
 export const REVEAL_TTL_MS = 30_000;
 const DEFAULT_INVITE_TTL_SEC = 48 * 3600;
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -138,6 +138,12 @@ export const renderInviteDeliveryBannerMarkup = (email, invite) => {
       <div class="admin-delivery-body">SMTP accepted the invite message. The one-time link below is also shown for convenience or alternate delivery.</div>
     `;
     }
+    if (invite.email_status === "skipped") {
+        return `
+      <div class="admin-delivery-title">Account created &mdash; invite email skipped</div>
+      <div class="admin-delivery-body">No email was sent to ${escapeHtml(email)}. Copy the one-time link below to test or share manually.</div>
+    `;
+    }
     if (invite.email_status === "not_configured") {
         return `
       <div class="admin-delivery-title">Email not sent &mdash; SMTP is not configured</div>
@@ -155,29 +161,46 @@ export const renderInviteDeliveryBannerMarkup = (email, invite) => {
 const deliveryToneClass = (emailStatus) => {
     if (emailStatus === "sent")
         return "is-ok";
+    if (emailStatus === "skipped")
+        return "";
     if (emailStatus === "not_configured")
         return "is-warn";
     return "is-error";
 };
 const validityBadgeHtml = (badge) => `<span class="admin-validity-badge is-${badge.tone}" title="${escapeHtml(badge.detail)}">${escapeHtml(badge.label)}</span>`;
+const COPY_ICON_SVG = `
+  <svg class="icon-copy" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+  </svg>
+  <svg class="icon-check" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <polyline points="20 6 9 17 4 12"></polyline>
+  </svg>
+`.trim();
 const renderCredentialBoxMarkup = (accountId, field, label, username, rev, nowMs) => {
     const key = `${accountId}:${field}`;
     const shown = Boolean(rev && rev.expiresAtMs > nowMs);
     const secs = shown && rev ? Math.ceil((rev.expiresAtMs - nowMs) / 1000) : 0;
     const escId = escapeHtml(accountId);
     const escKey = escapeHtml(key);
+    const escLabel = escapeHtml(label);
     return `
     <div class="admin-cred-box">
       <div class="admin-cred-inline">
-        <span class="admin-meta-label">${escapeHtml(label)}</span>
-        <code class="admin-cred-val">${escapeHtml(username)}</code>
+        <span class="admin-meta-label">${escLabel}</span>
+        <span class="admin-cred-pair">
+          <code class="admin-cred-val">${escapeHtml(username)}</code>
+          <button class="admin-copy-icon-btn" type="button" data-focus-key="copy-user:${escKey}" data-copy-username="${escId}" data-copy-field="${field}" aria-label="Copy ${escLabel} username" title="Copy ${escLabel} username">${COPY_ICON_SVG}</button>
+        </span>
         <span class="admin-cred-sep">/</span>
-        <code class="admin-cred-val${shown ? " is-revealed" : " is-masked"}">${shown && rev ? escapeHtml(rev.value) : "••••••••"}</code>
+        <span class="admin-cred-pair">
+          <code class="admin-cred-val${shown ? " is-revealed" : " is-masked"}">${shown && rev ? escapeHtml(rev.value) : "••••••••"}</code>
+          ${shown && rev ? `<button class="admin-copy-icon-btn" type="button" data-focus-key="copy:${escKey}" data-copy-secret="${escKey}" aria-label="Copy ${escLabel} password" title="Copy ${escLabel} password">${COPY_ICON_SVG}</button>` : ""}
+        </span>
         ${shown ? `<span class="admin-reveal-timer" data-reveal-key="${escKey}">(${String(secs)}s)</span>` : ""}
       </div>
       <div class="admin-cred-actions">
-        <button class="modal-btn" type="button" data-focus-key="rev:${escKey}" data-reveal-account="${escId}" data-reveal-field="${field}">${shown ? "Hide" : "Reveal"}</button>
-        ${shown && rev ? `<button class="modal-btn" type="button" data-focus-key="copy:${escKey}" data-copy-secret="${escKey}">Copy</button>` : ""}
+        <button class="modal-btn" type="button" data-focus-key="rev:${escKey}" data-reveal-account="${escId}" data-reveal-field="${field}" aria-pressed="${shown ? "true" : "false"}">${shown ? "Hide" : "Reveal"}</button>
       </div>
     </div>
   `;
@@ -335,7 +358,7 @@ export const renderAdminAccountsSectionMarkup = (data, opts = {}) => {
 };
 /** Controller managing Accounts list, Invites, Edit/Validate, Reveal & Delete. */
 export const createAdminAccountsController = (deps) => {
-    const { elAccountsSlot, elInviteTopBtn = null, clipboard = createClipboardCopyHelper(), setStatus, handleUnauthorized, onAdminDemoted, onAccountsLoaded, getFallbackFocusEl, } = deps;
+    const { elAccountsSlot, clipboard = createClipboardCopyHelper(), setStatus, handleUnauthorized, onAdminDemoted, onAccountsLoaded, getFallbackFocusEl, } = deps;
     const listenerAbort = typeof AbortController === "function" ? new AbortController() : null;
     const listenerOpts = listenerAbort
         ? { signal: listenerAbort.signal }
@@ -351,6 +374,7 @@ export const createAdminAccountsController = (deps) => {
     const elInvStepper = byId("admin-invite-stepper");
     const elInvUpUser = byId("inv-up-user");
     const elInvUpPass = byId("inv-up-pass");
+    const elInvTogglePassBtn = byId("inv-toggle-pass-btn");
     const elInvValidateBtn = byId("inv-validate-btn");
     const elInvValResult = byId("inv-validation-result");
     const elInvEmail = byId("inv-email");
@@ -362,6 +386,8 @@ export const createAdminAccountsController = (deps) => {
     const elInvAdmin = byId("inv-admin");
     const elInvStep2Err = byId("inv-step2-error");
     const elInvReviewSummary = byId("inv-review-summary");
+    const elInvSendEmail = byId("inv-send-email");
+    const elInvSendEmailHint = byId("inv-send-email-hint");
     const elInvStep3Err = byId("inv-step3-error");
     const elInvDeliveryBanner = byId("inv-delivery-banner");
     const elInvCreatedUrl = byId("inv-created-url");
@@ -400,6 +426,7 @@ export const createAdminAccountsController = (deps) => {
     const elEditValResult = byId("edit-validation-result");
     const elEditRotateXtBtn = byId("edit-rotate-xt-btn");
     const elEditSendResetBtn = byId("edit-send-reset-btn");
+    const elEditResetResult = byId("edit-reset-result");
     const elEditXtUser = byId("edit-xt-user");
     const elEditXtPass = byId("edit-xt-pass");
     const elEditXtTimer = byId("edit-xt-timer");
@@ -462,7 +489,12 @@ export const createAdminAccountsController = (deps) => {
             return;
         try {
             await clipboard.copyText(text, opts.fallbackInput ?? null);
-            clipboard.flashButtonLabel(btn, opts.tempLabel);
+            if (opts.iconBtn) {
+                clipboard.flashButtonClass(btn, "is-copied");
+            }
+            else {
+                clipboard.flashButtonLabel(btn, opts.tempLabel);
+            }
             if (opts.statusMsg)
                 setStatus(opts.statusMsg, "ok");
         }
@@ -472,7 +504,8 @@ export const createAdminAccountsController = (deps) => {
     };
     const populateInviteDeliveryPane = (bannerEl, urlInputEl, email, invite) => {
         if (bannerEl) {
-            bannerEl.className = `admin-delivery-banner ${deliveryToneClass(invite.email_status)}`;
+            const tone = deliveryToneClass(invite.email_status);
+            bannerEl.className = `admin-delivery-banner${tone ? ` ${tone}` : ""}`;
             bannerEl.innerHTML = renderInviteDeliveryBannerMarkup(email, invite);
         }
         if (urlInputEl) {
@@ -480,15 +513,6 @@ export const createAdminAccountsController = (deps) => {
         }
     };
     const renderAccounts = () => {
-        if (elInviteTopBtn) {
-            elInviteTopBtn.disabled = !lastData?.writable;
-            if (lastData && !lastData.writable) {
-                elInviteTopBtn.title = "Read-only mode";
-            }
-            else {
-                elInviteTopBtn.removeAttribute("title");
-            }
-        }
         if (!elAccountsSlot)
             return;
         replaceHtmlPreservingFocus(elAccountsSlot, renderAdminAccountsSectionMarkup(lastData, {
@@ -501,9 +525,9 @@ export const createAdminAccountsController = (deps) => {
             return;
         if (elEditUpPass.value === editRevealedUpPass) {
             elEditUpPass.value = "";
-            elEditUpPass.type = "password";
-            if (elEditRevealUpBtn)
-                elEditRevealUpBtn.textContent = "Reveal";
+            setPasswordFieldVisibility(elEditUpPass, elEditRevealUpBtn, false, {
+                showLabel: "Reveal",
+            });
         }
         editRevealedUpPass = null;
         syncEditValidateState();
@@ -519,8 +543,10 @@ export const createAdminAccountsController = (deps) => {
                 elEditXtPass.textContent = rev.value;
             if (elEditXtTimer)
                 elEditXtTimer.textContent = `(${String(secs)}s)`;
-            if (elEditRevealXtBtn)
+            if (elEditRevealXtBtn) {
                 elEditRevealXtBtn.textContent = "Hide";
+                elEditRevealXtBtn.setAttribute("aria-pressed", "true");
+            }
             if (elEditCopyXtPassBtn)
                 elEditCopyXtPassBtn.hidden = false;
         }
@@ -529,8 +555,10 @@ export const createAdminAccountsController = (deps) => {
                 elEditXtPass.textContent = "••••••••";
             if (elEditXtTimer)
                 elEditXtTimer.textContent = "";
-            if (elEditRevealXtBtn)
+            if (elEditRevealXtBtn) {
                 elEditRevealXtBtn.textContent = "Reveal";
+                elEditRevealXtBtn.setAttribute("aria-pressed", "false");
+            }
             if (elEditCopyXtPassBtn)
                 elEditCopyXtPassBtn.hidden = true;
         }
@@ -701,12 +729,16 @@ export const createAdminAccountsController = (deps) => {
         lastFocused = el;
         lastFocusedKey = el?.dataset?.["focusKey"] || "";
     };
+    const setInvitePassVisible = (visible) => {
+        setPasswordFieldVisibility(elInvUpPass, elInvTogglePassBtn, visible);
+    };
     const resetOverlaySecrets = (overlay) => {
         if (overlay === elInvOverlay) {
             invSessionSeq += 1;
             invValidateSeq += 1;
             if (elInvUpPass)
                 elInvUpPass.value = "";
+            setInvitePassVisible(false);
             if (elInvCreatedUrl)
                 elInvCreatedUrl.value = "";
         }
@@ -719,12 +751,11 @@ export const createAdminAccountsController = (deps) => {
             editValidateSeq += 1;
             editAccountId = null;
             editRevealedUpPass = null;
-            if (elEditUpPass) {
+            if (elEditUpPass)
                 elEditUpPass.value = "";
-                elEditUpPass.type = "password";
-            }
-            if (elEditRevealUpBtn)
-                elEditRevealUpBtn.textContent = "Reveal";
+            setPasswordFieldVisibility(elEditUpPass, elEditRevealUpBtn, false, {
+                showLabel: "Reveal",
+            });
         }
         else if (overlay === elDelOverlay) {
             delSessionSeq += 1;
@@ -798,6 +829,14 @@ export const createAdminAccountsController = (deps) => {
         if (elInvDoneBtn)
             elInvDoneBtn.hidden = inviteStep !== 4;
     };
+    const syncInviteSubmitLabel = () => {
+        if (!elInvSubmitBtn)
+            return;
+        elInvSubmitBtn.textContent =
+            elInvSendEmail?.checked !== false
+                ? "Create & Send Invite"
+                : "Create Account";
+    };
     const openInviteModal = () => {
         if (!elInvOverlay || !lastData?.writable)
             return;
@@ -812,6 +851,7 @@ export const createAdminAccountsController = (deps) => {
             elInvUpUser.value = "";
         if (elInvUpPass)
             elInvUpPass.value = "";
+        setInvitePassVisible(false);
         if (elInvEmail)
             elInvEmail.value = "";
         if (elInvSlug)
@@ -830,6 +870,17 @@ export const createAdminAccountsController = (deps) => {
         }
         if (elInvAdmin)
             elInvAdmin.checked = false;
+        const smtpConfigured = Boolean(lastData.email_configured);
+        if (elInvSendEmail) {
+            elInvSendEmail.checked = smtpConfigured;
+            elInvSendEmail.disabled = !smtpConfigured;
+        }
+        if (elInvSendEmailHint) {
+            elInvSendEmailHint.textContent = smtpConfigured
+                ? "Emails the 48h one-time invite link. Uncheck for manual testing (link is still shown to copy)."
+                : "SMTP email is not configured on this server — the one-time invite link will be shown to copy.";
+        }
+        syncInviteSubmitLabel();
         setBanner(elInvValResult, "", "");
         setBanner(elInvStep2Err, "", "");
         setBanner(elInvStep3Err, "", "");
@@ -914,6 +965,11 @@ export const createAdminAccountsController = (deps) => {
             ? 'On ("202 - RDS")'
             : 'Off ("RDS")';
         const roleText = elInvAdmin?.checked ? "Admin / Pipeline" : "Viewer";
+        const sendEmailText = !lastData?.email_configured
+            ? "SMTP not configured (copy link only)"
+            : elInvSendEmail?.checked !== false
+                ? "Send via SMTP"
+                : "Skipped (copy link only)";
         elInvReviewSummary.innerHTML = `
       <div class="admin-review-grid">
         <span class="admin-meta-label">Email</span><span>${escapeHtml(email)}</span>
@@ -924,6 +980,7 @@ export const createAdminAccountsController = (deps) => {
         <span class="admin-meta-label">Logo Icons</span><span>${escapeHtml(logoVal)}</span>
         <span class="admin-meta-label">Channel Prefix</span><span>${escapeHtml(prefixText)}</span>
         <span class="admin-meta-label">Role</span><span>${escapeHtml(roleText)}</span>
+        <span class="admin-meta-label">Invite Email</span><span>${escapeHtml(sendEmailText)}</span>
       </div>
     `;
     };
@@ -946,6 +1003,7 @@ export const createAdminAccountsController = (deps) => {
                 logo_theme: elInvLogoTheme?.value || null,
                 prefix_channel_numbers: Boolean(elInvPrefix?.checked),
                 pipeline: Boolean(elInvAdmin?.checked),
+                send_email: elInvSendEmail ? Boolean(elInvSendEmail.checked) : true,
             };
             const res = await adminFetchJson("/api/admin/accounts", {
                 method: "POST",
@@ -966,6 +1024,7 @@ export const createAdminAccountsController = (deps) => {
             populateInviteDeliveryPane(elInvDeliveryBanner, elInvCreatedUrl, res.data.account.email, res.data.invite);
             if (elInvUpPass)
                 elInvUpPass.value = "";
+            setInvitePassVisible(false);
             inviteStep = 4;
             syncInviteUi();
             elInvCopyLinkBtn?.focus();
@@ -980,7 +1039,7 @@ export const createAdminAccountsController = (deps) => {
         finally {
             if (mySession === invSessionSeq && elInvSubmitBtn) {
                 elInvSubmitBtn.disabled = false;
-                elInvSubmitBtn.textContent = "Create & Send Invite";
+                syncInviteSubmitLabel();
             }
         }
     };
@@ -1086,20 +1145,20 @@ export const createAdminAccountsController = (deps) => {
         }
         if (elEditUpUser)
             elEditUpUser.value = acct.upstream_username;
-        if (elEditUpPass) {
-            elEditUpPass.type = "password";
+        if (elEditUpPass)
             elEditUpPass.value = "";
-        }
-        if (elEditRevealUpBtn) {
+        setPasswordFieldVisibility(elEditUpPass, elEditRevealUpBtn, false, {
+            showLabel: "Reveal",
+        });
+        if (elEditRevealUpBtn)
             elEditRevealUpBtn.disabled = false;
-            elEditRevealUpBtn.textContent = "Reveal";
-        }
         if (elEditXtUser)
             elEditXtUser.textContent = acct.xtream_username;
         if (elEditSendResetBtn) {
             elEditSendResetBtn.hidden = acct.invite_pending;
         }
         setBanner(elEditValResult, "", "");
+        setBanner(elEditResetResult, "", "");
         setBanner(elEditAuxResult, "", "");
         setBanner(elEditError, "", "");
         syncEditValidateState();
@@ -1171,8 +1230,9 @@ export const createAdminAccountsController = (deps) => {
         const rawPass = elEditUpPass.value;
         if (elEditUpPass.type === "password") {
             if (rawPass.length > 0 && rawPass !== editRevealedUpPass) {
-                elEditUpPass.type = "text";
-                elEditRevealUpBtn.textContent = "Hide";
+                setPasswordFieldVisibility(elEditUpPass, elEditRevealUpBtn, true, {
+                    showLabel: "Reveal",
+                });
                 return;
             }
             const targetId = editAccountId;
@@ -1188,9 +1248,10 @@ export const createAdminAccountsController = (deps) => {
                     return;
                 }
                 editRevealedUpPass = val;
-                elEditUpPass.type = "text";
                 elEditUpPass.value = val;
-                elEditRevealUpBtn.textContent = "Hide";
+                setPasswordFieldVisibility(elEditUpPass, elEditRevealUpBtn, true, {
+                    showLabel: "Reveal",
+                });
                 syncEditValidateState();
             }
             finally {
@@ -1207,8 +1268,9 @@ export const createAdminAccountsController = (deps) => {
             ensureRevealTicker();
         }
         else {
-            elEditUpPass.type = "password";
-            elEditRevealUpBtn.textContent = "Reveal";
+            setPasswordFieldVisibility(elEditUpPass, elEditRevealUpBtn, false, {
+                showLabel: "Reveal",
+            });
         }
     };
     const handleEditRotateXtream = async () => {
@@ -1260,6 +1322,7 @@ export const createAdminAccountsController = (deps) => {
             return;
         const targetId = editAccountId;
         const mySession = editSessionSeq;
+        const resetBanner = elEditResetResult ?? elEditAuxResult;
         elEditSendResetBtn.disabled = true;
         try {
             const res = await adminFetchJson(`/api/admin/accounts/${encodeURIComponent(targetId)}/send-reset`, {
@@ -1276,7 +1339,7 @@ export const createAdminAccountsController = (deps) => {
                 return;
             }
             if (!res.ok) {
-                setBanner(elEditAuxResult, res.data.error || "Reset send failed.", "error");
+                setBanner(resetBanner, res.data.error || "Reset send failed.", "error");
                 return;
             }
             const tone = res.data.email_status === "sent"
@@ -1284,13 +1347,13 @@ export const createAdminAccountsController = (deps) => {
                 : res.data.email_status === "not_configured"
                     ? "warn"
                     : "error";
-            setBanner(elEditAuxResult, res.data.message || "Done.", tone);
+            setBanner(resetBanner, res.data.message || "Done.", tone);
         }
         catch (err) {
             if (!destroyed &&
                 editAccountId === targetId &&
                 mySession === editSessionSeq) {
-                setBanner(elEditAuxResult, `Reset error: ${errorMessage(err)}`, "error");
+                setBanner(resetBanner, `Reset error: ${errorMessage(err)}`, "error");
             }
         }
         finally {
@@ -1430,7 +1493,6 @@ export const createAdminAccountsController = (deps) => {
     const bind = (el, type, fn) => {
         el?.addEventListener(type, fn, listenerOpts);
     };
-    bind(elInviteTopBtn, "click", openInviteModal);
     bind(elAccountsSlot, "click", (evt) => {
         const e = evt;
         const target = e.target;
@@ -1448,11 +1510,27 @@ export const createAdminAccountsController = (deps) => {
             void toggleReveal(revAid, revField);
             return;
         }
+        const copyUserAid = btn.dataset["copyUsername"];
+        const copyField = btn.dataset["copyField"];
+        if (copyUserAid &&
+            (copyField === "xtream_password" || copyField === "upstream_password")) {
+            const acct = findAccount(copyUserAid);
+            if (acct) {
+                const isXtream = copyField === "xtream_password";
+                const val = isXtream ? acct.xtream_username : acct.upstream_username;
+                void copyAndFlash(btn, val, {
+                    iconBtn: true,
+                    statusMsg: `Copied ${isXtream ? "Xtream" : "Upstream"} username to clipboard.`,
+                });
+            }
+            return;
+        }
         const copySecretKey = btn.dataset["copySecret"];
         if (copySecretKey) {
             const entry = reveals.get(copySecretKey);
             if (entry && entry.expiresAtMs > Date.now()) {
                 void copyAndFlash(btn, entry.value, {
+                    iconBtn: true,
                     statusMsg: "Copied credential to clipboard.",
                 });
             }
@@ -1478,6 +1556,14 @@ export const createAdminAccountsController = (deps) => {
     bind(elInvCloseBtn, "click", () => closeOverlay(elInvOverlay));
     bind(elInvCancelBtn, "click", () => closeOverlay(elInvOverlay));
     bind(elInvDoneBtn, "click", () => closeOverlay(elInvOverlay));
+    bind(elInvTogglePassBtn, "click", () => {
+        setInvitePassVisible(elInvUpPass?.type === "password");
+    });
+    bind(elInvSendEmail, "change", () => {
+        syncInviteSubmitLabel();
+        if (inviteStep === 3)
+            renderInviteReview();
+    });
     bind(elInvValidateBtn, "click", () => void runInviteValidate());
     const invalidateInvite = () => {
         invValidateSeq += 1;
@@ -1663,6 +1749,7 @@ export const createAdminAccountsController = (deps) => {
             clearInterval(revealTickId);
             revealTickId = null;
         }
+        clipboard.clearTimers();
         reveals.clear();
         closeAllModals();
         listenerAbort?.abort();

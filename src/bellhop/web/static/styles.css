@@ -2429,15 +2429,20 @@ html, body {
   cursor: pointer;
 }
 
-.copy-row {
+.copy-row,
+.password-toggle-row {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   gap: 6px;
 }
 
-.copy-row input {
+.copy-row input,
+.password-toggle-row input {
   flex: 1;
   min-width: 0;
+}
+
+.copy-row input {
   font-family: var(--font-mono);
 }
 
@@ -2445,6 +2450,13 @@ html, body {
   flex-shrink: 0;
   padding: 7px 11px;
   font-size: 0.78rem;
+}
+
+.copy-row [data-toggle-password],
+.copy-row #toggle-xt-pass-btn {
+  min-width: 56px;
+  justify-content: center;
+  text-align: center;
 }
 
 .settings-actions-row {
@@ -3619,6 +3631,33 @@ body.login-page .theme-toggle:active {
   box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
+.password-toggle-btn {
+  flex-shrink: 0;
+  min-width: 62px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  font-weight: 600;
+  font-family: inherit;
+  text-align: center;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.password-toggle-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-active);
+  background: var(--pill-bg);
+}
+
+.password-toggle-btn:focus-visible {
+  outline: 2px solid var(--border-active);
+  outline-offset: 2px;
+}
+
 .login-error {
   margin-bottom: 14px;
   padding: 9px 12px;
@@ -3999,6 +4038,58 @@ body.admin-page {
   min-width: 0;
 }
 
+.admin-cred-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.admin-copy-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.admin-copy-icon-btn:hover {
+  color: var(--text-primary);
+  background: var(--hover-tint);
+  border-color: var(--border-subtle);
+}
+
+.admin-copy-icon-btn:focus-visible {
+  outline: 2px solid var(--border-active);
+  outline-offset: 1px;
+}
+
+.admin-copy-icon-btn .icon-check {
+  display: none;
+}
+
+.admin-copy-icon-btn.is-copied {
+  color: var(--status-ok);
+  border-color: rgba(34, 197, 94, 0.45);
+  background: var(--qfhd-bg);
+}
+
+.admin-copy-icon-btn.is-copied .icon-copy {
+  display: none;
+}
+
+.admin-copy-icon-btn.is-copied .icon-check {
+  display: block;
+}
+
 .admin-cred-val {
   font-family: var(--font-mono);
   font-size: 0.8rem;
@@ -4173,7 +4264,7 @@ body.admin-page {
 
 .admin-upstream-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr) auto;
   gap: 10px;
   align-items: end;
 }

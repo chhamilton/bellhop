@@ -46,7 +46,6 @@ const buildAdminPageFixture = () => {
   const elEmailBadge = reg("span", "admin-email-badge");
   const elStatus = reg("div", "admin-page-status", { hidden: true });
   const elRefreshBtn = reg("button", "admin-refresh-btn");
-  const elInviteTopBtn = reg("button", "admin-open-invite-top-btn");
   const elThemeBtn = reg("button", "theme-toggle-btn");
   const elLogoutBtn = reg("button", "admin-logout-btn");
   const elSyncSlot = reg("section", "admin-sync-slot");
@@ -64,6 +63,7 @@ const buildAdminPageFixture = () => {
   const elInvStep4 = reg("div", "admin-invite-step-4", { hidden: true });
   const elInvUpUser = reg("input", "inv-up-user");
   const elInvUpPass = reg("input", "inv-up-pass", { type: "password" });
+  const elInvTogglePassBtn = reg("button", "inv-toggle-pass-btn", { text: "Show" });
   const elInvValidateBtn = reg("button", "inv-validate-btn", { text: "Validate" });
   const elInvValResult = reg("div", "inv-validation-result", { hidden: true });
   const elInvEmail = reg("input", "inv-email");
@@ -76,6 +76,9 @@ const buildAdminPageFixture = () => {
   const elInvAdmin = reg("input", "inv-admin", { type: "checkbox" });
   const elInvStep2Err = reg("div", "inv-step2-error", { hidden: true });
   const elInvReviewSummary = reg("div", "inv-review-summary");
+  const elInvSendEmail = reg("input", "inv-send-email", { type: "checkbox" });
+  elInvSendEmail.checked = true;
+  const elInvSendEmailHint = reg("span", "inv-send-email-hint");
   const elInvStep3Err = reg("div", "inv-step3-error", { hidden: true });
   const elInvDeliveryBanner = reg("div", "inv-delivery-banner");
   const elInvCreatedUrl = reg("input", "inv-created-url");
@@ -88,12 +91,12 @@ const buildAdminPageFixture = () => {
   const elInvDoneBtn = reg("button", "inv-done-btn", { hidden: true });
   for (const el of [
     elInvBackdrop, elInvCloseBtn, elInvStepper, elInvStep1, elInvStep2,
-    elInvStep3, elInvStep4, elInvUpUser, elInvUpPass, elInvValidateBtn,
-    elInvValResult, elInvEmail, elInvSlug, elInvLineup, elInvLogoTheme,
-    elInvPrefix, elInvPrefixPreview, elInvAdmin, elInvStep2Err,
-    elInvReviewSummary, elInvStep3Err, elInvDeliveryBanner, elInvCreatedUrl,
-    elInvCopyLinkBtn, elInvBackBtn, elInvCancelBtn, elInvNextBtn,
-    elInvSubmitBtn, elInvDoneBtn,
+    elInvStep3, elInvStep4, elInvUpUser, elInvUpPass, elInvTogglePassBtn,
+    elInvValidateBtn, elInvValResult, elInvEmail, elInvSlug, elInvLineup,
+    elInvLogoTheme, elInvPrefix, elInvPrefixPreview, elInvAdmin, elInvStep2Err,
+    elInvReviewSummary, elInvSendEmail, elInvSendEmailHint, elInvStep3Err,
+    elInvDeliveryBanner, elInvCreatedUrl, elInvCopyLinkBtn, elInvBackBtn,
+    elInvCancelBtn, elInvNextBtn, elInvSubmitBtn, elInvDoneBtn,
   ]) {
     elInvOverlay.appendChild(el);
   }
@@ -135,6 +138,7 @@ const buildAdminPageFixture = () => {
   const elEditValResult = reg("div", "edit-validation-result", { hidden: true });
   const elEditRotateXtBtn = reg("button", "edit-rotate-xt-btn");
   const elEditSendResetBtn = reg("button", "edit-send-reset-btn");
+  const elEditResetResult = reg("div", "edit-reset-result", { hidden: true });
   const elEditXtUser = reg("code", "edit-xt-user");
   const elEditXtPass = reg("code", "edit-xt-pass");
   const elEditXtTimer = reg("span", "edit-xt-timer");
@@ -150,8 +154,8 @@ const buildAdminPageFixture = () => {
     elEditLogoTheme, elEditPrefix, elEditAdmin, elEditAdminGuard,
     elEditCurrentValidity, elEditUpUser, elEditUpPass, elEditRevealUpBtn,
     elEditValidateBtn, elEditValidateHint, elEditValResult, elEditRotateXtBtn,
-    elEditSendResetBtn, elEditXtUser, elEditXtPass, elEditXtTimer,
-    elEditCopyXtUserBtn, elEditRevealXtBtn, elEditCopyXtPassBtn,
+    elEditSendResetBtn, elEditResetResult, elEditXtUser, elEditXtPass,
+    elEditXtTimer, elEditCopyXtUserBtn, elEditRevealXtBtn, elEditCopyXtPassBtn,
     elEditAuxResult, elEditError, elEditCancelBtn, elEditSaveBtn,
   ]) {
     elEditOverlay.appendChild(el);
@@ -208,7 +212,7 @@ const buildAdminPageFixture = () => {
 
   for (const el of [
     elPageRoot, elVersionBadge, elEmailBadge, elStatus, elRefreshBtn,
-    elInviteTopBtn, elThemeBtn, elLogoutBtn, elSyncSlot, elAccountsSlot,
+    elThemeBtn, elLogoutBtn, elSyncSlot, elAccountsSlot,
     elLogsSlot, elInvOverlay, elResendOverlay, elEditOverlay, elDelOverlay,
     elLogViewerOverlay,
   ]) {
@@ -240,7 +244,6 @@ const buildAdminPageFixture = () => {
     elEmailBadge,
     elStatus,
     elRefreshBtn,
-    elInviteTopBtn,
     elThemeBtn,
     elLogoutBtn,
     elSyncSlot,
@@ -249,6 +252,7 @@ const buildAdminPageFixture = () => {
     elInvOverlay,
     elInvUpUser,
     elInvUpPass,
+    elInvTogglePassBtn,
     elInvValidateBtn,
     elInvValResult,
     elInvEmail,
@@ -257,6 +261,9 @@ const buildAdminPageFixture = () => {
     elInvLogoTheme,
     elInvPrefix,
     elInvAdmin,
+    elInvReviewSummary,
+    elInvSendEmail,
+    elInvSendEmailHint,
     elInvNextBtn,
     elInvSubmitBtn,
     elInvDeliveryBanner,
@@ -276,6 +283,7 @@ const buildAdminPageFixture = () => {
     elEditAdmin,
     elEditAdminGuard,
     elEditSendResetBtn,
+    elEditResetResult,
     elEditRotateXtBtn,
     elEditXtUser,
     elEditXtPass,
@@ -959,6 +967,7 @@ test("admin_accounts helpers format validity, streaming, invite delivery, and ac
   );
 
   assert.ok(renderInviteDeliveryBannerMarkup("a@b.com", { email_status: "sent", email_error: null }).includes("Email sent to a@b.com"));
+  assert.ok(renderInviteDeliveryBannerMarkup("a@b.com", { email_status: "skipped", email_error: null }).includes("invite email skipped"));
   assert.ok(renderInviteDeliveryBannerMarkup("a@b.com", { email_status: "not_configured", email_error: null }).includes("SMTP is not configured"));
   assert.ok(renderInviteDeliveryBannerMarkup("a@b.com", { email_status: "failed", email_error: "TLS error" }).includes("TLS error"));
 
@@ -968,6 +977,8 @@ test("admin_accounts helpers format validity, streaming, invite delivery, and ac
   assert.ok(html.includes("Invite Expired"));
   assert.ok(html.includes("is-invite-expired"));
   assert.ok(html.includes("Web · 1108 - CNN HD (hls)"));
+  assert.ok(html.includes('data-copy-username="ops"'));
+  assert.equal(html.includes("data-copy-secret"), false);
   assert.equal(html.includes("Validate Upstream"), false);
   assert.equal(html.includes(">Validate<"), false);
 });
@@ -983,11 +994,21 @@ test("createAdminAccountsController covers invite gating, resend, dirty-gated ed
   const nowSec = Math.floor(Date.now() / 1000);
   const accountsPayload = sampleAccountsListPayload(nowSec);
   const posted = [];
+  const copied = [];
   let inviteEmailStatus = "not_configured";
 
   globalThis.document = fx.doc;
   globalThis.window = timers.windowStub;
-  Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      clipboard: {
+        writeText: async (text) => {
+          copied.push(text);
+        },
+      },
+    },
+    configurable: true,
+  });
   globalThis.fetch = async (url, init = {}) => {
     const method = init.method || "GET";
     const body = init.body ? JSON.parse(String(init.body)) : null;
@@ -1074,7 +1095,6 @@ test("createAdminAccountsController covers invite gating, resend, dirty-gated ed
   try {
     const ctrl = createAdminAccountsController({
       elAccountsSlot: fx.elAccountsSlot,
-      elInviteTopBtn: fx.elInviteTopBtn,
       setStatus: () => {},
       handleUnauthorized: () => false,
       onAdminDemoted: () => {},
@@ -1084,24 +1104,70 @@ test("createAdminAccountsController covers invite gating, resend, dirty-gated ed
     await ctrl.loadAccounts(false);
     assert.ok(fx.elAccountsSlot.innerHTML.includes("ops@example.com"));
     assert.equal(fx.elAccountsSlot.innerHTML.includes("XT_SECRET"), false);
+    assert.equal(fx.elAccountsSlot.querySelector('[data-copy-secret="ops:xtream_password"]'), null);
 
-    // 1. Audited reveal on both Xtream and Upstream passwords.
+    // 0. Clipboard icon copy buttons for both Xtream and Upstream usernames.
+    const copyXtUserBtn = fx.elAccountsSlot.querySelector(
+      '[data-copy-username="ops"][data-copy-field="xtream_password"]',
+    );
+    const copyUpUserBtn = fx.elAccountsSlot.querySelector(
+      '[data-copy-username="ops"][data-copy-field="upstream_password"]',
+    );
+    assert.ok(copyXtUserBtn);
+    assert.ok(copyUpUserBtn);
+    await fx.elAccountsSlot.dispatch("click", { target: copyXtUserBtn });
+    await flush();
+    assert.equal(copied.at(-1), "opsxt123");
+    assert.equal(copyXtUserBtn.classList.contains("is-copied"), true);
+    assert.equal(copyXtUserBtn.textContent.trim(), "");
+    assert.ok(copyXtUserBtn.querySelector(".icon-copy"));
+    await fx.elAccountsSlot.dispatch("click", { target: copyUpUserBtn });
+    await flush();
+    assert.equal(copied.at(-1), "prov_ops");
+
+    // 1. Audited reveal on both Xtream and Upstream passwords + password copy icon appears only when revealed.
     const revXtBtn = fx.elAccountsSlot.querySelector('[data-reveal-account="ops"][data-reveal-field="xtream_password"]');
     await fx.elAccountsSlot.dispatch("click", { target: revXtBtn });
     await flush();
     assert.ok(fx.elAccountsSlot.innerHTML.includes("XT_SECRET"));
+    const copyXtPassBtn = fx.elAccountsSlot.querySelector('[data-copy-secret="ops:xtream_password"]');
+    assert.ok(copyXtPassBtn);
+    await fx.elAccountsSlot.dispatch("click", { target: copyXtPassBtn });
+    await flush();
+    assert.equal(copied.at(-1), "XT_SECRET");
+    assert.equal(copyXtPassBtn.classList.contains("is-copied"), true);
 
     const revUpBtn = fx.elAccountsSlot.querySelector('[data-reveal-account="ops"][data-reveal-field="upstream_password"]');
     await fx.elAccountsSlot.dispatch("click", { target: revUpBtn });
     await flush();
     assert.ok(fx.elAccountsSlot.innerHTML.includes("UP_SECRET"));
+    const copyUpPassBtn = fx.elAccountsSlot.querySelector('[data-copy-secret="ops:upstream_password"]');
+    assert.ok(copyUpPassBtn);
+    await fx.elAccountsSlot.dispatch("click", { target: copyUpPassBtn });
+    await flush();
+    assert.equal(copied.at(-1), "UP_SECRET");
 
-    // 2. Invite 3-step hard-gated modal (invalid keeps Next disabled; valid unlocks; Step 4 ALWAYS shows link).
+    // 2. Invite 3-step hard-gated modal: password Show/Hide, send_email checkbox, and Step 4 link.
     ctrl.openInviteModal();
     assert.equal(fx.elInvOverlay.hidden, false);
     assert.equal(fx.elInvNextBtn.disabled, true);
+    assert.equal(fx.elInvUpPass.type, "password");
+    assert.equal(fx.elInvTogglePassBtn.textContent, "Show");
+    assert.equal(fx.elInvSendEmail.checked, true);
+    assert.equal(fx.elInvSendEmail.disabled, false);
+    assert.equal(fx.elInvSubmitBtn.textContent, "Create & Send Invite");
+
     fx.elInvUpUser.value = "bad_user";
     fx.elInvUpPass.value = "pw123";
+    // Toggle Show/Hide password on Step 1.
+    await fx.elInvTogglePassBtn.dispatch("click");
+    assert.equal(fx.elInvUpPass.type, "text");
+    assert.equal(fx.elInvTogglePassBtn.textContent, "Hide");
+    assert.equal(fx.elInvTogglePassBtn.getAttribute("aria-pressed"), "true");
+    await fx.elInvTogglePassBtn.dispatch("click");
+    assert.equal(fx.elInvUpPass.type, "password");
+    assert.equal(fx.elInvTogglePassBtn.textContent, "Show");
+
     await fx.elInvValidateBtn.dispatch("click");
     await flush();
     assert.equal(fx.elInvNextBtn.disabled, true);
@@ -1110,6 +1176,10 @@ test("createAdminAccountsController covers invite gating, resend, dirty-gated ed
     await fx.elInvUpUser.dispatch("input");
     await fx.elInvValidateBtn.dispatch("click");
     await flush();
+    assert.equal(fx.elInvNextBtn.disabled, false);
+
+    // Toggling Show/Hide after valid does NOT re-lock Next.
+    await fx.elInvTogglePassBtn.dispatch("click");
     assert.equal(fx.elInvNextBtn.disabled, false);
 
     // Editing after valid re-locks Next.
@@ -1124,10 +1194,21 @@ test("createAdminAccountsController covers invite gating, resend, dirty-gated ed
     await fx.elInvEmail.dispatch("input");
     assert.equal(fx.elInvSlug.value, "newuser");
     await fx.elInvNextBtn.dispatch("click");
+    assert.ok(fx.elInvReviewSummary.innerHTML.includes("Send via SMTP"));
+
+    // Unchecking "Send invitation email" switches button to "Create Account" & posts send_email: false.
+    fx.elInvSendEmail.checked = false;
+    await fx.elInvSendEmail.dispatch("change");
+    assert.equal(fx.elInvSubmitBtn.textContent, "Create Account");
+    assert.ok(fx.elInvReviewSummary.innerHTML.includes("Skipped (copy link only)"));
+    inviteEmailStatus = "skipped";
     await fx.elInvSubmitBtn.dispatch("click");
     await flush();
+    const createCall = posted.find((c) => c.url === "/api/admin/accounts" && c.method === "POST");
+    assert.equal(createCall.body.send_email, false);
+    assert.equal(fx.elInvUpPass.type, "password");
     assert.equal(fx.elInvCreatedUrl.value, "http://127.0.0.1:8080/accept-invite?token=tok_created");
-    assert.ok(fx.elInvDeliveryBanner.innerHTML.includes("SMTP is not configured"));
+    assert.ok(fx.elInvDeliveryBanner.innerHTML.includes("invite email skipped"));
     await fx.elInvDoneBtn.dispatch("click");
 
     // 3. Resend Invite always shows email status + link.
@@ -1503,7 +1584,6 @@ test("admin_accounts covers ticker auto-mask, non-destructive edit reveal, stale
   try {
     const ctrl = createAdminAccountsController({
       elAccountsSlot: fx.elAccountsSlot,
-      elInviteTopBtn: fx.elInviteTopBtn,
       setStatus: (msg, kind = "") => statusLog.push({ msg, kind }),
       handleUnauthorized: () => false,
       onAdminDemoted: () => {},
@@ -1577,15 +1657,16 @@ test("admin_accounts covers ticker auto-mask, non-destructive edit reveal, stale
     assert.equal(fx.elEditUpPass.type, "password");
     assert.equal(fx.elEditUpPass.value, "MY_TYPED_PW");
 
-    // Rotate Xtream & Send Reset (sent / not_configured / failed).
+    // Rotate Xtream (writes to aux banner) & Send Reset (writes to top identity reset banner).
     await fx.elEditRotateXtBtn.dispatch("click");
     await flush();
     assert.equal(fx.elEditXtUser.textContent, "newxt001");
+    assert.ok(fx.elEditAuxResult.textContent.includes("rotated"));
     for (const st of ["sent", "not_configured", "failed"]) {
       resetStatus = st;
       await fx.elEditSendResetBtn.dispatch("click");
       await flush();
-      assert.ok(fx.elEditAuxResult.textContent.includes(st));
+      assert.ok(fx.elEditResetResult.textContent.includes(st));
     }
     ctrl.closeTopModal();
     assert.equal(fx.elEditUpPass.value, "");
@@ -1683,8 +1764,10 @@ test("initAdminPage covers Escape layering, Refresh ?refresh=1, fallback email, 
     assert.ok(requestedUrls.includes("/api/admin/accounts?refresh=1"));
     assert.equal(fx.elRefreshBtn.disabled, false);
 
-    // Escape closes Invite modal cleanly.
-    await fx.elInviteTopBtn.dispatch("click");
+    // Escape closes Invite modal opened from the Accounts card button cleanly.
+    const cardInviteBtn = fx.elAccountsSlot.querySelector("#admin-open-invite-card-btn");
+    assert.ok(cardInviteBtn);
+    await fx.elAccountsSlot.dispatch("click", { target: cardInviteBtn });
     assert.equal(fx.elInvOverlay.hidden, false);
     await timers.windowStub.dispatch("keydown", { key: "Escape" });
     assert.equal(fx.elInvOverlay.hidden, true);

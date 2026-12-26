@@ -762,6 +762,41 @@ def _render_auth_page_shell(
   return html.encode("utf-8")
 
 
+def _render_password_field_html(
+  *,
+  input_id: str,
+  name: str,
+  label: str,
+  autocomplete: str,
+  minlength: int | None = None,
+  maxlength: int | None = None,
+  autofocus: bool = False,
+) -> str:
+  esc_id = _escape_html(input_id)
+  esc_name = _escape_html(name)
+  esc_label = _escape_html(label)
+  esc_ac = _escape_html(autocomplete)
+  extra_attrs = ""
+  if minlength is not None:
+    extra_attrs += f' minlength="{int(minlength)}"'
+  if maxlength is not None:
+    extra_attrs += f' maxlength="{int(maxlength)}"'
+  if autofocus:
+    extra_attrs += " autofocus"
+  return (
+    '      <div class="field">\n'
+    f'        <label for="{esc_id}">{esc_label}</label>\n'
+    '        <div class="password-toggle-row">\n'
+    f'          <input id="{esc_id}" name="{esc_name}" type="password"'
+    f' autocomplete="{esc_ac}"{extra_attrs} required />\n'
+    '          <button class="password-toggle-btn" type="button"'
+    f' data-toggle-password="{esc_id}" data-toggle-label="{esc_label}"'
+    f' aria-pressed="false" aria-label="Show {esc_label}">Show</button>\n'
+    "        </div>\n"
+    "      </div>"
+  )
+
+
 def render_login_page_html(
   *,
   next_url: str = "/",
@@ -798,6 +833,12 @@ def render_login_page_html(
     if password_reset_enabled
     else ""
   )
+  password_field = _render_password_field_html(
+    input_id="password",
+    name="password",
+    label="Password",
+    autocomplete="current-password",
+  )
   body_html = f"""{err_block}
     <div id="login-notice" class="login-notice" hidden></div>
     <form id="login-form" method="post" action="/api/auth/login">
@@ -806,10 +847,7 @@ def render_login_page_html(
         <label for="email">Email</label>
         <input id="email" name="email" type="email" autocomplete="username" required autofocus />
       </div>
-      <div class="field">
-        <label for="password">Password</label>
-        <input id="password" name="password" type="password" autocomplete="current-password" required />
-      </div>
+{password_field}
       <button id="login-submit" class="submit-btn" type="submit">Sign In</button>
       {forgot_trigger}
     </form>{forgot_form}"""
@@ -850,18 +888,29 @@ def _render_password_token_page_html(
   if token and not error_message:
     esc_token = _escape_html(token)
     esc_email = _escape_html(email)
+    new_field = _render_password_field_html(
+      input_id=f"{id_prefix}-new-password",
+      name="new_password",
+      label=new_label,
+      autocomplete="new-password",
+      minlength=8,
+      maxlength=256,
+      autofocus=True,
+    )
+    confirm_field = _render_password_field_html(
+      input_id=f"{id_prefix}-confirm-password",
+      name="confirm_password",
+      label=confirm_label,
+      autocomplete="new-password",
+      minlength=8,
+      maxlength=256,
+    )
     form_block = f"""{extra_header_html}
     <form id="{form_id}" method="post" action="{action}">
       <input type="hidden" id="{id_prefix}-token" name="token" value="{esc_token}" />
       <input id="{id_prefix}-username" class="sr-only" type="email" name="username" value="{esc_email}" autocomplete="username" readonly tabindex="-1" aria-hidden="true" />
-      <div class="field">
-        <label for="{id_prefix}-new-password">{new_label}</label>
-        <input id="{id_prefix}-new-password" name="new_password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required autofocus />
-      </div>
-      <div class="field">
-        <label for="{id_prefix}-confirm-password">{confirm_label}</label>
-        <input id="{id_prefix}-confirm-password" name="confirm_password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required />
-      </div>
+{new_field}
+{confirm_field}
       <button id="{id_prefix}-submit" class="submit-btn" type="submit">{submit_label}</button>
       <div class="login-aux-row">
         <a class="login-link-btn" href="/login">Back to sign in</a>

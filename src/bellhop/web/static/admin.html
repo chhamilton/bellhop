@@ -35,7 +35,6 @@
 
       <div class="topbar-utility-actions admin-header-actions">
         <button id="admin-refresh-btn" class="action-btn" type="button" title="Refresh sync health, upstream validity &amp; logs">Refresh Status</button>
-        <button id="admin-open-invite-top-btn" class="action-btn primary-btn" type="button">+ Invite Account</button>
         <button
           id="theme-toggle-btn"
           class="action-btn icon-only-btn theme-toggle"
@@ -97,7 +96,10 @@
             </div>
             <div class="settings-field">
               <label for="inv-up-pass">Upstream Password</label>
-              <input id="inv-up-pass" type="password" autocomplete="new-password" placeholder="••••••••" />
+              <div class="copy-row">
+                <input id="inv-up-pass" type="password" autocomplete="new-password" placeholder="••••••••" />
+                <button id="inv-toggle-pass-btn" class="modal-btn" type="button" data-toggle-password="inv-up-pass" data-toggle-label="Upstream Password" aria-pressed="false" aria-label="Show Upstream Password">Show</button>
+              </div>
             </div>
             <button id="inv-validate-btn" class="modal-btn primary-btn admin-inline-btn" type="button">Validate</button>
           </div>
@@ -150,8 +152,15 @@
 
         <div id="admin-invite-step-3" class="admin-modal-stack" hidden>
           <div id="inv-review-summary" class="admin-summary-box"></div>
+          <label class="admin-check-card">
+            <input id="inv-send-email" type="checkbox" checked />
+            <span>
+              <strong>Send invitation email</strong>
+              <span id="inv-send-email-hint" class="field-hint">Emails the 48h one-time invite link. Uncheck for manual testing (link is still shown to copy).</span>
+            </span>
+          </label>
           <div class="admin-callout">
-            Creates the account with a locked random password hash, auto-generates 8-char Xtream credentials, emails a 48h invite link if SMTP is configured, and always displays the one-time Copy Invite Link afterward.
+            Creates the account with a locked random password hash, auto-generates 8-char Xtream credentials, and always displays the one-time Copy Invite Link afterward.
           </div>
           <div id="inv-step3-error" class="admin-result-banner is-error" role="alert" hidden></div>
         </div>
@@ -224,7 +233,12 @@
       </div>
       <div class="admin-modal-body admin-modal-stack">
         <div class="admin-modal-section">
-          <h3 class="admin-subheading">Identity &amp; Player Defaults</h3>
+          <div class="admin-section-header">
+            <h3 class="admin-subheading">Identity &amp; Player Defaults</h3>
+            <div class="admin-header-controls">
+              <button id="edit-send-reset-btn" class="modal-btn" type="button">Send Password Reset</button>
+            </div>
+          </div>
           <div class="admin-form-grid-2">
             <div class="settings-field">
               <label for="edit-email">Email</label>
@@ -254,6 +268,7 @@
             </label>
           </div>
           <div id="edit-admin-guard" class="field-hint is-warn" hidden>Cannot remove Admin / Pipeline from the last admin account.</div>
+          <div id="edit-reset-result" class="admin-result-banner" role="status" hidden></div>
         </div>
 
         <div class="admin-modal-section">
@@ -270,7 +285,7 @@
               <label for="edit-up-pass">Upstream Password <span class="field-hint">(blank keeps current)</span></label>
               <div class="copy-row">
                 <input id="edit-up-pass" type="password" autocomplete="new-password" placeholder="Leave blank to keep stored" />
-                <button id="edit-reveal-up-btn" class="modal-btn" type="button">Reveal</button>
+                <button id="edit-reveal-up-btn" class="modal-btn" type="button" aria-pressed="false">Reveal</button>
               </div>
             </div>
             <button id="edit-validate-btn" class="modal-btn primary-btn admin-inline-btn" type="button" disabled>Validate</button>
@@ -284,7 +299,6 @@
             <h3 class="admin-subheading">Bellhop Xtream Login</h3>
             <div class="admin-header-controls">
               <button id="edit-rotate-xt-btn" class="modal-btn" type="button">Rotate Creds</button>
-              <button id="edit-send-reset-btn" class="modal-btn" type="button">Send Password Reset</button>
             </div>
           </div>
           <div class="admin-cred-grid">
@@ -301,7 +315,7 @@
                 <code id="edit-xt-pass" class="admin-cred-val">••••••••</code>
               </div>
               <div class="admin-cred-actions">
-                <button id="edit-reveal-xt-btn" class="modal-btn" type="button">Reveal</button>
+                <button id="edit-reveal-xt-btn" class="modal-btn" type="button" aria-pressed="false">Reveal</button>
                 <button id="edit-copy-xt-pass-btn" class="modal-btn" type="button" hidden>Copy</button>
               </div>
             </div>

@@ -47,6 +47,8 @@ import {
   resolveBrowserTimezone,
   resolveDisplayTimezone,
   resolveSelectedProgramIndex,
+  utf8ByteLength,
+  validateNewPassword,
 } from "../../src/bellhop/web/static/guide_logic.js";
 
 test("escapeHtml, makeInitials, and qualityBadgeClass format safely", () => {
@@ -745,4 +747,60 @@ test("canonical program helpers evaluate live windows, progress, guide entries, 
   };
   assert.equal(matchesSecondaryFilters(sportsCh, "canadiens"), true);
   assert.equal(matchesSecondaryFilters(sportsCh, "leafs"), false);
+});
+
+test("utf8ByteLength and validateNewPassword enforce length, byte, match, and unchanged rules", () => {
+  assert.equal(utf8ByteLength("abc"), 3);
+  assert.equal(utf8ByteLength("é"), 2);
+  assert.equal(utf8ByteLength("中"), 3);
+  assert.equal(utf8ByteLength("😀"), 4);
+
+  // Fallback path when TextEncoder is unavailable.
+  const origEncoder = globalThis.TextEncoder;
+  globalThis.TextEncoder = undefined;
+  try {
+    assert.equal(utf8ByteLength("aé中😀"), 10);
+  } finally {
+    globalThis.TextEncoder = origEncoder;
+  }
+
+  assert.match(
+    validateNewPassword({ currentPassword: "", newPassword: "validpassword", confirmPassword: "validpassword" }),
+    /Enter current and new/,
+  );
+  assert.match(
+    validateNewPassword({ newPassword: "   short ", confirmPassword: "   short " }),
+    /at least 8 non-space/,
+  );
+  assert.match(
+    validateNewPassword({ newPassword: "a".repeat(257), confirmPassword: "a".repeat(257) }),
+    /256/,
+  );
+  assert.match(
+    validateNewPassword({ newPassword: "password123", confirmPassword: "password456" }),
+    /do not match/,
+  );
+  assert.match(
+    validateNewPassword({
+      currentPassword: "password123",
+      newPassword: "password123",
+      confirmPassword: "password123",
+    }),
+    /different/,
+  );
+  assert.equal(
+    validateNewPassword({
+      currentPassword: "oldpassword1",
+      newPassword: "newpassword1",
+      confirmPassword: "newpassword1",
+    }),
+    null,
+  );
+  assert.equal(
+    validateNewPassword({
+      newPassword: "newpassword1",
+      confirmPassword: "newpassword1",
+    }),
+    null,
+  );
 });

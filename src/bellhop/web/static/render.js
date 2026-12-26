@@ -132,6 +132,51 @@ export const handleModalOverlayKeydown = (overlay, e, onClose) => {
     }
     return false;
 };
+/** Set a password input's visibility and synchronize its Show/Hide button ARIA. */
+export const setPasswordFieldVisibility = (input, btn, visible, opts = {}) => {
+    const showLabel = opts.showLabel ?? "Show";
+    const hideLabel = opts.hideLabel ?? "Hide";
+    if (input)
+        input.type = visible ? "text" : "password";
+    if (!btn)
+        return;
+    const action = visible ? hideLabel : showLabel;
+    btn.textContent = action;
+    btn.setAttribute("aria-pressed", visible ? "true" : "false");
+    const fieldLabel = btn.dataset?.["toggleLabel"];
+    if (fieldLabel) {
+        btn.setAttribute("aria-label", `${action} ${fieldLabel}`);
+    }
+};
+/**
+ * Toggle the password `<input>` referenced by `btn.dataset.togglePassword`
+ * between `"password"` and `"text"`. Returns the new visibility state.
+ */
+export const togglePasswordFieldVisibility = (btn, opts = {}) => {
+    if (!btn || typeof document === "undefined")
+        return false;
+    const targetId = btn.dataset?.["togglePassword"] || "";
+    if (!targetId)
+        return false;
+    const input = document.getElementById(targetId);
+    if (!input)
+        return false;
+    const visible = input.type === "password";
+    setPasswordFieldVisibility(input, btn, visible, opts);
+    return visible;
+};
+/** Reset every `[data-toggle-password]` input + button inside `root` to masked. */
+export const resetPasswordFieldToggles = (root) => {
+    if (!root || typeof document === "undefined")
+        return;
+    for (const toggleBtn of root.querySelectorAll("[data-toggle-password]")) {
+        const targetId = toggleBtn.dataset?.["togglePassword"] || "";
+        const input = targetId
+            ? document.getElementById(targetId)
+            : null;
+        setPasswordFieldVisibility(input, toggleBtn, false);
+    }
+};
 const copyViaTextareaExecCommand = (text) => {
     if (typeof document === "undefined" || !document.body)
         return false;
@@ -176,6 +221,7 @@ const copyViaTextareaExecCommand = (text) => {
  */
 export const createClipboardCopyHelper = () => {
     const activeTimers = new Map();
+    const activeClassTimers = new Map();
     const setTimerFn = (cb, ms) => typeof window !== "undefined" && typeof window.setTimeout === "function"
         ? window.setTimeout(cb, ms)
         : globalThis.setTimeout(cb, ms);
@@ -235,11 +281,33 @@ export const createClipboardCopyHelper = () => {
                 activeTimers.set(btn, { defaultLabel, timerId });
             }
         },
+        flashButtonClass(btn, className = "is-copied", durationMs = 1500) {
+            if (!btn)
+                return;
+            const existing = activeClassTimers.get(btn);
+            if (existing) {
+                clearTimerFn(existing.timerId);
+                btn.classList.remove(existing.className);
+                activeClassTimers.delete(btn);
+            }
+            btn.classList.add(className);
+            const timerId = setTimerFn(() => {
+                activeClassTimers.delete(btn);
+                btn.classList.remove(className);
+            }, durationMs);
+            if (btn.classList.contains(className)) {
+                activeClassTimers.set(btn, { className, timerId });
+            }
+        },
         clearTimers() {
             for (const entry of activeTimers.values()) {
                 clearTimerFn(entry.timerId);
             }
             activeTimers.clear();
+            for (const entry of activeClassTimers.values()) {
+                clearTimerFn(entry.timerId);
+            }
+            activeClassTimers.clear();
         },
     };
 };

@@ -201,11 +201,68 @@ export const handleModalOverlayKeydown = (
   return false;
 };
 
+/** Set a password input's visibility and synchronize its Show/Hide button ARIA. */
+export const setPasswordFieldVisibility = (
+  input: HTMLInputElement | null,
+  btn: HTMLButtonElement | null,
+  visible: boolean,
+  opts: { showLabel?: string; hideLabel?: string } = {},
+): void => {
+  const showLabel = opts.showLabel ?? "Show";
+  const hideLabel = opts.hideLabel ?? "Hide";
+  if (input) input.type = visible ? "text" : "password";
+  if (!btn) return;
+  const action = visible ? hideLabel : showLabel;
+  btn.textContent = action;
+  btn.setAttribute("aria-pressed", visible ? "true" : "false");
+  const fieldLabel = btn.dataset?.["toggleLabel"];
+  if (fieldLabel) {
+    btn.setAttribute("aria-label", `${action} ${fieldLabel}`);
+  }
+};
+
+/**
+ * Toggle the password `<input>` referenced by `btn.dataset.togglePassword`
+ * between `"password"` and `"text"`. Returns the new visibility state.
+ */
+export const togglePasswordFieldVisibility = (
+  btn: HTMLButtonElement | null,
+  opts: { showLabel?: string; hideLabel?: string } = {},
+): boolean => {
+  if (!btn || typeof document === "undefined") return false;
+  const targetId = btn.dataset?.["togglePassword"] || "";
+  if (!targetId) return false;
+  const input = document.getElementById(targetId) as HTMLInputElement | null;
+  if (!input) return false;
+  const visible = input.type === "password";
+  setPasswordFieldVisibility(input, btn, visible, opts);
+  return visible;
+};
+
+/** Reset every `[data-toggle-password]` input + button inside `root` to masked. */
+export const resetPasswordFieldToggles = (root: ParentNode | null): void => {
+  if (!root || typeof document === "undefined") return;
+  for (const toggleBtn of root.querySelectorAll<HTMLButtonElement>(
+    "[data-toggle-password]",
+  )) {
+    const targetId = toggleBtn.dataset?.["togglePassword"] || "";
+    const input = targetId
+      ? (document.getElementById(targetId) as HTMLInputElement | null)
+      : null;
+    setPasswordFieldVisibility(input, toggleBtn, false);
+  }
+};
+
 export interface ClipboardCopyHelper {
   copyText(text: string, fallbackInput?: HTMLInputElement | null): Promise<void>;
   flashButtonLabel(
     btn: HTMLButtonElement | null | undefined,
     tempLabel?: string,
+    durationMs?: number,
+  ): void;
+  flashButtonClass(
+    btn: HTMLButtonElement | null | undefined,
+    className?: string,
     durationMs?: number,
   ): void;
   clearTimers(): void;
@@ -255,6 +312,10 @@ export const createClipboardCopyHelper = (): ClipboardCopyHelper => {
   const activeTimers = new Map<
     HTMLButtonElement,
     { defaultLabel: string; timerId: number }
+  >();
+  const activeClassTimers = new Map<
+    HTMLButtonElement,
+    { className: string; timerId: number }
   >();
 
   const setTimerFn = (cb: () => void, ms: number): number =>
@@ -327,11 +388,36 @@ export const createClipboardCopyHelper = (): ClipboardCopyHelper => {
         activeTimers.set(btn, { defaultLabel, timerId });
       }
     },
+    flashButtonClass(
+      btn: HTMLButtonElement | null | undefined,
+      className = "is-copied",
+      durationMs = 1500,
+    ): void {
+      if (!btn) return;
+      const existing = activeClassTimers.get(btn);
+      if (existing) {
+        clearTimerFn(existing.timerId);
+        btn.classList.remove(existing.className);
+        activeClassTimers.delete(btn);
+      }
+      btn.classList.add(className);
+      const timerId = setTimerFn(() => {
+        activeClassTimers.delete(btn);
+        btn.classList.remove(className);
+      }, durationMs);
+      if (btn.classList.contains(className)) {
+        activeClassTimers.set(btn, { className, timerId });
+      }
+    },
     clearTimers(): void {
       for (const entry of activeTimers.values()) {
         clearTimerFn(entry.timerId);
       }
       activeTimers.clear();
+      for (const entry of activeClassTimers.values()) {
+        clearTimerFn(entry.timerId);
+      }
+      activeClassTimers.clear();
     },
   };
 };

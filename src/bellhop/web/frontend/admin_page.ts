@@ -30,9 +30,6 @@ export const initAdminPage = (): AdminPageHandle => {
   const elRefreshBtn = document.getElementById(
     "admin-refresh-btn",
   ) as HTMLButtonElement | null;
-  const elInviteTopBtn = document.getElementById(
-    "admin-open-invite-top-btn",
-  ) as HTMLButtonElement | null;
   const elLogoutBtn = document.getElementById(
     "admin-logout-btn",
   ) as HTMLButtonElement | null;
@@ -74,7 +71,6 @@ export const initAdminPage = (): AdminPageHandle => {
 
   const accounts = createAdminAccountsController({
     elAccountsSlot,
-    elInviteTopBtn,
     clipboard,
     setStatus,
     handleUnauthorized,

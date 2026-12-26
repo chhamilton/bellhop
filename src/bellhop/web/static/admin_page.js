@@ -17,7 +17,6 @@ export const initAdminPage = () => {
     const elEmailBadge = document.getElementById("admin-email-badge");
     const elStatus = document.getElementById("admin-page-status");
     const elRefreshBtn = document.getElementById("admin-refresh-btn");
-    const elInviteTopBtn = document.getElementById("admin-open-invite-top-btn");
     const elLogoutBtn = document.getElementById("admin-logout-btn");
     const elSyncSlot = document.getElementById("admin-sync-slot");
     const elAccountsSlot = document.getElementById("admin-accounts-slot");
@@ -51,7 +50,6 @@ export const initAdminPage = () => {
     const clipboard = createClipboardCopyHelper();
     const accounts = createAdminAccountsController({
         elAccountsSlot,
-        elInviteTopBtn,
         clipboard,
         setStatus,
         handleUnauthorized,

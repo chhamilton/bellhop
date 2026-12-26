@@ -494,6 +494,7 @@ async def _mint_and_deliver_invite(
   acct: UserAccount,
   *,
   now_ts: int,
+  send_email: bool = True,
 ) -> AdminInviteDeliveryDict:
   invite_tok, info = host.auth.create_invite_token(
     acct, ttl_sec=host._invite_ttl_sec, now_ts=now_ts
@@ -506,12 +507,15 @@ async def _mint_and_deliver_invite(
       expires_at=info.expires_at,
     )
   invite_url = build_action_link(host, request, "/accept-invite", invite_tok)
-  email_status, email_error = await send_invite_email(
-    sender=host._active_email_sender(),
-    to_address=acct.email,
-    invite_url=invite_url,
-    ttl_sec=host._invite_ttl_sec,
-  )
+  if send_email:
+    email_status, email_error = await send_invite_email(
+      sender=host._active_email_sender(),
+      to_address=acct.email,
+      invite_url=invite_url,
+      ttl_sec=host._invite_ttl_sec,
+    )
+  else:
+    email_status, email_error = "skipped", None
   return {
     "invite_url": invite_url,
     "invite_sent_at": info.issued_at,
@@ -676,6 +680,7 @@ async def handle_admin_account_create(
   up_pass = payload.get("upstream_password")
   pipeline_raw = payload.get("pipeline", False)
   prefix_raw = payload.get("prefix_channel_numbers")
+  send_email_raw = payload.get("send_email", True)
   if (
     not isinstance(account_id, str)
     or not isinstance(email, str)
@@ -694,6 +699,11 @@ async def handle_admin_account_create(
   if not isinstance(pipeline_raw, bool):
     return json_response(
       {"error": "`pipeline` must be a boolean."},
+      status=HTTPStatus.BAD_REQUEST,
+    )
+  if not isinstance(send_email_raw, bool):
+    return json_response(
+      {"error": "`send_email` must be a boolean."},
       status=HTTPStatus.BAD_REQUEST,
     )
   if prefix_raw is not None and not isinstance(prefix_raw, bool):
@@ -752,7 +762,9 @@ async def handle_admin_account_create(
     )
 
   now_ts = int(host._clock())
-  invite = await _mint_and_deliver_invite(host, request, created, now_ts=now_ts)
+  invite = await _mint_and_deliver_invite(
+    host, request, created, now_ts=now_ts, send_email=send_email_raw
+  )
   _audit_admin(
     host,
     request,

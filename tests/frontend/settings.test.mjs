@@ -213,12 +213,18 @@ test("createSettingsController manages tabs, stream creds, and 3-box password ch
 
     // Show / Hide Xtream password toggle
     const toggleBtn = doc.getElementById("toggle-xt-pass-btn");
+    assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
+    assert.equal(toggleBtn.getAttribute("aria-label"), "Show Xtream Password");
     await elSettingsBody.dispatch("click", { target: toggleBtn });
     assert.equal(doc.getElementById("acct-xt-pass").type, "text");
     assert.equal(toggleBtn.textContent, "Hide");
+    assert.equal(toggleBtn.getAttribute("aria-pressed"), "true");
+    assert.equal(toggleBtn.getAttribute("aria-label"), "Hide Xtream Password");
     await elSettingsBody.dispatch("click", { target: toggleBtn });
     assert.equal(doc.getElementById("acct-xt-pass").type, "password");
     assert.equal(toggleBtn.textContent, "Show");
+    assert.equal(toggleBtn.getAttribute("aria-pressed"), "false");
+    assert.equal(toggleBtn.getAttribute("aria-label"), "Show Xtream Password");
 
     // Copy button uses clipboard API cleanly
     const copyBtn = elSettingsBody.querySelector('[data-copy-target="player-m3u-ts"]');
@@ -289,6 +295,28 @@ test("createSettingsController manages tabs, stream creds, and 3-box password ch
     const pwdNew = doc.getElementById("pwd-new");
     const pwdConfirm = doc.getElementById("pwd-confirm");
 
+    // Show / Hide buttons toggle each Change Password field independently.
+    const pwdCurToggle = elSettingsBody.querySelector('[data-toggle-password="pwd-current"]');
+    const pwdNewToggle = elSettingsBody.querySelector('[data-toggle-password="pwd-new"]');
+    const pwdConfToggle = elSettingsBody.querySelector('[data-toggle-password="pwd-confirm"]');
+    assert.ok(pwdCurToggle && pwdNewToggle && pwdConfToggle);
+    await elSettingsBody.dispatch("click", { target: pwdCurToggle });
+    assert.equal(pwdCurrent.type, "text");
+    assert.equal(pwdCurToggle.textContent, "Hide");
+    assert.equal(pwdCurToggle.getAttribute("aria-pressed"), "true");
+    assert.equal(pwdCurToggle.getAttribute("aria-label"), "Hide Current Password");
+    assert.equal(pwdNew.type, "password");
+    await elSettingsBody.dispatch("click", { target: pwdNewToggle });
+    assert.equal(pwdNew.type, "text");
+    assert.equal(pwdNewToggle.textContent, "Hide");
+    await elSettingsBody.dispatch("click", { target: pwdConfToggle });
+    assert.equal(pwdConfirm.type, "text");
+    assert.equal(pwdConfToggle.textContent, "Hide");
+    await elSettingsBody.dispatch("click", { target: pwdCurToggle });
+    assert.equal(pwdCurrent.type, "password");
+    assert.equal(pwdCurToggle.textContent, "Show");
+    assert.equal(pwdCurToggle.getAttribute("aria-pressed"), "false");
+
     pwdCurrent.value = "";
     pwdNew.value = "";
     pwdConfirm.value = "";
@@ -339,7 +367,21 @@ test("createSettingsController manages tabs, stream creds, and 3-box password ch
     assert.equal(pwdCurrent.value, "");
     assert.equal(pwdNew.value, "");
     assert.equal(pwdConfirm.value, "");
+    // Submitting valid password resets Show/Hide toggles back to masked.
+    assert.equal(pwdNew.type, "password");
+    assert.equal(pwdNewToggle.textContent, "Show");
+    assert.equal(pwdConfirm.type, "password");
+    assert.equal(pwdConfToggle.textContent, "Show");
     assert.equal(elSettingsStatus.className, "settings-status is-ok");
+
+    // Closing the drawer also re-masks any revealed Change Password inputs.
+    await elSettingsBody.dispatch("click", { target: pwdNewToggle });
+    assert.equal(pwdNew.type, "text");
+    ctrl.closeSettingsDrawer();
+    assert.equal(pwdNew.type, "password");
+    assert.equal(pwdNewToggle.textContent, "Show");
+    assert.equal(pwdNewToggle.getAttribute("aria-pressed"), "false");
+    elSettingsOverlay.hidden = false;
 
     // Server 403 & 429 surface API error message cleanly
     pwdCurrent.value = "wrongpass";

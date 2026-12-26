@@ -456,13 +456,35 @@ test("login.js accept-invite URL scrub, validation, and auto-login redirect", as
   inviteToken.value = "inv-tok-123";
   const inviteNew = doc.createElement("input");
   inviteNew.id = "invite-new-password";
+  inviteNew.type = "password";
+  const inviteNewToggle = doc.createElement("button");
+  inviteNewToggle.setAttribute("data-toggle-password", "invite-new-password");
+  inviteNewToggle.setAttribute("data-toggle-label", "Create Password");
+  inviteNewToggle.setAttribute("aria-pressed", "false");
+  inviteNewToggle.textContent = "Show";
   const inviteConfirm = doc.createElement("input");
   inviteConfirm.id = "invite-confirm-password";
+  inviteConfirm.type = "password";
+  const inviteConfirmToggle = doc.createElement("button");
+  inviteConfirmToggle.setAttribute(
+    "data-toggle-password",
+    "invite-confirm-password",
+  );
+  inviteConfirmToggle.setAttribute("data-toggle-label", "Confirm Password");
+  inviteConfirmToggle.setAttribute("aria-pressed", "false");
+  inviteConfirmToggle.textContent = "Show";
   const inviteBtn = doc.createElement("button");
   inviteBtn.id = "invite-submit";
   inviteBtn.textContent = "Create Password & Sign In";
 
-  for (const child of [inviteToken, inviteNew, inviteConfirm, inviteBtn]) {
+  for (const child of [
+    inviteToken,
+    inviteNew,
+    inviteNewToggle,
+    inviteConfirm,
+    inviteConfirmToggle,
+    inviteBtn,
+  ]) {
     inviteForm.appendChild(child);
     doc.register(child);
   }
@@ -503,6 +525,23 @@ test("login.js accept-invite URL scrub, validation, and auto-login redirect", as
   });
 
   assert.deepEqual(historyCalls, ["/accept-invite"]);
+
+  // Show/Hide toggles work independently on Create Password & Confirm Password.
+  await inviteNewToggle.dispatch("click");
+  assert.equal(inviteNew.type, "text");
+  assert.equal(inviteNewToggle.textContent, "Hide");
+  assert.equal(inviteNewToggle.getAttribute("aria-pressed"), "true");
+  assert.equal(inviteNewToggle.getAttribute("aria-label"), "Hide Create Password");
+  assert.equal(inviteConfirm.type, "password");
+  await inviteNewToggle.dispatch("click");
+  assert.equal(inviteNew.type, "password");
+  assert.equal(inviteNewToggle.textContent, "Show");
+  assert.equal(inviteNewToggle.getAttribute("aria-pressed"), "false");
+  assert.equal(inviteNewToggle.getAttribute("aria-label"), "Show Create Password");
+
+  await inviteConfirmToggle.dispatch("click");
+  assert.equal(inviteConfirm.type, "text");
+  assert.equal(inviteConfirmToggle.textContent, "Hide");
 
   inviteNew.value = "short";
   inviteConfirm.value = "short";
@@ -600,4 +639,50 @@ test("login.js accept-invite covers empty token, length bounds, 400 error, and n
   await inviteForm.dispatch("submit");
   assert.match(errEl.textContent, /unable to reach server/i);
   assert.equal(inviteSubmit.disabled, false);
+});
+
+test("login.js toggles Show/Hide on /login password and masks it when opening forgot-password", async () => {
+  const { doc, els } = buildLoginDom({ nextUrl: "/" });
+  els.passInput.type = "password";
+  const passToggle = doc.createElement("button");
+  passToggle.setAttribute("data-toggle-password", "password");
+  passToggle.setAttribute("data-toggle-label", "Password");
+  passToggle.setAttribute("aria-pressed", "false");
+  passToggle.textContent = "Show";
+  els.form.appendChild(passToggle);
+  doc.register(passToggle);
+
+  const forgotLink = doc.createElement("button");
+  forgotLink.id = "forgot-password-link";
+  const forgotForm = doc.createElement("form");
+  forgotForm.id = "forgot-password-form";
+  forgotForm.hidden = true;
+  const forgotEmail = doc.createElement("input");
+  forgotEmail.id = "forgot-email";
+  const forgotBtn = doc.createElement("button");
+  forgotBtn.id = "forgot-submit";
+  const backLink = doc.createElement("button");
+  backLink.id = "back-to-login-link";
+  for (const el of [forgotLink, forgotForm, forgotEmail, forgotBtn, backLink]) {
+    doc.register(el);
+    doc.body.appendChild(el);
+  }
+
+  vm.runInNewContext(LOGIN_JS, {
+    document: doc,
+    window: { location: { hash: "", replace() {} } },
+    fetch: async () => ({ ok: true, json: async () => ({ ok: true }) }),
+  });
+
+  await passToggle.dispatch("click");
+  assert.equal(els.passInput.type, "text");
+  assert.equal(passToggle.textContent, "Hide");
+  assert.equal(passToggle.getAttribute("aria-pressed"), "true");
+  assert.equal(passToggle.getAttribute("aria-label"), "Hide Password");
+
+  // Switching to Forgot Password re-masks the sign-in password field.
+  await forgotLink.dispatch("click");
+  assert.equal(els.passInput.type, "password");
+  assert.equal(passToggle.textContent, "Show");
+  assert.equal(passToggle.getAttribute("aria-pressed"), "false");
 });

@@ -71,6 +71,38 @@
     return bytes;
   };
 
+  const setPasswordVisibility = (
+    input: HTMLInputElement | null,
+    toggleBtn: HTMLButtonElement | null,
+    visible: boolean,
+  ): void => {
+    if (input) input.type = visible ? "text" : "password";
+    if (!toggleBtn) return;
+    const action = visible ? "Hide" : "Show";
+    toggleBtn.textContent = action;
+    toggleBtn.setAttribute("aria-pressed", visible ? "true" : "false");
+    const label = toggleBtn.dataset?.["toggleLabel"];
+    if (label) {
+      toggleBtn.setAttribute("aria-label", `${action} ${label}`);
+    }
+  };
+
+  if (typeof document.querySelectorAll === "function") {
+    for (const toggleBtn of document.querySelectorAll<HTMLButtonElement>(
+      "[data-toggle-password]",
+    )) {
+      toggleBtn.addEventListener("click", () => {
+        const targetId = toggleBtn.dataset["togglePassword"] || "";
+        if (!targetId) return;
+        const input = document.getElementById(
+          targetId,
+        ) as HTMLInputElement | null;
+        if (!input) return;
+        setPasswordVisibility(input, toggleBtn, input.type === "password");
+      });
+    }
+  }
+
   const form = document.getElementById("login-form") as HTMLFormElement | null;
   const btn = document.getElementById(
     "login-submit",
@@ -114,6 +146,13 @@
     if (forgotLink && forgotForm && forgotEmail && forgotBtn && backLink) {
       forgotLink.addEventListener("click", () => {
         clearAlerts();
+        setPasswordVisibility(
+          passInput,
+          form.querySelector<HTMLButtonElement>(
+            '[data-toggle-password="password"]',
+          ),
+          false,
+        );
         if (!forgotEmail.value.trim() && emailInput.value.trim()) {
           forgotEmail.value = emailInput.value.trim();
         }

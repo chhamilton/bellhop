@@ -15,6 +15,60 @@ export const TIMELINE_SLOT_SEC = 1800;
 export const DEFAULT_UPDATE_CHECK_INTERVAL_MS = 60000;
 export const SUBCHANNEL_CHNO_BASE = 1_000_000;
 export const MAX_PLAYER_GUIDE_ENTRIES = 12;
+export const MIN_PASSWORD_CHARS = 8;
+export const MAX_PASSWORD_CHARS = 256;
+export const MAX_PASSWORD_BYTES = 1024;
+
+export const utf8ByteLength = (value: string): number => {
+  if (typeof TextEncoder === "function") {
+    return new TextEncoder().encode(value).length;
+  }
+  let bytes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else bytes += 3;
+  }
+  return bytes;
+};
+
+/**
+ * Validate a candidate new password + confirmation (and optional current
+ * password). Returns a user-facing error message or `null` when valid.
+ */
+export const validateNewPassword = ({
+  newPassword,
+  confirmPassword,
+  currentPassword,
+}: {
+  newPassword: string;
+  confirmPassword: string;
+  currentPassword?: string;
+}): string | null => {
+  if (currentPassword !== undefined && (!currentPassword || !newPassword)) {
+    return "Enter current and new passwords.";
+  }
+  if (newPassword.trim().length < MIN_PASSWORD_CHARS) {
+    return `New password must be at least ${MIN_PASSWORD_CHARS} non-space characters.`;
+  }
+  if (
+    newPassword.length > MAX_PASSWORD_CHARS ||
+    utf8ByteLength(newPassword) > MAX_PASSWORD_BYTES
+  ) {
+    return `New password must not exceed ${MAX_PASSWORD_CHARS} characters.`;
+  }
+  if (newPassword !== confirmPassword) {
+    return "New password and confirmation do not match.";
+  }
+  if (currentPassword !== undefined && newPassword === currentPassword) {
+    return "New password must be different from your current password.";
+  }
+  return null;
+};
 
 export interface HealthUpdateSnapshot {
   lineup_updated_at?: number;

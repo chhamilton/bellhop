@@ -4336,6 +4336,10 @@ async def test_admin_page_guards_and_dedicated_routes(
         body = await resp.text()
         assert "admin-accounts-slot" in body
         assert "Bellhop — Admin Console" in body
+        assert "admin-open-invite-top-btn" not in body
+        assert "inv-toggle-pass-btn" in body
+        assert "inv-send-email" in body
+        assert "edit-reset-result" in body
   finally:
     await runner.cleanup()
     await app.shutdown()
@@ -4353,6 +4357,7 @@ async def test_admin_accounts_full_lifecycle_invite_reveal_teardown_and_contract
     "up_guest": ("pw_guest", "Active", str(now + 60 * 86400), 1),
     "up_guest2": ("pw_guest2", "Active", str(now + 60 * 86400), 1),
     "up_guest3": ("pw_guest3", "Active", str(now + 60 * 86400), 1),
+    "up_guest_skip": ("pw_guest_skip", "Active", str(now + 60 * 86400), 1),
   }
 
   async def _player_api(request: web.Request) -> web.StreamResponse:
@@ -4433,8 +4438,7 @@ async def test_admin_accounts_full_lifecycle_invite_reveal_teardown_and_contract
       "paths:\n"
       f'  state_dir: "{tmp_path / "state"}"\n'
       f'  cache_dir: "{tmp_path / "cache"}"\n'
-      f'  output_dir: "{tmp_path / "output"}"\n'
-      f'  logs_dir: "{tmp_path / "logs"}"\n'
+      f'  xtream_output_dir: "{tmp_path / "output" / "xtream"}"\n'
       "upstream_xtream:\n"
       f'  server_url: "{upstream.base_url}"\n'
       "pipeline:\n"
@@ -4444,13 +4448,15 @@ async def test_admin_accounts_full_lifecycle_invite_reveal_teardown_and_contract
       "      lineup_id: 'CAN-0000001-X'\n"
       "  validation:\n"
       "    enabled: false\n"
-      "serve:\n"
+      "web_server:\n"
+      "  enabled: true\n"
       "  host: '127.0.0.1'\n"
       "  port: 0\n"
-      "  web:\n"
-      "    settle_ms: 0\n"
-      "  epg:\n"
-      "    enabled: false\n",
+      "  tuner_settle_ms: 0\n"
+      "xtream_server:\n"
+      "  enabled: true\n"
+      "schedule:\n"
+      "  enabled: false\n",
       encoding="utf-8",
     )
     cfg = load_config(cfg_path, persist_credential_updates=False)
@@ -4619,6 +4625,40 @@ async def test_admin_accounts_full_lifecycle_invite_reveal_teardown_and_contract
         tok_1 = _extract_token(inv_url_1)
         assert len(sender.sent) == 1
 
+        # Reject non-boolean send_email; allow send_email=False (manual test).
+        async with adm.post(
+          "/api/admin/accounts",
+          json={
+            "account_id": "guest_bad_se",
+            "email": "guest_bad_se@example.com",
+            "upstream_username": "up_guest_skip",
+            "upstream_password": "pw_guest_skip",
+            "send_email": "yes",
+          },
+        ) as r_bad_se:
+          assert r_bad_se.status == 400
+
+        async with adm.post(
+          "/api/admin/accounts",
+          json={
+            "account_id": "guest_skip",
+            "email": "guest_skip@example.com",
+            "upstream_username": "up_guest_skip",
+            "upstream_password": "pw_guest_skip",
+            "send_email": False,
+          },
+        ) as r_skip:
+          assert r_skip.status == 201
+          skip_data = await r_skip.json()
+        validate_typed_dict_payload(skip_data, AdminAccountCreateResponseDict)
+        assert skip_data["invite"]["email_status"] == "skipped"
+        assert skip_data["invite"]["email_error"] is None
+        assert skip_data["account"]["invite_pending"] is True
+        assert _extract_token(skip_data["invite"]["invite_url"])
+        assert len(sender.sent) == 1
+        async with adm.delete("/api/admin/accounts/guest_skip", json={}) as r_d:
+          assert r_d.status == 200
+
         # Create second account while SMTP fails -> still returns invite_url!
         sender.fail_with = RuntimeError("smtp down")
         async with adm.post(
@@ -4675,10 +4715,19 @@ async def test_admin_accounts_full_lifecycle_invite_reveal_teardown_and_contract
         ) as r_stale_tok:
           assert r_stale_tok.status == 400
 
-        # Scanner-safe GET /accept-invite does not consume token.
+        # Scanner-safe GET /accept-invite & /reset-password render toggles.
         async with anon.get(f"/accept-invite?token={tok_1}") as r_inv_pg:
           assert r_inv_pg.status == 200
-          assert "accept-invite-form" in await r_inv_pg.text()
+          inv_html = await r_inv_pg.text()
+          assert "accept-invite-form" in inv_html
+          assert 'data-toggle-password="invite-new-password"' in inv_html
+          assert 'data-toggle-password="invite-confirm-password"' in inv_html
+        async with anon.get(f"/reset-password?token={reset_tok}") as r_rst_pg:
+          assert r_rst_pg.status == 200
+          rst_html = await r_rst_pg.text()
+          assert "reset-password-form" in rst_html
+          assert 'data-toggle-password="reset-new-password"' in rst_html
+          assert 'data-toggle-password="reset-confirm-password"' in rst_html
 
         # Accept invite once -> sets cookie, clears pending, records login.
         async with new_test_session(base) as guest_cli:
@@ -4978,7 +5027,10 @@ async def test_admin_pages_static_gate_and_readonly_501_endpoints(
           assert r_sv.status == 403
       assert any("admin_forbidden" in r.getMessage() for r in caplog.records)
 
-      # `/accept-invite` and `/reset-password` invalid token pages are no-store.
+      # `/login` renders password toggle; invalid token pages are no-store.
+      async with anon.get("/login") as r_lg:
+        assert r_lg.status == 200
+        assert 'data-toggle-password="password"' in await r_lg.text()
       async with anon.get("/accept-invite") as r_ai:
         assert r_ai.status == 400
         assert r_ai.headers.get("Cache-Control") == "no-store"
@@ -5113,8 +5165,7 @@ async def test_admin_accounts_edge_cases_teardown_self_email_and_cas(
       "paths:\n"
       f'  state_dir: "{tmp_path / "state"}"\n'
       f'  cache_dir: "{tmp_path / "cache"}"\n'
-      f'  output_dir: "{tmp_path / "output"}"\n'
-      f'  logs_dir: "{tmp_path / "logs"}"\n'
+      f'  xtream_output_dir: "{tmp_path / "output" / "xtream"}"\n'
       "upstream_xtream:\n"
       f'  server_url: "{upstream.base_url}"\n'
       "pipeline:\n"
@@ -5124,13 +5175,15 @@ async def test_admin_accounts_edge_cases_teardown_self_email_and_cas(
       "      lineup_id: 'CAN-0000001-X'\n"
       "  validation:\n"
       "    enabled: false\n"
-      "serve:\n"
+      "web_server:\n"
+      "  enabled: true\n"
       "  host: '127.0.0.1'\n"
       "  port: 0\n"
-      "  web:\n"
-      "    settle_ms: 0\n"
-      "  epg:\n"
-      "    enabled: false\n",
+      "  tuner_settle_ms: 0\n"
+      "xtream_server:\n"
+      "  enabled: true\n"
+      "schedule:\n"
+      "  enabled: false\n",
       encoding="utf-8",
     )
     cfg = load_config(cfg_path, persist_credential_updates=False)
