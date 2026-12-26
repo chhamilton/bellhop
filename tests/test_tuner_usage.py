@@ -3595,3 +3595,73 @@ async def test_validator_channel_fallback_mismatch_and_runner_preempt_dry_run(
     assert not cfg_run.last_run_path().exists()
   finally:
     await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_tuner_usage_tracker_serializes_and_paces_per_upstream_host(
+  tmp_path: Path,
+) -> None:
+  """Per-host lock prevents concurrent player_api bursts and enforces gap."""
+  acct_a = make_test_account(account_id="acct_a", upstream_username="up_a")
+  acct_b = make_test_account(account_id="acct_b", upstream_username="up_b")
+  acct_c = make_test_account(account_id="acct_c", upstream_username="up_c")
+  host_1 = "http://provider1.example:80"
+  host_2 = "http://provider2.example:80"
+
+  now = 1000.0
+  in_flight_by_host: dict[str, int] = {}
+  max_overlap_by_host: dict[str, int] = {}
+  sleep_calls: list[float] = []
+  host2_entered = asyncio.Event()
+
+  async def _fake_sleep(sec: float) -> None:
+    nonlocal now
+    sleep_calls.append(sec)
+    now += sec
+
+  async def _fetcher(
+    server_url: str, account: UserAccount
+  ) -> UpstreamTunerInfo | None:
+    nonlocal now
+    cur = in_flight_by_host.get(server_url, 0) + 1
+    in_flight_by_host[server_url] = cur
+    max_overlap_by_host[server_url] = max(
+      max_overlap_by_host.get(server_url, 0), cur
+    )
+    try:
+      if server_url == host_2:
+        host2_entered.set()
+      await asyncio.sleep(0.02)
+      if server_url == host_1:
+        now += 0.05
+      return UpstreamTunerInfo(
+        status="Active",
+        active_connections=0,
+        max_connections=1,
+        fetched_at=now,
+      )
+    finally:
+      in_flight_by_host[server_url] -= 1
+
+  tracker = TunerUsageTracker(
+    tmp_path / "tuner_usage.json",
+    upstream_fetcher=_fetcher,
+    host_min_gap_sec=0.25,
+    clock=lambda: now,
+    sleep_fn=_fake_sleep,
+  )
+  try:
+    snaps = await asyncio.gather(
+      tracker.get_usage(host_1, acct_a, purpose="status", force_refresh=True),
+      tracker.get_usage(host_1, acct_b, purpose="status", force_refresh=True),
+      tracker.get_usage(host_2, acct_c, purpose="status", force_refresh=True),
+    )
+    assert all(s.upstream is not None and not s.upstream_error for s in snaps)
+    # Same host never overlaps; second call waited for host_min_gap_sec.
+    assert max_overlap_by_host[host_1] == 1
+    assert max_overlap_by_host[host_2] == 1
+    assert host2_entered.is_set()
+    assert len(sleep_calls) == 1
+    assert abs(sleep_calls[0] - 0.25) < 1e-6
+  finally:
+    await tracker.close()

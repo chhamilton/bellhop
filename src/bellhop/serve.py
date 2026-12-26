@@ -55,6 +55,7 @@ from bellhop.common.mailer import (
   SmtpMailer,
 )
 from bellhop.common.tuner_usage import (
+  DEFAULT_HOST_MIN_GAP_SEC,
   TunerUsageSnapshot,
   TunerUsageTracker,
   UpstreamTunerInfo,
@@ -385,6 +386,7 @@ class UnifiedServeServer:
         timeout_sec=DEFAULT_ACCOUNT_INFO_TIMEOUT_SEC,
         session_factory=session_factory,
       ),
+      host_min_gap_sec=DEFAULT_HOST_MIN_GAP_SEC,
       auto_reconcile=True,
     )
 

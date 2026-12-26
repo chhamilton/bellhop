@@ -4200,10 +4200,12 @@ async def test_xtream_auth_error_distinguishes_invalid_from_unreachable() -> (
   None
 ):
   """Distinguish explicit `auth=0` rejections from upstream HTTP errors."""
+  calls: dict[str, int] = {}
 
   async def _handler(request: web.Request) -> web.StreamResponse:
     user = request.query.get("username", "")
-    if user == "ok_user":
+    calls[user] = calls.get(user, 0) + 1
+    if user == "ok_user" or (user == "flaky_user" and calls[user] >= 2):
       return web.json_response(
         {
           "user_info": {
@@ -4217,15 +4219,20 @@ async def test_xtream_auth_error_distinguishes_invalid_from_unreachable() -> (
           }
         }
       )
+    if user == "flaky_user":
+      return web.Response(status=404, text="burst rate limit")
     if user == "bad_user":
       return web.json_response({"user_info": {"auth": 0}})
     return web.Response(status=500, text="boom")
 
   async with MockHttpServer(_handler) as upstream:
-    fetcher = make_upstream_tuner_fetcher(timeout_sec=2.0)
+    fetcher = make_upstream_tuner_fetcher(timeout_sec=2.0, retry_delay_sec=0.01)
 
     ok_acct = make_test_account(
       upstream_username="ok_user", upstream_password="pw"
+    )
+    flaky_acct = make_test_account(
+      upstream_username="flaky_user", upstream_password="pw"
     )
     bad_acct = make_test_account(
       upstream_username="bad_user", upstream_password="pw"
@@ -4239,11 +4246,20 @@ async def test_xtream_auth_error_distinguishes_invalid_from_unreachable() -> (
     assert ok_info.status == "Active"
     assert ok_info.max_connections == 2
 
+    # Transient HTTP 404 recovers cleanly on single retry.
+    flaky_info = await fetcher(upstream.base_url, flaky_acct)
+    assert flaky_info is not None
+    assert flaky_info.status == "Active"
+    assert calls["flaky_user"] == 2
+
+    # Explicit auth=0 is never retried.
     bad_info = await fetcher(upstream.base_url, bad_acct)
     assert bad_info is not None
     assert bad_info.status == "Invalid"
+    assert calls["bad_user"] == 1
 
     assert await fetcher(upstream.base_url, err_acct) is None
+    assert calls["err_user"] == 2
 
     v_ok, v_ok_info, v_ok_msg = await validate_upstream_credentials(
       upstream.base_url, "ok_user", "pw", timeout_sec=2.0

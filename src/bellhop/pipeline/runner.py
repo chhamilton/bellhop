@@ -28,7 +28,10 @@ from bellhop.common.ipc import (
   PipelineLock,
   build_last_run_record,
 )
-from bellhop.common.tuner_usage import TunerUsageTracker
+from bellhop.common.tuner_usage import (
+  DEFAULT_HOST_MIN_GAP_SEC,
+  TunerUsageTracker,
+)
 from bellhop.config import AppConfig
 from bellhop.logos import LogoCacheService, LogoSyncStats
 from bellhop.pipeline.catalog_fetcher import (
@@ -864,6 +867,7 @@ class PipelineRunner:
           upstream_fetcher=make_upstream_tuner_fetcher(
             timeout_sec=min(xt.request_timeout_sec, 15.0), warn_on_error=True
           ),
+          host_min_gap_sec=DEFAULT_HOST_MIN_GAP_SEC,
           auto_reconcile=False,
         )
         active_tracker = local_tracker

@@ -432,9 +432,17 @@ async def _validate_candidate_upstream(
     )
 
   async with host._admin_validate_sem:
-    ok, info, err_msg = await host._admin_upstream_validator(
-      clean_user, password
-    )
+    if host._tuner_usage is not None:
+      async with host._tuner_usage.pace_host_request(
+        _resolve_upstream_server_url(host)
+      ):
+        ok, info, err_msg = await host._admin_upstream_validator(
+          clean_user, password
+        )
+    else:
+      ok, info, err_msg = await host._admin_upstream_validator(
+        clean_user, password
+      )
   now_ts = int(host._clock())
   if info is not None:
     validity = classify_upstream_validity(

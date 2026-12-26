@@ -122,7 +122,7 @@ export const formatUpstreamValidity = (
     case "unreachable":
       return {
         label: "Unreachable",
-        tone: "neutral",
+        tone: "warn",
         detail: "Upstream query failed",
       };
     default:

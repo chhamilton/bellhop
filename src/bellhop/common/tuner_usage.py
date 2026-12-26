@@ -30,7 +30,14 @@ import socket
 import stat
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+  AsyncIterator,
+  Awaitable,
+  Callable,
+  Iterator,
+  Mapping,
+  Sequence,
+)
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -52,6 +59,7 @@ __all__ = [
   "BELLHOP_TUNER_STATE_ENV",
   "CHANNEL_SWITCH_INHERIT_SEC",
   "DEFAULT_BELLHOP_CLAIM_TTL_SEC",
+  "DEFAULT_HOST_MIN_GAP_SEC",
   "DEFAULT_ONSET_SETTLE_SEC",
   "DEFAULT_REDIRECT_TTL_SEC",
   "DEFAULT_TEARDOWN_POLL_DELAYS_SEC",
@@ -86,6 +94,7 @@ TUNER_USAGE_SCHEMA_VERSION = 1
 
 DEFAULT_UPSTREAM_TTL_SEC = 25.0
 DEFAULT_UPSTREAM_ERROR_TTL_SEC = 30.0
+DEFAULT_HOST_MIN_GAP_SEC = 0.25
 DEFAULT_BELLHOP_CLAIM_TTL_SEC = 30.0
 DEFAULT_REDIRECT_TTL_SEC = 20.0
 DEFAULT_ONSET_SETTLE_SEC = 12.0
@@ -1137,6 +1146,7 @@ class TunerUsageTracker:
     onset_settle_sec: float = DEFAULT_ONSET_SETTLE_SEC,
     teardown_settle_sec: float = DEFAULT_TEARDOWN_SETTLE_SEC,
     teardown_poll_delays_sec: Sequence[float] | None = None,
+    host_min_gap_sec: float = 0.0,
     auto_reconcile: bool = False,
     clock: Callable[[], float] = time.time,
     sleep_fn: SleepFn = asyncio.sleep,
@@ -1146,6 +1156,7 @@ class TunerUsageTracker:
     self.instance_id = instance_id or default_instance_id()
     self._upstream_ttl_sec = max(0.0, float(upstream_ttl_sec))
     self._error_ttl_sec = max(0.0, float(error_ttl_sec))
+    self._host_min_gap_sec = max(0.0, float(host_min_gap_sec))
     self._bellhop_claim_ttl_sec = max(1.0, float(bellhop_claim_ttl_sec))
     self._redirect_ttl_sec = max(1.0, float(redirect_ttl_sec))
     self._onset_settle_sec = max(0.0, float(onset_settle_sec))
@@ -1168,6 +1179,8 @@ class TunerUsageTracker:
     self._clock = clock
     self._sleep_fn = sleep_fn
     self._inflight: dict[str, asyncio.Task[bool]] = {}
+    self._host_locks: dict[str, asyncio.Lock] = {}
+    self._host_last_finished_at: dict[str, float] = {}
     self._reconcile_tasks: dict[str, asyncio.Task[None]] = {}
     self._reconcile_deadlines: dict[str, dict[str, float]] = {}
     self._reconcile_context: dict[str, tuple[str, UserAccount]] = {}
@@ -1263,6 +1276,37 @@ class TunerUsageTracker:
         return True
     return self._due_teardown_step_ts(entry, now=now) is not None
 
+  def host_request_lock(self, server_url: str) -> asyncio.Lock:
+    """Return the per-upstream-host lock serializing `player_api.php` calls."""
+    host_key = normalize_upstream_host_key(server_url) or "_"
+    lock = self._host_locks.get(host_key)
+    if lock is None:
+      lock = asyncio.Lock()
+      self._host_locks[host_key] = lock
+    return lock
+
+  @contextlib.asynccontextmanager
+  async def pace_host_request(self, server_url: str) -> AsyncIterator[None]:
+    """Serialize and pace `player_api.php` calls per normalized host.
+
+    Ensures at most one metadata request is in flight to any upstream host at a
+    time (preventing WAF/provider anti-burst rejections across accounts sharing
+    one provider), enforcing `host_min_gap_sec` between consecutive calls.
+    """
+    host_key = normalize_upstream_host_key(server_url) or "_"
+    lock = self.host_request_lock(server_url)
+    async with lock:
+      if self._host_min_gap_sec > 0.0:
+        last_at = self._host_last_finished_at.get(host_key, 0.0)
+        if last_at > 0.0:
+          remaining = self._host_min_gap_sec - (self._clock() - last_at)
+          if remaining > 0.0:
+            await self._sleep_fn(remaining)
+      try:
+        yield
+      finally:
+        self._host_last_finished_at[host_key] = self._clock()
+
   async def _refresh_upstream(
     self,
     tkey: str,
@@ -1276,16 +1320,17 @@ class TunerUsageTracker:
       return await asyncio.shield(existing)
 
     async def _run_fetch() -> bool:
-      started_at = self._clock()
-      try:
-        raw_info = await fetcher(server_url, account)
-      except Exception as exc:
-        logger.debug(
-          "Upstream tuner lookup raised %s for account %s",
-          type(exc).__name__,
-          account.account_id,
-        )
-        raw_info = None
+      async with self.pace_host_request(server_url):
+        started_at = self._clock()
+        try:
+          raw_info = await fetcher(server_url, account)
+        except Exception as exc:
+          logger.debug(
+            "Upstream tuner lookup raised %s for account %s",
+            type(exc).__name__,
+            account.account_id,
+          )
+          raw_info = None
 
       now = self._clock()
       if raw_info is None:

@@ -939,13 +939,12 @@ test("admin_accounts helpers format validity, streaming, invite delivery, and ac
     }, nowMs).label,
     "Invalid",
   );
-  assert.equal(
-    formatUpstreamValidity({
-      upstream_validity: "unreachable", upstream_status: "Unknown",
-      upstream_exp_date: null, upstream_error: true,
-    }, nowMs).label,
-    "Unreachable",
-  );
+  const unreachBadge = formatUpstreamValidity({
+    upstream_validity: "unreachable", upstream_status: "Unknown",
+    upstream_exp_date: null, upstream_error: true,
+  }, nowMs);
+  assert.equal(unreachBadge.label, "Unreachable");
+  assert.equal(unreachBadge.tone, "warn");
 
   assert.equal(
     formatStreamingSummary({

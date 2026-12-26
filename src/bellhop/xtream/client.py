@@ -177,8 +177,12 @@ def make_upstream_tuner_fetcher(
   timeout_sec: float = DEFAULT_ACCOUNT_INFO_TIMEOUT_SEC,
   session_factory: ClientSessionFactory | None = None,
   warn_on_error: bool = False,
+  max_attempts: int = 2,
+  retry_delay_sec: float = 0.35,
 ) -> UpstreamTunerFetcher:
   """Create an async `UpstreamTunerFetcher` backed by `player_api.php`."""
+  attempts = max(1, int(max_attempts))
+  delay = max(0.0, float(retry_delay_sec))
 
   async def _fetch(
     server_url: str, account: UserAccount
@@ -189,43 +193,51 @@ def make_upstream_tuner_fetcher(
       or not account.upstream_password
     ):
       return None
-    try:
-      info = await fetch_upstream_account_info_by_url(
-        server_url,
-        account.upstream_username,
-        account.upstream_password,
-        timeout_sec=timeout_sec,
-        session_factory=session_factory,
-      )
-    except XtreamAuthError:
-      logger.debug(
-        "Upstream Xtream authentication failed for account %s.",
-        account.account_id,
-      )
-      return UpstreamTunerInfo(
-        status="Invalid",
-        exp_date=None,
-        is_trial=False,
-        active_connections=0,
-        max_connections=1,
-        fetched_at=0.0,
-      )
-    except XtreamError as exc:
-      msg = redact_url_secrets(str(exc), secret=account.upstream_password)
-      if warn_on_error:
-        logger.warning(
-          "Upstream Xtream status lookup failed for account %s: %s",
-          account.account_id,
-          msg,
+    last_exc: XtreamError | None = None
+    for attempt in range(attempts):
+      try:
+        info = await fetch_upstream_account_info_by_url(
+          server_url,
+          account.upstream_username,
+          account.upstream_password,
+          timeout_sec=timeout_sec,
+          session_factory=session_factory,
         )
-      else:
+        return account_info_to_upstream_tuner(info, fetched_at=0.0)
+      except XtreamAuthError:
         logger.debug(
-          "Upstream Xtream account lookup failed for account %s: %s",
+          "Upstream Xtream authentication failed for account %s.",
           account.account_id,
-          msg,
         )
-      return None
-    return account_info_to_upstream_tuner(info, fetched_at=0.0)
+        return UpstreamTunerInfo(
+          status="Invalid",
+          exp_date=None,
+          is_trial=False,
+          active_connections=0,
+          max_connections=1,
+          fetched_at=0.0,
+        )
+      except XtreamError as exc:
+        last_exc = exc
+        if attempt + 1 < attempts and delay > 0.0:
+          await asyncio.sleep(delay)
+
+    msg = redact_url_secrets(
+      str(last_exc or ""), secret=account.upstream_password
+    )
+    if warn_on_error:
+      logger.warning(
+        "Upstream Xtream status lookup failed for account %s: %s",
+        account.account_id,
+        msg,
+      )
+    else:
+      logger.debug(
+        "Upstream Xtream account lookup failed for account %s: %s",
+        account.account_id,
+        msg,
+      )
+    return None
 
   return _fetch
 

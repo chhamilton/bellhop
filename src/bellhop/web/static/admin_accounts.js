@@ -89,7 +89,7 @@ export const formatUpstreamValidity = (acct, nowMs = Date.now()) => {
         case "unreachable":
             return {
                 label: "Unreachable",
-                tone: "neutral",
+                tone: "warn",
                 detail: "Upstream query failed",
             };
         default:
