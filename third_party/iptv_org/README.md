@@ -4,9 +4,9 @@ Bellhop uses a static, reproducible build of [`iptv-org/database`](https://githu
 
 ## Files
 
-- [`pin.json`](./pin.json) — Pinned upstream Git commit SHA, patch SHA-256, upstream CSV SHA-256 digests, dataset row counts, and expected gzipped JSON output SHA-256 digests.
+- [`pin.json`](./pin.json) — Pinned upstream Git commit SHA, patch SHA-256, upstream CSV SHA-256 digests, upstream `locales/*/channels.json` aggregate SHA-256 (`upstream_locales_sha256`), dataset row counts, and expected gzipped JSON output SHA-256 digests.
 - [`patches/iptv_org_local_fixes.patch`](./patches/iptv_org_local_fixes.patch) — Local channel, feed, and logo fixes maintained on top of the pinned upstream commit until corresponding upstream PRs land.
-- [`build.py`](./build.py) — Stdlib-only Python >= 3.10 builder and offline verifier. Reads upstream CSVs, verifies digests, applies the patch byte-exact with zero fuzz, validates schema keys and referential integrity across all 11 datasets, and writes deterministic `<dataset>.json.gz` plus `manifest.json` outputs into `src/bellhop/data/iptv_org/`.
+- [`build.py`](./build.py) — Stdlib-only Python >= 3.10 builder and offline verifier. Reads upstream CSVs plus non-English `locales/<lang>/channels.json` (compiled into `channel_locales.json.gz`), verifies digests, applies the patch byte-exact with zero fuzz, validates schema keys and referential integrity across all 12 datasets, and writes deterministic `<dataset>.json.gz` plus `manifest.json` outputs into `src/bellhop/data/iptv_org/`.
 
 ## Build & Verify Commands
 

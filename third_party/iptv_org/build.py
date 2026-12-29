@@ -33,9 +33,24 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PIN_PATH = Path(__file__).resolve().parent / "pin.json"
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "src" / "bellhop" / "data" / "iptv_org"
 
+CSV_DATASETS: tuple[str, ...] = (
+  "blocklist",
+  "categories",
+  "channels",
+  "cities",
+  "countries",
+  "feeds",
+  "languages",
+  "logos",
+  "regions",
+  "subdivisions",
+  "timezones",
+)
+
 DATASETS: tuple[str, ...] = (
   "blocklist",
   "categories",
+  "channel_locales",
   "channels",
   "cities",
   "countries",
@@ -353,7 +368,7 @@ def apply_unified_patch(
 
 def load_upstream_csvs_from_tarball(
   tarball_path: Path,
-  datasets: Sequence[str] = DATASETS,
+  datasets: Sequence[str] = CSV_DATASETS,
 ) -> dict[str, bytes]:
   """Load upstream `data/<dataset>.csv` byte payloads from a GitHub tarball."""
   want = {f"{name}.csv": name for name in datasets}
@@ -391,7 +406,7 @@ def load_upstream_csvs_from_tarball(
 
 def load_upstream_csvs_from_dir(
   source_dir: Path,
-  datasets: Sequence[str] = DATASETS,
+  datasets: Sequence[str] = CSV_DATASETS,
 ) -> dict[str, bytes]:
   """Load upstream CSV bytes from a checkout (`dir/data/` or `dir/`)."""
   data_subdir = source_dir / "data"
@@ -403,6 +418,127 @@ def load_upstream_csvs_from_dir(
       raise BuildError(f"Missing CSV dataset file: {csv_path}")
     found[name] = csv_path.read_bytes()
   return found
+
+
+def load_upstream_channel_locales_from_tarball(
+  tarball_path: Path,
+) -> dict[str, bytes]:
+  """Load non-English root `locales/<lang>/channels.json` bytes from tarball."""
+  found: dict[str, bytes] = {}
+  with tarfile.open(tarball_path, mode="r:gz") as archive:
+    for member in archive.getmembers():
+      if not member.isreg():
+        continue
+      posix = PurePosixPath(member.name)
+      if ".." in posix.parts or posix.is_absolute():
+        continue
+      if (
+        len(posix.parts) == 4
+        and posix.parts[1] == "locales"
+        and posix.parts[3] == "channels.json"
+      ):
+        lang = posix.parts[2]
+      elif (
+        len(posix.parts) == 3
+        and posix.parts[0] == "locales"
+        and posix.parts[2] == "channels.json"
+      ):
+        lang = posix.parts[1]
+      else:
+        continue
+      if lang == "en":
+        continue
+      extracted = archive.extractfile(member)
+      if extracted is None:
+        continue
+      with extracted:
+        found[f"locales/{lang}/channels.json"] = extracted.read()
+  return dict(sorted(found.items()))
+
+
+def load_upstream_channel_locales_from_dir(
+  source_dir: Path,
+) -> dict[str, bytes]:
+  """Load non-English `locales/<lang>/channels.json` bytes from a checkout."""
+  locales_dir = source_dir / "locales"
+  if not locales_dir.is_dir():
+    return {}
+  found: dict[str, bytes] = {}
+  for lang_dir in sorted(locales_dir.iterdir()):
+    if not lang_dir.is_dir() or lang_dir.name == "en":
+      continue
+    ch_json = lang_dir / "channels.json"
+    if ch_json.is_file():
+      found[f"locales/{lang_dir.name}/channels.json"] = ch_json.read_bytes()
+  return found
+
+
+def compute_locales_digest(locale_blobs: Mapping[str, bytes]) -> str:
+  """Compute deterministic aggregate SHA-256 over locale JSON payloads."""
+  digest_map = {
+    rel: sha256_bytes(blob) for rel, blob in sorted(locale_blobs.items())
+  }
+  encoded = json.dumps(
+    digest_map, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+  ).encode("utf-8")
+  return sha256_bytes(encoded)
+
+
+def parse_channel_locales(
+  locale_blobs: Mapping[str, bytes],
+  valid_channel_ids: set[str],
+) -> list[dict[str, Any]]:
+  """Parse non-English `locales/<lang>/channels.json` payloads into rows."""
+  grouped: dict[tuple[str, str], tuple[str | None, list[str]]] = {}
+  for rel_path, raw_bytes in sorted(locale_blobs.items()):
+    parts = PurePosixPath(rel_path).parts
+    if len(parts) != 3 or parts[0] != "locales":
+      raise DatasetValidationError(f"Unexpected locale path: {rel_path!r}")
+    locale = parts[1]
+    try:
+      data = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+    except (UnicodeDecodeError, ValueError) as exc:
+      raise DatasetValidationError(
+        f"Invalid UTF-8 JSON in {rel_path}: {exc}"
+      ) from exc
+    if not isinstance(data, dict):
+      raise DatasetValidationError(f"{rel_path} must contain a JSON object")
+
+    per_ch_name: dict[str, str] = {}
+    per_ch_alts: dict[str, list[str]] = {}
+    for raw_key, raw_val in data.items():
+      cid, sep, field = str(raw_key).partition("/")
+      if not sep or cid not in valid_channel_ids:
+        continue
+      if field == "name" and isinstance(raw_val, str):
+        cleaned = raw_val.strip()
+        if cleaned:
+          per_ch_name[cid] = cleaned
+      elif field == "alt_names" and isinstance(raw_val, list):
+        alts = per_ch_alts.setdefault(cid, [])
+        seen_alts = {item.lower() for item in alts}
+        for raw_item in raw_val:
+          if isinstance(raw_item, str):
+            item = raw_item.strip()
+            if item and item.lower() not in seen_alts:
+              alts.append(item)
+              seen_alts.add(item.lower())
+
+    for cid in sorted(set(per_ch_name) | set(per_ch_alts)):
+      name_val = per_ch_name.get(cid)
+      alt_list = per_ch_alts.get(cid, [])
+      if name_val is not None or alt_list:
+        grouped[(cid, locale)] = (name_val, alt_list)
+
+  return [
+    {
+      "channel": cid,
+      "locale": locale,
+      "name": name_val,
+      "alt_names": alt_list,
+    }
+    for (cid, locale), (name_val, alt_list) in sorted(grouped.items())
+  ]
 
 
 def download_upstream_tarball(
@@ -534,8 +670,8 @@ def _collect_unique_keys(
 
 
 def validate_datasets(parsed: Mapping[str, list[dict[str, Any]]]) -> None:
-  """Verify unique keys and referential integrity across all 11 datasets."""
-  missing = [name for name in DATASETS if name not in parsed]
+  """Verify unique keys and referential integrity across datasets."""
+  missing = [name for name in CSV_DATASETS if name not in parsed]
   if missing:
     raise DatasetValidationError(
       f"Missing parsed datasets for validation: {', '.join(missing)}"
@@ -680,6 +816,40 @@ def validate_datasets(parsed: Mapping[str, list[dict[str, Any]]]) -> None:
       )
     logo_keys.add(lkey)
 
+  if "channel_locales" in parsed:
+    loc_keys: set[tuple[str, str]] = set()
+    for row in parsed["channel_locales"]:
+      cid = str(row.get("channel") or "")
+      locale = str(row.get("locale") or "")
+      if cid not in channel_ids:
+        raise DatasetValidationError(
+          f"channel_locales entry references missing channel {cid!r}"
+        )
+      if not locale:
+        raise DatasetValidationError(
+          f"channel_locales entry for {cid!r} has empty locale"
+        )
+      ckey = (cid.lower(), locale.lower())
+      if ckey in loc_keys:
+        raise DatasetValidationError(
+          f"Duplicate channel_locales key: ({cid}, {locale})"
+        )
+      loc_keys.add(ckey)
+      name_val = row.get("name")
+      if name_val is not None and (
+        not isinstance(name_val, str) or not name_val.strip()
+      ):
+        raise DatasetValidationError(
+          f"channel_locales ({cid}, {locale}) has invalid name {name_val!r}"
+        )
+      alt_vals = row.get("alt_names")
+      if not isinstance(alt_vals, list) or not all(
+        isinstance(a, str) for a in alt_vals
+      ):
+        raise DatasetValidationError(
+          f"channel_locales ({cid}, {locale}) alt_names must be a string list"
+        )
+
 
 def encode_json_gz(rows: Sequence[Mapping[str, Any]]) -> bytes:
   """Deterministically serialize ``rows`` to compact gzipped JSON bytes."""
@@ -815,36 +985,51 @@ def build_database(
   tmp_dl_dir: tempfile.TemporaryDirectory[str] | None = None
   try:
     if source_dir is not None:
-      upstream_csvs = load_upstream_csvs_from_dir(source_dir, datasets)
+      upstream_csvs = load_upstream_csvs_from_dir(source_dir, CSV_DATASETS)
+      upstream_locales = load_upstream_channel_locales_from_dir(source_dir)
     elif tarball is not None:
-      upstream_csvs = load_upstream_csvs_from_tarball(tarball, datasets)
+      upstream_csvs = load_upstream_csvs_from_tarball(tarball, CSV_DATASETS)
+      upstream_locales = load_upstream_channel_locales_from_tarball(tarball)
     elif cache_dir is not None:
       cached_tb = cache_dir / f"{commit}.tar.gz"
       if not cached_tb.is_file():
         download_upstream_tarball(str(pin["repository"]), commit, cached_tb)
-      upstream_csvs = load_upstream_csvs_from_tarball(cached_tb, datasets)
+      upstream_csvs = load_upstream_csvs_from_tarball(cached_tb, CSV_DATASETS)
+      upstream_locales = load_upstream_channel_locales_from_tarball(cached_tb)
     else:
       tmp_dl_dir = tempfile.TemporaryDirectory(prefix="bellhop-iptv-org-")
       dl_tb = Path(tmp_dl_dir.name) / f"{commit}.tar.gz"
       download_upstream_tarball(str(pin["repository"]), commit, dl_tb)
-      upstream_csvs = load_upstream_csvs_from_tarball(dl_tb, datasets)
+      upstream_csvs = load_upstream_csvs_from_tarball(dl_tb, CSV_DATASETS)
+      upstream_locales = load_upstream_channel_locales_from_tarball(dl_tb)
   finally:
     if tmp_dl_dir is not None:
       tmp_dl_dir.cleanup()
 
   upstream_hashes = {
-    f"{name}.csv": sha256_bytes(upstream_csvs[name]) for name in datasets
+    f"{name}.csv": sha256_bytes(upstream_csvs[name]) for name in CSV_DATASETS
   }
+  locales_digest = compute_locales_digest(upstream_locales)
   if not update_pin:
     _verify_digest_map(
       "upstream_csv_sha256", pin.get("upstream_csv_sha256", {}), upstream_hashes
     )
+    exp_locales = str(pin.get("upstream_locales_sha256") or "")
+    if exp_locales != locales_digest:
+      raise BuildError(
+        f"upstream_locales_sha256 mismatch: expected {exp_locales!r}, "
+        f"got {locales_digest!r}"
+      )
 
   patched_csvs = apply_unified_patch(upstream_csvs, patch_bytes)
   parsed: dict[str, list[dict[str, Any]]] = {
     name: csv_bytes_to_rows(patched_csvs[name], dataset_name=name)
-    for name in datasets
+    for name in CSV_DATASETS
   }
+  valid_channel_ids = {str(ch["id"]) for ch in parsed["channels"]}
+  parsed["channel_locales"] = parse_channel_locales(
+    upstream_locales, valid_channel_ids
+  )
   validate_datasets(parsed)
 
   encoded_files: dict[str, bytes] = {}
@@ -902,6 +1087,7 @@ def build_database(
       "upstream_csv_sha256": {
         k: upstream_hashes[k] for k in sorted(upstream_hashes)
       },
+      "upstream_locales_sha256": locales_digest,
       "output_sha256": {k: output_hashes[k] for k in sorted(output_hashes)},
     }
     write_public_bytes(

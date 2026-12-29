@@ -31,6 +31,7 @@ from bellhop.pipeline.matching.preprocessor import (
   PlaylistPreprocessor,
   build_default_preprocessor,
 )
+from bellhop.pipeline.matching.side_caches import _resolve_entry_match
 from bellhop.pipeline.matching.taxonomy import IptvOrgTaxonomy
 from tests.conftest import (
   MINI_IPTV_ORG_CITIES,
@@ -802,6 +803,7 @@ def _fd_payload(
 def _make_matcher_ext(
   raw_channels: list[dict[str, Any]],
   raw_feeds: list[dict[str, Any]],
+  raw_channel_locales: list[dict[str, Any]] | None = None,
 ) -> ThreeBandMatcher:
   extra_countries = [
     {"code": "GR", "name": "Greece", "languages": ["ell"]},
@@ -809,6 +811,12 @@ def _make_matcher_ext(
     {"code": "CN", "name": "China", "languages": ["zho"]},
     {"code": "HK", "name": "Hong Kong", "languages": ["yue"]},
     {"code": "BR", "name": "Brazil", "languages": ["por"]},
+    {"code": "TN", "name": "Tunisia", "languages": ["ara", "fra"]},
+    {"code": "IL", "name": "Israel", "languages": ["heb", "eng", "fra"]},
+    {"code": "CI", "name": "Ivory Coast", "languages": ["fra"]},
+  ]
+  extra_regions = [
+    {"code": "AFR", "name": "Africa", "countries": ["CI", "TN"]},
   ]
   extra_langs = [
     {"code": "ell", "name": "Greek"},
@@ -820,10 +828,11 @@ def _make_matcher_ext(
     {"code": "hin", "name": "Hindi"},
     {"code": "vie", "name": "Vietnamese"},
     {"code": "tgl", "name": "Tagalog"},
+    {"code": "heb", "name": "Hebrew"},
   ]
   tax = IptvOrgTaxonomy.from_payloads(
     countries=[*MINI_IPTV_ORG_COUNTRIES, *extra_countries],
-    regions=list(MINI_IPTV_ORG_REGIONS),
+    regions=[*MINI_IPTV_ORG_REGIONS, *extra_regions],
     subdivisions=list(MINI_IPTV_ORG_SUBDIVISIONS),
     cities=list(MINI_IPTV_ORG_CITIES),
     languages=[*MINI_IPTV_ORG_LANGUAGES, *extra_langs],
@@ -834,6 +843,7 @@ def _make_matcher_ext(
     lang_registry=lang_reg,
     raw_channels=raw_channels,
     raw_feeds=raw_feeds,
+    raw_channel_locales=raw_channel_locales,
   )
 
 
@@ -1396,3 +1406,413 @@ def test_band3_latin_fallback_and_single_pass_guards() -> None:
     )
   )
   assert r_hunan.status == "unmatched"
+
+
+def test_channel_locales_native_lookup_and_collision_precedence() -> None:
+  """Verify localized names index at alt tier without mutating ChannelInfo."""
+  channels = [
+    _ch_payload("Cinemax.us", "Cinemax", "US"),
+    _ch_payload("CinemaxLatino.us", "Cinemax Latino", "US"),
+    _ch_payload("TeletoonFrench.ca", "Teletoon French", "CA"),
+    _ch_payload(
+      "CartoonNetwork.ca", "Cartoon Network", "CA", alt_names=["Teletoon"]
+    ),
+    _ch_payload("ElWatania1.tn", "El Watania 1", "TN"),
+    _ch_payload("SeriesPlus.ca", "Series Plus", "CA"),
+  ]
+  feeds = [
+    _fd_payload("Cinemax.us", "East", "East", ["eng"], ["c/US"]),
+    _fd_payload("CinemaxLatino.us", "SD", "SD", ["spa"], ["c/US"]),
+    _fd_payload("TeletoonFrench.ca", "SD", "SD", ["fra"], ["c/CA"]),
+    _fd_payload("CartoonNetwork.ca", "East", "East", ["eng"], ["c/CA"]),
+    _fd_payload("ElWatania1.tn", "SD", "SD", ["ara"], ["c/TN"]),
+    _fd_payload("SeriesPlus.ca", "East", "East", ["fra"], ["c/CA"]),
+    _fd_payload(
+      "SeriesPlus.ca", "West", "West", ["fra"], ["c/CA"], is_main=False
+    ),
+  ]
+  locales = [
+    {
+      "channel": "CinemaxLatino.us",
+      "locale": "es",
+      "name": "Cinemáx",
+      "alt_names": ["Cine Max ES"],
+    },
+    {
+      "channel": "TeletoonFrench.ca",
+      "locale": "fr",
+      "name": "Télétoon French",
+      "alt_names": ["Télétoon"],
+    },
+    {
+      "channel": "ElWatania1.tn",
+      "locale": "fr",
+      "name": "Télévision Tunisienne 1",
+      "alt_names": [],
+    },
+    {
+      "channel": "SeriesPlus.ca",
+      "locale": "fr",
+      "name": "Séries Plus TV",
+      "alt_names": ["Zapping Plus Télé"],
+    },
+    {
+      "channel": "MissingChannel.us",
+      "locale": "es",
+      "name": "Ignored Orphan",
+      "alt_names": [],
+    },
+  ]
+  matcher = _make_matcher_ext(channels, feeds, raw_channel_locales=locales)
+
+  # Original ChannelInfo.alt_names stays pure; ChannelLocaleInfo preserved.
+  assert matcher.channels["CinemaxLatino.us"].alt_names == ()
+  assert matcher.channels["TeletoonFrench.ca"].alt_names == ()
+  assert len(matcher.channel_locales["CinemaxLatino.us"]) == 1
+  assert matcher.channel_locales["CinemaxLatino.us"][0].locale == "es"
+  assert "MissingChannel.us" not in matcher.channel_locales
+
+  # Primary English name wins over folded localized primary name.
+  r_cmax_en = matcher.match(
+    MatchQuery(
+      category_name="US",
+      stream_name="Cinemax",
+      raw_title="Cinemax",
+      preferences=(BindingHint(country="US", lang="eng"),),
+      primary_country="US",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_cmax_en.channel_id, r_cmax_en.step) == (
+    "Cinemax.us",
+    "L0_exact_primary_active",
+  )
+
+  # Exact accented localized primary name matches at L1_exact_alt.
+  r_cmax_es = matcher.match(
+    MatchQuery(
+      category_name="US",
+      stream_name="Cinemáx",
+      raw_title="Cinemáx",
+      preferences=(
+        BindingHint(country="US", lang="eng"),
+        BindingHint(country="US", lang="spa"),
+      ),
+      primary_country="US",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_cmax_es.channel_id, r_cmax_es.step) == (
+    "CinemaxLatino.us",
+    "L1_exact_alt_active",
+  )
+
+  # Compact localized alt name matches at L3_compact_alt.
+  r_cmax_cp = matcher.match(
+    MatchQuery(
+      category_name="US",
+      stream_name="CineMaxES",
+      raw_title="CineMaxES",
+      preferences=(BindingHint(country="US", lang="spa"),),
+      primary_country="US",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_cmax_cp.channel_id, r_cmax_cp.step) == (
+    "CinemaxLatino.us",
+    "L3_compact_alt_active",
+  )
+
+  # Accented Télétoon vs ASCII Teletoon disambiguation.
+  r_toon_fr = matcher.match(
+    MatchQuery(
+      category_name="CA FR",
+      stream_name="Télétoon",
+      raw_title="Télétoon",
+      preferences=(BindingHint(country="CA", lang="fra"),),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert r_toon_fr.channel_id == "TeletoonFrench.ca"
+
+  r_toon_en = matcher.match(
+    MatchQuery(
+      category_name="CA EN",
+      stream_name="Teletoon",
+      raw_title="Teletoon",
+      preferences=(BindingHint(country="CA", lang="eng"),),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert r_toon_en.channel_id == "CartoonNetwork.ca"
+
+  # Cross-locale exonym matches regardless of feed broadcast language.
+  r_tn = matcher.match(
+    MatchQuery(
+      category_name="FR",
+      stream_name="Télévision Tunisienne 1",
+      raw_title="Télévision Tunisienne 1",
+      preferences=(BindingHint(country="TN"),),
+      primary_country="TN",
+    )
+  )
+  assert r_tn.channel_id == "ElWatania1.tn"
+
+  # Band 2 <channel> <feed> combined index uses localized names.
+  r_b2 = matcher.match(
+    MatchQuery(
+      category_name="CA FR",
+      stream_name="Séries Plus TV West",
+      raw_title="Séries Plus TV West",
+      preferences=(BindingHint(country="CA", lang="fra"),),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_b2.channel_id, r_b2.feed_id, r_b2.band) == (
+    "SeriesPlus.ca",
+    "West",
+    "Band2",
+  )
+
+  # Symmetric Band 3 strips trailing media nouns off localized names.
+  r_sym = matcher.match(
+    MatchQuery(
+      category_name="CA FR",
+      stream_name="Zapping Plus",
+      raw_title="Zapping Plus",
+      preferences=(BindingHint(country="CA", lang="fra"),),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_sym.channel_id, r_sym.band, r_sym.step) == (
+    "SeriesPlus.ca",
+    "Band3",
+    "B3_sym_fra_trail_media_active",
+  )
+
+
+def test_band3_lang_qualified_parent_brand_and_guards() -> None:
+  """Verify Band 3 language-qualified parent-brand resolution and guards."""
+  channels = [
+    _ch_payload("EuronewsEnglish.fr", "Euronews English", "FR"),
+    _ch_payload("EuronewsFrench.fr", "Euronews French", "FR"),
+    _ch_payload("CGTNFrench.cn", "CGTN French", "CN"),
+    _ch_payload("AfricanewsFrench.fr", "Africanews French", "FR"),
+    _ch_payload("i24NEWSFrench.il", "i24NEWS French", "IL"),
+    _ch_payload("GhostNetSpanish.us", "GhostNet Spanish", "US"),
+    _ch_payload("LegacyNews.fr", "Legacy News", "FR", closed="2024-01-01"),
+    _ch_payload("LegacyNewsFrench.fr", "Legacy News French", "FR"),
+    _ch_payload("DupBrandOne.us", "Dup Brand English", "US"),
+    _ch_payload("DupBrandTwo.us", "Dup Brand English", "US"),
+    _ch_payload("TVEnglish.fr", "TV English", "FR"),
+    _ch_payload(
+      "AltOnly.fr", "Other Brand", "FR", alt_names=["AltOnly French"]
+    ),
+    _ch_payload("DoubleLang.fr", "Sample English English", "FR"),
+  ]
+  feeds = [
+    _fd_payload("EuronewsEnglish.fr", "HD", "HD", ["eng"], ["r/NORAM"]),
+    _fd_payload("EuronewsFrench.fr", "HD", "HD", ["fra"], ["c/FR"]),
+    _fd_payload("CGTNFrench.cn", "SD", "SD", ["fra"], ["c/FR"]),
+    _fd_payload("AfricanewsFrench.fr", "SD", "SD", ["fra"], ["r/AFR"]),
+    _fd_payload("i24NEWSFrench.il", "SD", "SD", ["fra"], ["c/IL"]),
+    _fd_payload("GhostNetSpanish.us", "SD", "SD", ["spa"], ["c/US"]),
+    _fd_payload("LegacyNews.fr", "SD", "SD", ["fra"], ["c/FR"]),
+    _fd_payload("LegacyNewsFrench.fr", "SD", "SD", ["fra"], ["c/FR"]),
+    _fd_payload("DupBrandOne.us", "SD", "SD", ["eng"], ["c/US"]),
+    _fd_payload("DupBrandTwo.us", "SD", "SD", ["eng"], ["c/US"]),
+    _fd_payload("TVEnglish.fr", "SD", "SD", ["eng"], ["c/FR"]),
+    _fd_payload("AltOnly.fr", "SD", "SD", ["fra"], ["c/FR"]),
+    _fd_payload("DoubleLang.fr", "SD", "SD", ["eng"], ["c/FR"]),
+  ]
+  matcher = _make_matcher_ext(channels, feeds)
+
+  # Direct tier match (FR + eng / CA+FR + fra / global fra fallback)
+  r_en = matcher.match(
+    MatchQuery(
+      category_name="FR",
+      stream_name="Euronews",
+      raw_title="Euronews",
+      preferences=(BindingHint(country="FR", lang="eng"),),
+      primary_country="FR",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_en.channel_id, r_en.band, r_en.step) == (
+    "EuronewsEnglish.fr",
+    "Band3",
+    "B3_lang_qual:L2_folded_primary_active",
+  )
+
+  r_fr = matcher.match(
+    MatchQuery(
+      category_name="CA FR",
+      stream_name="euronews",
+      raw_title="euronews",
+      preferences=(
+        BindingHint(country="CA", lang="fra"),
+        BindingHint(country="FR", lang="fra"),
+      ),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_fr.channel_id, r_fr.feed_id) == ("EuronewsFrench.fr", "HD")
+
+  r_cgtn = matcher.match(
+    MatchQuery(
+      category_name="CA FR",
+      stream_name="CGTN",
+      raw_title="CGTN",
+      preferences=(
+        BindingHint(country="CA", lang="fra"),
+        BindingHint(lang="fra"),
+      ),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert r_cgtn.channel_id == "CGTNFrench.cn"
+
+  # Compact multi-word match ("Africa News" -> AfricanewsFrench.fr)
+  r_af = matcher.match(
+    MatchQuery(
+      category_name="AF",
+      stream_name="AFRICA NEWS",
+      raw_title="AFRICA NEWS",
+      preferences=(BindingHint(region="AFR", lang="fra"),),
+      primary_region="AFR",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_af.channel_id, r_af.step) == (
+    "AfricanewsFrench.fr",
+    "B3_lang_qual:L3_compact_primary_active",
+  )
+
+  r_i24 = matcher.match(
+    MatchQuery(
+      category_name="FR",
+      stream_name="I24 NEWS",
+      raw_title="I24 NEWS",
+      preferences=(BindingHint(lang="fra"),),
+      primary_has_lang=True,
+    )
+  )
+  assert r_i24.channel_id == "i24NEWSFrench.il"
+
+  # Regional broadcast_area fallback (US+eng -> EuronewsEnglish.fr via r/NORAM)
+  r_reg = matcher.match(
+    MatchQuery(
+      category_name="US",
+      stream_name="US: EURONEWS",
+      raw_title="EURONEWS",
+      preferences=(
+        BindingHint(country="US", lang="eng"),
+        BindingHint(country="US", lang="spa"),
+      ),
+      primary_country="US",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_reg.channel_id, r_reg.step) == (
+    "EuronewsEnglish.fr",
+    "B3_lang_qual:reg_ba:L2_folded_primary_active",
+  )
+
+  # Bilingual p0_lang guard: English query never probes Spanish sibling.
+  r_guard_lang = matcher.match(
+    MatchQuery(
+      category_name="US",
+      stream_name="GhostNet",
+      raw_title="GhostNet",
+      preferences=(
+        BindingHint(country="US", lang="eng"),
+        BindingHint(country="US", lang="spa"),
+      ),
+      primary_country="US",
+      primary_has_lang=True,
+    )
+  )
+  assert r_guard_lang.status == "unmatched"
+
+  # Closed bare channel guard: Band 1 short-circuits on the closed record
+  # instead of falling through to the active language sibling.
+  r_closed = matcher.match(
+    MatchQuery(
+      category_name="FR",
+      stream_name="Legacy News",
+      raw_title="Legacy News",
+      preferences=(BindingHint(country="FR", lang="fra"),),
+      primary_country="FR",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_closed.channel_id, r_closed.band, r_closed.step) == (
+    "LegacyNews.fr",
+    "Band1",
+    "L0_exact_primary_closed",
+  )
+  assert _resolve_entry_match(matcher, r_closed, dropped=False) == (
+    "unmatched",
+    None,
+    None,
+  )
+
+  # Ambiguity guard: two matching primary names stay unmatched.
+  r_amb = matcher.match(
+    MatchQuery(
+      category_name="US",
+      stream_name="Dup Brand",
+      raw_title="Dup Brand",
+      preferences=(BindingHint(country="US", lang="eng"),),
+      primary_country="US",
+      primary_has_lang=True,
+    )
+  )
+  assert r_amb.status == "unmatched"
+
+  # Short-title (< 3 chars), already-suffixed, and primary-only guards.
+  assert (
+    matcher.match(
+      MatchQuery(
+        category_name="FR",
+        stream_name="TV",
+        raw_title="TV",
+        preferences=(BindingHint(country="FR", lang="eng"),),
+        primary_country="FR",
+        primary_has_lang=True,
+      )
+    ).status
+    == "unmatched"
+  )
+  assert (
+    matcher.match(
+      MatchQuery(
+        category_name="FR",
+        stream_name="Sample English",
+        raw_title="Sample English",
+        preferences=(BindingHint(country="FR", lang="eng"),),
+        primary_country="FR",
+        primary_has_lang=True,
+      )
+    ).status
+    == "unmatched"
+  )
+  assert (
+    matcher.match(
+      MatchQuery(
+        category_name="FR",
+        stream_name="AltOnly",
+        raw_title="AltOnly",
+        preferences=(BindingHint(country="FR", lang="fra"),),
+        primary_country="FR",
+        primary_has_lang=True,
+      )
+    ).status
+    == "unmatched"
+  )

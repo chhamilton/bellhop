@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal
 if TYPE_CHECKING:
   from bellhop.pipeline.matching.taxonomy import IptvOrgTaxonomy
 
-MATCHER_ALGO_VERSION = 3
+MATCHER_ALGO_VERSION = 4
 
 DiagnosticKind = Literal["zero_hit", "over_match"]
 
@@ -217,6 +217,16 @@ class ChannelInfo:
   categories: tuple[str, ...]
   closed: str | None
   replaced_by: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelLocaleInfo:
+  """Localized channel names loaded from `iptv-org` `channel_locales`."""
+
+  channel: str
+  locale: str
+  name: str | None
+  alt_names: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)

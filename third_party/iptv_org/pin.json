@@ -4,11 +4,12 @@
   "commit": "763ffb7fe49cdcf2d411dd2e1b4e2657541c459b",
   "license": "Unlicense",
   "patch": "patches/iptv_org_local_fixes.patch",
-  "patch_sha256": "94c2eca2e767906956b405734a71aa41a3deb4232fb9bdcb6b66c4b3ff1d076d",
-  "content_digest": "7e67cdbe578798c06ee432b46bb62f82335c95bcb38b1d80de4d3a022475f2be",
+  "patch_sha256": "883b5d8d68b01e77fd342315b28d37d99eb203eee416595240d517d5d15392dd",
+  "content_digest": "05b2512082c6d4e2445bd30521805a61344085717bc613e288d433676d8ffa88",
   "datasets": [
     "blocklist",
     "categories",
+    "channel_locales",
     "channels",
     "cities",
     "countries",
@@ -22,6 +23,7 @@
   "counts": {
     "blocklist": 712,
     "categories": 31,
+    "channel_locales": 6447,
     "channels": 32358,
     "cities": 57295,
     "countries": 250,
@@ -45,10 +47,12 @@
     "subdivisions.csv": "d93232fc43ad338c32703cb3b58ac3b30e52c161c6d683eb87323a5f1b51ffcc",
     "timezones.csv": "65e81a809a229d0e77852996f752ef8f1aba2fd977e1d50c61baa76d6de42777"
   },
+  "upstream_locales_sha256": "248b08f398ed5754e7079869a733d1975b8ad4ecd4f90f88d0d2850f0d86b305",
   "output_sha256": {
     "blocklist.json.gz": "c2b11ca679a7dc9911e040b6d4ee3bbf29f14fd2dc41bd3abfbfc3330f1b333f",
     "categories.json.gz": "fa4a2ab0b5accd5fbebf2b10f9439a35beb8bd17c50d41bcf037ab721924d180",
-    "channels.json.gz": "dc9f7c71263734d78e40ad3cedaff72623775d583ea594603bb2e2d6230646b2",
+    "channel_locales.json.gz": "0f417575c77adf51fd1ba6034e6d7ae295a3a7e464e13a070d369202a8e7ed39",
+    "channels.json.gz": "540bdea2a481ad17676189b60d93bfd20315a6ca70121e76abd9ba3c9f147327",
     "cities.json.gz": "a4846c705be927c9bf5ec67312872614661f2aa2b12f840b9234490ad9e8939d",
     "countries.json.gz": "2802fcfcb58cd259e2b77a0057482a88710e139a922cdfc26295013c38f920a8",
     "feeds.json.gz": "0e34fa0a44c2e260861b578465e359c5080b69a78455930d65e0037fbba11fee",

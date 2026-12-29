@@ -1,5 +1,5 @@
 diff --git a/data/channels.csv b/data/channels.csv
-index 880e8705..4d91cabf 100644
+index 880e870..f2222b4 100644
 --- a/data/channels.csv
 +++ b/data/channels.csv
 @@ -5414,7 +5414,7 @@ CBSNewsColorado.us,CBS News Colorado,,CBS News and Stations,CBS Broadcasting Inc
@@ -28,26 +28,6 @@ index 880e8705..4d91cabf 100644
  CTVNAKDPlus.in,CTVN AKD Plus,,,Calcutta Television Network,IN,news,FALSE,2016-02-14,,,https://ctvn.co.in/
  CTVNatureChannel.ca,CTV Nature Channel,CTV Nature,,Bell Media,CA,science,FALSE,2025-01-01,,,https://www.ctv.ca/nature
  CTVNewsChannel.ca,CTV News Channel,,,Bell Media,CA,news,FALSE,1997-10-17,,,http://www.ctvnews.ca/ctv-news-channel
-@@ -7231,7 +7232,7 @@ DaystarHD.us,Daystar HD,,,Word of God Fellowship,US,religious,FALSE,1997-12-31,,
- DaystarReflections.us,Daystar Reflections,,,Word of God Fellowship Inc.,US,religious,FALSE,,,,https://daystar.com/reflections
- DaystarTV.us,Daystar TV,,,Word of God Fellowship,US,religious,FALSE,1997-12-31,,,https://www.daystar.com/
- DaystarTVCanada.ca,Daystar TV Canada,Daystar TV,,World Impact Ministries,CA,religious,FALSE,2005-10-01,,,https://canada.daystar.com/
--DaystarTVEspanol.us,Daystar TV Espanol,,,,US,religious,FALSE,,,,https://espanol.daystar.com/
-+DaystarTVEspanol.us,Daystar TV Espanol,Daystar Espanol,,,US,religious,FALSE,,,,https://espanol.daystar.com/
- DaysTV.gh,Days TV,,,,GH,general,FALSE,,,,
- DaytonSpiritualTelevision.us,Dayton Spiritual Television,DSTV,,,US,religious,FALSE,,,,http://dayton.cablecast.tv:8080/cablecastapi/live?channel_id=1&use_cdn=true
- DazhouCultureLifestyleChannel.cn,Dazhou Culture & Lifestyle Channel,,,,CN,culture;lifestyle,FALSE,,,,https://www.dzxw.net/cms/tv/13560089?
-@@ -9043,8 +9044,8 @@ EuromedTV.fr,Euromed TV,,,European Union,FR,news;entertainment,FALSE,2009-04-16,
- Euronews.pl,Euronews,Euronews Polski,,,PL,news,FALSE,,,,https://pl.euronews.com/
- EuronewsAlbania.al,Euronews Albania,,Euronews,Euronews SA,AL,news,FALSE,2019-11-21,,,https://euronews.al/
- EuronewsBulgaria.bg,Euronews Bulgaria,,Euronews,Euronews SA,BG,news,FALSE,2022-05-01,,,https://euronewsbulgaria.com/
--EuronewsEnglish.fr,Euronews English,,Euronews,Euronews SA,FR,news,FALSE,1993-01-01,,,https://www.euronews.com/
--EuronewsFrench.fr,Euronews French,Euronews FR,Euronews,Euronews SA,FR,news,FALSE,1993-01-01,,,https://fr.euronews.com/
-+EuronewsEnglish.fr,Euronews English,Euronews,Euronews,Euronews SA,FR,news,FALSE,1993-01-01,,,https://www.euronews.com/
-+EuronewsFrench.fr,Euronews French,Euronews FR;Euronews,Euronews,Euronews SA,FR,news,FALSE,1993-01-01,,,https://fr.euronews.com/
- EuronewsGeorgia.ge,Euronews Georgia,,Euronews,Euronews SA,GE,news,FALSE,2020-08-31,,,https://euronewsgeorgia.com/
- EuronewsGerman.fr,Euronews German,Euronews Deutsch;Euronews GE,Euronews,Euronews SA,FR,news,FALSE,1993-01-01,,,https://de.euronews.com/
- EuronewsGreek.fr,Euronews Greek,,Euronews,Euronews SA,FR,news,FALSE,2012-12-18,,,https://gr.euronews.com/
 @@ -9348,9 +9349,9 @@ FanDuelSportsNetworkSoutheastTennessee.us,FanDuel Sports Network Southeast Tenne
  FanDuelSportsNetworkSouthGeorgia.us,FanDuel Sports Network South Georgia,Bally Sports South Georgia,FanDuel Sports Network,Main Street Sports Group,US,sports,FALSE,,,,https://fanduelsportsNetworknetwork.com/south/
  FanDuelSportsNetworkSouthKentucky.us,FanDuel Sports Network South Kentucky,Bally Sports South Kentucky,FanDuel Sports Network,Main Street Sports Group,US,sports,FALSE,,,,https://fanduelsportsNetworknetwork.com/south/
@@ -123,15 +103,6 @@ index 880e8705..4d91cabf 100644
  GlobalPunjab.in,Global Punjab,,,,IN,news,FALSE,,,,
  GlobalSanjh.in,Global Sanjh,,,,IN,,FALSE,,,,
  GlobalSocialTV.do,Global Social TV,,,,DO,general,FALSE,,,,https://globalsocialtv.com/
-@@ -12763,7 +12792,7 @@ JetMartTV.za,Jet Mart TV,,,,ZA,shop,FALSE,,,,https://www.jetonline.co.za/
- JETTV.sg,JET TV,,Era Television,,SG,culture,FALSE,1997-01-01,,,https://www.media-chain.com.tw/channel-intro.php?channel=2
- JETV.jm,JETV,Jamaica Education Television,,,JM,education,FALSE,,,,
- JewelleryMaker.uk,Jewellery Maker,,,The Gemporia Partnership,UK,shop,FALSE,2010-05-04,,,https://www.jewellerymaker.com/
--JewelryTV.us,Jewelry TV,,,Multimedia Commerce Group Inc,US,shop,FALSE,1993-10-15,,,https://www.jtv.com/
-+JewelryTV.us,Jewelry TV,JTV,,Multimedia Commerce Group Inc,US,shop,FALSE,1993-10-15,,,https://www.jtv.com/
- JewelryTV2.us,Jewelry TV 2,JTV2,,Multimedia Commerce Group Inc,US,shop,FALSE,,,,https://www.jtv.com/show/jtv2
- JewelryTVExtra.us,Jewelry TV Extra,,,Multimedia Commerce Group Inc,US,shop,FALSE,,,,https://www.jtv.com/show/jtv-extra
- JewishLifeTelevision.us,Jewish Life Television,Jewish Life TV;JLTV,,JLTV LLC,US,culture;religious,FALSE,2007-01-01,,,http://www.jltv.tv
 @@ -13059,6 +13088,7 @@ Kabaddi24x7.in,Kabaddi 24x7,,,,IN,sports,FALSE,,,,
  KabaretTV.pl,Kabaret TV,,,Wirtualna Polska Media,PL,comedy,FALSE,2024-04-02,,,https://kabarettv.pl/
  KabbalahforthePeopleIsrael.il,Kabbalah for the People Israel,,,,IL,religious,FALSE,,,,
@@ -166,15 +137,6 @@ index 880e8705..4d91cabf 100644
  KQROLD453.us,KQRO-LD 45.3,KQRO-LD,Infomercials,HC2 Station Group Inc.,US,sports,FALSE,,,,
  KQROLD456.us,KQRO-LD 45.6,KQRO-LD,Infomercials,HC2 Station Group Inc.,US,sports,FALSE,,,,
  KRAHCD352.us,KRAH-CD 35.2,Iglesia de Camino Solidad;Iglesia,Spanish Religious,KTV Media LLC,US,religious,FALSE,,,,https://transition.fcc.gov/fcc-bin/tvq?facid=52423
-@@ -13988,7 +14019,7 @@ KSTVWaterRelax.ua,KS TV | Water. Relax,,,Kyivstar,UA,relax,FALSE,,,,https://tv.k
- KSTVWifeSwap.ua,KS TV | Wife Swap,,,Kyivstar,UA,series,FALSE,,,,https://tv.kyivstar.ua/en/live-channels/6492fc238b94b9c419bc3075-ks-tv-wife-swap
- KSTVWildangel.ua,KS TV | Wild angel,,,Kyivstar,UA,education,FALSE,,,,https://tv.kyivstar.ua/en/live-channels/62961759a4f4e57c03410885-ks-tv-wild-angel
- KSTVZooSweet.ua,KS TV | ZooSweet,,,Kyivstar,UA,,FALSE,,,,https://tv.kyivstar.ua/en/live-channels/64c0cc90c394fe566c167cd6-ks-tv-zoosweet
--KSTW111.us,KSTW 11.1,Seattle 11;KSTW-HD;KSTW,Independent,The CW Television Stations Inc.,US,entertainment,FALSE,1953-03-01,,,https://seattle.cbslocal.com/
-+KSTW111.us,KSTW 11.1,Seattle 11;KSTW-HD;KSTW;CW 11,Independent,The CW Television Stations Inc.,US,entertainment,FALSE,1953-03-01,,,https://seattle.cbslocal.com/
- KT1.at,KT1,,,,AT,,FALSE,,,,https://www.kt1.at/
- KTBSTV32.us,KTBS-TV 3.2,24 Hour Weather;KTBS-WX,Weather,KTBS LLC,US,weather,FALSE,,,,https://www.ktbs.com/
- KTBSTV33.us,KTBS-TV 3.3,KTBS-24,News,KTBS LLC,US,news,FALSE,2018-09-01,,,https://www.ktbs.com/
 @@ -14014,6 +14045,7 @@ KTOULD221.us,KTOU-LD 22.1,KTOU-LD,Infomercials,HC2 Station Group Inc.,US,religio
  KTPSTV.us,KTPS-TV,,,,US,education,FALSE,,,,https://www.topekapublicschools.net/departments/communications/ktps-tv
  KTR.kg,KTR,Kyrgyz Television and Radio,,,KG,,FALSE,1995-01-01,2010-11-01,KTRK.kg,
@@ -287,15 +249,6 @@ index 880e8705..4d91cabf 100644
  SpectrumOC16.us,Spectrum OC16,,,Charter Communications,US,,FALSE,,,,
  SpectrumSportsNet.us,Spectrum SportsNet,,,,US,sports,FALSE,,,,http://www.spectrumsportsnet.com/
  SpectrumSportsNetLA.us,Spectrum SportsNet LA,SportsNet LA,,Guggenheim Partners;Charter Communications,US,sports,FALSE,2014-02-25,,,
-@@ -26553,7 +26593,7 @@ TeleTinTua.bf,Tele Tin Tua,,,,BF,general,FALSE,,,,
- TeleToledo.es,TeleToledo,,,,ES,,FALSE,,,,https://www.teletoledo.es/
- TeletonTV.cl,Teleton TV,,,,CL,,FALSE,,,,https://teletontv.cl/
- TeleToonAfrica.fr,TeleToon Africa,,,,FR,animation;kids,FALSE,,,,http://www.teletoonplus.fr/
--TeletoonFrench.ca,Teletoon French,,,,CA,animation,FALSE,1997-09-08,,,http://www.teletoon.com/fr
-+TeletoonFrench.ca,Teletoon French,Teletoon,,,CA,animation,FALSE,1997-09-08,,,http://www.teletoon.com/fr
- TeletoonPlus.fr,Teletoon+,,,,FR,animation;kids,FALSE,1996-12-17,,,http://www.teletoonplus.fr/
- TeletoonPlus.pl,Teletoon+,,,,PL,animation;kids,FALSE,,,,http://www.teletoonplus.pl/
- TeleTop.ch,Tele Top,,,,CH,,FALSE,,,,
 @@ -29928,7 +29968,7 @@ UptownClassic.dk,Uptown Classic,,,,DK,music,FALSE,,,,https://uptown.tv/
  UptownDanskMusik.dk,Uptown Dansk Musik,,,,DK,music,FALSE,,,,https://uptown.tv/
  UptownMusicTV.dk,Uptown Music TV,,,,DK,music,FALSE,,,,https://uptown.tv/
@@ -313,20 +266,6 @@ index 880e8705..4d91cabf 100644
  WABM683.us,WABM 68.3,James Spann 24/7 Weather;Weather,Weather,Birmingham (WABM-TV) Licensee Inc.,US,,FALSE,,,,
  WachauerFernsehen.at,Wachauer Fernsehen,,,,AT,general,FALSE,,,,https://www.wachauer-fernsehen.at/
  WackTV.tt,Wack TV,,,,TT,music,FALSE,,,,https://wack.tv/
-@@ -31060,11 +31101,11 @@ WCATVPublicChannel.us,WCA-TV Public Channel,,,,US,general,FALSE,,,,https://wcatv
- WCAXTV36.us,WCAX-TV 3.6,3 News Now;3NN,News,Gray Television Licensee LLC,US,,FALSE,,,,
- WCAYCD.us,WCAY-CD,Key TV,,Beach TV Properties Inc.,US,travel,FALSE,,,,https://wcay.floridakeystv.tv/
- WCCATV.us,WCCA TV,,,,US,,FALSE,,,,
--WCCB181.us,WCCB 18.1,WCCB Charlotte;WCCB-DT;WCCB,Independent,North Carolina Broadcasting Partners,US,,FALSE,,,,https://www.wccbcharlotte.com/
-+WCCB181.us,WCCB 18.1,WCCB Charlotte;WCCB-DT;WCCB;CW 18,Independent,North Carolina Broadcasting Partners,US,,FALSE,,,,https://www.wccbcharlotte.com/
- WCEALD.us,WCEA-LD,Cuencavision,,C&M Broadcasting Corporation,US,general,FALSE,,,,https://cuencavisiontv.com/
- WCETVDigitalChannel318.us,WCETV Digital Channel 31.8,,,R&C Media Group Inc,US,general,FALSE,2009-09-15,,,https://wcetvdigital.com
- WCGtv.ca,WCGtv,,,,CA,,FALSE,,,,https://www.wcgtv.ca/
--WCIUTV261.us,WCIU-TV 26.1,The U;WCIU,Independent,WCIU-TV Limited Partnership,US,,FALSE,,,,http://www.wciu.com/
-+WCIUTV261.us,WCIU-TV 26.1,The U;WCIU;CW 26,Independent,WCIU-TV Limited Partnership,US,,FALSE,,,,http://www.wciu.com/
- WCIUTV262.us,WCIU-TV 26.2,U Too,Independent,WCIU-TV Limited Partnership,US,,FALSE,,,,
- WCLO501.pr,WCLO 50.1,,Nueva Vida TV,New Life Broadcasting,PR,religious,FALSE,1993-04-19,,,https://nuevavida.fm/
- WCMEducationChannel.us,WCM Education Channel,,,,US,education,FALSE,,,,https://www.waycross.tv/live-tv.html
 @@ -31341,7 +31382,7 @@ WLMB.us,WLMB,,Independent,,US,religious,FALSE,1992-07-17,,,https://www.wlmb.com/
  WLMT307.us,WLMT 30.7,QVC2;CONFESS,,Tegna Memphis Broadcasting Inc.,US,shop,FALSE,1983-04-18,,,https://www.localmemphis.com/
  WLNGRadio.us,WLNG Radio,,,,US,,FALSE,,,,
@@ -336,7 +275,7 @@ index 880e8705..4d91cabf 100644
  WLVI71.us,WLVI 7.1,7 News Boston;WHDH;CW 56;WLVI 56.1,Independent,whdh-TV,US,,FALSE,,,,http://www.cw56.com/
  WLYH491.us,WLYH 49.1,Lighthouse TV;WLYH-HD,Religious,Sonshine Family Television Corp.,US,,FALSE,,,,
  WMCTEducationalChannel.us,WMCT Educational Channel,,,,US,education,FALSE,,,,https://www.wmct-tv.com/education
-@@ -31451,16 +31492,17 @@ WPHACD241.us,WPHA-CD 24.1,WPHA D1,Infomercials,WBC LLC,US,,FALSE,,,,
+@@ -31451,7 +31492,7 @@ WPHACD241.us,WPHA-CD 24.1,WPHA D1,Infomercials,WBC LLC,US,,FALSE,,,,
  WPHACD242.us,WPHA-CD 24.2,WPHA D2,Infomercials,WBC LLC,US,,FALSE,,,,
  WPHACD243.us,WPHA-CD 24.3,WPHA D3,Infomercials,WBC LLC,US,,FALSE,,,,
  WPHACD244.us,WPHA-CD 24.4,WPHA D4,Infomercials,WBC LLC,US,,FALSE,,,,
@@ -345,10 +284,7 @@ index 880e8705..4d91cabf 100644
  WPLG101.us,WPLG 10.1,WPLG Local 10;Local 10;WPLG,Independent,WPLG Inc.,US,news,FALSE,,,,http://www.local10.com/
  WPMITV441.us,WPMI-TV 44.1,UTV44;WJTC;UTV 44,Independent,Deerfield Media (mobile) Licensee LLC,US,,FALSE,,,,http://www.wpmi.com/
  WPolscePL.pl,W Polsce PL,,,,PL,,FALSE,,,,http://wpolsce.pl/
- WPPT351.us,WPPT 35.1,,PBS39 Extra,,US,,FALSE,,,,
--WPSG571.us,WPSG 57.1,Philly 57;WPSG-TV;WPSG,Independent,CBS News and Stations,US,entertainment;general,FALSE,1981-06-14,,,
-+WPSG571.us,WPSG 57.1,Philly 57;WPSG-TV;WPSG;CW Philly,Independent,CBS News and Stations,US,entertainment;general,FALSE,1981-06-14,,,
- WPSJCD83.us,WPSJ-CD 8.3,WPSJ-CD,Infomercials,HC2 Station Group Inc.,US,,FALSE,,,,
+@@ -31461,6 +31502,7 @@ WPSJCD83.us,WPSJ-CD 8.3,WPSJ-CD,Infomercials,HC2 Station Group Inc.,US,,FALSE,,,
  WPSTV.us,WPS-TV,,,,US,education,FALSE,,,,https://www.usd259.org/Page/1254
  WPTV.pl,WP TV,,,,PL,,FALSE,,,,https://www.wp.pl/
  WPTV.us,WPTV,,,,US,legislative,FALSE,,,,https://www.westportct.gov/government/departments-a-z/office-of-information-technology/wptv
@@ -356,24 +292,6 @@ index 880e8705..4d91cabf 100644
  WPVNCD241.us,WPVN-CD 24.1,WIN TV;WPVN-CD,Korean,HC2 Station Group Inc.,US,,FALSE,,,,
  WPVNCD242.us,WPVN-CD 24.2,WPVN-CD,Infomercials,HC2 Station Group Inc.,US,,FALSE,,,,https://www.getafteritmedia.com/heartland
  WPVNCD243.us,WPVN-CD 24.3,Swaag TV;WPVN-CD,Independent,HC2 Station Group Inc.,US,,FALSE,,,,https://www.swaagtv.net/
-@@ -31488,7 +31530,7 @@ WRTNLD67.us,WRTN-LD 6.7,Info,Infomercials,Richard C & Lisa A. Goetz,US,,FALSE,,,
- WRTV8.us,WRTV8,,,,US,legislative,FALSE,,,,https://www.ci.wheatridge.co.us/186/Wheat-Ridge-TV-8
- WSBKTV381.us,WSBK-TV 38.1,TV38;WSBK-TV;WSBK,Independent,CBS Television Licenses LLC,US,general,FALSE,1964-10-12,,,https://boston.cbslocal.com/
- WSBNow.us,WSB Now,,,,US,news,FALSE,,,,https://www.wsbtv.com/video/
--WSFLTV391.us,WSFL-TV 39.1,SFL;WSFL-DT;WSFL,Independent,Scripps Broadcasting Holdings LLC,US,,FALSE,,,,https://www.wsfltv.com/
-+WSFLTV391.us,WSFL-TV 39.1,SFL;WSFL-DT;WSFL;The Spot;CW 39,Independent,Scripps Broadcasting Holdings LLC,US,,FALSE,,,,https://www.wsfltv.com/
- WShopping.kr,W Shopping,,,,KR,shop,FALSE,2015-08-01,,,https://w-shopping.co.kr/
- WSKYTV41.us,WSKY-TV 4.1,SKY 4;WSKY-HD,Independent,Tidewater TV LLC,US,general,FALSE,2001-03-09,,,https://www.sky4tv.com/
- WSOCNow.us,WSOC Now,,,,US,news,FALSE,,,,https://www.wsoctv.com/video/
-@@ -31506,7 +31548,7 @@ WTGL.us,WTGL,,,Good Life Broadcasting Inc.,US,religious,FALSE,2000-12-12,,,https
- WTK.pl,WTK,,,,PL,general,FALSE,,,,https://wtk.pl/
- WTNCLD263.us,WTNC-LD 26.3,Confess,Confess,Wuvc License Partnership G.P.,US,,FALSE,,,,
- WTNOCD224.us,WTNO-CD 22.4,,BeIn Sports Xtra,,US,,FALSE,,,,
--WTOG441.us,WTOG 44.1,Tampa Bay 44;WTOG,Independent,CBS Operations Investments Inc.,US,,FALSE,,,,https://www.tampabay44.com/
-+WTOG441.us,WTOG 44.1,Tampa Bay 44;WTOG;CW 44,Independent,CBS Operations Investments Inc.,US,,FALSE,,,,https://www.tampabay44.com/
- WTTV42.us,WTTV 4.2,The Dot;WTTV4.2,Independent,Tribune Media Company,US,,FALSE,,,,
- WTV.be,WTV,,,,BE,,FALSE,,,,https://www.focus-wtv.be/
- WTV.de,WTV,,,,DE,,FALSE,,,,https://www.wettintv.de/
 @@ -31515,6 +31557,7 @@ Wtv.pe,Wtv,,,,PE,general,FALSE,,,,https://www.wtvperu.com/
  WTV10.us,WTV-10,,,,US,general,FALSE,,,,https://www.medianetworkofwaterford.org/watch-live.html
  WTVBrasil.br,WTV Brasil,,,,BR,entertainment,FALSE,,,,https://www.wtvbrasil.com.br/
@@ -383,7 +301,7 @@ index 880e8705..4d91cabf 100644
  WTVEducationChannel.us,WTV Education Channel,,,,US,education,FALSE,,,,http://live.westboroughtv.org/CablecastPublicSite/watch/4?channel=3
  WTVGovernmentChannel.us,WTV Government Channel,,,,US,legislative,FALSE,,,,http://live.westboroughtv.org/CablecastPublicSite/?channel=2
 diff --git a/data/feeds.csv b/data/feeds.csv
-index c5fbab16..9b05ae1f 100644
+index c5fbab1..9b05ae1 100644
 --- a/data/feeds.csv
 +++ b/data/feeds.csv
 @@ -851,14 +851,12 @@ ABC.us,KHDSLD,KHDS-LD,,FALSE,ct/USSLN,America/Chicago,eng,720p
@@ -1019,7 +937,7 @@ index c5fbab16..9b05ae1f 100644
  WTVEducationChannel.us,SD,SD,,TRUE,ct/USWRO,America/New_York,eng,480i
  WTVGovernmentChannel.us,SD,SD,,TRUE,ct/USWRO,America/New_York,eng,480i
 diff --git a/data/logos.csv b/data/logos.csv
-index b4081cf1..65d04d6d 100644
+index b4081cf..65d04d6 100644
 --- a/data/logos.csv
 +++ b/data/logos.csv
 @@ -555,12 +555,10 @@ ABC.us,KCWITV,TRUE,,265,71,SVG,https://upload.wikimedia.org/wikipedia/commons/0/

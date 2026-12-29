@@ -30,6 +30,7 @@ COUNTRY_ISO2_MAP: dict[str, str] = {
 IPTV_ORG_DATASETS: tuple[str, ...] = (
   "blocklist",
   "categories",
+  "channel_locales",
   "channels",
   "cities",
   "countries",

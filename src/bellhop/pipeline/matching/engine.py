@@ -31,6 +31,7 @@ from bellhop.pipeline.matching.models import (
   NON_CALLSIGN_WORDS,
   BindingHint,
   ChannelInfo,
+  ChannelLocaleInfo,
   ChannelStatusGroup,
   FeedInfo,
   LogoInfo,
@@ -181,6 +182,7 @@ class ThreeBandMatcher:
     raw_channels: list[dict[str, Any]],
     raw_feeds: list[dict[str, Any]],
     raw_logos: list[dict[str, Any]] | None = None,
+    raw_channel_locales: list[dict[str, Any]] | None = None,
     revision: str = "",
   ) -> None:
     self._tax = tax
@@ -283,6 +285,44 @@ class ThreeBandMatcher:
         )
       )
 
+    self.channel_locales: dict[str, list[ChannelLocaleInfo]] = (
+      collections.defaultdict(list)
+    )
+    loc_names_by_ch: dict[str, tuple[str, ...]] = {}
+    if raw_channel_locales:
+      seen_by_ch: dict[str, set[str]] = {}
+      added_by_ch: dict[str, list[str]] = {}
+      for loc in raw_channel_locales:
+        cid = str(loc.get("channel") or "").strip()
+        locale = str(loc.get("locale") or "").strip()
+        ch_obj = self.channels.get(cid)
+        if not cid or not locale or ch_obj is None:
+          continue
+        name_raw = loc.get("name")
+        name_str = (
+          str(name_raw).strip()
+          if isinstance(name_raw, str) and name_raw.strip()
+          else None
+        )
+        alt_tuple = tuple(
+          str(a).strip() for a in (loc.get("alt_names") or ()) if str(a).strip()
+        )
+        self.channel_locales[cid].append(
+          ChannelLocaleInfo(
+            channel=cid,
+            locale=locale,
+            name=name_str,
+            alt_names=alt_tuple,
+          )
+        )
+        seen = seen_by_ch.setdefault(cid, {ch_obj.name, *ch_obj.alt_names})
+        added = added_by_ch.setdefault(cid, [])
+        for cand in (name_str, *alt_tuple):
+          if cand is not None and cand not in seen:
+            seen.add(cand)
+            added.append(cand)
+      loc_names_by_ch = {cid: tuple(vals) for cid, vals in added_by_ch.items()}
+
     # Precompute replaced_by canonical resolution (preserving @Feed if given).
     self._resolved_target: dict[
       str, tuple[str, str | None, ChannelStatusGroup]
@@ -311,7 +351,7 @@ class ThreeBandMatcher:
         "L2_folded_alt",
         "L3_compact_alt",
         ch.id,
-        list(ch.alt_names),
+        [*ch.alt_names, *loc_names_by_ch.get(ch.id, ())],
       )
 
     # Band 2 <channel.name> + <feed.name> combined index.
@@ -325,7 +365,7 @@ class ThreeBandMatcher:
       fds = self.feeds_by_ch.get(ch.id, [])
       if len(fds) <= 1:
         continue
-      cnames = (ch.name, *ch.alt_names)
+      cnames = (ch.name, *ch.alt_names, *loc_names_by_ch.get(ch.id, ()))
       for fi in fds:
         for fn in (fi.name, *fi.alt_names):
           if not fn or fn.upper() in ("SD", "HD", "FHD", "UHD", "4K", "MAIN"):
@@ -360,7 +400,7 @@ class ThreeBandMatcher:
       max_trail = 1 if is_latin_fb else 2
       for lang_code in ch_langs:
         prof = self._lang_registry.profiles[lang_code]
-        for nm in (ch.name, *ch.alt_names):
+        for nm in (ch.name, *ch.alt_names, *loc_names_by_ch.get(ch.id, ())):
           for kind, variant in prof.strip_variants(
             nm, max_trail_iters=max_trail
           ):
@@ -393,6 +433,7 @@ class ThreeBandMatcher:
     raw_channels: list[dict[str, Any]],
     raw_feeds: list[dict[str, Any]],
     raw_logos: list[dict[str, Any]] | None = None,
+    raw_channel_locales: list[dict[str, Any]] | None = None,
     revision: str = "",
   ) -> ThreeBandMatcher:
     """Construct `ThreeBandMatcher` directly from in-memory JSON payloads."""
@@ -402,6 +443,7 @@ class ThreeBandMatcher:
       raw_channels=raw_channels,
       raw_feeds=raw_feeds,
       raw_logos=raw_logos,
+      raw_channel_locales=raw_channel_locales,
       revision=revision,
     )
 
@@ -446,12 +488,18 @@ class ThreeBandMatcher:
       if active_store.has_dataset("logos")
       else []
     )
+    raw_channel_locales = (
+      active_store.load_dataset("channel_locales", manifest=manifest)
+      if active_store.has_dataset("channel_locales")
+      else []
+    )
     inst = cls(
       tax=tax,
       lang_registry=lang_registry,
       raw_channels=raw_channels,
       raw_feeds=raw_feeds,
       raw_logos=raw_logos,
+      raw_channel_locales=raw_channel_locales,
       revision=rev,
     )
     _MATCHER_CACHE[cache_key] = inst
@@ -1863,6 +1911,75 @@ class ThreeBandMatcher:
         return True
     return False
 
+  def _run_lang_qualified_band3(self, parsed: MatchQuery) -> MatchResult | None:
+    if not (parsed.primary_has_lang and parsed.preferences):
+      return None
+    p0_lang = parsed.preferences[0].lang
+    if not p0_lang:
+      return None
+    lang_name = self._tax.language_names.get(p0_lang)
+    lang_fl = folded_norm(lang_name) if lang_name else ""
+    if not lang_name or not lang_fl:
+      return None
+
+    eligible_tiers = tuple(t for t in parsed.preferences if t.lang == p0_lang)
+    if not eligible_tiers:
+      return None
+
+    levels: tuple[str, ...] = ("L2_folded_primary", "L3_compact_primary")
+    for title_idx, title_src in enumerate(
+      (parsed.raw_title, *parsed.fallback_titles)
+    ):
+      base_fl = folded_norm(title_src)
+      if len(base_fl) < 3 or base_fl.endswith(f" {lang_fl}"):
+        continue
+      cand = f"{title_src} {lang_name}"
+      q_cp = compact_norm(cand)
+      q_map = {
+        "L2_folded_primary": folded_norm(cand),
+        "L3_compact_primary": q_cp if len(q_cp) >= 3 else "",
+      }
+      step_prefix = (
+        "opt_strip:B3_lang_qual:" if title_idx > 0 else "B3_lang_qual:"
+      )
+
+      for _, run_tiers in self._group_tiers_by_geo(eligible_tiers):
+        for _t_idx, tier in run_tiers:
+          for status_group in self._ACTIVE_STATUS_GROUPS:
+            hit = self._search_levels(
+              q_map,
+              levels,
+              status_group,
+              tier,
+              parsed,
+              band="Band3",
+              step_prefix=step_prefix,
+              step_suffix=f"_{status_group.value}",
+            )
+            if hit is not None:
+              return hit
+
+      for tier in eligible_tiers:
+        if tier.country is None:
+          continue
+        for status_group in self._ACTIVE_STATUS_GROUPS:
+          for lvl in levels:
+            hits = self._lookup_level(
+              q_map[lvl], status_group, lvl, tier, regional=True
+            )
+            if len(hits) == 1:
+              return self._build_match_result(
+                hits[0],
+                tier,
+                parsed,
+                band="Band3",
+                step=f"{step_prefix}reg_ba:{lvl}_{status_group.value}",
+                regional=True,
+              )
+            if len(hits) > 1:
+              break
+    return None
+
   def _run_global_unambiguous_band1(
     self, parsed: MatchQuery
   ) -> MatchResult | None:
@@ -2011,6 +2128,10 @@ class ThreeBandMatcher:
     r3 = self._run_band3(parsed)
     if r3 is not None:
       return r3
+
+    r_lq = self._run_lang_qualified_band3(parsed)
+    if r_lq is not None:
+      return r_lq
 
     if parsed.allow_global_unambiguous:
       r_global = self._run_global_unambiguous_band1(parsed)

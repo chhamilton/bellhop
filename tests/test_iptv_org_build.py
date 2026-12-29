@@ -20,6 +20,7 @@ from bellhop.pipeline.iptv_org import (
   clear_iptv_org_cache,
 )
 from bellhop.pipeline.matching import ThreeBandMatcher
+from bellhop.pipeline.matching.models import BindingHint, MatchQuery
 from bellhop.pipeline.matching.preprocessor import build_default_preprocessor
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -69,9 +70,13 @@ def _minimal_csvs() -> dict[str, bytes]:
   }
 
 
-def _make_tarball(dest: Path, csvs: dict[str, bytes]) -> None:
+def _make_tarball(
+  dest: Path,
+  csvs: dict[str, bytes],
+  locales: dict[str, bytes] | None = None,
+) -> None:
   with tarfile.open(dest, mode="w:gz") as tf:
-    # Include a nested test fixture CSV to ensure loader picks root `data/` only
+    # Include nested test fixtures to ensure loader picks root dirs only
     fake_nested = b"id,name\r\nwrong\r\n"
     nested_info = tarfile.TarInfo(
       "database-test/tests/__data__/input/data/channels.csv"
@@ -79,8 +84,20 @@ def _make_tarball(dest: Path, csvs: dict[str, bytes]) -> None:
     nested_info.size = len(fake_nested)
     tf.addfile(nested_info, io.BytesIO(fake_nested))
 
+    fake_loc = b'{"AlphaTV.us/name": "WRONG_NESTED"}\n'
+    nested_loc_info = tarfile.TarInfo(
+      "database-test/tests/__data__/input/locales/es/channels.json"
+    )
+    nested_loc_info.size = len(fake_loc)
+    tf.addfile(nested_loc_info, io.BytesIO(fake_loc))
+
     for name, payload in csvs.items():
       info = tarfile.TarInfo(f"database-test/data/{name}.csv")
+      info.size = len(payload)
+      tf.addfile(info, io.BytesIO(payload))
+
+    for rel_path, payload in sorted((locales or {}).items()):
+      info = tarfile.TarInfo(f"database-test/{rel_path}")
       info.size = len(payload)
       tf.addfile(info, io.BytesIO(payload))
 
@@ -188,17 +205,70 @@ def test_csv_coercion_and_referential_validation() -> None:
   with pytest.raises(mod.DatasetValidationError, match="missing feed"):
     mod.validate_datasets(bad_lg)
 
+  # channel_locales validation: valid row passes, orphan/duplicate fail
+  loc_row = {
+    "channel": "AlphaTV.us",
+    "locale": "es",
+    "name": "Alfa TV",
+    "alt_names": ["Alfa"],
+  }
+  valid_loc = {**parsed, "channel_locales": [loc_row]}
+  mod.validate_datasets(valid_loc)
+
+  bad_loc_ch = {
+    **parsed,
+    "channel_locales": [{**loc_row, "channel": "Missing.us"}],
+  }
+  with pytest.raises(mod.DatasetValidationError, match="missing channel"):
+    mod.validate_datasets(bad_loc_ch)
+
+  dup_loc = {
+    **parsed,
+    "channel_locales": [loc_row, {**loc_row, "locale": "ES"}],
+  }
+  with pytest.raises(
+    mod.DatasetValidationError, match="Duplicate channel_locales key"
+  ):
+    mod.validate_datasets(dup_loc)
+
 
 def test_offline_reproducible_build_and_verify(tmp_path: Path) -> None:
   mod = _load_build_module()
   csvs = _minimal_csvs()
-  src_dir = tmp_path / "src_repo" / "data"
+  src_repo = tmp_path / "src_repo"
+  src_dir = src_repo / "data"
   src_dir.mkdir(parents=True)
   for name, payload in csvs.items():
     (src_dir / f"{name}.csv").write_bytes(payload)
 
+  locales: dict[str, bytes] = {
+    "locales/es/channels.json": json.dumps(
+      {
+        "AlphaTV.us/name": "Alfa TV",
+        "AlphaTV.us/alt_names": ["Alfa Español", "alfa español", " "],
+        "AlphaTV.us/network": "Ignored Network",
+        "Orphan.us/name": "Should Skip",
+      }
+    ).encode("utf-8"),
+    "locales/fr/channels.json": json.dumps(
+      {"BetaTV.us/name": "Bêta TV"}
+    ).encode("utf-8"),
+    # Must be ignored: English mirrors data/*.csv
+    "locales/en/channels.json": json.dumps(
+      {"AlphaTV.us/name": "Alpha TV EN"}
+    ).encode("utf-8"),
+    # Must be ignored: feeds.json uses bare feed_id keys upstream
+    "locales/es/feeds.json": json.dumps({"HD/name": "HD Español"}).encode(
+      "utf-8"
+    ),
+  }
+  for rel_path, payload in locales.items():
+    dest_file = src_repo / rel_path
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    dest_file.write_bytes(payload)
+
   tarball_path = tmp_path / "upstream.tar.gz"
-  _make_tarball(tarball_path, csvs)
+  _make_tarball(tarball_path, csvs, locales=locales)
 
   patch_dir = tmp_path / "patches"
   patch_dir.mkdir()
@@ -234,10 +304,14 @@ def test_offline_reproducible_build_and_verify(tmp_path: Path) -> None:
   m1 = mod.build_database(
     pin_path=pin_path,
     output_dir=out_src,
-    source_dir=src_dir.parent,
+    source_dir=src_repo,
     update_pin=True,
   )
   assert m1["counts"]["channels"] == 2
+  assert m1["counts"]["channel_locales"] == 2
+
+  pin_after = json.loads(pin_path.read_text(encoding="utf-8"))
+  assert len(pin_after["upstream_locales_sha256"]) == 64
 
   m2 = mod.build_database(
     pin_path=pin_path,
@@ -250,10 +324,55 @@ def test_offline_reproducible_build_and_verify(tmp_path: Path) -> None:
     fn = f"{name}.json.gz"
     assert (out_src / fn).read_bytes() == (out_tb / fn).read_bytes()
 
+  # channels.json.gz stays unaltered (localized names NOT folded into alt_names)
+  built_channels = json.loads(
+    gzip.decompress((out_tb / "channels.json.gz").read_bytes()).decode("utf-8")
+  )
+  alpha_ch = next(c for c in built_channels if c["id"] == "AlphaTV.us")
+  assert alpha_ch["alt_names"] == ["Alpha"]
+
+  # channel_locales.json.gz contains exact non-en channel entries only
+  built_locs = json.loads(
+    gzip.decompress((out_tb / "channel_locales.json.gz").read_bytes()).decode(
+      "utf-8"
+    )
+  )
+  assert built_locs == [
+    {
+      "channel": "AlphaTV.us",
+      "locale": "es",
+      "name": "Alfa TV",
+      "alt_names": ["Alfa Español"],
+    },
+    {
+      "channel": "BetaTV.us",
+      "locale": "fr",
+      "name": "Bêta TV",
+      "alt_names": [],
+    },
+  ]
+
   verified = mod.verify_built_database(pin_path=pin_path, output_dir=out_tb)
   assert verified["content_digest"] == m1["content_digest"]
 
+  # Tampered upstream_locales_sha256 fails build verification
+  bad_pin = tmp_path / "bad_pin.json"
+  bad_pin_obj = {**pin_after, "upstream_locales_sha256": "0" * 64}
+  bad_pin.write_text(json.dumps(bad_pin_obj), encoding="utf-8")
+  with pytest.raises(mod.BuildError, match="upstream_locales_sha256"):
+    mod.build_database(
+      pin_path=bad_pin, output_dir=tmp_path / "out_bad", tarball=tarball_path
+    )
+
+  # Tampered channel_locales.json.gz triggers verification failure
+  (out_tb / "channel_locales.json.gz").write_bytes(
+    gzip.compress(b"[]", mtime=0)
+  )
+  with pytest.raises(mod.BuildError, match="SHA-256 mismatch"):
+    mod.verify_built_database(pin_path=pin_path, output_dir=out_tb)
+
   # Tampered .json.gz triggers verification failure
+  mod.build_database(pin_path=pin_path, output_dir=out_tb, tarball=tarball_path)
   (out_tb / "channels.json.gz").write_bytes(gzip.compress(b"[]", mtime=0))
   with pytest.raises(mod.BuildError, match="SHA-256 mismatch"):
     mod.verify_built_database(pin_path=pin_path, output_dir=out_tb)
@@ -311,3 +430,154 @@ def test_real_pinned_iptv_org_bundle_and_local_patches() -> None:
   rep = matcher.match(prep.parse("US", "Hallmark Drama"))
   assert rep.status == "matched"
   assert rep.channel_id == "HallmarkFamily.us"
+
+  # Verify native channel_locales bundle and unaltered channels.json.gz rows
+  loc_rows = store.load_dataset(
+    "channel_locales", verify_sha256=manifest.files["channel_locales.json.gz"]
+  )
+  assert len(loc_rows) > 6000
+  assert matcher.channels["DaystarTVEspanol.us"].alt_names == ()
+  assert matcher.channels["EuronewsEnglish.fr"].alt_names == ()
+  assert matcher.channels["EuronewsFrench.fr"].alt_names == ("Euronews FR",)
+  assert matcher.channels["TeletoonFrench.ca"].alt_names == ()
+
+  def _q(
+    title: str,
+    prefs: tuple[BindingHint, ...],
+    *,
+    primary_country: str | None,
+    primary_has_lang: bool = True,
+  ) -> MatchQuery:
+    return MatchQuery(
+      category_name="test",
+      stream_name=title,
+      raw_title=title,
+      preferences=prefs,
+      primary_country=primary_country,
+      primary_has_lang=primary_has_lang,
+      ota_affiliates=False,
+    )
+
+  # Localized names resolve cleanly from channel_locales.json.gz
+  assert (
+    matcher.match(
+      _q(
+        "Daystar Español",
+        (BindingHint(country="US", lang="spa", fast=False),),
+        primary_country="US",
+      )
+    ).channel_id
+    == "DaystarTVEspanol.us"
+  )
+  assert (
+    matcher.match(
+      _q(
+        "DAYSTAR ESPANOL",
+        (BindingHint(country="US", lang="spa"),),
+        primary_country="US",
+      )
+    ).channel_id
+    == "DaystarTVEspanol.us"
+  )
+  assert (
+    matcher.match(
+      _q(
+        "Super Écran",
+        (BindingHint(country="CA", lang="fra", fast=False),),
+        primary_country="CA",
+      )
+    ).channel_id
+    == "SuperEcran1.ca"
+  )
+  assert (
+    matcher.match(
+      _q(
+        "Cinemáx",
+        (BindingHint(country="US", lang="spa"),),
+        primary_country="US",
+      )
+    ).channel_id
+    == "CinemaxLatino.us"
+  )
+  assert (
+    matcher.match(
+      _q(
+        "Cinemax",
+        (BindingHint(country="US", lang="eng"),),
+        primary_country="US",
+      )
+    ).channel_id
+    == "Cinemax.us"
+  )
+  assert (
+    matcher.match(
+      _q(
+        "Télétoon",
+        (BindingHint(country="CA", lang="fra"),),
+        primary_country="CA",
+      )
+    ).channel_id
+    == "TeletoonFrench.ca"
+  )
+  assert (
+    matcher.match(
+      _q(
+        "Teletoon",
+        (BindingHint(country="CA", lang="eng"),),
+        primary_country="CA",
+      )
+    ).channel_id
+    == "CartoonNetwork.ca"
+  )
+
+  # Language-qualified Band 3 resolves parent brands natively
+  assert (
+    matcher.match(
+      _q(
+        "Euronews",
+        (BindingHint(country="FR", lang="eng", fast=False),),
+        primary_country="FR",
+      )
+    ).channel_id
+    == "EuronewsEnglish.fr"
+  )
+  assert (
+    matcher.match(
+      _q(
+        "EURONEWS",
+        (
+          BindingHint(country="US", lang="eng"),
+          BindingHint(country="US", lang="spa"),
+        ),
+        primary_country="US",
+      )
+    ).channel_id
+    == "EuronewsEnglish.fr"
+  )
+  assert (
+    matcher.match(
+      _q(
+        "euronews",
+        (
+          BindingHint(country="CA", lang="fra"),
+          BindingHint(country="FR", lang="fra"),
+        ),
+        primary_country="CA",
+      )
+    ).channel_id
+    == "EuronewsFrench.fr"
+  )
+  assert (
+    matcher.match(
+      _q(
+        "CGTN",
+        (
+          BindingHint(country="CA", lang="fra"),
+          BindingHint(country="FR", lang="fra"),
+          BindingHint(lang="fra"),
+        ),
+        primary_country="CA",
+      )
+    ).channel_id
+    == "CGTNFrench.cn"
+  )

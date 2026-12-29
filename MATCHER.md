@@ -35,9 +35,9 @@ Each side recomputes **only** when its own inputs or shared matcher artifacts ch
 Both Side A and Side B pass `MatchQuery` objects through `ThreeBandMatcher` (`src/bellhop/pipeline/matching/engine.py`):
 
 1. **Band 0 — Manual Overrides (`overrides.py`):** Exact canonical assignments (`channel: "Channel.cc"` or `"Channel.cc@Feed"`, optionally marked `fallback: true` for provider-mislabeled swaps) or explicit exclusions (`drop: true`).
-2. **Band 1 — Normalized Name & Alias Lookup:** Exact hash lookups against indexed `iptv-org` names, `alt_names`, callsigns, and feed labels. Language-specific article and media-noun stripping uses external YAML profiles in [`src/bellhop/data/languages/`](src/bellhop/data/languages/) (`eng.yaml`, `fra.yaml`, `spa.yaml`). Add `<iso639_3>.yaml` to support another language without modifying code.
+2. **Band 1 — Normalized Name & Alias Lookup:** Exact hash lookups against indexed `iptv-org` names, `alt_names`, localized names from `channel_locales.json.gz` (indexed at the `alt` tier so localized primary names never collide with English primary names), callsigns, and feed labels. Language-specific article and media-noun stripping uses external YAML profiles in [`src/bellhop/data/languages/`](src/bellhop/data/languages/) (`eng.yaml`, `fra.yaml`, `spa.yaml`). Add `<iso639_3>.yaml` to support another language without modifying code.
 3. **Band 2 — Prefix & Token Fallbacks:** Conservative fallback matching when Band 1 yields no direct hit (for example, stripping recognized prefix tokens or recovering unambiguous callsign/brand variants).
-4. **Band 3 — Disambiguation & Feed Selection:** Evaluates priority-ordered `BindingHint` conjuncts (`country`, `region`, `subdivision`, `lang`, `fast`), feed direction/timezone alignment (e.g., East/West/Pacific), and `is_main` preference to select the winning `(channel_id, feed_id)`.
+4. **Band 3 — Disambiguation, Language-Qualified Parent Brands & Feed Selection:** Evaluates suffix/symmetric language stripping, language-qualified parent-brand resolution (e.g., `Euronews` + `eng` -> `Euronews English` locked strictly to `tier.lang == p0_lang` and primary names), priority-ordered `BindingHint` conjuncts (`country`, `region`, `subdivision`, `lang`, `fast`), feed direction/timezone alignment (e.g., East/West/Pacific), and `is_main` preference to select the winning `(channel_id, feed_id)`.
 
 ## 4. Configuration: Preprocessor, Overrides & `strict: true`
 
@@ -100,7 +100,7 @@ After joining Side A and Side B into global channels (`two_sided.py` and `mappin
 
 ## 6. Pinned `iptv-org` Dataset & Code Map
 
-See [`third_party/iptv_org/README.md`](third_party/iptv_org/README.md) for upstream dataset pinning, local patches (`patches/iptv_org_local_fixes.patch`), and offline verification (`build.py --verify-only`).
+See [`third_party/iptv_org/README.md`](third_party/iptv_org/README.md) for upstream dataset pinning, local patches (`patches/iptv_org_local_fixes.patch`), `channel_locales.json.gz` compilation, and offline verification (`build.py --verify-only`).
 
 | Module (`src/bellhop/pipeline/matching/`) | Responsibility |
 |---|---|
