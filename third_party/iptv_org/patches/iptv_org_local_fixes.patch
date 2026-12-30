@@ -1,5 +1,5 @@
 diff --git a/data/channels.csv b/data/channels.csv
-index 7a436a5..0ed1e72 100644
+index cc7fe7b..b2fba77 100644
 --- a/data/channels.csv
 +++ b/data/channels.csv
 @@ -6188,6 +6188,7 @@ CityEdenTV.ru,City Eden TV,,,,RU,general;religious,FALSE,,,,https://www.cityeden
@@ -37,7 +37,7 @@ index 7a436a5..0ed1e72 100644
  FoxActionMoviesMENA.hk,Fox Action Movies MENA,,,Fox Networks Group Asia Pacific,HK,movies,FALSE,2012-10-01,2024-03-01,StarAction.us,
  FoxActionMoviesSoutheastAsia.hk,Fox Action Movies Southeast Asia,,,Fox Networks Group Asia Pacific,HK,movies,FALSE,2012-10-01,2021-10-01,,https://foxactionmovies.foxmoviesasia.com/
  FoxArabia.ae,Fox Arabia,,,,AE,general,FALSE,,,,https://foxarabia.tv//
-@@ -10491,6 +10509,17 @@ GlobalMediaTV.mx,Global Media TV,,,,MX,news,FALSE,,,,https://www.globalmedia.mx/
+@@ -10491,6 +10509,18 @@ GlobalMediaTV.mx,Global Media TV,,,,MX,news,FALSE,,,,https://www.globalmedia.mx/
  GlobalNews.ca,Global News,,,Corus Entertainment,CA,news,FALSE,,,,https://globalnews.ca/
  GlobalNews.tw,Global News,,,,TW,news,FALSE,,,,http://www.asiadigital.com.tw/archives/category/globalnews
  GlobalNewsBC1.ca,Global News: BC1,,,Corus Entertainment,CA,news,FALSE,2013-03-14,,,http://globalnews.ca/bc/program/bc-1/
@@ -47,6 +47,7 @@ index 7a436a5..0ed1e72 100644
 +GlobalNewsKingston.ca,Global News Kingston,,,Corus Entertainment,CA,news,FALSE,,,,https://globalnews.ca/kingston/
 +GlobalNewsLethbridge.ca,Global News Lethbridge,,,Corus Entertainment,CA,news,FALSE,,,,https://globalnews.ca/lethbridge/
 +GlobalNewsMontreal.ca,Global News Montreal,,,Corus Entertainment,CA,news,FALSE,,,,https://globalnews.ca/montreal/
++GlobalNewsOkanagan.ca,Global News Okanagan,,,Corus Entertainment,CA,news,FALSE,,,,https://globalnews.ca/okanagan/
 +GlobalNewsPeterborough.ca,Global News Peterborough,,,Corus Entertainment,CA,news,FALSE,,,,https://globalnews.ca/peterborough/
 +GlobalNewsRegina.ca,Global News Regina,,,Corus Entertainment,CA,news,FALSE,,,,https://globalnews.ca/regina/
 +GlobalNewsSaskatoon.ca,Global News Saskatoon,,,Corus Entertainment,CA,news,FALSE,,,,https://globalnews.ca/saskatoon/
@@ -55,7 +56,7 @@ index 7a436a5..0ed1e72 100644
  GlobalPunjab.in,Global Punjab,,,,IN,news,FALSE,,,,
  GlobalSanjh.in,Global Sanjh,,,,IN,,FALSE,,,,
  GlobalSocialTV.do,Global Social TV,,,,DO,general,FALSE,,,,https://globalsocialtv.com/
-@@ -13065,6 +13094,7 @@ Kabaddi24x7.in,Kabaddi 24x7,,,,IN,sports,FALSE,,,,
+@@ -13065,6 +13095,7 @@ Kabaddi24x7.in,Kabaddi 24x7,,,,IN,sports,FALSE,,,,
  KabaretTV.pl,Kabaret TV,,,Wirtualna Polska Media,PL,comedy,FALSE,2024-04-02,,,https://kabarettv.pl/
  KabbalahforthePeopleIsrael.il,Kabbalah for the People Israel,,,,IL,religious,FALSE,,,,
  KabbalaTV.ru,Kabbala TV,,,,RU,religious,FALSE,,,,http://kab.tv/rus
@@ -63,7 +64,7 @@ index 7a436a5..0ed1e72 100644
  kabeleins.de,kabel eins,,,ProSiebenSat.1 Media SE,DE,entertainment,FALSE,1992-02-29,,,http://www.kabeleins.de/
  kabeleinsAustria.at,kabel eins Austria,,,ProSiebenSat.1 Media SE,AT,entertainment,FALSE,1999-01-01,,,http://www.kabeleins.at/
  kabeleinsClassics.de,kabel eins Classics,,,Seven.One Pay TV,DE,entertainment,FALSE,2006-06-01,,,https://www.kabeleinsclassics.de/
-@@ -13424,6 +13454,7 @@ KFMTV.gh,KFM TV,,,,GH,entertainment,FALSE,,,,
+@@ -13424,6 +13455,7 @@ KFMTV.gh,KFM TV,,,,GH,entertainment,FALSE,,,,
  KFNTV.kr,KFN TV,,,,KR,news,FALSE,2005-12-01,,,http://tv.dema.mil.kr/web/tv/main.do
  KFOLCD301.us,KFOL-CD 30.1,HTV;HTV 10;HTV10HD,Independent,Folse Communications LLC,US,general,FALSE,1989-08-28,,,https://www.htv10.tv/
  KFONTV.us,KFON TV,,,,US,general,FALSE,,,,https://watchkfon.fontana.org/CablecastPublicSite/?channel=1
@@ -71,7 +72,7 @@ index 7a436a5..0ed1e72 100644
  KFTVDT214.us,KFTV-DT 21.4,Confess,Confess,KFTV License Partnership G.P.,US,entertainment,FALSE,,,,
  KFTYLD451.us,KFTY-LD 45.1,KFTY-LD,Infomercials,HC2 Station Group Inc.,US,shop,FALSE,2010-02-25,,,https://transition.fcc.gov/fcc-bin/tvq?facid=182644
  KG9Blu.us,KG9Blu,,,,US,entertainment,FALSE,,,,
-@@ -14021,6 +14052,7 @@ KTOULD221.us,KTOU-LD 22.1,KTOU-LD,Infomercials,HC2 Station Group Inc.,US,religio
+@@ -14021,6 +14053,7 @@ KTOULD221.us,KTOU-LD 22.1,KTOU-LD,Infomercials,HC2 Station Group Inc.,US,religio
  KTPSTV.us,KTPS-TV,,,,US,education,FALSE,,,,https://www.topekapublicschools.net/departments/communications/ktps-tv
  KTR.kg,KTR,Kyrgyz Television and Radio,,,KG,,FALSE,1995-01-01,2010-11-01,KTRK.kg,
  KTRK.kg,KTRK,Kyrgyz Broadcasting Corporation,,,KG,,FALSE,2010-11-01,2022-01-01,UTRK.kg,
@@ -79,33 +80,7 @@ index 7a436a5..0ed1e72 100644
  KTSF261.us,KTSF 26.1,KTSF 26;KTSF-DT,Asian Multilingual,Lincoln Broadcasting Company a California Lp,US,general,FALSE,1976-09-04,,,https://www.ktsf.com/
  KTSF265.us,KTSF 26.5,Vietoday;Vietday,Vietnamese,Lincoln Broadcasting Company a California Lp,US,news;culture,FALSE,,,,
  KTSF266.us,KTSF 26.6,VSTV,Viet Shopping TV,Lincoln Broadcasting Company,US,shop,FALSE,,,,https://www.ktsf.com/
-@@ -17427,25 +17459,6 @@ NBALeaguePass4.us,NBA League Pass 4,,,National Basketball Association,US,sports,
- NBALeaguePass5.us,NBA League Pass 5,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
- NBALeaguePass6.us,NBA League Pass 6,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
- NBALeaguePass7.us,NBA League Pass 7,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass750.us,NBA League Pass 750,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass751.us,NBA League Pass 751,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass752.us,NBA League Pass 752,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass753.us,NBA League Pass 753,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass754.us,NBA League Pass 754,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass755.us,NBA League Pass 755,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass756.us,NBA League Pass 756,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass757.us,NBA League Pass 757,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass758.us,NBA League Pass 758,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass759.us,NBA League Pass 759,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass760.us,NBA League Pass 760,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass761.us,NBA League Pass 761,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass762.us,NBA League Pass 762,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass763.us,NBA League Pass 763,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass764.us,NBA League Pass 764,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass765.us,NBA League Pass 765,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass766.us,NBA League Pass 766,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass767.us,NBA League Pass 767,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
--NBALeaguePass768.us,NBA League Pass 768,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
- NBALeaguePass8.us,NBA League Pass 8,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
- NBALeaguePass9.us,NBA League Pass 9,,,National Basketball Association,US,sports,FALSE,,,,https://watch.nba.com/packages?ls=leaguepass:nbacom:packages:rd
- NBATV.us,NBA TV,,,National Basketball Association,US,sports,FALSE,1999-11-02,,,http://www.nba.com/nba_tv/
-@@ -17455,11 +17468,22 @@ NBATVLatinAmerica.us,NBA TV Latin America,,,,US,sports,FALSE,,,,http://www.nba.c
+@@ -17436,11 +17469,22 @@ NBATVLatinAmerica.us,NBA TV Latin America,,,,US,sports,FALSE,,,,http://www.nba.c
  NBATVPhilippines.ph,NBA TV Philippines,NBA Premium TV,NBA TV,Cignal TV Inc,PH,sports,FALSE,2020-07-31,,,https://cignal.tv/channels/190/nba-tv-philippines
  NBC.us,NBC,,,NBC Entertainment,US,general,FALSE,1939-04-30,,,http://www.nbc.com/
  NBC1.na,NBC 1,,,Government of Namibia,NA,general,FALSE,,,,https://www.nbc.na/
@@ -128,32 +103,39 @@ index 7a436a5..0ed1e72 100644
  NBCEthiopia.et,NBC Ethiopia,,,,ET,general,FALSE,2019-01-01,,,https://nbcethiopia.com/
  NBCLX.us,NBCLX,,,NBCUniversal Owned Television Stations,US,entertainment,FALSE,2020-05-01,2024-07-16,,https://www.lx.com/
  NBCLXHome.us,NBC LX Home,,NBC,NBCUniversal,US,lifestyle;entertainment,FALSE,2023-09-22,,,https://www.lx.com/
-@@ -24569,8 +24593,24 @@ SPEAKMPLSChannel17.us,SPEAK MPLS Channel 17,,,,US,general,FALSE,,,,https://www.s
+@@ -24548,10 +24592,28 @@ SPDHTV.hn,SPDH TV,SINPRODOH TV,,,HN,education,FALSE,2017-06-01,,,
+ SPEAKMPLSChannel16.us,SPEAK MPLS Channel 16,,,,US,,FALSE,,,,https://www.speakmpls.com/channels/channel-16
+ SPEAKMPLSChannel17.us,SPEAK MPLS Channel 17,,,,US,general,FALSE,,,,https://www.speakmpls.com/channels/channel-17
  SPEAKMPLSChannel75.us,SPEAK MPLS Channel 75,,,,US,general,FALSE,,,,https://www.speakmpls.com/channels/channel-75
- SpectrumBayNews9.us,Spectrum Bay News 9,,,Charter Communications,US,news,FALSE,,,,https://www.baynews9.com
+-SpectrumBayNews9.us,Spectrum Bay News 9,,,Charter Communications,US,news,FALSE,,,,https://www.baynews9.com
++SpectrumBayNews9.us,Spectrum Bay News 9,,Spectrum News,Charter Communications,US,news,FALSE,1997-09-24,,,https://www.baynews9.com
  SpectrumChannel.cl,Spectrum Channel,,,,CL,entertainment;music;lifestyle,FALSE,,2025-05-01,PRIDEtvLATAM.cl,https://spectrumtv.cl
-+SpectrumNews1.us,Spectrum News 1,Spectrum News+,,Charter Communications,US,news,FALSE,,,,
- SpectrumNews13.us,Spectrum News 13,,,Charter Communications,US,news,FALSE,,,,https://www.mynews13.com
-+SpectrumNews1Austin.us,Spectrum News 1 Austin,Spectrum News Austin,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1Carolinas.us,Spectrum News 1 Carolinas,Spectrum News 1 Charlotte;Spectrum News 1 Raleigh,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1DallasFortWorth.us,Spectrum News 1 Dallas-Fort Worth,Spectrum News 1 DFW;Spectrum News 1 Dallas,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1ElPaso.us,Spectrum News 1 El Paso,,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1HudsonValley.us,Spectrum News 1 Hudson Valley,,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1KansasCity.us,Spectrum News 1 Kansas City,,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1Kentucky.us,Spectrum News 1 Kentucky,,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1Massachusetts.us,Spectrum News 1 Massachusetts,,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1Ohio.us,Spectrum News 1 Ohio,,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1SanAntonio.us,Spectrum News 1 San Antonio,Spectrum News San Antonio,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1SouthernCalifornia.us,Spectrum News 1 Southern California,Spectrum News 1 SoCal,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1Texas.us,Spectrum News 1 Texas,,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1UpstateNewYork.us,Spectrum News 1 Upstate New York,Spectrum News 1 Buffalo;Spectrum News 1 Rochester;Spectrum News 1 Albany;Spectrum News 1 Central NY,,Charter Communications,US,news,FALSE,,,,
-+SpectrumNews1Wisconsin.us,Spectrum News 1 Wisconsin,,,Charter Communications,US,news,FALSE,,,,
- SpectrumNewsNY1.us,Spectrum News NY1,,,,US,news,FALSE,,,,https://www.ny1.com/nyc/all-boroughs
-+SpectrumNewsStLouis.us,Spectrum News St. Louis,,,Charter Communications,US,news,FALSE,,,,
+-SpectrumNews13.us,Spectrum News 13,,,Charter Communications,US,news,FALSE,,,,https://www.mynews13.com
+-SpectrumNewsNY1.us,Spectrum News NY1,,,,US,news,FALSE,,,,https://www.ny1.com/nyc/all-boroughs
++SpectrumNews13.us,Spectrum News 13,,Spectrum News,Charter Communications,US,news,FALSE,1997-10-29,,,https://www.mynews13.com
++SpectrumNews1Austin.us,Spectrum News 1 Austin,Spectrum News Austin,Spectrum News,Charter Communications,US,news,FALSE,1999-09-13,,,https://spectrumlocalnews.com/tx/austin
++SpectrumNews1Buffalo.us,Spectrum News 1 Buffalo,,Spectrum News,Charter Communications,US,news,FALSE,2009-03-25,,,https://spectrumlocalnews.com/nys/buffalo
++SpectrumNews1CapitalRegion.us,Spectrum News 1 Capital Region,Spectrum News 1 Albany,Spectrum News,Charter Communications,US,news,FALSE,2002-10-11,,,https://spectrumlocalnews.com/nys/capital-region
++SpectrumNews1CentralNewYork.us,Spectrum News 1 Central New York,Spectrum News 1 Central NY;Spectrum News 1 Syracuse,Spectrum News,Charter Communications,US,news,FALSE,2003-11-07,,,https://spectrumlocalnews.com/nys/central-ny
++SpectrumNews1DallasFortWorth.us,Spectrum News 1 Dallas-Fort Worth,Spectrum News 1 DFW;Spectrum News 1 Dallas,Spectrum News,Charter Communications,US,news,FALSE,2020-10-16,,,https://spectrumlocalnews.com/tx/dallas-fort-worth
++SpectrumNews1ElPaso.us,Spectrum News 1 El Paso,,Spectrum News,Charter Communications,US,news,FALSE,2020-10-16,,,https://spectrumlocalnews.com/tx/south-texas-el-paso
++SpectrumNews1HudsonValley.us,Spectrum News 1 Hudson Valley,,Spectrum News,Charter Communications,US,news,FALSE,,,,https://spectrumlocalnews.com/nys/hudson-valley
++SpectrumNews1KansasCity.us,Spectrum News 1 Kansas City,,Spectrum News,Charter Communications,US,news,FALSE,2023-09-26,,,https://spectrumlocalnews.com/mo/kansas-city
++SpectrumNews1Kentucky.us,Spectrum News 1 Kentucky,,Spectrum News,Charter Communications,US,news,FALSE,,,,https://spectrumnews1.com/ky/louisville
++SpectrumNews1Massachusetts.us,Spectrum News 1 Massachusetts,,Spectrum News,Charter Communications,US,news,FALSE,,,,https://spectrumnews1.com/ma/worcester
++SpectrumNews1NorthCarolina.us,Spectrum News 1 North Carolina,Spectrum News 1 Carolinas;Spectrum News 1 Charlotte;Spectrum News 1 Raleigh,Spectrum News,Charter Communications,US,news,FALSE,2002-03-22,,,https://spectrumlocalnews.com/nc/charlotte
++SpectrumNews1Ohio.us,Spectrum News 1 Ohio,,Spectrum News,Charter Communications,US,news,FALSE,,,,https://spectrumnews1.com/oh/columbus
++SpectrumNews1Rochester.us,Spectrum News 1 Rochester,,Spectrum News,Charter Communications,US,news,FALSE,1989-09-21,,,https://spectrumlocalnews.com/nys/rochester
++SpectrumNews1SanAntonio.us,Spectrum News 1 San Antonio,Spectrum News San Antonio,Spectrum News,Charter Communications,US,news,FALSE,2014-06-02,,,https://spectrumlocalnews.com/tx/san-antonio
++SpectrumNews1SouthernCalifornia.us,Spectrum News 1 Southern California,Spectrum News 1 SoCal,Spectrum News,Charter Communications,US,news,FALSE,2018-11-16,,,https://spectrumnews1.com/ca/la-basin
++SpectrumNews1Wisconsin.us,Spectrum News 1 Wisconsin,,Spectrum News,Charter Communications,US,news,FALSE,2018-11-28,,,https://spectrumnews1.com/wi/milwaukee
++SpectrumNewsNY1.us,Spectrum News NY1,,Spectrum News,Charter Communications,US,news,FALSE,1992-09-08,,,https://www.ny1.com/nyc/all-boroughs
++SpectrumNewsPlus.us,Spectrum News+,,Spectrum News,Charter Communications,US,news,FALSE,2023-04-17,,,https://spectrumlocalnews.com/
++SpectrumNewsStLouis.us,Spectrum News St. Louis,,Spectrum News,Charter Communications,US,news,FALSE,2024-08-13,,,https://spectrumlocalnews.com/mo/st-louis
  SpectrumOC16.us,Spectrum OC16,,,Charter Communications,US,,FALSE,,,,
  SpectrumSportsNet.us,Spectrum SportsNet,,,,US,sports,FALSE,,,,http://www.spectrumsportsnet.com/
  SpectrumSportsNetLA.us,Spectrum SportsNet LA,SportsNet LA,,Guggenheim Partners;Charter Communications,US,sports,FALSE,2014-02-25,,,
-@@ -30935,6 +30975,7 @@ W9Switzerland.ch,W9 Switzerland,,,,CH,,FALSE,,,,https://www.6play.fr/w9
+@@ -30916,6 +30978,7 @@ W9Switzerland.ch,W9 Switzerland,,,,CH,,FALSE,,,,https://www.6play.fr/w9
  WaadChannelsTV.ly,Waad Channels TV,,,,LY,general,FALSE,,,,
  WaarTV.iq,Waar TV,,,,IQ,,FALSE,,,,https://waarmedia.com/tv/
  WAAYTV316.us,WAAY-TV 31.6,MORE,Weather,Alabama TV License Company LLC,US,,FALSE,,,,
@@ -161,7 +143,7 @@ index 7a436a5..0ed1e72 100644
  WABM683.us,WABM 68.3,James Spann 24/7 Weather;Weather,Weather,Birmingham (WABM-TV) Licensee Inc.,US,,FALSE,,,,
  WachauerFernsehen.at,Wachauer Fernsehen,,,,AT,general,FALSE,,,,https://www.wachauer-fernsehen.at/
  WackTV.tt,Wack TV,,,,TT,music,FALSE,,,,https://wack.tv/
-@@ -31477,6 +31518,7 @@ WPSJCD83.us,WPSJ-CD 8.3,WPSJ-CD,Infomercials,HC2 Station Group Inc.,US,,FALSE,,,
+@@ -31458,6 +31521,7 @@ WPSJCD83.us,WPSJ-CD 8.3,WPSJ-CD,Infomercials,HC2 Station Group Inc.,US,,FALSE,,,
  WPSTV.us,WPS-TV,,,,US,education,FALSE,,,,https://www.usd259.org/Page/1254
  WPTV.pl,WP TV,,,,PL,,FALSE,,,,https://www.wp.pl/
  WPTV.us,WPTV,,,,US,legislative,FALSE,,,,https://www.westportct.gov/government/departments-a-z/office-of-information-technology/wptv
@@ -169,7 +151,7 @@ index 7a436a5..0ed1e72 100644
  WPVNCD241.us,WPVN-CD 24.1,WIN TV;WPVN-CD,Korean,HC2 Station Group Inc.,US,,FALSE,,,,
  WPVNCD242.us,WPVN-CD 24.2,WPVN-CD,Infomercials,HC2 Station Group Inc.,US,,FALSE,,,,https://www.getafteritmedia.com/heartland
  WPVNCD243.us,WPVN-CD 24.3,Swaag TV;WPVN-CD,Independent,HC2 Station Group Inc.,US,,FALSE,,,,https://www.swaagtv.net/
-@@ -31531,6 +31573,7 @@ Wtv.pe,Wtv,,,,PE,general,FALSE,,,,https://www.wtvperu.com/
+@@ -31512,6 +31576,7 @@ Wtv.pe,Wtv,,,,PE,general,FALSE,,,,https://www.wtvperu.com/
  WTV10.us,WTV-10,,,,US,general,FALSE,,,,https://www.medianetworkofwaterford.org/watch-live.html
  WTVBrasil.br,WTV Brasil,,,,BR,entertainment,FALSE,,,,https://www.wtvbrasil.com.br/
  WTVCanal20.ni,WTV Canal 20,,,WMEDIOS,NI,entertainment,FALSE,,,,https://wtvnicaragua.com/
@@ -178,94 +160,10 @@ index 7a436a5..0ed1e72 100644
  WTVEducationChannel.us,WTV Education Channel,,,,US,education,FALSE,,,,http://live.westboroughtv.org/CablecastPublicSite/watch/4?channel=3
  WTVGovernmentChannel.us,WTV Government Channel,,,,US,legislative,FALSE,,,,http://live.westboroughtv.org/CablecastPublicSite/?channel=2
 diff --git a/data/feeds.csv b/data/feeds.csv
-index 8f185e1..1d9a3ca 100644
+index 71ade82..1e6f42f 100644
 --- a/data/feeds.csv
 +++ b/data/feeds.csv
-@@ -852,14 +852,12 @@ ABC.us,KHDSLD,KHDS-LD,,FALSE,ct/USSLN,America/Chicago,eng,720p
- ABC.us,KHGITV,KHGI-TV,,FALSE,ct/USEAR,America/Chicago,eng,720p
- ABC.us,KHOGTV,KHOG-TV,,FALSE,ct/USFYV,America/Chicago,eng,1080i
- ABC.us,KHQATV,KHQA-TV,,FALSE,ct/USHBL,America/Chicago,eng,720p
--ABC.us,KHRR,KHRR,,FALSE,ct/USTUZ,America/Phoenix,spa,1080p
- ABC.us,KHVO,KHVO,,FALSE,ct/USITO,Pacific/Honolulu,eng,720p
- ABC.us,KIFITV,KIFI-TV,,FALSE,ct/USIDA,America/Boise,eng,720p
- ABC.us,KIII,KIII,,FALSE,ct/USCRP,America/Chicago,eng;spa,720p
- ABC.us,KITV,KITV,,FALSE,ct/USHNL,Pacific/Honolulu,eng,720p
- ABC.us,KIVITV,KIVI-TV,,FALSE,ct/USNPA,America/New_York,eng,720p
- ABC.us,KJUD,KJUD,,FALSE,ct/USJNU,America/Juneau,eng,720p
--ABC.us,KJZZTV,KJZZ-TV,,FALSE,ct/USSLC,America/Denver,eng,720p
- ABC.us,KLAXTV,KLAX-TV,,FALSE,ct/USESF,America/Chicago,eng,720p
- ABC.us,KLBY,KLBY,,FALSE,ct/USCBK,America/New_York,eng,720p
- ABC.us,KLKN,KLKN,,FALSE,ct/USLNK,America/Chicago,eng,1080i
-@@ -932,7 +930,6 @@ ABC.us,KXLYTV,KXLY-TV,,FALSE,ct/USGEG,America/Los_Angeles,eng,720p
- ABC.us,KXTV,KXTV,,FALSE,ct/USSAC,America/Los_Angeles,eng,720p
- ABC.us,KXVO,KXVO,,FALSE,ct/USOMA,America/Chicago,eng,1080p
- ABC.us,KXXV,KXXV,,FALSE,ct/USACT,America/Chicago,eng,720p
--ABC.us,KYTV,KYTV,,FALSE,ct/USSGF,America/Chicago,eng,720p
- ABC.us,KYUR,KYUR,,FALSE,ct/USANC,America/Anchorage,eng,720p
- ABC.us,KZKCLD,KZKC-LD,,FALSE,ct/USBFL,America/Los_Angeles,eng,480i
- ABC.us,KZSDLD,KZSD-LD,,FALSE,ct/USSAN,America/Los_Angeles,eng,480i
-@@ -1023,7 +1020,6 @@ ABC.us,WMURTV,WMUR-TV,,FALSE,ct/USMHT,America/New_York,eng,1080i
- ABC.us,WMYD,WMYD,,FALSE,ct/USDET,America/Detroit,eng,1080p
- ABC.us,WNCF,WNCF,,FALSE,ct/USMGM,America/Chicago,eng,720p
- ABC.us,WNEPTV,WNEP-TV,,FALSE,ct/USSCR,America/New_York,eng,720p
--ABC.us,WNYOTV,WNYO-TV,,FALSE,ct/USBUF,America/New_York,eng,720p
- ABC.us,WOAYTV,WOAY-TV,,FALSE,ct/USKHJ,America/New_York,eng,720p
- ABC.us,WOHLCD,WOHL-CD,,FALSE,ct/USLIA,America/New_York,eng,720p
- ABC.us,WOIDT,WOI-DT,,FALSE,ct/USDSM,America/Chicago,eng,720p
-@@ -1034,22 +1030,18 @@ ABC.us,WPBF,WPBF,,FALSE,ct/USTEU,America/New_York,eng,1080i
- ABC.us,WPBNTV,WPBN-TV,,FALSE,ct/USTVC,America/Detroit,eng,720p
- ABC.us,WPDETV,WPDE-TV,,FALSE,ct/USFLO,America/New_York,eng,720p
- ABC.us,WPFO,WPFO,,FALSE,ct/USWVL,America/New_York,eng,1080p
--ABC.us,WPIX,WPIX,,FALSE,ct/USNYC,America/New_York,eng,1080p
- ABC.us,WPNMLD,WPNM-LD,,FALSE,ct/USLIA,America/New_York,eng,480i
- ABC.us,WPTA,WPTA,,FALSE,ct/USFWA,America/Indiana/Indianapolis,eng,720p
- ABC.us,WPVITV,WPVI-TV,,FALSE,ct/USPHL,America/New_York,eng,720p
- ABC.us,WQADTV,WQAD-TV,,FALSE,ct/USMLI,America/Chicago,eng,720p
- ABC.us,WQOW,WQOW,,FALSE,ct/USEAU,America/Chicago,eng,720p
--ABC.us,WRBW,WRBW,,FALSE,ct/USORL,America/New_York,eng,1080p
- ABC.us,WRICTV,WRIC-TV,,FALSE,ct/USPTB,America/New_York,eng,720p
- ABC.us,WRTV,WRTV,,FALSE,ct/USIND,America/Indiana/Indianapolis,eng,720p
--ABC.us,WSAZTV,WSAZ-TV,,FALSE,ct/USHNU,America/New_York,eng,720p
- ABC.us,WSBTV,WSB-TV,,FALSE,ct/USATL,America/New_York,eng,480i
- ABC.us,WSES,WSES,,FALSE,ct/USTCL,America/Chicago,eng,720p
- ABC.us,WSETTV,WSET-TV,,FALSE,ct/USLYH,America/New_York,eng,720p
- ABC.us,WSILTV,WSIL-TV,,FALSE,ct/USHSB,America/Chicago,eng,720p
- ABC.us,WSOCTV,WSOC-TV,,FALSE,ct/USCLT,America/New_York,eng,720p
--ABC.us,WSTMTV,WSTM-TV,,FALSE,ct/USSYR,America/New_York,eng,720p
- ABC.us,WSTRTV,WSTR-TV,,FALSE,ct/USCVG,America/New_York,eng,720p
- ABC.us,WSVN,WSVN,,FALSE,ct/USMIA,America/New_York,eng,720p
- ABC.us,WSYRTV,WSYR-TV,,FALSE,ct/USSYR,America/New_York,eng,720p
-@@ -1077,10 +1069,8 @@ ABC.us,WVIITV,WVII-TV,,FALSE,ct/USBGR,America/New_York,eng,720p
- ABC.us,WVNY,WVNY,,FALSE,ct/USBTV,America/New_York,eng,720p
- ABC.us,WWAY,WWAY,,FALSE,ct/USILM,America/New_York,eng,720p
- ABC.us,WWCPTV,WWCP-TV,,FALSE,ct/USJST,America/New_York,eng,720p
--ABC.us,WWHO,WWHO,,FALSE,ct/USCIY,America/New_York,eng,720p
- ABC.us,WWSB,WWSB,,FALSE,ct/USZOR,America/New_York,eng,720p
- ABC.us,WWTI,WWTI,,FALSE,ct/USART,America/New_York,eng,720p
--ABC.us,WXFTDT,WXFT-DT,,FALSE,ct/USAUZ,America/Chicago,eng,720p
- ABC.us,WXOW,WXOW,,FALSE,ct/USLSE,America/Chicago,eng,720p
- ABC.us,WXYZTV,WXYZ-TV,,FALSE,ct/USDET,America/Detroit,eng,720p
- ABC.us,WYTV,WYTV,,FALSE,ct/USYNG,America/New_York,eng,720p
-@@ -7534,7 +7524,6 @@ CBS.us,KCTV,KCTV,,FALSE,ct/USMKC,America/Chicago,eng,1080i
- CBS.us,KDBCTV,KDBC-TV,,FALSE,ct/USELP,America/Denver,eng,1080i
- CBS.us,KDKATV,KDKA-TV,,FALSE,ct/USPIT,America/New_York,eng,1080i
- CBS.us,KDLOTV,KDLO-TV,,FALSE,ct/USFSD,America/Chicago,eng,1080i
--CBS.us,KDSMTV,KDSM-TV,,FALSE,ct/USDSM,America/Chicago,eng,1080p
- CBS.us,KELOTV,KELO-TV,,FALSE,ct/USFSD,America/Chicago,eng,1080i
- CBS.us,KENS,KENS,,FALSE,ct/USSAT,America/Chicago,eng,1080i
- CBS.us,KEPRTV,KEPR-TV,,FALSE,ct/USPSC,America/Los_Angeles,eng,1080i
-@@ -7616,10 +7605,8 @@ CBS.us,KTVN,KTVN,,FALSE,ct/USRNO,America/Los_Angeles,eng,1080i
- CBS.us,KTVO,KTVO,,FALSE,ct/USIRK,America/Chicago,eng,1080i
- CBS.us,KTVQ,KTVQ,,FALSE,ct/USBIL,America/Denver,eng,1080i
- CBS.us,KTVT,KTVT,,FALSE,ct/USFWT,America/Chicago,eng,1080i
--CBS.us,KUNSTV,KUNS-TV,,FALSE,ct/USBVE,America/Los_Angeles,eng,1080p
- CBS.us,KUTV,KUTV,,FALSE,ct/USSLC,America/Denver,eng,1080i
- CBS.us,KVALTV,KVAL-TV,,FALSE,ct/USEUG,America/Los_Angeles,eng,1080i
--CBS.us,KVCW,KVCW,,FALSE,ct/USLAS,America/Los_Angeles,eng,1080p
- CBS.us,KVEOTV,KVEO-TV,,FALSE,ct/USBRO,America/Chicago,eng,1080i
- CBS.us,KVIQLD,KVIQ-LD,,FALSE,ct/USEKA,America/Los_Angeles,eng,1080i
- CBS.us,KVLYTV,KVLY-TV,,FALSE,ct/USFAR,America/Chicago,eng,720p
-@@ -7650,7 +7637,6 @@ CBS.us,WAGMTV,WAGM-TV,,FALSE,ct/USPQI,America/New_York,eng,1080i
+@@ -7637,7 +7637,6 @@ CBS.us,WAGMTV,WAGM-TV,,FALSE,ct/USPQI,America/New_York,eng,1080i
  CBS.us,WAKA,WAKA,,FALSE,ct/USSES,America/Chicago,eng,1080i
  CBS.us,WAMSLD,WAMS-LD,,FALSE,ct/USLIA,America/New_York,eng,480i
  CBS.us,WANETV,WANE-TV,,FALSE,ct/USFWA,America/Indiana/Indianapolis,eng,1080i
@@ -273,36 +171,7 @@ index 8f185e1..1d9a3ca 100644
  CBS.us,WBBJTV,WBBJ-TV,,FALSE,ct/USMKL,America/Chicago,eng,720p
  CBS.us,WBBMTV,WBBM-TV,,FALSE,ct/USCHI,America/Chicago,eng,1080i
  CBS.us,WBKBTV,WBKB-TV,,FALSE,ct/USAPN,America/Detroit,eng,1080i
-@@ -7727,7 +7713,6 @@ CBS.us,WNCN,WNCN,,FALSE,ct/USGSB,America/New_York,eng,1080i
- CBS.us,WNCTTV,WNCT-TV,,FALSE,ct/USPGV,America/New_York,eng,1080i
- CBS.us,WNEMTV,WNEM-TV,,FALSE,ct/USBCY,America/Detroit,eng,1080i
- CBS.us,WNKY,WNKY,,FALSE,ct/USBWG,America/Chicago,eng,720p
--CBS.us,WNLO,WNLO,,FALSE,ct/USBUF,America/New_York,eng,1080i
- CBS.us,WOHLCD,WOHL-CD,,FALSE,ct/USLIA,America/New_York,eng,720p
- CBS.us,WOIO,WOIO,,FALSE,ct/USXSK,America/New_York,eng,1080i
- CBS.us,WOWKTV,WOWK-TV,,FALSE,ct/USHNU,America/New_York,eng,1080i
-@@ -7756,10 +7741,8 @@ CBS.us,WTVF,WTVF,,FALSE,ct/USBNA,America/Chicago,eng,1080i
- CBS.us,WTVH,WTVH,,FALSE,ct/USSYR,America/New_York,eng,1080i
- CBS.us,WTVRTV,WTVR-TV,,FALSE,ct/USRIC,America/New_York,eng,1080i
- CBS.us,WTVY,WTVY,,FALSE,ct/USDHN,America/Chicago,eng,1080i
--CBS.us,WUHF,WUHF,,FALSE,ct/USROC,America/New_York,eng,1080p
- CBS.us,WUPA,WUPA,,FALSE,ct/USATL,America/New_York,eng,1080i
- CBS.us,WUSA,WUSA,,FALSE,ct/USWAS,America/New_York,eng,1080i
--CBS.us,WUXPTV,WUXP-TV,,FALSE,ct/USBNA,America/Chicago,eng,1080p
- CBS.us,WVFX,WVFX,,FALSE,ct/USCKB,America/New_York,eng,480i
- CBS.us,WVLTTV,WVLT-TV,,FALSE,ct/USTYS,America/New_York,eng,1080i
- CBS.us,WVNSTV,WVNS-TV,,FALSE,ct/USLWB,America/New_York,eng,1080i
-@@ -8405,8 +8388,7 @@ ChauTV.lv,SD,SD,,TRUE,c/LV,Europe/Riga,lav,576i
- ChavoTV.co,SD,SD,,TRUE,c/CO,America/Bogota,spa,480i
- CHCAction.cn,SD,SD,,TRUE,c/CN,Asia/Shanghai,zho,576i
- CHCFansMovieChannel.cn,SD,SD,,TRUE,c/CN,Asia/Shanghai,zho;cmn,576i
--CHCHDT.ca,CHCHDT,CHCH-DT,,FALSE,ct/CAHAM,America/Toronto,eng,480i
--CHCHDT.ca,CHCHTV,CHCH-TV,,TRUE,ct/CASUD,America/Toronto,eng,480i
-+CHCHDT.ca,CHCHDT,CHCH-DT,,TRUE,ct/CAHAM,America/Toronto,eng,480i
- CHCHomeTheater.cn,SD,SD,,TRUE,c/CN,Asia/Shanghai,zho,576i
- CHCOTV.ca,SD,SD,,TRUE,s/CA-NB,America/Toronto,eng,480i
- CHDIA.kr,SD,SD,,TRUE,c/KR,Asia/Seoul,kor,480i
-@@ -8842,6 +8824,8 @@ CityEdenTV.ru,HD,HD,,TRUE,c/RU,Europe/Moscow,rus,1080p
+@@ -8825,6 +8824,8 @@ CityEdenTV.ru,HD,HD,,TRUE,c/RU,Europe/Moscow,rus,1080p
  CityHallTV.us,SD,SD,,TRUE,ct/USYON,America/New_York,eng,480i
  CityLink.us,SD,SD,,TRUE,ct/USFSD,America/Chicago,eng,480i
  CityMusicTV.be,SD,SD,,TRUE,c/BE,Europe/Brussels,nld,576i
@@ -311,111 +180,7 @@ index 8f185e1..1d9a3ca 100644
  CityNewsCalgary.ca,SD,SD,,TRUE,c/CA,America/Edmonton,eng,480i
  CityNewsEdmonton.ca,SD,SD,,TRUE,c/CA,America/Edmonton,eng,480i
  CityNewsHD.pk,SD,SD,,TRUE,c/PK,Asia/Karachi,urd,576i
-@@ -8882,12 +8866,9 @@ Citytv.ca,CITYDT,CITY-DT,,FALSE,ct/CATOR,America/Toronto,eng,480i
- Citytv.ca,CJNTDT,CJNT-DT,,FALSE,ct/CAMTR,America/Toronto,eng,480i
- Citytv.ca,CKALDT,CKAL-DT,,FALSE,ct/CACAL,America/Edmonton,eng,480i
- Citytv.ca,CKEMDT,CKEM-DT,,FALSE,ct/CAEDM,America/Edmonton,eng,480i
--Citytv.ca,CKEMTV,CKEM-TV,,FALSE,ct/CAYQF,America/Edmonton,eng,480i
- Citytv.ca,CKPGTV,CKPG-TV,,FALSE,ct/CAPRG,America/Vancouver,eng,480i
- Citytv.ca,CKSADT,CKSA-DT,,FALSE,ct/CAYLL,America/Edmonton,eng,480i
--Citytv.ca,CKSATV,CKSA-TV,,FALSE,ct/CABOE,America/Edmonton,eng,480i
- Citytv.ca,CKVUDT,CKVU-DT,,FALSE,ct/CAVAN,America/Vancouver,eng,480i
--Citytv.ca,CKVUTV,CKVU-TV,,FALSE,ct/CACOU,America/Vancouver,eng,480i
- Citytv.ca,HD,HD,,TRUE,c/CA,America/Toronto,eng,1080i
- CityTV.hu,SD,SD,,TRUE,c/HU,Europe/Budapest,hun,576i
- CityTV.zm,SD,SD,,TRUE,c/ZM,Africa/Lusaka,eng,576i
-@@ -10468,13 +10449,9 @@ CTV.bo,SD,SD,,TRUE,c/BO,America/La_Paz,spa,480i
- CTV.bo,Sucre,Sucre,,FALSE,c/BO,America/La_Paz,spa,480i
- CTV.ca,CFCFDT,CFCF-DT,,FALSE,ct/CAMTR,America/Toronto,eng,480i
- CTV.ca,CFCNDT,CFCN-DT,,FALSE,ct/CACAL,America/Edmonton,eng,480i
--CTV.ca,CFCNTV,CFCN-TV,,FALSE,ct/CADRM,America/Edmonton,eng,480i
- CTV.ca,CFQCDT,CFQC-DT,,FALSE,ct/CASAK,America/Regina,eng,480i
--CTV.ca,CFQCTV,CFQC-TV,,FALSE,s/CA-SK,America/Toronto,eng,480i
- CTV.ca,CFRNDT,CFRN-DT,,FALSE,ct/CAEDM,America/Edmonton,eng,480i
--CTV.ca,CFRNTV,CFRN-TV,,FALSE,ct/CAYQU,America/Edmonton,eng,480i
- CTV.ca,CFTODT,CFTO-DT,,FALSE,ct/CATOR,America/Toronto,eng,480i
--CTV.ca,CFTOTV,CFTO-TV,,FALSE,ct/CAORI,America/Toronto,eng,480i
- CTV.ca,CHBXTV,CHBX-TV,,FALSE,s/CA-ON,America/Toronto,eng,480i
- CTV.ca,CICCTV,CICC-TV,,FALSE,ct/CAYQV,America/Regina,eng,480i
- CTV.ca,CICITV,CICI-TV,,FALSE,ct/CASUD,America/Toronto,eng,480i
-@@ -10485,30 +10462,18 @@ CTV.ca,CIVTDT,CIVT-DT,,FALSE,ct/CAVAN,America/Vancouver,eng,480i
- CTV.ca,CIWHTV,CIWH-TV,,FALSE,ct/CAWYN,America/Regina,eng,480i
- CTV.ca,CJCBTV,CJCB-TV,,FALSE,ct/CASYD,America/Halifax,eng,480i
- CTV.ca,CJCHDT,CJCH-DT,,FALSE,ct/CAHAL,America/Halifax,eng,480i
--CTV.ca,CJCHTV,CJCH-TV,,FALSE,ct/CACAG,America/Halifax,eng,480i
- CTV.ca,CJOHDT,CJOH-DT,,FALSE,ct/CAOTT,America/Toronto,eng,480i
--CTV.ca,CJOHTV,CJOH-TV,,FALSE,ct/CAPEM,America/Toronto,eng,480i
- CTV.ca,CKAMTV,CKAM-TV,,FALSE,ct/CANCT,America/Moncton,eng,480i
- CTV.ca,CKBQTV,CKBQ-TV,,FALSE,ct/CAMFO,America/Regina,eng,480i
- CTV.ca,CKCKDT,CKCK-DT,,FALSE,ct/CAREG,America/Regina,eng,480i
--CTV.ca,CKCKTV,CKCK-TV,,FALSE,s/CA-SK,America/Toronto,eng,480i
- CTV.ca,CKCODT,CKCO-DT,,FALSE,ct/CAKTC,America/Toronto,eng,480i
--CTV.ca,CKCOTV,CKCO-TV,,FALSE,ct/CAOSG,America/Toronto,eng,480i
- CTV.ca,CKCWDT,CKCW-DT,,FALSE,ct/CAMNT,America/Moncton,eng,480i
--CTV.ca,CKCWTV,CKCW-TV,,FALSE,s/CA-PE,America/Toronto,eng,480i
- CTV.ca,CKLTDT,CKLT-DT,,FALSE,ct/CASJB,America/Moncton,eng,480i
--CTV.ca,CKLTTV,CKLT-TV,,FALSE,ct/CAFLV,America/Moncton,eng,480i
- CTV.ca,CKMCTV,CKMC-TV,,FALSE,ct/CAYYN,America/Regina,eng,480i
- CTV.ca,CKMJTV,CKMJ-TV,,FALSE,ct/CAYMJ,America/Regina,eng,480i
- CTV.ca,CKNYTV,CKNY-TV,,FALSE,ct/CANOR,America/Toronto,eng,480i
- CTV.ca,CKPRDT,CKPR-DT,,FALSE,ct/CATHU,America/Thunder_Bay,eng,480i
--CTV.ca,CKYATV,CKYA-TV,,FALSE,ct/CAFIB,America/Winnipeg,eng,480i
--CTV.ca,CKYBTV,CKYB-TV,,FALSE,ct/CAYBR,America/Winnipeg,eng,480i
- CTV.ca,CKYDT,CKY-DT,,FALSE,ct/CAWNP,America/Winnipeg,eng,480i
--CTV.ca,CKYDTV,CKYD-TV,,FALSE,ct/CAYDN,America/Winnipeg,eng,480i
--CTV.ca,CKYFTV,CKYF-TV,,FALSE,ct/CAYFO,America/Winnipeg,eng,480i
--CTV.ca,CKYPTV,CKYP-TV,,FALSE,ct/CAYQD,America/Winnipeg,eng,480i
--CTV.ca,CKYTTV,CKYT-TV,,FALSE,ct/CAYTH,America/Winnipeg,eng,480i
- CTV.ca,HD,HD,,TRUE,c/CA,America/Toronto,eng,1080i
- CTV.gh,SD,SD,,TRUE,c/GH,Africa/Accra,eng,576i
- CTV.in,SD,SD,,TRUE,c/IN,Asia/Kolkata,hin,576i
-@@ -10521,13 +10486,11 @@ CTV2.ca,CFPLDT,CFPL-DT,,FALSE,ct/CALOD,America/Toronto,eng,480i
- CTV2.ca,CFTKTV,CFTK-TV,,FALSE,ct/CAYXT,America/Vancouver,eng,480i
- CTV2.ca,CHCJDT,CHCJ-DT,,FALSE,ct/CATOR,America/Toronto,eng,480i
- CTV2.ca,CHRODT,CHRO-DT,,FALSE,ct/CAOTT,America/Toronto,eng,480i
--CTV2.ca,CHROTV,CHRO-TV,,FALSE,ct/CAPEM,America/Toronto,eng,480i
- CTV2.ca,CHWIDT,CHWI-DT,,FALSE,ct/CAWHE,America/Toronto,eng,480i
- CTV2.ca,CIVIDT,CIVI-DT,,FALSE,ct/CAVIC,America/Vancouver,eng,480i
- CTV2.ca,CJDCTV,CJDC-TV,,FALSE,ct/CAYDQ,America/Dawson_Creek,eng,480i
- CTV2.ca,CKVPDT,CKVP-DT,,FALSE,ct/CATOR,America/Toronto,eng,480i
- CTV2.ca,CKVRDT,CKVR-DT,,FALSE,ct/CABAR,America/Toronto,eng,480i
--CTV2.ca,CKVRTV,CKVR-TV,,FALSE,ct/CAPRS,America/Toronto,eng,480i
- CTV2.ca,K32EBD,K32EB-D,,FALSE,ct/USAXN,America/Chicago,eng,480i
- CTV2.ca,SD,SD,,TRUE,c/CA,America/Toronto,eng,480i
- CTV20.us,SD,SD,,TRUE,ct/USLOD,America/New_York,eng,480i
-@@ -14626,7 +14589,6 @@ Fox.us,WCTITV,WCTI-TV,,FALSE,ct/USEWN,America/New_York,eng,720p
- Fox.us,WCYBTV,WCYB-TV,,FALSE,ct/USBFS,America/New_York,eng,720p
- Fox.us,WDAFTV,WDAF-TV,,FALSE,ct/USMKC,America/Chicago,eng,720p
- Fox.us,WDBD,WDBD,,FALSE,ct/USJAN,America/Chicago,eng,720p
--Fox.us,WDCA,WDCA,,FALSE,ct/USWAS,America/New_York,eng,720p
- Fox.us,WDFXTV,WDFX-TV,,FALSE,ct/USOZR,America/Chicago,eng,720p
- Fox.us,WDKYTV,WDKY-TV,,FALSE,ct/USDVK,America/New_York,eng,720p
- Fox.us,WDRB,WDRB,,FALSE,ct/USLUI,America/Kentucky/Louisville,eng,720p
-@@ -14665,7 +14627,6 @@ Fox.us,WHPMLD,WHPM-LD,,FALSE,ct/USHBG,America/Chicago,eng,720p
- Fox.us,WICD,WICD,,FALSE,ct/USCMI,America/Chicago,eng,720p
- Fox.us,WICS,WICS,,FALSE,ct/USSPI,America/Chicago,eng,720p
- Fox.us,WICZTV,WICZ-TV,,FALSE,ct/USBIO,America/New_York,eng,1080i
--Fox.us,WITFTV,WITF-TV,,FALSE,ct/USHAR,America/New_York,eng,720p
- Fox.us,WITI,WITI,,FALSE,ct/USMKE,America/Chicago,eng,720p
- Fox.us,WJBK,WJBK,,FALSE,ct/USDET,America/Detroit,eng,720p
- Fox.us,WJKT,WJKT,,FALSE,ct/USMKL,America/Chicago,eng,720p
-@@ -14721,7 +14682,6 @@ Fox.us,WTVC,WTVC,,FALSE,ct/USCHA,America/New_York,eng,720p
- Fox.us,WTVT,WTVT,,FALSE,ct/USTPA,America/New_York,eng,720p
- Fox.us,WTWCTV,WTWC-TV,,FALSE,ct/USTLH,America/New_York,eng,720p
- Fox.us,WTXFTV,WTXF-TV,,FALSE,ct/USPHL,America/New_York,eng,720p
--Fox.us,WUCW,WUCW,,FALSE,ct/USMES,America/Chicago,eng,1080p
- Fox.us,WUHF,WUHF,,FALSE,ct/USROC,America/New_York,eng,720p
- Fox.us,WUPL,WUPL,,FALSE,ct/USUYN,America/Chicago,eng,1080p
- Fox.us,WUPW,WUPW,,FALSE,ct/USTOL,America/New_York,eng,720p
-@@ -14734,7 +14694,6 @@ Fox.us,WVNSTV,WVNS-TV,,FALSE,ct/USLWB,America/New_York,eng,720p
- Fox.us,WVUEDT,WVUE-DT,,FALSE,ct/USMSY,America/Chicago,eng,720p
- Fox.us,WVXF,WVXF,,FALSE,c/VI,America/St_Thomas,eng,720p
- Fox.us,WWCPTV,WWCP-TV,,FALSE,ct/USJST,America/New_York,eng,720p
--Fox.us,WWHO,WWHO,,FALSE,ct/USCIY,America/New_York,eng,720p
- Fox.us,WWNYTV,WWNY-TV,,FALSE,ct/USQCH,America/New_York,eng,720p
- Fox.us,WWTV,WWTV,,FALSE,ct/USCAD,America/Detroit,eng,720p
- Fox.us,WWUPTV,WWUP-TV,,FALSE,s/US-MI,America/New_York,eng,720p
-@@ -14750,10 +14709,27 @@ Fox.us,WYZZTV,WYZZ-TV,,FALSE,ct/USB2L,America/Chicago,eng,720p
+@@ -14708,10 +14709,27 @@ Fox.us,WYZZTV,WYZZ-TV,,FALSE,ct/USB2L,America/Chicago,eng,720p
  Fox.us,WZAWLD,WZAW-LD,,FALSE,ct/USAUW,America/Chicago,eng,720p
  Fox.us,WZDX,WZDX,,FALSE,ct/USHSV,America/Chicago,eng,720p
  Fox.us,WZTV,WZTV,,FALSE,ct/USBNA,America/Chicago,eng,720p
@@ -443,7 +208,7 @@ index 8f185e1..1d9a3ca 100644
  FoxActionMoviesMENA.hk,SD,SD,,TRUE,r/MIDEAST,Asia/Hong_Kong,eng,576i
  FoxActionMoviesSoutheastAsia.hk,SD,SD,,TRUE,r/SEA,Asia/Hong_Kong,eng,576i
  FoxArabia.ae,SD,SD,,TRUE,r/ARAB;r/MAGHREB,Asia/Dubai,ara;eng,576i
-@@ -15600,6 +15576,17 @@ GlobalMediaTV.mx,SD,SD,,TRUE,c/MX,America/Mexico_City,spa,480i
+@@ -15558,6 +15576,18 @@ GlobalMediaTV.mx,SD,SD,,TRUE,c/MX,America/Mexico_City,spa,480i
  GlobalNews.ca,SD,SD,,TRUE,c/CA,America/Toronto,eng,480i
  GlobalNews.tw,SD,SD,,TRUE,c/TW,Asia/Taipei,zho;eng,480i
  GlobalNewsBC1.ca,SD,SD,,TRUE,c/CA,America/Toronto,eng,480i
@@ -453,6 +218,7 @@ index 8f185e1..1d9a3ca 100644
 +GlobalNewsKingston.ca,HD,HD,,TRUE,c/CA,America/Toronto,eng,1080p
 +GlobalNewsLethbridge.ca,HD,HD,,TRUE,c/CA,America/Edmonton,eng,1080p
 +GlobalNewsMontreal.ca,HD,HD,,TRUE,c/CA,America/Toronto,eng,1080p
++GlobalNewsOkanagan.ca,HD,HD,,TRUE,c/CA,America/Vancouver,eng,1080p
 +GlobalNewsPeterborough.ca,HD,HD,,TRUE,c/CA,America/Toronto,eng,1080p
 +GlobalNewsRegina.ca,HD,HD,,TRUE,c/CA,America/Regina,eng,1080p
 +GlobalNewsSaskatoon.ca,HD,HD,,TRUE,c/CA,America/Regina,eng,1080p
@@ -461,55 +227,7 @@ index 8f185e1..1d9a3ca 100644
  GlobalPunjab.in,SD,SD,,TRUE,c/IN,Asia/Kolkata,pan,576i
  GlobalSanjh.in,SD,SD,,TRUE,c/IN,Asia/Kolkata,pan,576i
  GlobalSocialTV.do,SD,SD,,TRUE,c/DO,America/Santo_Domingo,spa,576i
-@@ -15610,27 +15597,20 @@ GlobalTelevisionNetwork.ca,CFFLTV,CFFL-TV,,FALSE,s/CA-BC,America/Toronto,eng,480
- GlobalTelevisionNetwork.ca,CFGCDT,CFGC-DT,,FALSE,ct/CASUD,America/Toronto,eng,480i
- GlobalTelevisionNetwork.ca,CFHOTV,CFHO-TV,,FALSE,ct/CAHOU,America/Vancouver,eng,480i
- GlobalTelevisionNetwork.ca,CFREDT,CFRE-DT,,FALSE,ct/CAREG,America/Regina,eng,480i
--GlobalTelevisionNetwork.ca,CFRETV,CFRE-TV,,FALSE,ct/CAFQP,America/Regina,eng,480i
- GlobalTelevisionNetwork.ca,CFSKDT,CFSK-DT,,FALSE,ct/CASAK,America/Regina,eng,480i
- GlobalTelevisionNetwork.ca,CHANDT,CHAN-DT,,FALSE,ct/CAVAN,America/Vancouver,eng,480i
- GlobalTelevisionNetwork.ca,CHBCDT,CHBC-DT,,FALSE,ct/CAKWL,America/Vancouver,eng,480i
--GlobalTelevisionNetwork.ca,CHBCTV,CHBC-TV,,FALSE,ct/CAOVR,America/Toronto,eng,480i
- GlobalTelevisionNetwork.ca,CHBLTV,CHBL-TV,,FALSE,s/CA-BC,America/Toronto,eng,480i
- GlobalTelevisionNetwork.ca,CHEXDT,CHEX-DT,,FALSE,ct/CAPBH,America/Toronto,eng,480i
--GlobalTelevisionNetwork.ca,CHEXTV,CHEX-TV,,FALSE,ct/CABCT,America/Toronto,eng,480i
- GlobalTelevisionNetwork.ca,CHFDDT,CHFD-DT,,FALSE,ct/CATHU,America/Thunder_Bay,eng,480i
- GlobalTelevisionNetwork.ca,CHKLDT,CHKL-DT,,FALSE,ct/CAKWL,America/Vancouver,eng,480i
- GlobalTelevisionNetwork.ca,CHKMDT,CHKM-DT,,FALSE,ct/CAKML,America/Vancouver,eng,480i
- GlobalTelevisionNetwork.ca,CHNBDT,CHNB-DT,,FALSE,ct/CASJB,America/Moncton,eng,480i
--GlobalTelevisionNetwork.ca,CHNBTV,CHNB-TV,,FALSE,ct/CAWDS,America/Moncton,eng,480i
- GlobalTelevisionNetwork.ca,CICTDT,CICT-DT,,FALSE,ct/CACAL,America/Edmonton,eng,480i
--GlobalTelevisionNetwork.ca,CICTTV,CICT-TV,,FALSE,ct/CADRM,America/Edmonton,eng,480i
- GlobalTelevisionNetwork.ca,CIFGTV,CIFG-TV,,FALSE,ct/CAPRG,America/Vancouver,eng,480i
- GlobalTelevisionNetwork.ca,CIHFDT,CIHF-DT,,FALSE,ct/CAHAL,America/Halifax,eng,480i
- GlobalTelevisionNetwork.ca,CIIIDT,CIII-DT,,FALSE,ct/CATOR,America/Toronto,eng,480i
--GlobalTelevisionNetwork.ca,CIIITV,CIII-TV,,FALSE,ct/CABCT,America/Toronto,eng,480i
- GlobalTelevisionNetwork.ca,CISADT,CISA-DT,,FALSE,ct/CALTB,America/Edmonton,eng,480i
--GlobalTelevisionNetwork.ca,CISATV,CISA-TV,,FALSE,s/CA-AB,America/Toronto,eng,480i
- GlobalTelevisionNetwork.ca,CITMDT,CITM-DT,,FALSE,ct/CAHOS,America/Toronto,eng,480i
- GlobalTelevisionNetwork.ca,CITVDT,CITV-DT,,FALSE,ct/CAEDM,America/Edmonton,eng,480i
- GlobalTelevisionNetwork.ca,CKHSTV,CKHS-TV,,FALSE,ct/CAYPZ,America/Vancouver,eng,480i
-@@ -15638,9 +15618,7 @@ GlobalTelevisionNetwork.ca,CKKMTV,CKKM-TV,,FALSE,ct/CAOVR,America/Toronto,eng,48
- GlobalTelevisionNetwork.ca,CKMIDT,CKMI-DT,,FALSE,ct/CAMTR,America/Toronto,eng,480i
- GlobalTelevisionNetwork.ca,CKNDDT,CKND-DT,,FALSE,ct/CAWNP,America/Winnipeg,eng,480i
- GlobalTelevisionNetwork.ca,CKTNDT,CKTN-DT,,FALSE,s/CA-BC,America/Toronto,eng,480i
--GlobalTelevisionNetwork.ca,CKTNTV,CKTN-TV,,FALSE,ct/CATRL,America/Toronto,eng,480i
- GlobalTelevisionNetwork.ca,CKWSDT,CKWS-DT,,FALSE,ct/CAKIN,America/Toronto,eng,480i
--GlobalTelevisionNetwork.ca,CKWSTV,CKWS-TV,,FALSE,ct/CAPRE,America/Phoenix,eng,480i
- GlobalTelevisionNetwork.ca,HD,HD,,TRUE,c/CA,America/Toronto,eng,1080i
- GlobalTelevisionNetwork.ca,K36DKD,K36DK-D,,FALSE,s/US-MT,America/Chicago,eng,1080i
- GlobalTravelChannel.cn,SD,SD,,TRUE,c/CN,Asia/Shanghai,zho,576i
-@@ -18074,9 +18052,7 @@ IciRadioCanadaTele.ca,CBWFTDT,CBWFT-DT,,FALSE,ct/CAWNP,America/Winnipeg,fra,480i
- IciRadioCanadaTele.ca,CBXFTDT,CBXFT-DT,,FALSE,ct/CAEDM,America/Edmonton,fra,480i
- IciRadioCanadaTele.ca,CJBRDT,CJBR-DT,,FALSE,ct/CARIM,America/Toronto,fra,480i
- IciRadioCanadaTele.ca,CJDGDT,CJDG-DT,,FALSE,ct/CAYVO,America/Toronto,fra,480i
--IciRadioCanadaTele.ca,CJDGTV,CJDG-TV,,FALSE,ct/CAYLS,America/Toronto,fra,480i
- IciRadioCanadaTele.ca,CKRNDT,CKRN-DT,,FALSE,ct/CAYUY,America/Toronto,fra,480i
--IciRadioCanadaTele.ca,CKRNTV,CKRN-TV,,FALSE,ct/CAVIJ,America/Toronto,fra,480i
- IciRadioCanadaTele.ca,CKRTDT,CKRT-DT,,FALSE,ct/CARDL,America/Toronto,fra,480i
- IciRadioCanadaTele.ca,CKSHDT,CKSH-DT,,FALSE,ct/CASBR,America/Toronto,fra,480i
- IciRadioCanadaTele.ca,CKTMDT,CKTM-DT,,FALSE,ct/CATRR,America/Toronto,fra,480i
-@@ -19719,6 +19695,7 @@ Kabaddi24x7.in,SD,SD,,TRUE,c/IN,Asia/Kolkata,hin,576i
+@@ -19666,6 +19696,7 @@ Kabaddi24x7.in,SD,SD,,TRUE,c/IN,Asia/Kolkata,hin,576i
  KabaretTV.pl,SD,SD,,TRUE,c/PL,Europe/Warsaw,pol,576i
  KabbalahforthePeopleIsrael.il,SD,SD,,TRUE,c/IL,Asia/Jerusalem,heb,576i
  KabbalaTV.ru,SD,SD,,TRUE,c/RU,Europe/Moscow,rus,576i
@@ -517,7 +235,7 @@ index 8f185e1..1d9a3ca 100644
  kabeleins.de,SD,SD,,TRUE,c/DE,Europe/Berlin,deu,576i
  kabeleinsAustria.at,HD,HD,,FALSE,c/AT,Europe/Vienna,deu,1080i
  kabeleinsAustria.at,SD,SD,,TRUE,c/AT,Europe/Vienna,deu,576i
-@@ -20127,6 +20104,7 @@ KFMTV.gh,SD,SD,,TRUE,c/GH,Africa/Accra,eng,576i
+@@ -20074,6 +20105,7 @@ KFMTV.gh,SD,SD,,TRUE,c/GH,Africa/Accra,eng,576i
  KFNTV.kr,SD,SD,,TRUE,c/KR,Asia/Seoul,kor,480i
  KFOLCD301.us,HD,HD,,TRUE,ct/USHUM,America/Chicago,eng,1080i
  KFONTV.us,SD,SD,,TRUE,ct/USXFR,America/Los_Angeles,eng,480i
@@ -525,7 +243,7 @@ index 8f185e1..1d9a3ca 100644
  KFTVDT214.us,SD,SD,,TRUE,ct/USHNF,America/Los_Angeles,eng,480i
  KFTYLD451.us,SD,SD,,TRUE,ct/USDLW,America/Los_Angeles,eng,480i
  KG9Blu.us,SD,SD,,TRUE,c/US;c/GD,America/New_York,eng,576i
-@@ -20767,6 +20745,7 @@ KTOULD221.us,SD,SD,,TRUE,ct/USOKC,America/Chicago,spa,480i
+@@ -20714,6 +20746,7 @@ KTOULD221.us,SD,SD,,TRUE,ct/USOKC,America/Chicago,spa,480i
  KTPSTV.us,SD,SD,,TRUE,ct/USTOP,America/Chicago,eng,480i
  KTR.kg,SD,SD,,TRUE,c/KG,Asia/Bishkek,kir,576i
  KTRK.kg,SD,SD,,TRUE,c/KG,Asia/Bishkek,kir,576i
@@ -533,73 +251,7 @@ index 8f185e1..1d9a3ca 100644
  KTSF261.us,HD,HD,,TRUE,ct/USSFO,America/Los_Angeles,eng;zho,720p
  KTSF265.us,SD,SD,,TRUE,ct/USSFO,America/Los_Angeles,vie;eng,480i
  KTSF266.us,SD,SD,,TRUE,ct/USSFO,America/Los_Angeles,vie;eng,480i
-@@ -23550,7 +23529,6 @@ Mir24.ru,Kazakhstan,Kazakhstan,,FALSE,c/RU,Europe/Moscow,rus,576i
- Mir24.ru,Kyrgyzstan,Kyrgyzstan,,FALSE,c/RU,Europe/Moscow,rus,576i
- Mir24.ru,SD,SD,,TRUE,c/RU,Europe/Moscow,rus,576i
- MiracleChannel.ca,CJILDT,CJIL-DT,,FALSE,ct/CALTB,America/Edmonton,eng,480i
--MiracleChannel.ca,CJILTV,CJIL-TV,,FALSE,ct/CABWI,America/Edmonton,eng,480i
- MiracleChannel.ca,SD,SD,,TRUE,c/CA,America/Edmonton,eng,480i
- MiracleChannel.se,SD,SD,,TRUE,c/SE,Europe/Stockholm,ara,576i
- MiracleTV.uk,SD,SD,,TRUE,c/UK,Europe/London,eng,576i
-@@ -23906,7 +23884,6 @@ MNT.us,WNYA,WNYA,,FALSE,ct/USPSF,America/New_York,eng,1080i
- MNT.us,WNYOTV,WNYO-TV,,FALSE,ct/USBUF,America/New_York,eng,720p
- MNT.us,WNYSTV,WNYS-TV,,FALSE,ct/USSYR,America/New_York,eng,480i
- MNT.us,WOBCCD,WOBC-CD,,FALSE,ct/USBTL,America/Detroit,eng,720p
--MNT.us,WOFL,WOFL,,FALSE,ct/USORL,America/New_York,eng,720p
- MNT.us,WOGCCD,WOGC-CD,,FALSE,ct/USHLM,America/New_York,eng,720p
- MNT.us,WOHOCD,WOHO-CD,,FALSE,ct/USHLM,America/New_York,eng,720p
- MNT.us,WOIO,WOIO,,FALSE,ct/USXSK,America/New_York,eng,720p
-@@ -25397,25 +25374,6 @@ NBALeaguePass4.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
- NBALeaguePass5.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
- NBALeaguePass6.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
- NBALeaguePass7.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass750.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass751.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass752.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass753.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass754.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass755.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass756.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass757.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass758.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass759.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass760.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass761.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass762.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass763.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass764.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass765.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass766.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass767.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
--NBALeaguePass768.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
- NBALeaguePass8.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
- NBALeaguePass9.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
- NBATV.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
-@@ -25511,7 +25469,6 @@ NBC.us,KOBF,KOBF,,FALSE,ct/USFMN,America/Denver,eng,1080i
- NBC.us,KOBI,KOBI,,FALSE,ct/USMFR,America/Los_Angeles,eng,1080i
- NBC.us,KOBR,KOBR,,FALSE,ct/USROW,America/Denver,eng,1080i
- NBC.us,KOMUTV,KOMU-TV,,FALSE,ct/USCOU,America/Chicago,eng,1080i
--NBC.us,KONG,KONG,,FALSE,ct/USPAE,America/Los_Angeles,eng,1080p
- NBC.us,KOTI,KOTI,,FALSE,ct/USLMT,America/Los_Angeles,eng,1080i
- NBC.us,KPDX,KPDX,,FALSE,ct/USVAN,America/Los_Angeles,eng,1080p
- NBC.us,KPLC,KPLC,,FALSE,ct/USLCH,America/Chicago,eng,1080i
-@@ -25567,7 +25524,6 @@ NBC.us,KVLYTV,KVLY-TV,,FALSE,ct/USFAR,America/Chicago,eng,1080i
- NBC.us,KVOA,KVOA,,FALSE,ct/USTUZ,America/Phoenix,eng,1080i
- NBC.us,KWBHLD,KWBH-LD,,FALSE,ct/USRAP,America/Denver,eng,480i
- NBC.us,KWESTV,KWES-TV,,FALSE,ct/USOSD,America/Chicago,eng,1080i
--NBC.us,KWGNTV,KWGN-TV,,FALSE,ct/USDEN,America/Denver,eng,1080p
- NBC.us,KWQCTV,KWQC-TV,,FALSE,ct/USDVN,America/Chicago,eng,1080i
- NBC.us,KWWL,KWWL,,FALSE,ct/USALO,America/Chicago,eng,1080i
- NBC.us,KXANTV,KXAN-TV,,FALSE,ct/USAUS,America/Chicago,eng,1080i
-@@ -25640,7 +25596,6 @@ NBC.us,WJFWTV,WJFW-TV,,FALSE,ct/USRHI,America/Chicago,eng,1080i
- NBC.us,WJHGTV,WJHG-TV,,FALSE,ct/USPFN,America/Chicago,eng,1080i
- NBC.us,WJTC,WJTC,,FALSE,ct/USPNS,America/Chicago,eng,1080p
- NBC.us,WKAQTV,WKAQ-TV,,FALSE,c/PR,America/Puerto_Rico,eng;spa,1080i
--NBC.us,WKCF,WKCF,,FALSE,ct/USCFW,America/New_York,eng,1080i
- NBC.us,WKTDCD,WKTD-CD,,FALSE,ct/USPTM,America/New_York,eng,1080i
- NBC.us,WKTV,WKTV,,FALSE,ct/USUCA,America/New_York,eng,720p
- NBC.us,WKYC,WKYC,,FALSE,ct/USCLE,America/New_York,eng,1080i
-@@ -25719,14 +25674,25 @@ NBC.us,WXSPCD,WXSP-CD,,FALSE,ct/USGRR,America/Detroit,eng,1080p
+@@ -25642,14 +25675,25 @@ NBC.us,WXSPCD,WXSP-CD,,FALSE,ct/USGRR,America/Detroit,eng,1080p
  NBC.us,WXXVTV,WXXV-TV,,FALSE,ct/USGPT,America/Chicago,eng,720p
  NBC.us,WYFF,WYFF,,FALSE,ct/USGV9,America/New_York,eng,1080i
  NBC1.na,SD,SD,,TRUE,c/NA,Africa/Windhoek,eng;afr;deu,576i
@@ -625,171 +277,33 @@ index 8f185e1..1d9a3ca 100644
  NBCEthiopia.et,SD,SD,,TRUE,c/ET,Africa/Addis_Ababa,amh,1080i
  NBCLX.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
  NBCLXHome.us,HD,HD,,TRUE,c/US,America/New_York,eng,1080p
-@@ -28589,7 +28555,6 @@ PBS.us,KGFE,KGFE,,FALSE,ct/USGFK,America/Chicago,eng,480i
- PBS.us,KHET,KHET,,FALSE,ct/USHNL,Pacific/Honolulu,eng,1080i
- PBS.us,KHIN,KHIN,,FALSE,ct/USRDK,America/Chicago,eng,1080i
- PBS.us,KHNETV,KHNE-TV,,FALSE,ct/USHSI,America/Chicago,eng,1080i
--PBS.us,KIAH,KIAH,,FALSE,ct/USHOU,America/Chicago,eng,1080p
- PBS.us,KIIN,KIIN,,FALSE,ct/USIOW,America/Chicago,eng,1080i
- PBS.us,KIPT,KIPT,,FALSE,ct/USTWF,America/Boise,eng,1080i
- PBS.us,KISUTV,KISU-TV,,FALSE,ct/USPIH,America/Boise,eng,1080i
-@@ -28772,7 +28737,6 @@ PBS.us,WEDY,WEDY,,FALSE,ct/USHVN,America/New_York,eng,480i
- PBS.us,WEIQ,WEIQ,,FALSE,ct/USMOB,America/Chicago,eng,1080i
- PBS.us,WEKWTV,WEKW-TV,,FALSE,ct/USEEN,America/New_York,eng,720p
- PBS.us,WENHTV,WENH-TV,,FALSE,ct/USDH2,America/New_York,eng,720p
--PBS.us,WESH,WESH,,FALSE,ct/USDAB,America/New_York,eng,720p
- PBS.us,West,West,,FALSE,c/US,America/Los_Angeles,eng,480i
- PBS.us,WETAHD,WETAH-D,,FALSE,ct/USWAS,America/New_York,eng,480i
- PBS.us,WETATV,WETA-TV,,FALSE,ct/USWAS,America/New_York,eng,720p
-@@ -35950,8 +35914,24 @@ SPEAKMPLSChannel17.us,SD,SD,,TRUE,ct/USMES,America/Chicago,eng,480i
- SPEAKMPLSChannel75.us,SD,SD,,TRUE,ct/USMES,America/Chicago,eng,480i
+@@ -35872,7 +35916,25 @@ SPEAKMPLSChannel75.us,SD,SD,,TRUE,ct/USMES,America/Chicago,eng,480i
  SpectrumBayNews9.us,SD,SD,,TRUE,s/US-FL,America/New_York,eng,480i
  SpectrumChannel.cl,SD,SD,,TRUE,r/LATAM,America/Santiago,spa;eng,480i
-+SpectrumNews1.us,HD,HD,,TRUE,c/US,America/New_York,eng,1080i
  SpectrumNews13.us,SD,SD,,TRUE,s/US-FL,America/New_York,eng,480i
-+SpectrumNews1Austin.us,HD,HD,,TRUE,s/US-TX,America/Chicago,eng,1080i
-+SpectrumNews1Carolinas.us,HD,HD,,TRUE,s/US-NC;s/US-SC,America/New_York,eng,1080i
-+SpectrumNews1DallasFortWorth.us,HD,HD,,TRUE,s/US-TX,America/Chicago,eng,1080i
-+SpectrumNews1ElPaso.us,HD,HD,,TRUE,s/US-TX,America/Denver,eng,1080i
++SpectrumNews1Austin.us,HD,HD,,TRUE,ct/USAUS,America/Chicago,eng,1080i
++SpectrumNews1Buffalo.us,HD,HD,,TRUE,s/US-NY,America/New_York,eng,1080i
++SpectrumNews1CapitalRegion.us,HD,HD,,TRUE,s/US-NY,America/New_York,eng,1080i
++SpectrumNews1CentralNewYork.us,HD,HD,,TRUE,s/US-NY,America/New_York,eng,1080i
++SpectrumNews1DallasFortWorth.us,HD,HD,,TRUE,ct/USDAL;ct/USFWT,America/Chicago,eng,1080i
++SpectrumNews1ElPaso.us,HD,HD,,TRUE,ct/USELP,America/Denver,eng,1080i
 +SpectrumNews1HudsonValley.us,HD,HD,,TRUE,s/US-NY,America/New_York,eng,1080i
 +SpectrumNews1KansasCity.us,HD,HD,,TRUE,ct/USMKC,America/Chicago,eng,1080i
 +SpectrumNews1Kentucky.us,HD,HD,,TRUE,s/US-KY,America/New_York,eng,1080i
 +SpectrumNews1Massachusetts.us,HD,HD,,TRUE,s/US-MA,America/New_York,eng,1080i
++SpectrumNews1NorthCarolina.us,HD,HD,,TRUE,s/US-NC;s/US-SC,America/New_York,eng,1080i
 +SpectrumNews1Ohio.us,HD,HD,,TRUE,s/US-OH,America/New_York,eng,1080i
-+SpectrumNews1SanAntonio.us,HD,HD,,TRUE,s/US-TX,America/Chicago,eng,1080i
++SpectrumNews1Rochester.us,HD,HD,,TRUE,s/US-NY,America/New_York,eng,1080i
++SpectrumNews1SanAntonio.us,HD,HD,,TRUE,ct/USSAT,America/Chicago,eng,1080i
 +SpectrumNews1SouthernCalifornia.us,HD,HD,,TRUE,s/US-CA,America/Los_Angeles,eng,1080i
-+SpectrumNews1Texas.us,HD,HD,,TRUE,s/US-TX,America/Chicago,eng,1080i
-+SpectrumNews1UpstateNewYork.us,HD,HD,,TRUE,s/US-NY,America/New_York,eng,1080i
 +SpectrumNews1Wisconsin.us,HD,HD,,TRUE,s/US-WI,America/Chicago,eng,1080i
  SpectrumNewsNY1.us,SD,SD,,TRUE,s/US-NY,America/New_York,eng,480i
++SpectrumNewsPlus.us,HD,HD,,TRUE,c/US,America/New_York,eng,1080p
 +SpectrumNewsStLouis.us,HD,HD,,TRUE,ct/USSTL,America/Chicago,eng,1080i
  SpectrumOC16.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
  SpectrumSportsNet.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
  SpectrumSportsNetLA.us,SD,SD,,TRUE,c/US,America/New_York,eng,480i
-@@ -38415,7 +38395,6 @@ Telemundo.us,KMJFLD,KMJF-LD,,FALSE,ct/USOLU,America/New_York,spa,720p
- Telemundo.us,KMLFLD,KMLF-LD,,FALSE,ct/USGRI,America/Chicago,spa,720p
- Telemundo.us,KMUMCD,KMUM-CD,,FALSE,ct/USSAC,America/Los_Angeles,spa,1080i
- Telemundo.us,KMUVLD,KMUV-LD,,FALSE,ct/USMY3,America/Los_Angeles,spa,480i
--Telemundo.us,KNSD,KNSD,,FALSE,ct/USSAN,America/Los_Angeles,spa,1080i
- Telemundo.us,KNSO,KNSO,,FALSE,ct/USCVS,America/Los_Angeles,spa,1080i
- Telemundo.us,KNTV,KNTV,,FALSE,ct/USSJC,America/Los_Angeles,spa,1080i
- Telemundo.us,KNVN,KNVN,,FALSE,ct/USCIC,America/Los_Angeles,spa,720p
-@@ -38459,7 +38438,6 @@ Telemundo.us,KZTV,KZTV,,FALSE,ct/USCRP,America/Chicago,spa,480i
- Telemundo.us,W23BZD,W23BZ-D,,FALSE,ct/USCMH,America/New_York,spa,480i
- Telemundo.us,WANF,WANF,,FALSE,ct/USATL,America/New_York,spa,480i
- Telemundo.us,WBQCLD,WBQC-LD,,FALSE,ct/USCVG,America/New_York,spa,1080i
--Telemundo.us,WCAU,WCAU,,FALSE,ct/USPHL,America/New_York,spa,1080i
- Telemundo.us,WDJTTV,WDJT-TV,,FALSE,ct/USMKE,America/Chicago,spa,480i
- Telemundo.us,WDNICD,WDNI-CD,,FALSE,ct/USIND,America/Indiana/Indianapolis,spa,1080i
- Telemundo.us,West,West,,FALSE,c/US,America/Los_Angeles,spa,480i
-@@ -38472,7 +38450,6 @@ Telemundo.us,WLIW,WLIW,,FALSE,s/US-NY,America/New_York,spa,1080p
- Telemundo.us,WMBQCD,WMBQ-CD,,FALSE,ct/USNYC,America/New_York,spa,1080p
- Telemundo.us,WMVJCD,WMVJ-CD,,FALSE,ct/USMLB,America/New_York,spa,1080i
- Telemundo.us,WMYSLD,WMYS-LD,,FALSE,ct/USSBN,America/Indiana/Indianapolis,spa,1080i
--Telemundo.us,WNBC,WNBC,,FALSE,ct/USNYC,America/New_York,spa,1080i
- Telemundo.us,WNEU,WNEU,,FALSE,ct/USMRM,America/New_York,spa,1080i
- Telemundo.us,WNJU,WNJU,,FALSE,ct/USLDJ,America/New_York,spa,1080i
- Telemundo.us,WODKLD,WODK-LD,,FALSE,ct/USSPI,America/Chicago,spa,1080i
-@@ -39162,7 +39139,6 @@ TheCW.us,KAZTCD,KAZT-CD,,FALSE,ct/USPHX,America/Phoenix,eng,720p
- TheCW.us,KAZTTV,KAZT-TV,,FALSE,ct/USPRC,America/Phoenix,eng,720p
- TheCW.us,KBVOCD,KBVO-CD,,FALSE,ct/USAUS,America/New_York,eng,1080p
- TheCW.us,KCOPTV,KCOP-TV,,FALSE,ct/USLAX,America/Los_Angeles,eng,1080p
--TheCW.us,KCRATV,KCRA-TV,,FALSE,ct/USSAC,America/Los_Angeles,eng,1080i
- TheCW.us,KCRGTV,KCRG-TV,,FALSE,ct/USCID,America/Chicago,eng,720p
- TheCW.us,KCWE,KCWE,,FALSE,ct/USMKC,America/Chicago,eng,1080i
- TheCW.us,KCWITV,KCWI-TV,,FALSE,ct/USAMW,America/Chicago,eng,720p
-@@ -39182,7 +39158,6 @@ TheCW.us,KLJB,KLJB,,FALSE,ct/USDVN,America/Chicago,eng,720p
- TheCW.us,KNCT,KNCT,,FALSE,ct/USXCZ,America/New_York,eng,720p
- TheCW.us,KNVA,KNVA,,FALSE,ct/USAUS,America/Chicago,eng,1080i
- TheCW.us,KOTVDT,KOTV-DT,,FALSE,ct/USTUL,America/Chicago,eng,480i
--TheCW.us,KPRCTV,KPRC-TV,,FALSE,ct/USHOU,America/Chicago,eng,1080i
- TheCW.us,KPTM,KPTM,,FALSE,ct/USOMA,America/Chicago,eng,720p
- TheCW.us,KPXJ,KPXJ,,FALSE,ct/USMYX,America/Chicago,eng,1080i
- TheCW.us,KQCA,KQCA,,FALSE,ct/USSCK,America/Los_Angeles,eng,1080p
-@@ -39192,9 +39167,7 @@ TheCW.us,KSCC,KSCC,,FALSE,ct/USCRP,America/Chicago,eng,480i
- TheCW.us,KSCWDT,KSCW-DT,,FALSE,ct/USICT,America/Chicago,eng,1080i
- TheCW.us,KSKN,KSKN,,FALSE,ct/USGEG,America/Los_Angeles,eng,720p
- TheCW.us,KTLA,KTLA,,FALSE,ct/USLAX,America/Los_Angeles,eng,720p
--TheCW.us,KTNVTV,KTNV-TV,,FALSE,ct/USLAS,America/Los_Angeles,eng,1080i
- TheCW.us,KTTUTV,KTTU-TV,,FALSE,ct/USTUZ,America/Phoenix,eng,1080i
--TheCW.us,KTVU,KTVU,,FALSE,ct/USOAK,America/Los_Angeles,eng,720p
- TheCW.us,KUCW,KUCW,,FALSE,ct/USOGD,America/Denver,eng,1080i
- TheCW.us,KUNSTV,KUNS-TV,,FALSE,ct/USBVE,America/Los_Angeles,eng,1080i
- TheCW.us,KUSITV,KUSI-TV,,FALSE,ct/USSAN,America/Los_Angeles,eng,720p
-@@ -39206,8 +39179,6 @@ TheCW.us,KXRMTV,KXRM-TV,,FALSE,ct/USCOS,America/Denver,eng,1080i
- TheCW.us,KXTULD,KXTU-LD,,FALSE,ct/USCOS,America/Denver,eng,1080i
- TheCW.us,KYCWLD,KYCW-LD,,FALSE,ct/USPLK,America/Chicago,eng,720p
- TheCW.us,W23CND,W23CN-D,,FALSE,ct/USSEF,America/New_York,eng,480i
--TheCW.us,WAVE,WAVE,,FALSE,ct/USLUI,America/Kentucky/Louisville,eng,720p
--TheCW.us,WBBMTV,WBBM-TV,,FALSE,ct/USCHI,America/Chicago,eng,1080p
- TheCW.us,WBFSTV,WBFS-TV,,FALSE,ct/USMIA,America/New_York,eng,1080i
- TheCW.us,WBKI,WBKI,,FALSE,ct/USSLF,America/Indiana/Indianapolis,eng,1080p
- TheCW.us,WBNXTV,WBNX-TV,,FALSE,ct/USAKH,America/New_York,eng,1080i
-@@ -39271,7 +39242,6 @@ TheCW.us,WWBT,WWBT,,FALSE,ct/USRIC,America/New_York,eng,1080i
- TheCW.us,WWCW,WWCW,,FALSE,ct/USLYH,America/New_York,eng,720p
- TheCW.us,WWHO,WWHO,,FALSE,ct/USCIY,America/New_York,eng,1080i
- TheCW.us,WXCW,WXCW,,FALSE,ct/USAPF,America/New_York,eng,720p
--TheCW.us,WXIITV,WXII-TV,,FALSE,ct/USINT,America/New_York,eng,1080i
- TheCW.us,WYOW,WYOW,,FALSE,ct/USAUW,America/Chicago,eng,480i
- TheCWPlus.us,Central,Central,,FALSE,c/US,America/Chicago,eng,480i
- TheCWPlus.us,East,East,,TRUE,c/US,America/New_York,eng,480i
-@@ -41145,7 +41115,6 @@ TVA.bo,SD,SD,,TRUE,c/BO,America/La_Paz,spa,480i
- TVA.ca,CFCMDT,CFCM-DT,,FALSE,s/CA-QC,America/Toronto,fra,480i
- TVA.ca,CFEMDT,CFEM-DT,,FALSE,ct/CAYUY,America/Toronto,fra,480i
- TVA.ca,CFERDT,CFER-DT,,FALSE,ct/CARIM,America/Toronto,fra,480i
--TVA.ca,CFERTV,CFER-TV,,FALSE,ct/CASEI,America/Toronto,fra,480i
- TVA.ca,CFTMDT,CFTM-DT,,FALSE,ct/CAMTR,America/Toronto,fra,480i
- TVA.ca,CHAUDT,CHAU-DT,,FALSE,ct/CACLT,America/Toronto,fra,480i
- TVA.ca,CHAUTVA,CHAU-TVA,,FALSE,c/CA,America/Toronto,fra,480i
-@@ -41154,7 +41123,6 @@ TVA.ca,CHLTDT,CHLT-DT,,FALSE,ct/CASBR,America/Toronto,fra,480i
- TVA.ca,CHOTDT,CHOT-DT,,FALSE,ct/CAGAT,America/Toronto,fra,480i
- TVA.ca,CIMTDT,CIMT-DT,,FALSE,ct/CARDL,America/Toronto,fra,480i
- TVA.ca,CJPMDT,CJPM-DT,,FALSE,ct/CASAG,America/Toronto,fra,480i
--TVA.ca,CJPMTV,CJPM-TV,,FALSE,ct/CAYRJ,America/Toronto,fra,480i
- TVA.ca,HD,HD,,TRUE,c/CA,America/Toronto,fra,1080i
- TVA.cv,SD,SD,,TRUE,c/CV,Atlantic/Cape_Verde,por,576i
- TVA.de,HD,HD,,FALSE,c/DE,Europe/Berlin,deu,1080i
-@@ -42960,7 +42928,6 @@ UniMas.us,KTFOCD,KTFO-CD,,FALSE,ct/USAUS,America/Chicago,spa,720p
- UniMas.us,KTFQTV,KTFQ-TV,,FALSE,ct/USABQ,America/Denver,spa,1080i
- UniMas.us,KTFVCD,KTFV-CD,,FALSE,ct/USTXC,America/Chicago,spa,1080i
- UniMas.us,KTSBCD,KTSB-CD,,FALSE,ct/USSMX,America/Los_Angeles,spa,1080i
--UniMas.us,KTVWDT,KTVW-DT,,FALSE,ct/USPHX,America/Phoenix,spa,720p
- UniMas.us,KTXH,KTXH,,FALSE,ct/USHOU,America/Chicago,spa,1080p
- UniMas.us,KUOK,KUOK,,FALSE,ct/USWWR,America/Chicago,spa,480i
- UniMas.us,KUTHDT,KUTH-DT,,FALSE,ct/USPVU,America/Denver,spa,720p
-@@ -42968,7 +42935,6 @@ UniMas.us,KUTUCD,KUTU-CD,,FALSE,ct/USTUL,America/Chicago,spa,1080i
- UniMas.us,KUVECD,KUVE-CD,,FALSE,ct/USTUZ,America/Phoenix,spa,720p
- UniMas.us,KUVEDT,KUVE-DT,,FALSE,ct/USGV6,America/Phoenix,spa,720p
- UniMas.us,KUVIDT,KUVI-DT,,FALSE,ct/USBFL,America/Los_Angeles,spa,720p
--UniMas.us,KUVNDT,KUVN-DT,,FALSE,ct/USGRX,America/New_York,spa,720p
- UniMas.us,KUVSDT,KUVS-DT,,FALSE,ct/USMOD,America/Los_Angeles,spa,720p
- UniMas.us,KVSNDT,KVSN-DT,,FALSE,ct/USPUB,America/Denver,spa,480i
- UniMas.us,KXLNDT,KXLN-DT,,FALSE,ct/USRSG,America/New_York,spa,720p
-@@ -42994,7 +42960,6 @@ UniMas.us,WUVGDT,WUVG-DT,,FALSE,ct/USAHN,America/New_York,spa,720p
- UniMas.us,WUVN,WUVN,,FALSE,ct/USHFD,America/New_York,spa,1080i
- UniMas.us,WVEATV,WVEA-TV,,FALSE,ct/USTPA,America/New_York,spa,720p
- UniMas.us,WXFTDT,WXFT-DT,,FALSE,ct/USAUZ,America/Chicago,spa,720p
--UniMas.us,WXTVDT,WXTV-DT,,FALSE,ct/USPAT,America/New_York,spa,720p
- UnimaxTV.ec,SD,SD,,TRUE,c/EC,America/Guayaquil,spa,480i
- UniNettunoUniversityTV.it,SD,SD,,TRUE,c/IT,Europe/Rome,ita,576i
- Uninter1.br,SD,SD,,TRUE,c/BR,America/Sao_Paulo,por,480i
-@@ -43100,7 +43065,6 @@ Univision.us,KBZOLD,KBZO-LD,,FALSE,ct/USLBB,America/Chicago,spa,1080i
- Univision.us,KCEC,KCEC,,FALSE,ct/USWBU,America/Denver,spa,1080i
- Univision.us,KCORCD,KCOR-CD,,FALSE,ct/USSAT,America/New_York,spa,480i
- Univision.us,KDCUDT,KDCU-DT,,FALSE,ct/USDPB,America/Chicago,spa,1080i
--Univision.us,KDJTCD,KDJT-CD,,FALSE,ct/USSNS,America/Los_Angeles,spa,1080i
- Univision.us,KDTVCD,KDTV-CD,,FALSE,ct/USSTS,America/Los_Angeles,spa,720p
- Univision.us,KEUSLD,KEUS-LD,,FALSE,ct/USSJT,America/Chicago,spa,1080i
- Univision.us,KEUVLD,KEUV-LD,,FALSE,ct/USEKA,America/Los_Angeles,spa,480i
-@@ -43162,7 +43126,6 @@ Univision.us,WLLCLD,WLLC-LD,,FALSE,ct/USBNA,America/Chicago,spa,480i
- Univision.us,WLTVDT,WLTV-DT,,FALSE,ct/USMIA,America/New_York,spa,720p
- Univision.us,WLZELD,WLZE-LD,,FALSE,ct/USFMY,America/New_York,spa,1080i
- Univision.us,WPHLTV,WPHL-TV,,FALSE,ct/USPHL,America/New_York,spa,720p
--Univision.us,WPSG,WPSG,,FALSE,ct/USPHL,America/New_York,spa,1080p
- Univision.us,WQHSDT,WQHS-DT,,FALSE,ct/USCLE,America/New_York,spa,720p
- Univision.us,WRDC,WRDC,,FALSE,ct/USDUR,America/New_York,spa,720p
- Univision.us,WSJV,WSJV,,FALSE,ct/USEKI,America/Indiana/Indianapolis,spa,720p
-@@ -44395,6 +44358,7 @@ W9Switzerland.ch,SD,SD,,TRUE,c/CH,Europe/Zurich,fra,576i
+@@ -44299,6 +44361,7 @@ W9Switzerland.ch,SD,SD,,TRUE,c/CH,Europe/Zurich,fra,576i
  WaadChannelsTV.ly,SD,SD,,TRUE,c/LY,Africa/Tripoli,ara,576i
  WaarTV.iq,SD,SD,,TRUE,c/IQ,Asia/Baghdad,kur,576i
  WAAYTV316.us,HD,HD,,TRUE,ct/USHSV,America/Chicago,eng,720p
@@ -797,7 +311,7 @@ index 8f185e1..1d9a3ca 100644
  WABM683.us,SD,SD,,TRUE,ct/USBHM,America/Chicago,eng,480i
  WachauerFernsehen.at,SD,SD,,TRUE,c/AT,Europe/Vienna,deu,576i
  WackTV.tt,SD,SD,,TRUE,c/TT,America/Port_of_Spain,eng,480i
-@@ -45194,6 +45158,7 @@ WPSJCD83.us,SD,SD,,TRUE,ct/USXGL,America/New_York,eng,480i
+@@ -45098,6 +45161,7 @@ WPSJCD83.us,SD,SD,,TRUE,ct/USXGL,America/New_York,eng,480i
  WPSTV.us,SD,SD,,TRUE,ct/USICT,America/Chicago,eng,480i
  WPTV.pl,SD,SD,,TRUE,c/PL,Europe/Warsaw,pol,576i
  WPTV.us,SD,SD,,TRUE,ct/USWPR,America/New_York,eng,480i
@@ -805,7 +319,7 @@ index 8f185e1..1d9a3ca 100644
  WPVNCD241.us,HD,HD,,TRUE,ct/USCHI,America/Chicago,eng,720p
  WPVNCD242.us,SD,SD,,TRUE,ct/USCHI,America/Chicago,eng,480i
  WPVNCD243.us,SD,SD,,TRUE,ct/USCHI,America/Chicago,eng,480i
-@@ -45249,6 +45214,7 @@ Wtv.pe,SD,SD,,TRUE,c/PE,America/Lima,spa,480i
+@@ -45153,6 +45217,7 @@ Wtv.pe,SD,SD,,TRUE,c/PE,America/Lima,spa,480i
  WTV10.us,SD,SD,,TRUE,ct/USWTF,America/Detroit,eng,480i
  WTVBrasil.br,SD,SD,,TRUE,s/BR-SP,America/Sao_Paulo,por,480i
  WTVCanal20.ni,SD,SD,,TRUE,c/NI,America/Managua,spa,480i
@@ -814,42 +328,10 @@ index 8f185e1..1d9a3ca 100644
  WTVEducationChannel.us,SD,SD,,TRUE,ct/USWRO,America/New_York,eng,480i
  WTVGovernmentChannel.us,SD,SD,,TRUE,ct/USWRO,America/New_York,eng,480i
 diff --git a/data/logos.csv b/data/logos.csv
-index 0991228..8211465 100644
+index 4046995..0182be0 100644
 --- a/data/logos.csv
 +++ b/data/logos.csv
-@@ -556,12 +556,10 @@ ABC.us,KCWITV,TRUE,,265,71,SVG,https://upload.wikimedia.org/wikipedia/commons/0/
- ABC.us,KEROTV,TRUE,,230,130,PNG,https://i.imgur.com/CMANZWk.png
- ABC.us,KETV,TRUE,,190,187,PNG,https://i.imgur.com/CWZtYNi.png
- ABC.us,KEYTTV,TRUE,,256,256,PNG,https://upload.wikimedia.org/wikipedia/en/f/fa/3_ABC_KEYT.png
--ABC.us,KHRR,TRUE,,304,329,SVG,https://upload.wikimedia.org/wikipedia/en/1/1a/KGUN_ABC_9_Tucson.svg
- ABC.us,KIII,TRUE,square;red,1000,1000,SVG,https://upload.wikimedia.org/wikipedia/commons/b/b2/KIII_3.svg
- ABC.us,KITV,TRUE,,510,139,PNG,https://i.imgur.com/pj0O5nu.png
- ABC.us,KIVITV,TRUE,,908,338,SVG,https://upload.wikimedia.org/wikipedia/commons/3/3c/KIVI_ABC_6_Nampa.svg
- ABC.us,KIVITV,TRUE,,307,133,PNG,https://upload.wikimedia.org/wikipedia/commons/e/e5/KIVI-TV_Idaho_News_6_logo.png
--ABC.us,KJZZTV,TRUE,,1483,1426,SVG,https://upload.wikimedia.org/wikipedia/commons/f/f8/KTVX2022LOGO.svg
- ABC.us,KMBCTV,TRUE,,960,855,PNG,https://upload.wikimedia.org/wikipedia/commons/thumb/7/7a/KMBC_9_ABC.svg/960px-KMBC_9_ABC.svg.png
- ABC.us,KMCY,TRUE,,240,98,PNG,https://i.imgur.com/hhivMav.png
- ABC.us,KMGHTV,TRUE,,189,122,PNG,https://i.imgur.com/MWvoICD.png
-@@ -604,8 +602,6 @@ ABC.us,WMARTV,TRUE,,1000,463,PNG,https://upload.wikimedia.org/wikipedia/commons/
- ABC.us,WMURTV,TRUE,,306,122,SVG,https://upload.wikimedia.org/wikipedia/commons/b/b2/WMUR_9_%282014%2C_with_2021_ABC_logo%29.svg
- ABC.us,WMYD,TRUE,,214,179,SVG,https://upload.wikimedia.org/wikipedia/commons/3/37/WXYZ-TV_logo.svg
- ABC.us,WPBF,TRUE,,400,134,PNG,https://kubrick.htvapps.com/htv-prod-media.s3.amazonaws.com/htv_default_image/wpbf/logo.png
--ABC.us,WPIX,TRUE,,265,194,SVG,https://upload.wikimedia.org/wikipedia/commons/a/a3/WABC_TV_New_2021.svg
--ABC.us,WRBW,TRUE,,1577,417,SVG,https://upload.wikimedia.org/wikipedia/commons/2/29/WFTV_logo.svg
- ABC.us,WSBTV,TRUE,,242,100,PNG,https://upload.wikimedia.org/wikipedia/commons/3/38/WSB-TV_2_logo.png
- ABC.us,WSVN,TRUE,,960,320,PNG,https://upload.wikimedia.org/wikipedia/commons/thumb/b/ba/WSVN-WDFL_ABC_Miami_%282025%29.svg/960px-WSVN-WDFL_ABC_Miami_%282025%29.svg.png
- ABC.us,WSYX,TRUE,,358,248,PNG,https://i.imgur.com/Lv6HuCT.png
-@@ -614,9 +610,7 @@ ABC.us,WTTO,TRUE,,1274,878,SVG,https://upload.wikimedia.org/wikipedia/commons/f/
- ABC.us,WTVA,TRUE,,150,62,PNG,https://upload.wikimedia.org/wikipedia/commons/0/09/WTVA9-2.png
- ABC.us,WTVQDT,TRUE,,132,88,PNG,https://i.imgur.com/XIoBeja.png
- ABC.us,WVEC,TRUE,,64,47,PNG,https://i.imgur.com/py4bBTS.png
--ABC.us,WWHO,TRUE,,272,180,SVG,https://upload.wikimedia.org/wikipedia/commons/e/e8/WSYX2021.svg
- ABC.us,WWSB,TRUE,,104,96,PNG,https://i.imgur.com/C6WKJwu.png
--ABC.us,WXFTDT,TRUE,,265,194,SVG,https://upload.wikimedia.org/wikipedia/commons/a/a3/WABC_TV_New_2021.svg
- ABC.us,WXYZTV,TRUE,,161,81,PNG,https://ewscripps.brightspotcdn.com/f7/ba/53c4c0b14d649fb08d19e76d3fc2/main-logo.png
- ABC.us,WZZM,TRUE,,120,47,PNG,https://i.imgur.com/SkHxsJG.png
- ABCAmbaTV.cm,,TRUE,,512,362,JPEG,https://i.imgur.com/cpOgAoV.jpg
-@@ -5968,7 +5962,6 @@ CBS.us,WABITV,TRUE,,1920,601,PNG,https://thumb.wikimedia.org/wikipedia/commons/t
+@@ -5965,7 +5965,6 @@ CBS.us,WABITV,TRUE,,1920,601,PNG,https://thumb.wikimedia.org/wikipedia/commons/t
  CBS.us,WAFB,TRUE,horizontal;color,247,74,SVG,https://upload.wikimedia.org/wikipedia/en/2/2e/WAFB_2024_Logo.svg
  CBS.us,WAGMTV,TRUE,,500,530,PNG,https://thumb.wikimedia.org/wikipedia/commons/thumb/6/6e/WAGM-TV_logo.svg/500px-WAGM-TV_logo.svg.png?utm_source=en.wikipedia.org&utm_campaign=imageinfo&utm_content=thumbnail
  CBS.us,WAKA,TRUE,,960,960,PNG,https://thumb.wikimedia.org/wikipedia/commons/thumb/0/03/WAKA_2023.svg/960px-WAKA_2023.svg.png?utm_source=en.wikipedia.org&utm_campaign=imageinfo&utm_content=thumbnail
@@ -857,50 +339,3 @@ index 0991228..8211465 100644
  CBS.us,WBNGTV,TRUE,,500,552,PNG,https://thumb.wikimedia.org/wikipedia/commons/thumb/8/8b/WBNG-TV_%282016%29.svg/500px-WBNG-TV_%282016%29.svg.png?utm_source=en.wikipedia.org&utm_campaign=imageinfo&utm_content=thumbnail
  CBS.us,WBNSTV,TRUE,,48,47,PNG,https://i.imgur.com/S5Hqowu.png
  CBS.us,WBOCTV,TRUE,,1493,575,PNG,https://upload.wikimedia.org/wikipedia/commons/e/e6/WBOC_Logo.png?utm_source=en.wikipedia.org&utm_campaign=imageinfo&utm_content=thumbnail_unscaled
-@@ -6918,7 +6911,6 @@ Citytv.ca,CKPGTV,TRUE,,128,48,PNG,https://i.imgur.com/GudTv0C.png
- Citytv.ca,CKPGTV,TRUE,,128,48,PNG,https://i.imgur.com/pex7BP4.png
- Citytv.ca,CKSADT,TRUE,,512,148,PNG,https://i.imgur.com/NkXMeU1.png
- Citytv.ca,CKSADT,TRUE,,512,148,PNG,https://i.imgur.com/Q0TIiI4.png
--Citytv.ca,CKSATV,TRUE,,512,148,PNG,https://i.imgur.com/Q0TIiI4.png
- Citytv.ca,,TRUE,,610,205,SVG,https://upload.wikimedia.org/wikipedia/commons/9/9e/Citytv_logo.svg
- Citytv.ca,,TRUE,,960,324,PNG,https://upload.wikimedia.org/wikipedia/commons/thumb/9/9e/Citytv_logo.svg/960px-Citytv_logo.svg.png
- CityTV.hu,,TRUE,,144,61,PNG,https://i.imgur.com/u0AKhzj.png
-@@ -11165,7 +11157,6 @@ Fox.us,WALATV,TRUE,horizontal;color,512,220,PNG,https://i.ibb.co/xtfQ8tG5/fox10n
- Fox.us,WBKO,TRUE,,501,348,PNG,https://i.imgur.com/ZhN51Fb.png
- Fox.us,WCAV,TRUE,,211,119,PNG,https://upload.wikimedia.org/wikipedia/commons/0/06/WAHU_FOX27.png
- Fox.us,WDAFTV,TRUE,horizontal;color,265,75,SVG,https://upload.wikimedia.org/wikipedia/commons/7/7b/WDAF_Fox_4_%282025%29.svg
--Fox.us,WDCA,TRUE,,347,225,PNG,https://i.imgur.com/Yc30icu.png
- Fox.us,WEVVTV,TRUE,,191,51,PNG,https://i.imgur.com/EQzjMgu.png
- Fox.us,WFOXTV,TRUE,,512,207,PNG,https://i.imgur.com/tyEvEtW.png
- Fox.us,WHBQTV,TRUE,horizontal;color,210,59,SVG,https://upload.wikimedia.org/wikipedia/commons/4/4a/WHBQ_%282015%29.svg
-@@ -11530,7 +11521,6 @@ FXLife.gr,,TRUE,,512,435,PNG,https://i.imgur.com/VLv4r50.png
- FXLife.ru,,TRUE,,512,435,PNG,https://i.imgur.com/VLv4r50.png
- FXMiddleEast.us,,TRUE,,126,80,PNG,https://i.imgur.com/AKsg0q3.png
- FXMLatinAmerica.us,,TRUE,,152,72,PNG,https://i.imgur.com/7dyLCv4.png
--FXMovieChannel.us,,TRUE,,960,413,PNG,https://upload.wikimedia.org/wikipedia/commons/thumb/c/cb/FX_Movies_logo.svg/960px-FX_Movies_logo.svg.png
- FXMovieChannel.us,,TRUE,,960,495,PNG,https://upload.wikimedia.org/wikipedia/commons/thumb/e/e7/FXM_Logo.svg/960px-FXM_Logo.svg.png
- FXX.ca,,TRUE,,960,767,PNG,https://upload.wikimedia.org/wikipedia/commons/thumb/3/3e/FXX_Logo.svg/960px-FXX_Logo.svg.png
- FXX.us,,TRUE,,1409,516,PNG,https://i.ibb.co/Q7jLGRLN/IMG-2452.png
-@@ -19312,7 +19302,6 @@ NBC.us,KGW,TRUE,,120,40,PNG,https://i.imgur.com/K8qkTZ4.png
- NBC.us,KHNL,TRUE,,462,95,PNG,https://i.imgur.com/gPdv36O.png
- NBC.us,KINGTV,TRUE,,128,47,PNG,https://i.imgur.com/fTRLwhP.png
- NBC.us,KMCITV,TRUE,,191,191,PNG,https://i.imgur.com/QMMdGGd.png
--NBC.us,KONG,TRUE,,132,49,PNG,https://i.imgur.com/C0g6Ala.png
- NBC.us,KPLRTV,TRUE,,463,236,JPEG,https://www.nexstar.tv/wp-content/uploads/2019/06/stLouis_kplr.jpg
- NBC.us,KSDK,TRUE,,960,851,PNG,https://upload.wikimedia.org/wikipedia/commons/thumb/1/1b/KSDK_5_On_Your_Side_logo.svg/960px-KSDK_5_On_Your_Side_logo.svg.png
- NBC.us,KSEE,TRUE,,130,47,PNG,https://i.imgur.com/Ct2Mgp3.png
-@@ -33377,14 +33366,11 @@ UniMas.us,KFTHDT,TRUE,,96,96,PNG,https://i.imgur.com/XptfcMe.png
- UniMas.us,KFTRDT,TRUE,,96,96,PNG,https://i.imgur.com/e3Z2wzG.png
- UniMas.us,KFTUDT,TRUE,,98,99,PNG,https://i.imgur.com/GATw1kK.png
- UniMas.us,KSTRDT,TRUE,,132,80,PNG,https://i.imgur.com/LglifeO.png
--UniMas.us,KTVWDT,TRUE,,111,99,PNG,https://i.imgur.com/xgUiynQ.png
- UniMas.us,KUOK,TRUE,,0,0,PNG,https://seeklogo.com/images/U/unimas-logo-BB80394EED-seeklogo.com.png
--UniMas.us,KUVNDT,TRUE,,131,32,PNG,https://i.imgur.com/PGJOFD4.png
- UniMas.us,,TRUE,,960,242,PNG,https://upload.wikimedia.org/wikipedia/commons/thumb/3/34/Logo_UniM%C3%A1s_2021.svg/960px-Logo_UniM%C3%A1s_2021.svg.png
- UniMas.us,WAMIDT,TRUE,,350,138,PNG,https://i.imgur.com/UpnzXnr.png
- UniMas.us,WFUTDT,TRUE,,960,379,PNG,https://upload.wikimedia.org/wikipedia/commons/thumb/3/3b/WFUT-DT_(2021).svg/960px-WFUT-DT_(2021).svg.png
- UniMas.us,WUTFTV,TRUE,,128,99,PNG,https://i.imgur.com/nYOHs35.png
--UniMas.us,WXTVDT,TRUE,,130,84,PNG,https://i.imgur.com/Q7xrM2w.png
- UnimaxTV.ec,,TRUE,,512,512,JPEG,https://i.imgur.com/8kLYMBa.jpg
- UniNettunoUniversityTV.it,,TRUE,,348,70,PNG,https://i.imgur.com/c9So8nf.png
- Uninter1.br,,TRUE,,120,96,PNG,https://i.imgur.com/MNCSx0a.png
