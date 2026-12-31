@@ -4426,3 +4426,123 @@ body.admin-page {
     gap: 2px 0;
   }
 }
+
+.admin-health-header-left {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.admin-health-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+  gap: 10px;
+}
+
+.admin-health-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.admin-health-card.is-status-error {
+  border-color: var(--status-error);
+}
+
+.admin-health-card.is-status-degraded {
+  border-color: var(--q4k-border);
+}
+
+.admin-health-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.admin-health-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.admin-health-card-title .meta-pill {
+  overflow-wrap: anywhere;
+}
+
+.admin-health-name {
+  font-size: 0.86rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.admin-health-summary {
+  font-size: 0.82rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.admin-health-detail {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.admin-active-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.admin-alert-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--hover-tint);
+}
+
+.admin-alert-row.is-error {
+  border-color: var(--status-error);
+}
+
+.admin-alert-row.is-warning {
+  border-color: var(--q4k-border);
+}
+
+.admin-alert-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.83rem;
+  color: var(--text-primary);
+}
+
+.admin-alert-row-head strong {
+  overflow-wrap: anywhere;
+}
+
+.admin-alert-row .field-hint {
+  color: var(--text-secondary);
+}
+
+.admin-alert-row-detail {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

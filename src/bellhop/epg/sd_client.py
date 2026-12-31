@@ -16,6 +16,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,17 @@ _FSA_DEFAULT_SUFFIX: dict[str, str] = {
 
 class SchedulesDirectApiError(RuntimeError):
   """Raised when Schedules Direct authentication or API requests fail."""
+
+
+@dataclass(slots=True, frozen=True)
+class SdStatusSnapshot:
+  """Lightweight Schedules Direct `GET /status` health & expiry snapshot."""
+
+  online: bool
+  system_status: str
+  system_message: str
+  account_expires: str | None
+  lineup_count: int
 
 
 def hash_sd_password(password: str) -> str:
@@ -295,4 +307,43 @@ class SchedulesDirectSession:
 
     raise SchedulesDirectApiError(
       f"Schedules Direct {path} failed after token refresh"
+    )
+
+  async def fetch_status(
+    self, client: aiohttp.ClientSession
+  ) -> SdStatusSnapshot:
+    """Fetch lightweight authenticated Schedules Direct `/status` telemetry."""
+    data = await self.request_json(client, "GET", "status")
+    if not isinstance(data, dict):
+      raise SchedulesDirectApiError(
+        "Schedules Direct /status returned non-object JSON."
+      )
+    raw_sys = data.get("systemStatus")
+    system_status = "Unknown"
+    system_message = ""
+    if isinstance(raw_sys, list) and raw_sys:
+      first = raw_sys[0]
+      if isinstance(first, dict):
+        system_status = str(first.get("status") or "").strip() or "Unknown"
+        system_message = str(first.get("message") or "").strip()
+    elif isinstance(raw_sys, dict):
+      system_status = str(raw_sys.get("status") or "").strip() or "Unknown"
+      system_message = str(raw_sys.get("message") or "").strip()
+
+    raw_acct = data.get("account")
+    expires_str: str | None = None
+    if isinstance(raw_acct, dict):
+      raw_exp = str(raw_acct.get("expires") or "").strip()
+      if raw_exp:
+        expires_str = raw_exp
+
+    raw_lineups = data.get("lineups")
+    lineup_count = len(raw_lineups) if isinstance(raw_lineups, list) else 0
+    online = system_status.lower() == "online"
+    return SdStatusSnapshot(
+      online=online,
+      system_status=system_status,
+      system_message=system_message,
+      account_expires=expires_str,
+      lineup_count=lineup_count,
     )

@@ -388,6 +388,54 @@ class AdminTunerAccountDict(TypedDict):
   upstream_error: bool
 
 
+class AdminUpstreamServiceHealthDict(TypedDict):
+  """Latest health status for one upstream provider service."""
+
+  id: str
+  kind: str
+  name: str
+  target: str
+  status: str
+  summary: str
+  detail: str
+  checked_at: float | None
+
+
+class AdminActiveAlertDict(TypedDict):
+  """Secret-free summary of an active or pending-delivery admin alert."""
+
+  key: str
+  category: str
+  severity: str
+  title: str
+  detail: str
+  first_seen_at: float
+  last_seen_at: float
+  last_sent_at: float | None
+  pending_delivery: bool
+
+
+class AdminUpstreamHealthDict(TypedDict):
+  """Consolidated upstream service health & email alert telemetry."""
+
+  enabled: bool
+  alerts_enabled: bool
+  email_configured: bool
+  interval_minutes: float
+  checking: bool
+  last_checked_at: float | None
+  services: list[AdminUpstreamServiceHealthDict]
+  active_alerts: list[AdminActiveAlertDict]
+
+
+class AdminHealthCheckResponseDict(TypedDict):
+  """Response payload for `POST /api/admin/health-check`."""
+
+  ok: bool
+  upstream_health: AdminUpstreamHealthDict
+  message: str
+
+
 class AdminStatusResponseDict(TypedDict):
   """Consolidated admin diagnostics & control payload (`/api/admin/status`)."""
 
@@ -400,6 +448,7 @@ class AdminStatusResponseDict(TypedDict):
   lineups: list[AdminLineupHealthDict]
   probing: AdminProbingHealthDict
   tuners: list[AdminTunerAccountDict]
+  upstream_health: AdminUpstreamHealthDict
   logs: list[AdminLogStreamInfoDict]
   sync_supported: bool
 
@@ -608,6 +657,10 @@ API_CONTRACT_TYPES: tuple[tuple[type[Any], str], ...] = (
   (AdminGlobalCoverageDict, "AdminGlobalCoverage"),
   (AdminProbingHealthDict, "AdminProbingHealth"),
   (AdminTunerAccountDict, "AdminTunerAccount"),
+  (AdminUpstreamServiceHealthDict, "AdminUpstreamServiceHealth"),
+  (AdminActiveAlertDict, "AdminActiveAlert"),
+  (AdminUpstreamHealthDict, "AdminUpstreamHealth"),
+  (AdminHealthCheckResponseDict, "AdminHealthCheckResponse"),
   (AdminStatusResponseDict, "AdminStatusResponse"),
   (AdminSyncTriggerResponseDict, "AdminSyncTriggerResponse"),
   (AdminChannelRescanResponseDict, "AdminChannelRescanResponse"),

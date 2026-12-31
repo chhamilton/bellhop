@@ -1277,7 +1277,7 @@ class TunerUsageTracker:
     return self._due_teardown_step_ts(entry, now=now) is not None
 
   def host_request_lock(self, server_url: str) -> asyncio.Lock:
-    """Return the per-upstream-host lock serializing `player_api.php` calls."""
+    """Return the per-upstream-host lock serializing metadata requests."""
     host_key = normalize_upstream_host_key(server_url) or "_"
     lock = self._host_locks.get(host_key)
     if lock is None:
@@ -1287,11 +1287,12 @@ class TunerUsageTracker:
 
   @contextlib.asynccontextmanager
   async def pace_host_request(self, server_url: str) -> AsyncIterator[None]:
-    """Serialize and pace `player_api.php` calls per normalized host.
+    """Serialize and pace upstream metadata calls per normalized host.
 
-    Ensures at most one metadata request is in flight to any upstream host at a
-    time (preventing WAF/provider anti-burst rejections across accounts sharing
-    one provider), enforcing `host_min_gap_sec` between consecutive calls.
+    Ensures at most one metadata request (`player_api.php`, Schedules Direct
+    `/status`, etc.) is in flight to any upstream host at a time (preventing
+    WAF/provider anti-burst rejections across accounts sharing one provider),
+    enforcing `host_min_gap_sec` between consecutive calls.
     """
     host_key = normalize_upstream_host_key(server_url) or "_"
     lock = self.host_request_lock(server_url)

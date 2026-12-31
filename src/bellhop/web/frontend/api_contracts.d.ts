@@ -316,6 +316,46 @@ interface AdminTunerAccount {
   upstream_error: boolean;
 }
 
+interface AdminUpstreamServiceHealth {
+  id: string;
+  kind: string;
+  name: string;
+  target: string;
+  status: string;
+  summary: string;
+  detail: string;
+  checked_at: number | null;
+}
+
+interface AdminActiveAlert {
+  key: string;
+  category: string;
+  severity: string;
+  title: string;
+  detail: string;
+  first_seen_at: number;
+  last_seen_at: number;
+  last_sent_at: number | null;
+  pending_delivery: boolean;
+}
+
+interface AdminUpstreamHealth {
+  enabled: boolean;
+  alerts_enabled: boolean;
+  email_configured: boolean;
+  interval_minutes: number;
+  checking: boolean;
+  last_checked_at: number | null;
+  services: AdminUpstreamServiceHealth[];
+  active_alerts: AdminActiveAlert[];
+}
+
+interface AdminHealthCheckResponse {
+  ok: boolean;
+  upstream_health: AdminUpstreamHealth;
+  message: string;
+}
+
 interface AdminStatusResponse {
   server_timestamp: number;
   version: string;
@@ -326,6 +366,7 @@ interface AdminStatusResponse {
   lineups: AdminLineupHealth[];
   probing: AdminProbingHealth;
   tuners: AdminTunerAccount[];
+  upstream_health: AdminUpstreamHealth;
   logs: AdminLogStreamInfo[];
   sync_supported: boolean;
 }

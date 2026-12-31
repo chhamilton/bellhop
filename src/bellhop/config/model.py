@@ -108,6 +108,11 @@ class SchedulesDirectConfig:
   auto_add_lineup: bool = False
   overrides_file: Path | None = None
 
+  @property
+  def has_credentials(self) -> bool:
+    """Return `True` when Schedules Direct username and password are set."""
+    return bool(self.username.strip() and self.password.strip())
+
 
 @dataclass(slots=True)
 class LineupConfig:
@@ -231,6 +236,28 @@ class ScheduleConfig:
 
 
 @dataclass(slots=True)
+class HealthCheckConfig:
+  """Periodic upstream service health probe settings for `bellhop serve`."""
+
+  enabled: bool = True
+  interval_minutes: float = 60.0
+  confirm_delay_sec: float = 120.0
+
+
+@dataclass(slots=True)
+class AlertsConfig:
+  """Admin anomaly email alert & upstream health monitoring settings."""
+
+  enabled: bool = True
+  recipients: tuple[str, ...] = ()
+  notify_on_recovery: bool = True
+  repeat_interval_hours: float = 24.0
+  expiry_warning_days: tuple[int, ...] = (7, 3, 1)
+  epg_consecutive_failures: int = 2
+  health_check: HealthCheckConfig = field(default_factory=HealthCheckConfig)
+
+
+@dataclass(slots=True)
 class AppConfig:
   """Complete validated application configuration for `bellhop`."""
 
@@ -252,6 +279,7 @@ class AppConfig:
   output: OutputConfig = field(default_factory=OutputConfig)
   serve: ServeConfig = field(default_factory=ServeConfig)
   schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
+  alerts: AlertsConfig = field(default_factory=AlertsConfig)
   email: EmailConfig = field(default_factory=EmailConfig)
   log_dir: Path = Path("logs")
   logging: LoggingConfig = field(default_factory=LoggingConfig)
@@ -371,6 +399,10 @@ class AppConfig:
       return candidate
     return self.resolve_path(self.cache_dir) / TUNER_USAGE_FILENAME
 
+  def alert_state_path(self) -> Path:
+    """Return owner-only alert state path (`cache/alert_state.json`)."""
+    return self.resolve_path(self.cache_dir) / "alert_state.json"
+
   def report_path_for(self, key: str | None = None) -> Path:
     """Return diagnostics JSON report path for `key`."""
     target = self.resolve_lineup_key(key)
@@ -438,6 +470,21 @@ class AppConfig:
     for lu in self.lineups.values():
       if lu.schedules_direct.password:
         secrets.append(lu.schedules_direct.password)
+    return tuple(dict.fromkeys(secrets))
+
+  def all_secrets(self) -> tuple[str, ...]:
+    """Return all configured account, Schedules Direct, and SMTP secrets."""
+    secrets: list[str] = list(self.pipeline_secrets())
+    for acct in self.accounts:
+      if acct.upstream_password:
+        secrets.append(acct.upstream_password)
+      if acct.xtream_password:
+        secrets.append(acct.xtream_password)
+    if self.email.password:
+      secrets.append(self.email.password)
+    eff_email_pw = self.email.effective_password
+    if eff_email_pw:
+      secrets.append(eff_email_pw)
     return tuple(dict.fromkeys(secrets))
 
   def account_by_id(self, account_id: str) -> UserAccount | None:
@@ -553,6 +600,15 @@ class AppConfig:
         "xtream": asdict(self.serve.xtream),
       },
       "schedule": asdict(self.schedule),
+      "alerts": {
+        "enabled": self.alerts.enabled,
+        "recipients": list(self.alerts.recipients),
+        "notify_on_recovery": self.alerts.notify_on_recovery,
+        "repeat_interval_hours": self.alerts.repeat_interval_hours,
+        "expiry_warning_days": list(self.alerts.expiry_warning_days),
+        "epg_consecutive_failures": self.alerts.epg_consecutive_failures,
+        "health_check": asdict(self.alerts.health_check),
+      },
       "email": {
         "enabled": self.email.enabled,
         "smtp_host": self.email.smtp_host,

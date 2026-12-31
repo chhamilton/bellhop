@@ -16,7 +16,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -64,9 +64,14 @@ __all__ = [
   "DEFAULT_EPG_USER_AGENT",
   "STALE_ENTRY_GRACE_SEC",
   "EpgRefreshConfig",
+  "EpgRefreshOutcomeCallback",
   "EpgRefreshService",
   "EpgRefreshStatus",
   "parse_xmltv_for_channels",
+]
+
+EpgRefreshOutcomeCallback = Callable[
+  [bool, str | None, int, EpgStatusDict], Awaitable[None]
 ]
 
 logger = logging.getLogger("bellhop.epg")
@@ -155,10 +160,13 @@ class EpgRefreshService:
     *,
     session_factory: ClientSessionFactory | None = None,
     clock: Callable[[], float] = time.time,
+    on_refresh_outcome: EpgRefreshOutcomeCallback | None = None,
   ) -> None:
     self.store = store
     self.config = config
     self._clock = clock
+    self._on_refresh_outcome = on_refresh_outcome
+    self._consecutive_failures: int = 0
     self._session_factory: ClientSessionFactory = (
       session_factory or default_session_factory
     )
@@ -828,6 +836,8 @@ class EpgRefreshService:
       self._last_attempt = self._clock()
       self._last_reason = reason
       self._last_error = None
+      succeeded = False
+      err_message: str | None = None
       try:
         snaps = await asyncio.to_thread(self._load_snapshots)
         guide_fp = compute_multi_guide_fingerprint(snaps)
@@ -935,14 +945,31 @@ class EpgRefreshService:
           self._covered_guide_fingerprint = guide_fp
           self._last_updated = now_epoch
           self._state = "ok"
+        self._consecutive_failures = 0
+        succeeded = True
       except asyncio.CancelledError:
         raise
       except Exception as exc:
         safe_err = _format_safe_error(exc)
         self._state = "error"
         self._last_error = safe_err
+        self._consecutive_failures += 1
+        err_message = safe_err
         logger.warning("EPG fetch failed (%s): %s", reason, safe_err)
       finally:
         self._refreshing = False
 
-      return self.status_dict()
+      status_snap = self.status_dict()
+      consecutive = self._consecutive_failures
+
+    cb = self._on_refresh_outcome
+    if cb is not None:
+      try:
+        await cb(succeeded, err_message, consecutive, status_snap)
+      except asyncio.CancelledError:
+        raise
+      except Exception as exc:
+        logger.warning(
+          "EPG refresh outcome callback error: %s", _format_safe_error(exc)
+        )
+    return status_snap

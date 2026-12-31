@@ -27,6 +27,7 @@ from typing import Any
 from bellhop.common.api_contracts import (
   AdminGlobalCoverageDict,
   AdminLastRunDict,
+  AdminUpstreamHealthDict,
 )
 from bellhop.common.file_utils import PRIVATE_FILE_MODE, ensure_private_dir
 from bellhop.common.text_utils import safe_float, safe_int
@@ -46,6 +47,7 @@ __all__ = [
   "build_last_run_record",
   "empty_admin_global_coverage",
   "empty_admin_last_run",
+  "empty_admin_upstream_health",
   "inspect_pipeline_lock",
   "notify_serve_reload",
   "send_ipc_request",
@@ -108,6 +110,20 @@ def empty_admin_global_coverage() -> AdminGlobalCoverageDict:
     "healthy_streams": 0,
     "failed_streams": 0,
     "unprobed_streams": 0,
+  }
+
+
+def empty_admin_upstream_health() -> AdminUpstreamHealthDict:
+  """Return disabled/empty `AdminUpstreamHealthDict` summary."""
+  return {
+    "enabled": False,
+    "alerts_enabled": False,
+    "email_configured": False,
+    "interval_minutes": 60.0,
+    "checking": False,
+    "last_checked_at": None,
+    "services": [],
+    "active_alerts": [],
   }
 
 

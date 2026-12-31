@@ -1,7 +1,7 @@
 /**
  * Admin operations dashboard and multi-stream Server Log Viewer controller
  * (`/api/admin/status`, `/api/admin/sync`, `/api/admin/rescan-failed`,
- * `/api/admin/logs/{stream}`).
+ * `/api/admin/health-check`, `/api/admin/logs/{stream}`).
  */
 
 import {
@@ -595,6 +595,171 @@ export const renderAdminSyncHealthCard = (
   `;
 };
 
+const normalizeUpstreamStatus = (
+  status: string,
+): "ok" | "degraded" | "error" | "unknown" => {
+  const s = (status || "").trim().toLowerCase();
+  if (s === "ok") return "ok";
+  if (s === "degraded") return "degraded";
+  if (s === "error") return "error";
+  return "unknown";
+};
+
+const normalizeAlertSeverity = (severity: string): "warning" | "error" =>
+  (severity || "").trim().toLowerCase() === "warning" ? "warning" : "error";
+
+const upstreamServiceBadge = (
+  status: "ok" | "degraded" | "error" | "unknown",
+): { cls: string; label: string } => {
+  if (status === "ok") return { cls: "is-ok", label: "Online" };
+  if (status === "degraded") return { cls: "is-warn", label: "Warning" };
+  if (status === "error") return { cls: "is-expired", label: "Down" };
+  return { cls: "is-neutral", label: "Unknown" };
+};
+
+export const renderAdminUpstreamHealthCard = (
+  health: AdminUpstreamHealth | null | undefined,
+  checkInFlight = false,
+  loadError = "",
+): string => {
+  if (!health) {
+    return `
+      <div class="settings-group" id="admin-upstream-health-card">
+        <div class="admin-section-header">
+          <h3>Upstream Services &amp; Alerts</h3>
+          <span class="sub-badge is-neutral">${loadError ? "Unavailable" : "Loading…"}</span>
+        </div>
+        ${
+          loadError
+            ? `<div class="settings-alert-note">${escapeHtml(loadError)}</div>`
+            : `<p class="field-hint">Loading upstream service health and alert state…</p>`
+        }
+      </div>
+    `;
+  }
+
+  const isChecking = Boolean(checkInFlight || health.checking);
+  const alertCount = health.active_alerts.length;
+  const hasErrorAlert = health.active_alerts.some(
+    (al) => normalizeAlertSeverity(al.severity) === "error",
+  );
+  let alertPillCls = "is-neutral";
+  let alertPillLabel = "Alerts Off";
+  if (alertCount > 0) {
+    alertPillCls = hasErrorAlert ? "is-expired" : "is-warn";
+    const countLabel = `${fmtCount(alertCount)} Active Alert${alertCount === 1 ? "" : "s"}`;
+    alertPillLabel =
+      health.alerts_enabled && !health.email_configured
+        ? `${countLabel} · SMTP Off`
+        : countLabel;
+  } else if (health.alerts_enabled) {
+    if (health.email_configured) {
+      alertPillCls = "is-ok";
+      alertPillLabel = "Email Alerts Active";
+    } else {
+      alertPillCls = "is-warn";
+      alertPillLabel = "SMTP Not Configured";
+    }
+  }
+
+  const intervalDesc = health.enabled
+    ? `Auto-check every ${Math.round(health.interval_minutes)}m`
+    : "Periodic checks disabled";
+  const checkedFmt = formatLogTimestamp(health.last_checked_at);
+  const checkedDesc = checkedFmt
+    ? `Last checked ${checkedFmt}`
+    : "Initial check pending";
+
+  const servicesHtml =
+    health.services.length > 0
+      ? `
+        <div class="admin-health-grid">
+          ${health.services
+            .map((svc) => {
+              const normStatus = normalizeUpstreamStatus(svc.status);
+              const badge = upstreamServiceBadge(normStatus);
+              const detailAttr = svc.detail
+                ? ` title="${escapeHtml(svc.detail)}"`
+                : "";
+              return `
+                <div class="admin-health-card is-status-${normStatus}"${detailAttr}>
+                  <div class="admin-health-card-top">
+                    <div class="admin-health-card-title">
+                      <span class="admin-health-name">${escapeHtml(svc.name)}</span>
+                      <span class="meta-pill">${escapeHtml(svc.target)}</span>
+                    </div>
+                    <span class="sub-badge ${badge.cls}">${escapeHtml(badge.label)}</span>
+                  </div>
+                  <div class="admin-health-summary">${escapeHtml(svc.summary)}</div>
+                  ${
+                    svc.detail
+                      ? `<div class="admin-health-detail">${escapeHtml(svc.detail)}</div>`
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `
+      : `<p class="field-hint">No upstream probe results yet. Click <strong>Check Now</strong> to run a metadata-only health check.</p>`;
+
+  const alertsHtml =
+    alertCount > 0
+      ? `
+        <div class="admin-active-alerts" role="region" aria-label="Active alerts">
+          ${health.active_alerts
+            .map((al) => {
+              const normSev = normalizeAlertSeverity(al.severity);
+              const sevCls = normSev === "warning" ? "is-warn" : "is-expired";
+              const sevLabel = normSev === "warning" ? "WARNING" : "ALERT";
+              const seenWhen = formatLogTimestamp(al.first_seen_at);
+              const pendingBadge = al.pending_delivery
+                ? `<span class="sub-badge is-warn">Pending SMTP retry</span>`
+                : "";
+              return `
+                <div class="admin-alert-row is-${normSev}" role="alert">
+                  <div class="admin-alert-row-head">
+                    <span class="sub-badge ${sevCls}">${sevLabel}</span>
+                    <strong>${escapeHtml(al.title)}</strong>
+                    ${pendingBadge}
+                    ${seenWhen ? `<span class="field-hint">Since ${escapeHtml(seenWhen)}</span>` : ""}
+                  </div>
+                  ${
+                    al.detail
+                      ? `<div class="admin-alert-row-detail">${escapeHtml(al.detail)}</div>`
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `
+      : "";
+
+  return `
+    <div class="settings-group" id="admin-upstream-health-card">
+      <div class="admin-section-header">
+        <div class="admin-health-header-left">
+          <h3>Upstream Services &amp; Alerts</h3>
+          <span class="field-hint">${escapeHtml(intervalDesc)} · ${escapeHtml(checkedDesc)}</span>
+        </div>
+        <div class="admin-header-controls">
+          <span id="admin-alerts-pill" class="sub-badge ${alertPillCls}">${escapeHtml(alertPillLabel)}</span>
+          <button
+            id="admin-health-check-btn"
+            class="modal-btn"
+            type="button"${isChecking ? ' disabled aria-busy="true"' : ""}
+          >${isChecking ? "Checking…" : "Check Now"}</button>
+        </div>
+      </div>
+      ${alertsHtml}
+      ${servicesHtml}
+    </div>
+  `;
+};
+
 export interface LogViewerDomDeps {
   elLogViewerOverlay?: HTMLElement | null;
   elLogViewerBackdrop?: HTMLElement | null;
@@ -1089,6 +1254,7 @@ export const createLogViewerController = (
 
 export interface AdminDashboardControllerDeps {
   elSyncSlot: HTMLElement | null;
+  elHealthSlot?: HTMLElement | null;
   elLogsSlot: HTMLElement | null;
   logViewer?: LogViewerDomDeps;
   clipboard?: ClipboardCopyHelper;
@@ -1111,6 +1277,7 @@ export interface AdminDashboardController {
   refreshAdminStatusInPlace(): Promise<void>;
   handleForceSyncNow(btn: HTMLButtonElement): Promise<void>;
   handleRescanFailed(btn: HTMLButtonElement): Promise<void>;
+  handleRunHealthCheck(btn: HTMLButtonElement): Promise<void>;
   syncAdminPolling(): void;
   stopAdminPolling(): void;
   isPollingActive(): boolean;
@@ -1127,6 +1294,7 @@ export const createAdminDashboardController = (
 ): AdminDashboardController => {
   const {
     elSyncSlot,
+    elHealthSlot = null,
     elLogsSlot,
     logViewer = {},
     clipboard = createClipboardCopyHelper(),
@@ -1150,6 +1318,7 @@ export const createAdminDashboardController = (
   let adminLoadError = "";
   let adminBackgroundRefreshInFlight = false;
   let adminActionInFlight: AdminBackgroundAction | null = null;
+  let healthCheckInFlight = false;
   let adminRequestSeq = 0;
   let lastStatusFetchErrored = false;
   let isAdminActive = true;
@@ -1218,6 +1387,17 @@ export const createAdminDashboardController = (
       replaceHtmlPreservingFocus(elSyncSlot, syncHtml);
     }
 
+    if (elHealthSlot) {
+      replaceHtmlPreservingFocus(
+        elHealthSlot,
+        renderAdminUpstreamHealthCard(
+          status ? status.upstream_health : null,
+          healthCheckInFlight,
+          adminLoadError,
+        ),
+      );
+    }
+
     if (elLogsSlot) {
       const logs = status ? status.logs : logViewerCtrl.getLastStreams();
       replaceHtmlPreservingFocus(
@@ -1230,10 +1410,12 @@ export const createAdminDashboardController = (
   const desiredAdminPollIntervalMs = (): number => {
     if (adminPollIntervalMs <= 0) return 0;
     const isBusy = Boolean(
-      lastAdminStatus &&
-        (lastAdminStatus.pipeline_lock.locked ||
-          lastAdminStatus.schedule.sync_in_progress ||
-          lastAdminStatus.tuners.some((t) => t.releasing)),
+      healthCheckInFlight ||
+        (lastAdminStatus &&
+          (lastAdminStatus.pipeline_lock.locked ||
+            lastAdminStatus.schedule.sync_in_progress ||
+            lastAdminStatus.upstream_health?.checking ||
+            lastAdminStatus.tuners.some((t) => t.releasing))),
     );
     if (isBusy) {
       return Math.min(
@@ -1457,6 +1639,112 @@ export const createAdminDashboardController = (
       errPrefix: "Rescan failed",
     });
 
+  const handleRunHealthCheck = async (
+    btn: HTMLButtonElement,
+  ): Promise<void> => {
+    if (!isAdminActive || healthCheckInFlight) return;
+    const hadFocus =
+      typeof document !== "undefined" &&
+      (document.activeElement === btn ||
+        Boolean(elHealthSlot?.contains(document.activeElement)));
+    healthCheckInFlight = true;
+    btn.disabled = true;
+    btn.setAttribute("aria-busy", "true");
+    btn.textContent = "Checking…";
+    setStatus("Checking upstream services…");
+    let unauthorized = false;
+    let updatedHealth: AdminUpstreamHealth | null = null;
+    try {
+      const res = await adminFetchJson<AdminHealthCheckResponse>(
+        "/api/admin/health-check",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        },
+        {
+          handleUnauthorized,
+          onAdminDemoted: (): void => {
+            isAdminActive = false;
+            stopAdminPolling();
+            onAdminDemoted();
+          },
+        },
+      );
+      if (res.kind === "unauthorized") {
+        unauthorized = true;
+        return;
+      }
+      if (res.kind === "forbidden") return;
+      if (!isAdminActive || destroyed) return;
+      if (!res.ok || !res.data.ok || !res.data.upstream_health) {
+        setStatus(
+          res.data.message ||
+            res.data.error ||
+            `Health check failed (HTTP ${res.status})`,
+          "error",
+        );
+        return;
+      }
+      updatedHealth = res.data.upstream_health;
+      // Bump request seq so any older in-flight background poll cannot
+      // overwrite the fresh manual health check result.
+      adminRequestSeq += 1;
+      if (lastAdminStatus) {
+        lastAdminStatus = {
+          ...lastAdminStatus,
+          upstream_health: updatedHealth,
+        };
+      }
+      setStatus(res.data.message || "Upstream health check completed.", "ok");
+    } catch (err: unknown) {
+      if (isAdminActive && !destroyed) {
+        setStatus(
+          `Network error running upstream health check: ${errorMessage(err)}`,
+          "error",
+        );
+      }
+    } finally {
+      healthCheckInFlight = false;
+      if (!unauthorized && !destroyed && isAdminActive) {
+        if (lastAdminStatus) {
+          patchDom(lastAdminStatus);
+        } else if (updatedHealth && elHealthSlot) {
+          replaceHtmlPreservingFocus(
+            elHealthSlot,
+            renderAdminUpstreamHealthCard(updatedHealth, false),
+          );
+        } else {
+          btn.disabled = false;
+          btn.removeAttribute("aria-busy");
+          btn.textContent = "Check Now";
+        }
+        if (hadFocus && elHealthSlot) {
+          const nextBtn = elHealthSlot.querySelector<HTMLElement>(
+            "#admin-health-check-btn",
+          );
+          restoreFocus(nextBtn, getFallbackFocusEl());
+        }
+        syncAdminPolling();
+      }
+    }
+  };
+
+  if (elHealthSlot) {
+    elHealthSlot.addEventListener(
+      "click",
+      (e: MouseEvent) => {
+        const target = e.target as HTMLElement | null;
+        const btn = target ? target.closest<HTMLButtonElement>("button") : null;
+        if (!btn || btn.disabled) return;
+        if (btn.id === "admin-health-check-btn") {
+          void handleRunHealthCheck(btn);
+        }
+      },
+      listenerOpts,
+    );
+  }
+
   if (elSyncSlot) {
     elSyncSlot.addEventListener(
       "click",
@@ -1503,6 +1791,7 @@ export const createAdminDashboardController = (
     refreshAdminStatusInPlace,
     handleForceSyncNow,
     handleRescanFailed,
+    handleRunHealthCheck,
     syncAdminPolling,
     stopAdminPolling,
     isPollingActive: (): boolean => adminPoller.isActive(),

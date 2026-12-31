@@ -27,7 +27,11 @@ from bellhop.epg.models import (
   GuideStoreProto,
   _compute_raw_guide_fingerprint,
 )
-from bellhop.epg.refresh import EpgRefreshConfig, EpgRefreshService
+from bellhop.epg.refresh import (
+  EpgRefreshConfig,
+  EpgRefreshOutcomeCallback,
+  EpgRefreshService,
+)
 from bellhop.epg.sd_epg import SchedulesDirectEpgConfig
 from bellhop.epg.xmltv import build_passthrough_xmltv_url
 
@@ -271,6 +275,7 @@ def build_epg_refresher_from_config(
   enabled: bool = True,
   sd_base_url: str = DEFAULT_SD_BASE_URL,
   xmltv_url_provider: Callable[[], str] | None = None,
+  on_refresh_outcome: EpgRefreshOutcomeCallback | None = None,
 ) -> EpgRefreshService:
   """Construct an `EpgRefreshService` wired to `config`'s SD-JSON & XMLTV.
 
@@ -281,6 +286,7 @@ def build_epg_refresher_from_config(
     enabled: Whether background refresh timers are enabled on startup.
     sd_base_url: Schedules Direct API base URL (overridable in tests).
     xmltv_url_provider: Optional callable resolving live XMLTV URLs dynamically.
+    on_refresh_outcome: Optional async callback receiving refresh outcomes.
 
   Returns:
     Configured `EpgRefreshService` backed by `cache/epg.sqlite3`.
@@ -360,4 +366,5 @@ def build_epg_refresher_from_config(
       sd_epg=sd_epg_cfg,
     ),
     session_factory=session_factory,
+    on_refresh_outcome=on_refresh_outcome,
   )

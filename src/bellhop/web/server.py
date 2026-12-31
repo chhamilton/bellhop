@@ -21,6 +21,7 @@ from bellhop.common.accounts import UserAccount, is_pipeline_account
 from bellhop.common.api_contracts import (
   AdminChannelRescanResponseDict,
   AdminStatusResponseDict,
+  AdminUpstreamHealthDict,
   ChannelEpgResponseDict,
   EpgStatusDict,
   HealthApiResponseDict,
@@ -244,6 +245,9 @@ class WebGuideApp:
       ]
       | None
     ) = None,
+    admin_health_check_handler: (
+      Callable[[], Awaitable[AdminUpstreamHealthDict]] | None
+    ) = None,
     clock: Callable[[], float] = time.time,
     write_timeout_sec: float = DEFAULT_WRITE_TIMEOUT_SEC,
   ) -> None:
@@ -318,11 +322,13 @@ class WebGuideApp:
     self._admin_rescan_failed_trigger = admin_rescan_failed_trigger
     self._playback_failover_handler = playback_failover_handler
     self._admin_rescan_handler = admin_rescan_handler
+    self._admin_health_check_handler = admin_health_check_handler
     self._failover_cursor: dict[tuple[str, str, str], int] = {}
     self._failover_batch_failed_sids: dict[tuple[str, str, str], list[int]] = {}
     self._failover_cursor_loaded_at: dict[str, float] = {}
     self._failover_tasks: set[asyncio.Task[object]] = set()
     self._last_admin_refresh_at: dict[str, float] = {}
+    self._last_admin_health_check_at: dict[str, float] = {}
     self._last_admin_accounts_refresh_at: dict[str, float] = {}
     self._account_reset_sends: dict[str, list[float]] = {}
     self._inflight_reset_jtis: set[str] = set()

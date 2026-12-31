@@ -9,7 +9,7 @@ credentials_file: "credentials.yaml"
 strict: false
 
 paths:
-  # Cache dir stores `epg.sqlite3`, `logos/`, `tuner_usage.json`, `account_activity.json`, `serve.sock`, and auth secrets/keys.
+  # Cache dir stores `epg.sqlite3`, `logos/`, `tuner_usage.json`, `account_activity.json`, `alert_state.json`, `serve.sock`, and auth secrets/keys.
   cache_dir: "cache"
   state_dir: "state"
   log_dir: "logs"
@@ -147,7 +147,7 @@ logging:
   level: "info"
   # HTTP access log verbosity: "errors" (4xx/5xx), "normal" (skip /health), or "verbose"
   access_verbosity: "normal"
-  # Security audit verbosity: "failures" (auth fails, admin forbidden/sync/rescan/accounts/reveal, & cred changes) or "all"
+  # Security audit verbosity: "failures" (auth fails, admin forbidden/sync/rescan/health-check/accounts/reveal, & cred changes) or "all"
   audit_verbosity: "failures"
   # Stream destinations: "stderr", "stdout", "none", "file" (<log_dir>/<stream>.log),
   # or an explicit path. `stderr`/`stdout` keep a 256 KiB in-memory ring for Web Admin logs;
@@ -163,3 +163,23 @@ schedule:
   time: "04:00"
   # Optional IANA timezone (e.g. "America/New_York"); null uses host/container TZ
   timezone: null
+
+alerts:
+  # Anomaly-only admin email alerts (requires `email.enabled: true`; no routine success emails)
+  enabled: true
+  # Optional explicit recipient list; when empty, sends to all accounts with `pipeline: true`
+  recipients: []
+  # Send a single [RESOLVED] email when a previously alerted incident returns to healthy
+  notify_on_recovery: true
+  # Minimum hours between reminder emails for an ongoing unresolved incident
+  repeat_interval_hours: 24.0
+  # Days-remaining thresholds for Xtream & Schedules Direct expiry warnings (empty [] disables)
+  expiry_warning_days: [7, 3, 1]
+  # Consecutive EPG refresh failures required before sending an EPG alert
+  epg_consecutive_failures: 2
+  health_check:
+    # Periodic metadata-only probes (Xtream player_api.php + Schedules Direct /status; zero tuner use)
+    enabled: true
+    interval_minutes: 60.0
+    # Re-check delay (seconds) after an initial probe failure to filter transient blips
+    confirm_delay_sec: 120.0

@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 from aiohttp import web
 
 from bellhop import __version__
@@ -25,12 +26,15 @@ from bellhop.common.accounts import (
   LogoTheme,
   UserAccount,
   effective_logo_theme,
+  normalize_upstream_host_key,
   select_pipeline_accounts,
 )
 from bellhop.common.api_contracts import (
   AdminLogStreamInfoDict,
   AdminStatusResponseDict,
   AdminTunerAccountDict,
+  AdminUpstreamHealthDict,
+  EpgStatusDict,
   TunerActiveInfoDict,
   UpstreamSubscriptionDict,
 )
@@ -38,11 +42,13 @@ from bellhop.common.export_bundle import MultiExportBundleReader
 from bellhop.common.http_utils import (
   ClientSessionFactory,
   create_web_app,
+  default_session_factory,
   json_response,
+  redact_url_secrets,
   resolve_bind_host,
   start_site,
 )
-from bellhop.common.ipc import ServeIpcServer
+from bellhop.common.ipc import ServeIpcServer, empty_admin_upstream_health
 from bellhop.common.logging_utils import (
   LogStreamName,
   StreamDestination,
@@ -73,6 +79,11 @@ from bellhop.epg.models import (
   MultiGuideStoreProto,
 )
 from bellhop.epg.refresh import EpgRefreshService, EpgRefreshStatus
+from bellhop.epg.sd_client import (
+  SD_USER_AGENT,
+  SchedulesDirectApiError,
+  SchedulesDirectSession,
+)
 from bellhop.epg.sync import (
   ExportBundleGuideStore,
   build_epg_refresher_from_config,
@@ -80,13 +91,19 @@ from bellhop.epg.sync import (
 from bellhop.epg.xmltv import build_passthrough_xmltv_url
 from bellhop.logos import add_logo_routes, resolve_logo_url
 from bellhop.scheduler import (
+  EXIT_PIPELINE_LOCK_BUSY,
   AdminPipelineSnapshot,
+  AlertManager,
   PipelineScheduler,
+  SdProbeResult,
+  UpstreamHealthMonitor,
+  XtreamAccountProbeResult,
   inspect_admin_pipeline_status,
 )
 from bellhop.scheduler import (
   check_startup_data_freshness as check_startup_data_freshness,
 )
+from bellhop.scheduler.status import read_admin_last_run
 from bellhop.web.auth import WebAuthConfig, WebAuthManager
 from bellhop.web.server import WebGuideApp
 from bellhop.web.store import LineupGuideStore
@@ -104,6 +121,7 @@ from bellhop.xtream.server import (
 
 logger = logging.getLogger("bellhop.serve")
 
+DEFAULT_SD_STATUS_TIMEOUT_SEC = 15.0
 _Handler = Callable[[web.Request], Awaitable[web.StreamResponse]]
 
 
@@ -248,6 +266,8 @@ def _build_admin_status_provider(
   tuner_usage: TunerUsageTracker,
   log_sources_provider: Callable[[], dict[LogStreamName, StreamDestination]],
   active_web_lookup: Callable[[str], TunerActiveInfoDict | None],
+  upstream_health_provider: Callable[[AppConfig], AdminUpstreamHealthDict]
+  | None = None,
 ) -> Callable[[bool], Awaitable[AdminStatusResponseDict]]:
   async def _admin_status_provider(
     force_refresh: bool,
@@ -284,6 +304,11 @@ def _build_admin_status_provider(
       )
       for acct, snap in zip(cur.accounts, snapshots, strict=True)
     ]
+    upstream_health = (
+      upstream_health_provider(cur)
+      if upstream_health_provider is not None
+      else empty_admin_upstream_health()
+    )
     return {
       "server_timestamp": int(time.time()),
       "version": __version__,
@@ -294,11 +319,80 @@ def _build_admin_status_provider(
       "lineups": list(pipe_snap.lineups),
       "probing": pipe_snap.probing,
       "tuners": tuner_rows,
+      "upstream_health": upstream_health,
       "logs": log_rows,
       "sync_supported": True,
     }
 
   return _admin_status_provider
+
+
+def _make_sd_status_probe(
+  *,
+  tuner_usage: TunerUsageTracker,
+  sd_base_url: str,
+  session_factory: ClientSessionFactory | None,
+) -> Callable[[AppConfig], Awaitable[SdProbeResult]]:
+  """Build a rate-limited Schedules Direct `/status` probe callable."""
+  factory = session_factory or default_session_factory
+
+  async def _probe(cur_cfg: AppConfig) -> SdProbeResult:
+    sd_raw = next(
+      (
+        lu.schedules_direct
+        for lu in (cur_cfg.lineup, *cur_cfg.lineups.values())
+        if lu.schedules_direct.has_credentials
+      ),
+      None,
+    )
+    if sd_raw is None:
+      return SdProbeResult(configured=False, reachable=False)
+
+    sd_sess = SchedulesDirectSession(
+      username=sd_raw.username,
+      password=sd_raw.password,
+      base_url=sd_base_url,
+      token_cache_path=cur_cfg.resolve_path(cur_cfg.cache_dir)
+      / "sd_token.json",
+    )
+    timeout = aiohttp.ClientTimeout(total=DEFAULT_SD_STATUS_TIMEOUT_SEC)
+    try:
+      async with (
+        tuner_usage.pace_host_request(sd_base_url),
+        factory(
+          timeout=timeout,
+          headers={"User-Agent": SD_USER_AGENT},
+        ) as client,
+      ):
+        snap = await sd_sess.fetch_status(client)
+      return SdProbeResult(
+        configured=True,
+        reachable=True,
+        online=snap.online,
+        system_status=snap.system_status,
+        system_message=snap.system_message,
+        account_expires=snap.account_expires,
+        lineup_count=snap.lineup_count,
+      )
+    except (
+      SchedulesDirectApiError,
+      aiohttp.ClientError,
+      TimeoutError,
+      OSError,
+    ) as exc:
+      safe_err = redact_url_secrets(
+        f"{type(exc).__name__}: {exc}",
+        secrets=cur_cfg.all_secrets(),
+      )
+      return SdProbeResult(
+        configured=True,
+        reachable=False,
+        online=False,
+        system_status="Unreachable",
+        error=safe_err,
+      )
+
+  return _probe
 
 
 class UnifiedServeServer:
@@ -329,6 +423,8 @@ class UnifiedServeServer:
     ipc_socket_path: Path | None = None,
     scheduler: PipelineScheduler | None = None,
     tuner_usage: TunerUsageTracker | None = None,
+    alert_manager: AlertManager | None = None,
+    health_monitor: UpstreamHealthMonitor | None = None,
   ) -> None:
     self.web_app: WebGuideApp | None = web_app
     self.xtream_app = xtream_app
@@ -348,6 +444,8 @@ class UnifiedServeServer:
     self.ipc_socket_path = ipc_socket_path
     self.scheduler: PipelineScheduler | None = scheduler
     self._tuner_usage = tuner_usage
+    self.alert_manager: AlertManager | None = alert_manager
+    self.health_monitor: UpstreamHealthMonitor | None = health_monitor
 
     self._runners: list[web.AppRunner] = []
     self._ipc_server: ServeIpcServer | None = None
@@ -419,10 +517,118 @@ class UnifiedServeServer:
 
     email_sender_supplier = _make_email_sender_provider(mgr)
 
+    alert_manager = AlertManager(
+      mgr,
+      email_sender=email_sender,
+      email_sender_provider=None
+      if email_sender is not None
+      else email_sender_supplier,
+    )
+
+    async def _probe_xtream_for_health(
+      server_url: str, account: UserAccount
+    ) -> XtreamAccountProbeResult:
+      host_label = normalize_upstream_host_key(server_url) or "upstream"
+      snap = await tuner_usage.get_usage(
+        server_url, account, purpose="status", force_refresh=True
+      )
+      if snap.upstream_error or snap.upstream is None:
+        return XtreamAccountProbeResult(
+          account_id=account.account_id,
+          reachable=False,
+          error=f"player_api.php request failed on {host_label}",
+        )
+      return XtreamAccountProbeResult(
+        account_id=account.account_id,
+        reachable=True,
+        status=snap.upstream.status,
+        exp_date=snap.upstream.exp_date,
+      )
+
+    health_monitor = UpstreamHealthMonitor(
+      mgr,
+      alert_manager,
+      xtream_probe=_probe_xtream_for_health,
+      sd_probe=_make_sd_status_probe(
+        tuner_usage=tuner_usage,
+        sd_base_url=sd_base_url,
+        session_factory=epg_session_factory or session_factory,
+      ),
+    )
+
+    async def _on_sync_outcome(
+      cur_cfg: AppConfig, trigger: str, rc: int, err_tail: str
+    ) -> None:
+      if rc == 0:
+        if trigger in {"scheduled", "manual"}:
+          await alert_manager.resolve_incident(
+            key="pipeline:scheduled_sync",
+            title="Pipeline sync recovered",
+            detail=f"Pipeline sync ({trigger}) completed successfully.",
+          )
+        return
+      if rc == EXIT_PIPELINE_LOCK_BUSY or trigger != "scheduled":
+        return
+      last = await asyncio.to_thread(read_admin_last_run, cur_cfg)
+      detail = (
+        last["error"]
+        or err_tail
+        or f"Scheduled `bellhop run` exited with code {rc}."
+      )
+      await alert_manager.report_incident(
+        key="pipeline:scheduled_sync",
+        category="pipeline",
+        severity="error",
+        title="Scheduled pipeline sync failed",
+        detail=detail,
+      )
+
+    epg_refresher_box: list[EpgRefreshService | None] = [None]
+
+    async def _on_epg_refresh_outcome(
+      succeeded: bool,
+      err_message: str | None,
+      consecutive_failures: int,
+      status_snap: EpgStatusDict,
+    ) -> None:
+      if succeeded:
+        await alert_manager.resolve_incident(
+          key="epg:refresh",
+          title="EPG guide refresh recovered",
+          detail=(
+            f"EPG refresh succeeded ({status_snap['active_program_count']} "
+            f"active listings across {status_snap['channels_with_epg']} "
+            "channels)."
+          ),
+        )
+        return
+      cur_cfg = await asyncio.to_thread(mgr.get)
+      ref = epg_refresher_box[0]
+      now_ts = ref.current_epoch() if ref is not None else time.time()
+      max_stop = int(status_snap["max_stop_timestamp"] or 0)
+      low_coverage = max_stop > 0 and (max_stop - now_ts) < (6.0 * 3600.0)
+      if (
+        consecutive_failures >= cur_cfg.alerts.epg_consecutive_failures
+        or low_coverage
+      ):
+        cov_note = (
+          " Remaining guide coverage is under 6h." if low_coverage else ""
+        )
+        await alert_manager.report_incident(
+          key="epg:refresh",
+          category="epg",
+          severity="error",
+          title="EPG guide refresh failing",
+          detail=(
+            f"EPG refresh failed {consecutive_failures} consecutive time(s)."
+            f"{cov_note}\nLast error: {err_message or 'Unknown EPG error'}"
+          ),
+        )
+
     def _public_base_urls_provider() -> tuple[str, ...]:
       return tuple(mgr.get().serve.web.public_base_urls)
 
-    scheduler = PipelineScheduler(mgr)
+    scheduler = PipelineScheduler(mgr, on_sync_outcome=_on_sync_outcome)
 
     def _log_sources_provider() -> dict[LogStreamName, StreamDestination]:
       cur = mgr.get()
@@ -474,7 +680,9 @@ class UnifiedServeServer:
       enabled=epg_enabled,
       sd_base_url=sd_base_url,
       xmltv_url_provider=_fallback_xmltv_url_provider,
+      on_refresh_outcome=_on_epg_refresh_outcome,
     )
+    epg_refresher_box[0] = epg_refresher
 
     provide_xmltv_chunks, provide_short_epg = _build_epg_providers(
       epg_refresher, web_store, headless_store
@@ -545,6 +753,7 @@ class UnifiedServeServer:
       async def _validate_admin_upstream(
         username: str, password: str
       ) -> tuple[bool, UpstreamTunerInfo | None, str]:
+        # Per-host pacing is applied by `admin_accounts.py` around this call.
         server_url, _fmt = _upstream_config_provider()
         return await validate_upstream_credentials(
           server_url,
@@ -560,7 +769,15 @@ class UnifiedServeServer:
         tuner_usage=tuner_usage,
         log_sources_provider=_log_sources_provider,
         active_web_lookup=_active_web_for,
+        upstream_health_provider=lambda cur_cfg: health_monitor.snapshot(
+          cfg=cur_cfg
+        ),
       )
+
+      async def _run_manual_health_check() -> AdminUpstreamHealthDict:
+        return await health_monitor.run_check_now(
+          trigger="manual", allow_confirm_delay=False
+        )
 
       web_app = WebGuideApp(
         web_store,
@@ -602,6 +819,7 @@ class UnifiedServeServer:
         admin_rescan_failed_trigger=scheduler.trigger_failed_rescan,
         playback_failover_handler=scheduler.trigger_playback_failover,
         admin_rescan_handler=scheduler.trigger_channel_rescan,
+        admin_health_check_handler=_run_manual_health_check,
         server_protocol=config.serve.xtream.server_protocol,
       )
 
@@ -622,6 +840,8 @@ class UnifiedServeServer:
       ipc_socket_path=config.serve_socket_path(),
       scheduler=scheduler,
       tuner_usage=tuner_usage,
+      alert_manager=alert_manager,
+      health_monitor=health_monitor,
     )
 
   @property
@@ -812,6 +1032,9 @@ class UnifiedServeServer:
       for warning in await asyncio.to_thread(check_startup_data_freshness, cfg):
         logger.warning("%s", warning)
 
+    if self.alert_manager is not None:
+      await self.alert_manager.load()
+
     if self.web_enabled and self.web_app is not None:
       await self.web_app.startup()
     elif self.epg_refresher is not None and self.epg_refresher.config.enabled:
@@ -868,10 +1091,14 @@ class UnifiedServeServer:
 
     if self.scheduler is not None:
       await self.scheduler.start()
+    if self.health_monitor is not None:
+      await self.health_monitor.start()
 
     return self
 
   async def stop(self) -> None:
+    if self.health_monitor is not None:
+      await self.health_monitor.stop()
     if self.scheduler is not None:
       await self.scheduler.stop()
     if self._ipc_server is not None:

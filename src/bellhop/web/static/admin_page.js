@@ -19,6 +19,7 @@ export const initAdminPage = () => {
     const elRefreshBtn = document.getElementById("admin-refresh-btn");
     const elLogoutBtn = document.getElementById("admin-logout-btn");
     const elSyncSlot = document.getElementById("admin-sync-slot");
+    const elHealthSlot = document.getElementById("admin-health-slot");
     const elAccountsSlot = document.getElementById("admin-accounts-slot");
     const elLogsSlot = document.getElementById("admin-logs-slot");
     const elLogViewerOverlay = document.getElementById("log-viewer-overlay");
@@ -67,6 +68,7 @@ export const initAdminPage = () => {
     });
     const dashboard = createAdminDashboardController({
         elSyncSlot,
+        elHealthSlot,
         elLogsSlot,
         clipboard,
         logViewer: {

@@ -313,6 +313,27 @@ def test_json_schema_generation_and_validator_negative_cases() -> None:
           "upstream_error": False,
         }
       ],
+      "upstream_health": {
+        "enabled": True,
+        "alerts_enabled": True,
+        "email_configured": True,
+        "interval_minutes": 60.0,
+        "checking": False,
+        "last_checked_at": 1700000000.0,
+        "services": [
+          {
+            "id": "xtream:provider.example",
+            "kind": "xtream",
+            "name": "Provider",
+            "target": "provider.example",
+            "status": "ok",
+            "summary": "1/1 account(s) active",
+            "detail": "player_api.php healthy",
+            "checked_at": 1700000000.0,
+          }
+        ],
+        "active_alerts": [],
+      },
       "logs": stream_meta,
       "sync_supported": True,
     },

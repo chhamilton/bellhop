@@ -2534,6 +2534,16 @@ async def test_admin_logs_multi_stream_status_and_sync_endpoints(
         "due_now": 1,
       },
       "tuners": [],
+      "upstream_health": {
+        "enabled": True,
+        "alerts_enabled": True,
+        "email_configured": False,
+        "interval_minutes": 60.0,
+        "checking": False,
+        "last_checked_at": None,
+        "services": [],
+        "active_alerts": [],
+      },
       "logs": [
         {
           "stream": "error",

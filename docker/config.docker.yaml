@@ -4,7 +4,7 @@
 # Mount points inside the container:
 #   /config       -> config.yaml and credentials.yaml
 #   /data/state   -> lineup & catalog snapshots, side caches, channel_mapping.json, stream_probes.json, last_run.json, & pipeline.lock
-#   /data/cache   -> SQLite EPG store (epg.sqlite3), logos/, tuner_usage.json, account_activity.json, serve.sock, sd_token.json, session_secret.key, & session_revoked.json
+#   /data/cache   -> SQLite EPG store (epg.sqlite3), logos/, tuner_usage.json, account_activity.json, alert_state.json, serve.sock, sd_token.json, session_secret.key, & session_revoked.json
 #   /data/output  -> lineup_report.json (or reports/<key>.json) and xtream/*.json
 #   /data/logs    -> optional error.log, access.log, and audit.log (for fail2ban/logrotate)
 
@@ -114,3 +114,15 @@ schedule:
   enabled: true
   time: "04:00"
   timezone: null
+
+alerts:
+  enabled: true
+  recipients: []
+  notify_on_recovery: true
+  repeat_interval_hours: 24.0
+  expiry_warning_days: [7, 3, 1]
+  epg_consecutive_failures: 2
+  health_check:
+    enabled: true
+    interval_minutes: 60.0
+    confirm_delay_sec: 120.0

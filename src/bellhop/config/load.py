@@ -48,8 +48,10 @@ from bellhop.common.schedule import (
 )
 from bellhop.config.model import (
   LINEUP_KEY_RE,
+  AlertsConfig,
   AppConfig,
   EpgConfig,
+  HealthCheckConfig,
   LineupConfig,
   LogoConfig,
   OutputConfig,
@@ -599,6 +601,17 @@ _CONFIG_SCHEMA: dict[str, Any] = {
     "audit",
   ),
   "schedule": _leaf_schema("enabled", "time", "timezone"),
+  "alerts": {
+    "enabled": None,
+    "recipients": None,
+    "notify_on_recovery": None,
+    "repeat_interval_hours": None,
+    "expiry_warning_days": None,
+    "epg_consecutive_failures": None,
+    "health_check": _leaf_schema(
+      "enabled", "interval_minutes", "confirm_delay_sec"
+    ),
+  },
 }
 
 # Keys below already raise dedicated explicit errors elsewhere.
@@ -941,6 +954,136 @@ def _build_schedule_cfg(sched_raw: Mapping[str, Any]) -> ScheduleConfig:
   )
 
 
+def _parse_bool_opt(
+  mapping: Mapping[str, Any], key: str, *, default: bool, path: str
+) -> bool:
+  raw = mapping.get(key, default)
+  if key in mapping and not isinstance(raw, bool):
+    raise ValueError(f"`{path}` must be a boolean.")
+  return bool(raw)
+
+
+def _parse_bounded_float(
+  mapping: Mapping[str, Any],
+  key: str,
+  *,
+  default: float,
+  path: str,
+  min_val: float,
+  max_val: float | None = None,
+) -> float:
+  raw = mapping.get(key, default)
+  bounds = (
+    f"between {min_val:g} and {max_val:g}"
+    if max_val is not None
+    else f">= {min_val:g}"
+  )
+  if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+    raise ValueError(f"`{path}` must be a number {bounds}.")
+  val = float(raw)
+  if (
+    not math.isfinite(val)
+    or val < min_val
+    or (max_val is not None and val > max_val)
+  ):
+    raise ValueError(f"`{path}` must be a number {bounds}.")
+  return val
+
+
+def _build_alerts_cfg(alerts_raw: Mapping[str, Any]) -> AlertsConfig:
+  enabled = _parse_bool_opt(
+    alerts_raw, "enabled", default=True, path="alerts.enabled"
+  )
+  notify_rec = _parse_bool_opt(
+    alerts_raw,
+    "notify_on_recovery",
+    default=True,
+    path="alerts.notify_on_recovery",
+  )
+
+  raw_recips = alerts_raw.get("recipients")
+  recipients: list[str] = []
+  if raw_recips is not None:
+    if not isinstance(raw_recips, list):
+      raise ValueError("`alerts.recipients` must be a list of email addresses.")
+    seen_r: set[str] = set()
+    for entry in raw_recips:
+      if not isinstance(entry, str) or not entry.strip():
+        raise ValueError(
+          "`alerts.recipients` entries must be non-empty email strings."
+        )
+      norm = validate_email(entry.strip(), account_id="alerts.recipients")
+      if norm not in seen_r:
+        seen_r.add(norm)
+        recipients.append(norm)
+
+  repeat_hours = _parse_bounded_float(
+    alerts_raw,
+    "repeat_interval_hours",
+    default=24.0,
+    path="alerts.repeat_interval_hours",
+    min_val=1.0,
+  )
+
+  raw_exp_days = alerts_raw.get("expiry_warning_days")
+  if raw_exp_days is None:
+    expiry_days: tuple[int, ...] = (7, 3, 1)
+  else:
+    if not isinstance(raw_exp_days, list):
+      raise ValueError(
+        "`alerts.expiry_warning_days` must be a list of positive integers."
+      )
+    parsed_days = {
+      _parse_positive_int(raw_d, path="alerts.expiry_warning_days")
+      for raw_d in raw_exp_days
+    }
+    expiry_days = tuple(sorted(parsed_days, reverse=True))
+
+  epg_fail = _parse_positive_int(
+    alerts_raw.get("epg_consecutive_failures", 2),
+    path="alerts.epg_consecutive_failures",
+  )
+
+  raw_hc = alerts_raw.get("health_check")
+  if raw_hc is not None and not isinstance(raw_hc, Mapping):
+    raise ValueError("`alerts.health_check` must be a YAML mapping.")
+  hc_map: Mapping[str, Any] = raw_hc if isinstance(raw_hc, Mapping) else {}
+
+  hc_enabled = _parse_bool_opt(
+    hc_map, "enabled", default=True, path="alerts.health_check.enabled"
+  )
+  interval_min = _parse_bounded_float(
+    hc_map,
+    "interval_minutes",
+    default=60.0,
+    path="alerts.health_check.interval_minutes",
+    min_val=1.0,
+    max_val=1440.0,
+  )
+  confirm_sec = _parse_bounded_float(
+    hc_map,
+    "confirm_delay_sec",
+    default=120.0,
+    path="alerts.health_check.confirm_delay_sec",
+    min_val=0.0,
+    max_val=1800.0,
+  )
+
+  return AlertsConfig(
+    enabled=enabled,
+    recipients=tuple(recipients),
+    notify_on_recovery=notify_rec,
+    repeat_interval_hours=repeat_hours,
+    expiry_warning_days=expiry_days,
+    epg_consecutive_failures=epg_fail,
+    health_check=HealthCheckConfig(
+      enabled=hc_enabled,
+      interval_minutes=interval_min,
+      confirm_delay_sec=confirm_sec,
+    ),
+  )
+
+
 def _build_lineups_map(
   pipe_raw: Mapping[str, Any],
   lu_raw: Mapping[str, Any],
@@ -1081,6 +1224,13 @@ def build_config_from_raw_dict(
   ):
     raise ValueError("`schedule` section in config.yaml must be a mapping.")
   schedule_cfg = _build_schedule_cfg(_subdict(raw, "schedule"))
+  if (
+    "alerts" in raw
+    and raw["alerts"] is not None
+    and not isinstance(raw["alerts"], Mapping)
+  ):
+    raise ValueError("`alerts` section in config.yaml must be a mapping.")
+  alerts_cfg = _build_alerts_cfg(_subdict(raw, "alerts"))
   pipe_raw = _subdict(raw, "pipeline")
   lu_raw = _subdict(pipe_raw, "lineup")
   shared_sd_raw = _subdict(pipe_raw, "schedules_direct")
@@ -1189,6 +1339,7 @@ def build_config_from_raw_dict(
     output=output,
     serve=serve,
     schedule=schedule_cfg,
+    alerts=alerts_cfg,
     email=email,
     log_dir=log_dir_path,
     logging=logging_cfg,

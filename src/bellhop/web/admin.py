@@ -14,11 +14,13 @@ from bellhop import __version__
 from bellhop.common.accounts import UserAccount, select_pipeline_accounts
 from bellhop.common.api_contracts import (
   AdminChannelRescanResponseDict,
+  AdminHealthCheckResponseDict,
   AdminLogResponseDict,
   AdminLogStreamInfoDict,
   AdminStatusResponseDict,
   AdminSyncTriggerResponseDict,
   AdminTunerAccountDict,
+  AdminUpstreamHealthDict,
   TunerActiveInfoDict,
 )
 from bellhop.common.dial import validate_safe_channel_id
@@ -26,6 +28,7 @@ from bellhop.common.http_utils import json_response
 from bellhop.common.ipc import (
   empty_admin_global_coverage,
   empty_admin_last_run,
+  empty_admin_upstream_health,
 )
 from bellhop.common.logging_utils import (
   DEFAULT_LOG_TAIL_BYTES,
@@ -49,6 +52,8 @@ from bellhop.web.http_helpers import (
 from bellhop.web.tuner import HlsRelayState, TunerSessionManager
 
 logger = logging.getLogger("bellhop.web")
+
+ADMIN_HEALTH_CHECK_COOLDOWN_SEC = 10.0
 
 
 class AdminRouteHost(Protocol):
@@ -77,7 +82,11 @@ class AdminRouteHost(Protocol):
     ]
     | None
   )
+  _admin_health_check_handler: (
+    Callable[[], Awaitable[AdminUpstreamHealthDict]] | None
+  )
   _last_admin_refresh_at: dict[str, float]
+  _last_admin_health_check_at: dict[str, float]
 
   def resolve_client_ip(self, request: web.Request) -> str: ...
   def tuner_for(self, account_id: str) -> TunerSessionManager: ...
@@ -175,6 +184,7 @@ def _build_fallback_admin_status(
       "due_now": 0,
     },
     "tuners": tuners,
+    "upstream_health": empty_admin_upstream_health(),
     "logs": logs,
     "sync_supported": host._admin_sync_trigger is not None,
   }
@@ -442,6 +452,60 @@ async def handle_admin_log(
   return json_response(payload)
 
 
+async def handle_admin_health_check(
+  host: AdminRouteHost, request: web.Request
+) -> web.StreamResponse:
+  """Run immediate upstream health check (`application/json` CSRF-guarded)."""
+  session, _account, denied = require_admin_request(host, request)
+  if denied is not None:
+    return denied
+  if not is_json_content_type(request):
+    return json_response(
+      {"error": "Expected application/json"},
+      status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+    )
+  handler = host._admin_health_check_handler
+  if handler is None:
+    unsupported: AdminHealthCheckResponseDict = {
+      "ok": False,
+      "upstream_health": empty_admin_upstream_health(),
+      "message": "Upstream health monitor is not enabled in this server configuration.",
+    }
+    return json_response(unsupported, status=HTTPStatus.NOT_IMPLEMENTED)
+
+  now = host._clock()
+  last_at = host._last_admin_health_check_at.get(session.account_id, 0.0)
+  if last_at > 0.0 and (now - last_at) < ADMIN_HEALTH_CHECK_COOLDOWN_SEC:
+    remaining = max(1, int(ADMIN_HEALTH_CHECK_COOLDOWN_SEC - (now - last_at)))
+    return json_response(
+      {
+        "error": (
+          f"Health check ran recently; wait {remaining}s before retrying."
+        ),
+        "message": (
+          f"Health check ran recently; wait {remaining}s before retrying."
+        ),
+      },
+      status=HTTPStatus.TOO_MANY_REQUESTS,
+    )
+  host._last_admin_health_check_at[session.account_id] = now
+
+  health = await handler()
+  emit_audit_event(
+    outcome="ok",
+    event="admin_health_check",
+    surface="web_admin",
+    ip=host.resolve_client_ip(request),
+    account_id=session.account_id,
+  )
+  resp_payload: AdminHealthCheckResponseDict = {
+    "ok": True,
+    "upstream_health": health,
+    "message": "Upstream health check completed.",
+  }
+  return json_response(resp_payload)
+
+
 def register_admin_routes(
   app: web.Application,
   host: AdminRouteHost,
@@ -452,6 +516,10 @@ def register_admin_routes(
   r = app.router
   r.add_get("/api/admin/status", protect(bind_route(host, handle_admin_status)))
   r.add_post("/api/admin/sync", protect(bind_route(host, handle_admin_sync)))
+  r.add_post(
+    "/api/admin/health-check",
+    protect(bind_route(host, handle_admin_health_check)),
+  )
   r.add_post(
     "/api/admin/rescan-failed",
     protect(bind_route(host, handle_admin_rescan_failed)),

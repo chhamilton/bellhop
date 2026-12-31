@@ -43,6 +43,7 @@ logger = logging.getLogger("bellhop.scheduler")
 EXIT_PIPELINE_LOCK_BUSY = 3
 
 SubprocessRunner = Callable[[Sequence[str], Path], Awaitable[tuple[int, str]]]
+SyncOutcomeCallback = Callable[[AppConfig, str, int, str], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,11 +186,13 @@ class PipelineScheduler:
     clock: Callable[[], float] = time.time,
     command_runner: SubprocessRunner | None = None,
     poll_cap_sec: float = 300.0,
+    on_sync_outcome: SyncOutcomeCallback | None = None,
   ) -> None:
     self._config_manager = config_manager
     self._clock = clock
     self._command_runner = command_runner
     self._poll_cap_sec = max(0.05, float(poll_cap_sec))
+    self._on_sync_outcome = on_sync_outcome
     self._stop_event = asyncio.Event()
     self._task: asyncio.Task[None] | None = None
     self._manual_task: asyncio.Task[ScheduleCycleResult] | None = None
@@ -365,6 +368,9 @@ class PipelineScheduler:
         rc=1,
         err_tail=safe_exc,
       )
+      await self._notify_sync_outcome(
+        cfg, trigger=trigger, rc=1, err_tail=safe_exc
+      )
       return ScheduleCycleResult(
         triggered=True,
         reasons=tuple(reasons),
@@ -379,6 +385,7 @@ class PipelineScheduler:
         label=label,
         reasons=summary_reasons,
       )
+      await self._notify_sync_outcome(cfg, trigger=trigger, rc=0, err_tail="")
     elif rc == EXIT_PIPELINE_LOCK_BUSY:
       logger.info(
         "%s skipped because another `bellhop run` holds pipeline.lock.",
@@ -404,6 +411,9 @@ class PipelineScheduler:
         rc=rc,
         err_tail=safe_tail,
       )
+      await self._notify_sync_outcome(
+        cfg, trigger=trigger, rc=rc, err_tail=safe_tail
+      )
 
     return ScheduleCycleResult(
       triggered=True,
@@ -411,6 +421,27 @@ class PipelineScheduler:
       exit_code=rc,
       next_run_local=next_run_local,
     )
+
+  async def _notify_sync_outcome(
+    self,
+    cfg: AppConfig,
+    *,
+    trigger: str,
+    rc: int,
+    err_tail: str,
+  ) -> None:
+    if self._stop_event.is_set():
+      return
+    cb = self._on_sync_outcome
+    if cb is None:
+      return
+    try:
+      await cb(cfg, trigger, rc, err_tail)
+    except asyncio.CancelledError:
+      raise
+    except Exception as exc:
+      safe_err = redact_url_secrets(str(exc), secrets=cfg.all_secrets())
+      logger.warning("Sync outcome callback error: %s", safe_err)
 
   @staticmethod
   async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:

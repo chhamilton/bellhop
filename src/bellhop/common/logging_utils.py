@@ -93,6 +93,7 @@ _SENSITIVE_AUDIT_OK_EVENTS: frozenset[str] = frozenset(
     "admin_account_deleted",
     "admin_account_updated",
     "admin_channel_rescan",
+    "admin_health_check",
     "admin_invite_resent",
     "admin_password_reset_sent",
     "admin_rescan_failed_triggered",

@@ -16,6 +16,7 @@ import {
   formatPct,
   normalizeLogStream,
   renderAdminSyncHealthCard,
+  renderAdminUpstreamHealthCard,
 } from "../../src/bellhop/web/static/admin.js";
 import {
   createAdminAccountsController,
@@ -49,6 +50,7 @@ const buildAdminPageFixture = () => {
   const elThemeBtn = reg("button", "theme-toggle-btn");
   const elLogoutBtn = reg("button", "admin-logout-btn");
   const elSyncSlot = reg("section", "admin-sync-slot");
+  const elHealthSlot = reg("section", "admin-health-slot");
   const elAccountsSlot = reg("section", "admin-accounts-slot");
   const elLogsSlot = reg("section", "admin-logs-slot");
 
@@ -247,6 +249,7 @@ const buildAdminPageFixture = () => {
     elThemeBtn,
     elLogoutBtn,
     elSyncSlot,
+    elHealthSlot,
     elAccountsSlot,
     elLogsSlot,
     elInvOverlay,
@@ -406,6 +409,27 @@ const sampleAdminPayload = (overrides = {}) => ({
       upstream_error: false,
     },
   ],
+  upstream_health: {
+    enabled: true,
+    alerts_enabled: true,
+    email_configured: true,
+    interval_minutes: 60,
+    checking: false,
+    last_checked_at: 1700000000,
+    services: [
+      {
+        id: "xtream:provider.example",
+        kind: "xtream",
+        name: "Provider",
+        target: "provider.example",
+        status: "ok",
+        summary: "1/1 account(s) active",
+        detail: "player_api.php healthy",
+        checked_at: 1700000000,
+      },
+    ],
+    active_alerts: [],
+  },
   logs: defaultStreamsMeta(),
   sync_supported: true,
   ...overrides,
@@ -1781,6 +1805,238 @@ test("initAdminPage covers Escape layering, Refresh ?refresh=1, fallback email, 
     // destroy() calls theme toggle unbind.
     handle.destroy();
     assert.equal(unbindCalls, 1);
+  } finally {
+    globalThis.document = origDoc;
+    globalThis.window = origWin;
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("renderAdminUpstreamHealthCard renders all states, escaping, & a11y", () => {
+  assert.match(renderAdminUpstreamHealthCard(null), /Loading/);
+  assert.match(
+    renderAdminUpstreamHealthCard(null, false, "HTTP 503"),
+    /Unavailable[\s\S]*HTTP 503/,
+  );
+
+  const emptyHtml = renderAdminUpstreamHealthCard({
+    enabled: false,
+    alerts_enabled: false,
+    email_configured: false,
+    interval_minutes: 60,
+    checking: true,
+    last_checked_at: null,
+    services: [],
+    active_alerts: [],
+  });
+  assert.match(emptyHtml, /Alerts Off/);
+  assert.match(emptyHtml, /Periodic checks disabled/);
+  assert.match(emptyHtml, /Initial check pending/);
+  assert.match(emptyHtml, /No upstream probe results yet/);
+  assert.match(emptyHtml, /aria-busy="true"/);
+
+  const smtpOffWarnHtml = renderAdminUpstreamHealthCard({
+    enabled: true,
+    alerts_enabled: true,
+    email_configured: false,
+    interval_minutes: 60,
+    checking: false,
+    last_checked_at: 1700000000,
+    services: [
+      {
+        id: "xtream:p",
+        kind: "xtream",
+        name: "<script>bad</script>",
+        target: "p.example",
+        status: "DEGRADED",
+        summary: "1/1 active · expires soon",
+        detail: "expiring",
+        checked_at: 1700000000,
+      },
+    ],
+    active_alerts: [
+      {
+        key: "upstream:xtream_account:a:expiry",
+        category: "upstream",
+        severity: "warning",
+        title: "Expires in 3 days",
+        detail: "3d left",
+        first_seen_at: 1700000000,
+        last_seen_at: 1700000000,
+        last_sent_at: null,
+        pending_delivery: false,
+      },
+    ],
+  });
+  assert.match(smtpOffWarnHtml, /sub-badge is-warn">1 Active Alert · SMTP Off/);
+  assert.match(smtpOffWarnHtml, /is-status-degraded/);
+  assert.match(smtpOffWarnHtml, /&lt;script&gt;bad&lt;\/script&gt;/);
+  assert.match(smtpOffWarnHtml, /role="alert"/);
+  assert.doesNotMatch(smtpOffWarnHtml, /<script>bad/);
+
+  const errorHtml = renderAdminUpstreamHealthCard({
+    enabled: true,
+    alerts_enabled: true,
+    email_configured: true,
+    interval_minutes: 60,
+    checking: false,
+    last_checked_at: 1700000000,
+    services: [
+      {
+        id: "schedules_direct",
+        kind: "schedules_direct",
+        name: "Schedules Direct",
+        target: "json.schedulesdirect.org",
+        status: "error",
+        summary: "Unreachable",
+        detail: "DNS timeout",
+        checked_at: 1700000000,
+      },
+    ],
+    active_alerts: [
+      {
+        key: "upstream:schedules_direct",
+        category: "upstream",
+        severity: "error",
+        title: "Schedules Direct unreachable",
+        detail: "DNS timeout",
+        first_seen_at: 1700000000,
+        last_seen_at: 1700000120,
+        last_sent_at: null,
+        pending_delivery: true,
+      },
+    ],
+  });
+  assert.match(errorHtml, /sub-badge is-expired">1 Active Alert/);
+  assert.match(errorHtml, /Pending SMTP retry/);
+});
+
+test("createAdminDashboardController handles Check Now, polling, & errors", async () => {
+  const origDoc = globalThis.document;
+  const origWin = globalThis.window;
+  const origFetch = globalThis.fetch;
+  const fx = buildAdminPageFixture();
+  const timers = installTestTimers();
+  const statuses = [];
+  let demoted = 0;
+  let unauth = 0;
+  let nextHealthResp = null;
+
+  globalThis.document = fx.doc;
+  globalThis.window = timers.windowStub;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.startsWith("/api/admin/status")) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () =>
+          sampleAdminPayload({
+            upstream_health: {
+              ...sampleAdminPayload().upstream_health,
+              checking: true,
+            },
+          }),
+      };
+    }
+    if (u === "/api/admin/health-check" && init.method === "POST") {
+      return nextHealthResp();
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+
+  try {
+    const ctrl = createAdminDashboardController({
+      elSyncSlot: fx.elSyncSlot,
+      elHealthSlot: fx.elHealthSlot,
+      elLogsSlot: fx.elLogsSlot,
+      setStatus: (msg, kind) => statuses.push({ msg, kind }),
+      handleUnauthorized: (resp) => {
+        if (resp.status === 401) {
+          unauth += 1;
+          return true;
+        }
+        return false;
+      },
+      onAdminDemoted: () => {
+        demoted += 1;
+      },
+      getFallbackFocusEl: () => fx.elRefreshBtn,
+    });
+
+    await ctrl.loadAdminStatus(false, false);
+    // `upstream_health.checking: true` switches adaptive poller to 5s.
+    assert.equal(
+      timers.activeIntervals()[0]?.ms,
+      ADMIN_ACTIVE_REFRESH_INTERVAL_MS
+    );
+
+    // 1. Success path updates upstream_health and re-enables button.
+    const freshHealth = {
+      ...sampleAdminPayload().upstream_health,
+      checking: false,
+      services: [
+        {
+          id: "schedules_direct",
+          kind: "schedules_direct",
+          name: "Schedules Direct",
+          target: "json.schedulesdirect.org",
+          status: "ok",
+          summary: "Online",
+          detail: "2 lineups",
+          checked_at: 1700000500,
+        },
+      ],
+    };
+    nextHealthResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        upstream_health: freshHealth,
+        message: "Health check complete.",
+      }),
+    });
+    const fakeBtn = fx.doc.createElement("button");
+    fakeBtn.id = "admin-health-check-btn";
+    await ctrl.handleRunHealthCheck(fakeBtn);
+    assert.match(fx.elHealthSlot.innerHTML, /Schedules Direct/);
+    assert.equal(statuses.at(-1)?.kind, "ok");
+    // Now idle -> poller returns to 30s.
+    assert.equal(timers.activeIntervals()[0]?.ms, ADMIN_REFRESH_INTERVAL_MS);
+
+    // 2. Cooldown 429 surfaces error message without getting stuck.
+    nextHealthResp = async () => ({
+      ok: false,
+      status: 429,
+      json: async () => ({
+        message: "Health check ran recently; wait 8s before retrying.",
+      }),
+    });
+    await ctrl.handleRunHealthCheck(fakeBtn);
+    assert.equal(statuses.at(-1)?.kind, "error");
+    assert.match(statuses.at(-1)?.msg || "", /wait 8s/);
+
+    // 3. Network error surfaces error cleanly.
+    nextHealthResp = async () => {
+      throw new Error("offline");
+    };
+    await ctrl.handleRunHealthCheck(fakeBtn);
+    assert.equal(statuses.at(-1)?.kind, "error");
+    assert.match(statuses.at(-1)?.msg || "", /offline/);
+
+    // 4. 401 unauthorized invokes handleUnauthorized.
+    nextHealthResp = async () => ({ ok: false, status: 401, json: async () => ({}) });
+    await ctrl.handleRunHealthCheck(fakeBtn);
+    assert.equal(unauth, 1);
+
+    // 5. 403 demotes admin and stops polling.
+    nextHealthResp = async () => ({ ok: false, status: 403, json: async () => ({}) });
+    await ctrl.handleRunHealthCheck(fakeBtn);
+    assert.equal(demoted, 1);
+    assert.equal(ctrl.isPollingActive(), false);
+
+    ctrl.destroy();
   } finally {
     globalThis.document = origDoc;
     globalThis.window = origWin;
