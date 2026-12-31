@@ -203,11 +203,17 @@ class IptvOrgStore:
     """Return deterministic revision tag for cache invalidation."""
     ch_path = self.resolve_dataset_path("channels")
     fd_path = self.resolve_dataset_path("feeds")
+    has_locales = self.has_dataset("channel_locales")
     manifest_path = self._data_dir / "manifest.json"
     if manifest_path.is_file():
       manifest = self.load_manifest()
       if verify_manifest:
-        for ds_name in ("channels", "feeds"):
+        verify_names = (
+          ("channels", "feeds", "channel_locales")
+          if has_locales or "channel_locales" in manifest.datasets
+          else ("channels", "feeds")
+        )
+        for ds_name in verify_names:
           p = self.resolve_dataset_path(ds_name)
           exp = self._expected_hash_for(manifest, p, ds_name)
           act = hashlib.sha256(p.read_bytes()).hexdigest()
@@ -221,7 +227,13 @@ class IptvOrgStore:
       self.load_manifest()
     ch_hash = hashlib.sha256(ch_path.read_bytes()).hexdigest()
     fd_hash = hashlib.sha256(fd_path.read_bytes()).hexdigest()
-    return hashlib.sha256(f"{ch_hash}:{fd_hash}".encode()).hexdigest()[:24]
+    if has_locales:
+      loc_path = self.resolve_dataset_path("channel_locales")
+      loc_hash = hashlib.sha256(loc_path.read_bytes()).hexdigest()
+      raw_tag = f"{ch_hash}:{fd_hash}:{loc_hash}"
+    else:
+      raw_tag = f"{ch_hash}:{fd_hash}"
+    return hashlib.sha256(raw_tag.encode()).hexdigest()[:24]
 
   def load_dataset(
     self,

@@ -987,21 +987,19 @@ def build_database(
     if source_dir is not None:
       upstream_csvs = load_upstream_csvs_from_dir(source_dir, CSV_DATASETS)
       upstream_locales = load_upstream_channel_locales_from_dir(source_dir)
-    elif tarball is not None:
-      upstream_csvs = load_upstream_csvs_from_tarball(tarball, CSV_DATASETS)
-      upstream_locales = load_upstream_channel_locales_from_tarball(tarball)
-    elif cache_dir is not None:
-      cached_tb = cache_dir / f"{commit}.tar.gz"
-      if not cached_tb.is_file():
-        download_upstream_tarball(str(pin["repository"]), commit, cached_tb)
-      upstream_csvs = load_upstream_csvs_from_tarball(cached_tb, CSV_DATASETS)
-      upstream_locales = load_upstream_channel_locales_from_tarball(cached_tb)
     else:
-      tmp_dl_dir = tempfile.TemporaryDirectory(prefix="bellhop-iptv-org-")
-      dl_tb = Path(tmp_dl_dir.name) / f"{commit}.tar.gz"
-      download_upstream_tarball(str(pin["repository"]), commit, dl_tb)
-      upstream_csvs = load_upstream_csvs_from_tarball(dl_tb, CSV_DATASETS)
-      upstream_locales = load_upstream_channel_locales_from_tarball(dl_tb)
+      if tarball is not None:
+        tb_path = tarball
+      elif cache_dir is not None:
+        tb_path = cache_dir / f"{commit}.tar.gz"
+        if not tb_path.is_file():
+          download_upstream_tarball(str(pin["repository"]), commit, tb_path)
+      else:
+        tmp_dl_dir = tempfile.TemporaryDirectory(prefix="bellhop-iptv-org-")
+        tb_path = Path(tmp_dl_dir.name) / f"{commit}.tar.gz"
+        download_upstream_tarball(str(pin["repository"]), commit, tb_path)
+      upstream_csvs = load_upstream_csvs_from_tarball(tb_path, CSV_DATASETS)
+      upstream_locales = load_upstream_channel_locales_from_tarball(tb_path)
   finally:
     if tmp_dl_dir is not None:
       tmp_dl_dir.cleanup()
@@ -1137,6 +1135,8 @@ def verify_built_database(
     raise BuildError("Built manifest patch_sha256 does not match pin.json")
   if manifest.get("content_digest") != pin.get("content_digest"):
     raise BuildError("Built manifest content_digest does not match pin.json")
+  if manifest.get("datasets") != list(DATASETS):
+    raise BuildError("Built manifest datasets do not match expected DATASETS")
   if manifest.get("counts") != pin.get("counts"):
     raise BuildError("Built manifest counts do not match pin.json")
 

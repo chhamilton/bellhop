@@ -32,6 +32,33 @@ _VALID_LANG_KEYS = frozenset(
 )
 
 
+_BCP47_PREFIX_TO_ISO639_3: dict[str, str] = {
+  "en": "eng",
+  "fr": "fra",
+  "es": "spa",
+  "de": "deu",
+  "pt": "por",
+  "it": "ita",
+  "nl": "nld",
+  "ru": "rus",
+  "uk": "ukr",
+  "ar": "ara",
+  "zh": "zho",
+  "ja": "jpn",
+  "ko": "kor",
+  "pl": "pol",
+  "tr": "tur",
+  "el": "ell",
+  "he": "heb",
+  "vi": "vie",
+  "hi": "hin",
+  "pa": "pan",
+  "fa": "fas",
+  "ro": "ron",
+  "ca": "cat",
+}
+
+
 def _has_ascii_latin(text: str) -> bool:
   return any(c.isascii() and c.isalpha() for c in text)
 
@@ -321,3 +348,13 @@ class LanguageStripRegistry:
     ):
       return (("eng",), True)
     return ((), False)
+
+  def resolve_locale_language(self, locale: str) -> str | None:
+    """Return configured strip-profile language matching a BCP-47 locale."""
+    subtag = locale.strip().replace("_", "-").split("-", 1)[0].lower()
+    if not subtag:
+      return None
+    mapped = _BCP47_PREFIX_TO_ISO639_3.get(subtag)
+    if mapped is None and len(subtag) == 3:
+      mapped = subtag
+    return mapped if (mapped is not None and mapped in self.profiles) else None

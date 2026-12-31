@@ -16,6 +16,7 @@ import pytest
 
 from bellhop.pipeline.iptv_org import (
   IPTV_ORG_DATASETS,
+  IptvOrgError,
   IptvOrgStore,
   clear_iptv_org_cache,
 )
@@ -388,6 +389,60 @@ def test_offline_reproducible_build_and_verify(tmp_path: Path) -> None:
   )
   with pytest.raises(mod.BuildError, match="content_digest"):
     mod.verify_built_database(pin_path=pin_path, output_dir=out_tb)
+
+  # Tampered manifest datasets list triggers verification failure
+  mod.build_database(pin_path=pin_path, output_dir=out_tb, tarball=tarball_path)
+  manifest_ds_obj = json.loads(
+    (out_tb / "manifest.json").read_text(encoding="utf-8")
+  )
+  manifest_ds_obj["datasets"] = [
+    d for d in manifest_ds_obj["datasets"] if d != "channel_locales"
+  ]
+  (out_tb / "manifest.json").write_text(
+    json.dumps(manifest_ds_obj), encoding="utf-8"
+  )
+  with pytest.raises(mod.BuildError, match="datasets"):
+    mod.verify_built_database(pin_path=pin_path, output_dir=out_tb)
+
+  # IptvOrgStore.revision(verify_manifest=True) detects tampered or missing
+  # channel_locales.json.gz while listed in manifest.datasets.
+  mod.build_database(pin_path=pin_path, output_dir=out_tb, tarball=tarball_path)
+  store_tb = IptvOrgStore(out_tb)
+  valid_rev = store_tb.revision(verify_manifest=True)
+  assert valid_rev
+  (out_tb / "channel_locales.json.gz").write_bytes(
+    gzip.compress(b"[]", mtime=0)
+  )
+  with pytest.raises(IptvOrgError, match="SHA-256 mismatch"):
+    store_tb.revision(verify_manifest=True)
+  (out_tb / "channel_locales.json.gz").unlink()
+  with pytest.raises(IptvOrgError, match="channel_locales"):
+    store_tb.revision(verify_manifest=True)
+
+  # Without manifest.json, revision() incorporates channel_locales.json hash.
+  no_manifest_dir = tmp_path / "no_manifest"
+  no_manifest_dir.mkdir()
+  (no_manifest_dir / "channels.json").write_text("[]", encoding="utf-8")
+  (no_manifest_dir / "feeds.json").write_text("[]", encoding="utf-8")
+  loc_plain = no_manifest_dir / "channel_locales.json"
+  loc_plain.write_text("[]", encoding="utf-8")
+  store_plain = IptvOrgStore(no_manifest_dir)
+  rev_a = store_plain.revision()
+  loc_plain.write_text(
+    json.dumps(
+      [
+        {
+          "channel": "AlphaTV.us",
+          "locale": "es",
+          "name": "Alfa TV",
+          "alt_names": [],
+        }
+      ]
+    ),
+    encoding="utf-8",
+  )
+  rev_b = store_plain.revision()
+  assert rev_a != rev_b
 
 
 def test_real_pinned_iptv_org_bundle_and_local_patches() -> None:

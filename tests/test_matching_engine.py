@@ -20,6 +20,7 @@ from bellhop.pipeline.matching.languages import (
 from bellhop.pipeline.matching.lineup_importer import SdLineupImporter
 from bellhop.pipeline.matching.models import (
   BindingHint,
+  ChannelStatusGroup,
   LogoInfo,
   MatchQuery,
   compile_preference_groups,
@@ -1815,4 +1816,324 @@ def test_band3_lang_qualified_parent_brand_and_guards() -> None:
       )
     ).status
     == "unmatched"
+  )
+
+
+def test_home_country_fallback_precedence() -> None:
+  """Verify home-country fallback matches win over neighbor alt names."""
+  channels = [
+    _ch_payload("CMT.ca", "CMT", "CA"),
+    _ch_payload("CMT.us", "CMT", "US", alt_names=["Country Music Television"]),
+  ]
+  feeds = [
+    _fd_payload("CMT.ca", "SD", "SD", ["eng"], ["c/CA"]),
+    _fd_payload("CMT.us", "SD", "SD", ["eng"], ["c/US"]),
+  ]
+  matcher = _make_matcher_ext(channels, feeds)
+  res = matcher.match(
+    MatchQuery(
+      category_name="CA",
+      stream_name="Country Music Television (CMT)",
+      raw_title="Country Music Television (CMT)",
+      fallback_titles=("Country Music Television", "CMT"),
+      preferences=(
+        BindingHint(country="CA", lang="eng"),
+        BindingHint(country="US", lang="eng"),
+      ),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert (res.channel_id, res.feed_id, res.band, res.step) == (
+    "CMT.ca",
+    "SD",
+    "Band1",
+    "opt_strip:L0_exact_primary_active",
+  )
+
+
+def test_channel_locales_strip_dedup_closed_and_replaced_without_date() -> None:
+  """Verify locale-specific stripping, dedup, closed guard, and rebrands."""
+  channels = [
+    _ch_payload("Aurora.us", "Aurora Main", "US", alt_names=["aurora hd"]),
+    _ch_payload(
+      "LegacyLoc.fr",
+      "Legacy Loc",
+      "FR",
+      closed="2024-06-01",
+      replaced_by="ModernLoc.fr",
+    ),
+    _ch_payload("ModernLoc.fr", "Modern Loc", "FR"),
+    _ch_payload(
+      "DeadLoc.es",
+      "Dead Loc",
+      "ES",
+      closed="2024-01-01",
+    ),
+    _ch_payload(
+      "NoDateOld.in",
+      "No Date Old",
+      "IN",
+      closed=None,
+      replaced_by="Successor.in",
+    ),
+    _ch_payload("Successor.in", "Successor TV", "IN"),
+  ]
+  feeds = [
+    _fd_payload("Aurora.us", "SD", "SD", ["eng"], ["c/US", "c/MX"]),
+    _fd_payload("LegacyLoc.fr", "SD", "SD", ["fra"], ["c/FR"]),
+    _fd_payload("ModernLoc.fr", "SD", "SD", ["fra"], ["c/FR"]),
+    _fd_payload("DeadLoc.es", "SD", "SD", ["spa"], ["c/ES"]),
+    _fd_payload("NoDateOld.in", "SD", "SD", ["eng"], ["c/IN"]),
+    _fd_payload("Successor.in", "SD", "SD", ["eng"], ["c/IN"]),
+  ]
+  locales = [
+    {
+      "channel": "Aurora.us",
+      "locale": "es",
+      "name": "Aurora Cadena",
+      "alt_names": ["AURORA HD", "Aurora Main"],
+    },
+    {
+      "channel": "LegacyLoc.fr",
+      "locale": "fr",
+      "name": "Ancienne Chaîne",
+      "alt_names": [],
+    },
+    {
+      "channel": "DeadLoc.es",
+      "locale": "es",
+      "name": "Cerrado Cadena",
+      "alt_names": [],
+    },
+  ]
+  matcher = _make_matcher_ext(channels, feeds, raw_channel_locales=locales)
+
+  # Locale-specific Spanish strip profile indexes English-feed channel name.
+  r_sym = matcher.match(
+    MatchQuery(
+      category_name="MX",
+      stream_name="Aurora",
+      raw_title="Aurora",
+      preferences=(BindingHint(country="MX"),),
+      primary_country="MX",
+    )
+  )
+  assert (r_sym.channel_id, r_sym.band, r_sym.step) == (
+    "Aurora.us",
+    "Band3",
+    "B3_sym_spa_trail_media_active",
+  )
+  assert (
+    matcher._sym_idx[(ChannelStatusGroup.ACTIVE, "eng", "trail_media")].get(
+      "aurora"
+    )
+    is None
+  )
+
+  # Case-insensitive dedup keeps localized duplicate out of Band 3/Band 1 dupes.
+  sym_hits = matcher._sym_idx[(ChannelStatusGroup.ACTIVE, "spa", "trail_media")]
+  assert "Aurora.us" in sym_hits.get("aurora", set())
+  assert matcher._idx[(ChannelStatusGroup.ACTIVE, "L1_exact_alt")].get(
+    "aurora hd", set()
+  ) == {"Aurora.us"}
+  assert (
+    "aurora main"
+    not in matcher._idx[(ChannelStatusGroup.ACTIVE, "L1_exact_alt")]
+  )
+
+  # REPLACED channel localized name resolves forward to active replacement.
+  r_rep = matcher.match(
+    MatchQuery(
+      category_name="FR",
+      stream_name="Ancienne Chaîne",
+      raw_title="Ancienne Chaîne",
+      preferences=(BindingHint(country="FR", lang="fra"),),
+      primary_country="FR",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_rep.channel_id, r_rep.band, r_rep.step) == (
+    "ModernLoc.fr",
+    "Band1",
+    "L1_exact_alt_replaced",
+  )
+
+  # CLOSED (non-replaced) localized name short-circuits in Band 1 and stays
+  # out of Band 3 symmetric index.
+  r_closed_exact = matcher.match(
+    MatchQuery(
+      category_name="ES",
+      stream_name="Cerrado Cadena",
+      raw_title="Cerrado Cadena",
+      preferences=(BindingHint(country="ES", lang="spa"),),
+      primary_country="ES",
+      primary_has_lang=True,
+    )
+  )
+  assert (
+    r_closed_exact.channel_id,
+    r_closed_exact.band,
+    r_closed_exact.step,
+  ) == (
+    "DeadLoc.es",
+    "Band1",
+    "L1_exact_alt_closed",
+  )
+  r_closed_sym = matcher.match(
+    MatchQuery(
+      category_name="ES",
+      stream_name="Cerrado",
+      raw_title="Cerrado",
+      preferences=(BindingHint(country="ES", lang="spa"),),
+      primary_country="ES",
+      primary_has_lang=True,
+    )
+  )
+  assert r_closed_sym.status == "unmatched"
+
+  # replaced_by without closed date still resolves forward canonically.
+  assert matcher.resolve_canonical("NoDateOld.in") == "Successor.in"
+  r_nodate = matcher.match(
+    MatchQuery(
+      category_name="IN",
+      stream_name="No Date Old",
+      raw_title="No Date Old",
+      preferences=(BindingHint(country="IN", lang="eng"),),
+      primary_country="IN",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_nodate.channel_id, r_nodate.band, r_nodate.step) == (
+    "Successor.in",
+    "Band1",
+    "L0_exact_primary_replaced",
+  )
+
+
+def test_band3_lang_qualified_ordering_fast_fallback_and_aliases() -> None:
+  """Verify tier ordering, non-FAST global guard, fallback guards, aliases."""
+  channels = [
+    _ch_payload("NovaFrenchGlobal.cn", "Nova French", "CN"),
+    _ch_payload("NovaFrenchCA.ca", "Nova French", "CA"),
+    _ch_payload("StreamOnlyFast.fr", "StreamOnly French", "FR"),
+    _ch_payload("AlphaPrimeFrench.ca", "Alpha Prime French", "CA"),
+    _ch_payload("ShortFrench.ca", "AB French", "CA"),
+    _ch_payload("OneFrench.ca", "OneWord French", "CA"),
+    _ch_payload("AlphaPunjabi.ca", "Alpha Punjabi", "CA"),
+  ]
+  feeds = [
+    _fd_payload("NovaFrenchGlobal.cn", "SD", "SD", ["fra"], ["c/CN"]),
+    _fd_payload("NovaFrenchCA.ca", "SD", "SD", ["fra"], ["c/CA"]),
+    _fd_payload("StreamOnlyFast.fr", "FAST", "FAST", ["fra"], ["c/FR"]),
+    _fd_payload("AlphaPrimeFrench.ca", "SD", "SD", ["fra"], ["c/CA"]),
+    _fd_payload("ShortFrench.ca", "SD", "SD", ["fra"], ["c/CA"]),
+    _fd_payload("OneFrench.ca", "SD", "SD", ["fra"], ["c/CA"]),
+    _fd_payload("AlphaPunjabi.ca", "SD", "SD", ["pan"], ["c/CA"]),
+  ]
+  matcher = _make_matcher_ext(channels, feeds)
+
+  # Geo-scoped tier wins even when countryless global tier appears earlier.
+  r_geo = matcher.match(
+    MatchQuery(
+      category_name="CA FR",
+      stream_name="Nova",
+      raw_title="Nova",
+      preferences=(
+        BindingHint(lang="fra"),
+        BindingHint(country="CA", lang="fra"),
+      ),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_geo.channel_id, r_geo.band, r_geo.step) == (
+    "NovaFrenchCA.ca",
+    "Band3",
+    "B3_lang_qual:L2_folded_primary_active",
+  )
+
+  # Countryless global tier enforces fast=False when BindingHint.fast is None.
+  r_fast_blocked = matcher.match(
+    MatchQuery(
+      category_name="CA FR",
+      stream_name="StreamOnly",
+      raw_title="StreamOnly",
+      preferences=(
+        BindingHint(country="CA", lang="fra"),
+        BindingHint(lang="fra"),
+      ),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert r_fast_blocked.status == "unmatched"
+
+  # Fallback title guards reject len < 4 and single-word titles, accept >= 2
+  # words with len >= 4.
+  r_fb_skip = matcher.match(
+    MatchQuery(
+      category_name="CA FR",
+      stream_name="Unknown Prefix",
+      raw_title="Unknown Prefix",
+      fallback_titles=("AB", "OneWord"),
+      preferences=(BindingHint(country="CA", lang="fra"),),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert r_fb_skip.status == "unmatched"
+
+  r_fb_ok = matcher.match(
+    MatchQuery(
+      category_name="CA FR",
+      stream_name="Unknown Prefix",
+      raw_title="Unknown Prefix",
+      fallback_titles=("AB", "OneWord", "Alpha Prime"),
+      preferences=(BindingHint(country="CA", lang="fra"),),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_fb_ok.channel_id, r_fb_ok.band, r_fb_ok.step) == (
+    "AlphaPrimeFrench.ca",
+    "Band3",
+    "opt_strip:B3_lang_qual:L2_folded_primary_active",
+  )
+
+  # _LANG_DISPLAY_ALIASES resolves pan -> Punjabi even when taxonomy uses
+  # upstream's "Panjabi" spelling.
+  tax_pan = IptvOrgTaxonomy.from_payloads(
+    countries=[*MINI_IPTV_ORG_COUNTRIES],
+    regions=list(MINI_IPTV_ORG_REGIONS),
+    subdivisions=list(MINI_IPTV_ORG_SUBDIVISIONS),
+    cities=list(MINI_IPTV_ORG_CITIES),
+    languages=[
+      *MINI_IPTV_ORG_LANGUAGES,
+      {"code": "pan", "name": "Panjabi"},
+    ],
+  )
+  lang_reg_pan = LanguageStripRegistry.from_dir(
+    default_languages_data_dir(), tax_pan
+  )
+  matcher_pan = ThreeBandMatcher.from_payloads(
+    tax=tax_pan,
+    lang_registry=lang_reg_pan,
+    raw_channels=[_ch_payload("AlphaPunjabi.ca", "Alpha Punjabi", "CA")],
+    raw_feeds=[_fd_payload("AlphaPunjabi.ca", "SD", "SD", ["pan"], ["c/CA"])],
+  )
+  r_pan = matcher_pan.match(
+    MatchQuery(
+      category_name="CA PA",
+      stream_name="Alpha",
+      raw_title="Alpha",
+      preferences=(BindingHint(country="CA", lang="pan"),),
+      primary_country="CA",
+      primary_has_lang=True,
+    )
+  )
+  assert (r_pan.channel_id, r_pan.band, r_pan.step) == (
+    "AlphaPunjabi.ca",
+    "Band3",
+    "B3_lang_qual:L2_folded_primary_active",
   )
